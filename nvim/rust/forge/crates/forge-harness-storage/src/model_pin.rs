@@ -1,6 +1,7 @@
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use crate::{Result};
+use crate::ensure;
 use rusqlite::params;
 
 /// Persists provider-wide pins independently of session leases and format versions.

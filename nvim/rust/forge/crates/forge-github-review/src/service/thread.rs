@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_github::review_api::{ReviewRecord, ReviewThreadRecord, ThreadComment, ThreadCommit};
 use serde::Serialize;
 use std::sync::Arc;
@@ -160,7 +160,7 @@ impl super::ReviewService {
                         forge_syntax::workers::WorkBudget::new(8 * 1024 * 1024, None),
                     )
                     .map_err(|failure| {
-                        anyhow::anyhow!("thread analysis admission failed: {failure:?}")
+                        ReviewDocumentError::Invalid(format!("thread analysis admission failed: {failure:?}"))
                     })?;
                 let ticket = permit.ticket();
                 let previous = captured.clone();
@@ -181,7 +181,7 @@ impl super::ReviewService {
                                     ReviewRecord::ThreadComment(comment) => {
                                         decode_comment(comment).map(Arc::new)
                                     }
-                                    _ => anyhow::bail!("unexpected record in thread comments"),
+                                    _ => crate::error::bail!("unexpected record in thread comments"),
                                 })
                                 .collect::<Result<Vec<_>>>()?,
                         );
@@ -221,7 +221,7 @@ impl super::ReviewService {
                                 )
                             })
                             .transpose()?;
-                        Ok::<_, anyhow::Error>((candidate, projected))
+                        Ok::<_, ReviewDocumentError>((candidate, projected))
                     })();
                     let _ = sender.send(result);
                 });
@@ -353,7 +353,7 @@ pub(super) fn decode(record: &ReviewThreadRecord) -> Result<ReviewThread> {
     let side = match record.diff_side.as_str() {
         "LEFT" => crate::comments::CommentSide::Left,
         "RIGHT" => crate::comments::CommentSide::Right,
-        _ => anyhow::bail!("thread diff side is missing"),
+        _ => crate::error::bail!("thread diff side is missing"),
     };
     Ok(ReviewThread {
         node_id: string(&record.id, 256)?,

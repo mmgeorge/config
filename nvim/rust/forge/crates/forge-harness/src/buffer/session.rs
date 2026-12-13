@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::identity::{
     BlockId, DocumentId, DocumentRevision, FoldId, InputSequence, TargetId, ViewId,
 };
@@ -1035,7 +1035,7 @@ impl SessionPresentation {
         let now_ms = self.clock.now_ms();
         match request {
             PresentationRequest::DiffInput { .. } => {
-                anyhow::bail!("timeline diff controls require the asynchronous service owner")
+                crate::error::bail!("timeline diff controls require the asynchronous service owner")
             }
             PresentationRequest::StatusAction {
                 document,
@@ -1134,7 +1134,7 @@ impl SessionPresentation {
                 Ok(PresentationReply::Empty {})
             }
             PresentationRequest::Highlight { .. } => {
-                anyhow::bail!("syntax requires the asynchronous service owner")
+                crate::error::bail!("syntax requires the asynchronous service owner")
             }
             PresentationRequest::PlanOpen { .. }
             | PresentationRequest::PlanBody { .. }
@@ -1143,7 +1143,7 @@ impl SessionPresentation {
             | PresentationRequest::PlanSaveAnnotations { .. }
             | PresentationRequest::PlanView { .. }
             | PresentationRequest::PlanClose { .. } => {
-                anyhow::bail!("plan review requires the physical storage owner")
+                crate::error::bail!("plan review requires the physical storage owner")
             }
             PresentationRequest::OpenView {
                 document,
@@ -1192,7 +1192,7 @@ impl SessionPresentation {
                         );
                     }
                     (None, Some(_)) => {
-                        anyhow::bail!("a saved child exchange requires an agent identity")
+                        crate::error::bail!("a saved child exchange requires an agent identity")
                     }
                     (None, None) if open.agent_scope.is_some() => open.restore_indexed_scope(
                         &self.session_id,
@@ -1224,7 +1224,7 @@ impl SessionPresentation {
             PresentationRequest::ToolOpen { input, document } => {
                 document.validate()?;
                 let TranscriptAction::Tool { call_id } = self.action(input)? else {
-                    anyhow::bail!("transcript target is not a tool output");
+                    crate::error::bail!("transcript target is not a tool output");
                 };
                 let open = self
                     .open
@@ -1267,13 +1267,13 @@ impl SessionPresentation {
                 )))
             }
             PresentationRequest::ToolExport { .. } => {
-                anyhow::bail!("tool export requires the initialized session service")
+                crate::error::bail!("tool export requires the initialized session service")
             }
             PresentationRequest::BackgroundTerminals
             | PresentationRequest::TerminateTerminal { .. }
             | PresentationRequest::Recap { .. }
             | PresentationRequest::SessionName { .. } => {
-                anyhow::bail!("provider operation requires the provider owner")
+                crate::error::bail!("provider operation requires the provider owner")
             }
             PresentationRequest::Open {
                 document,
@@ -2204,7 +2204,7 @@ impl SessionPresentation {
             .as_deref_mut()
             .filter(|exchange| exchange.id == exchange_id)
         {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 exchange.can_apply_terminal_turn(terminal),
                 "retracted exchange terminal predecessor changed"
             );
@@ -7162,7 +7162,7 @@ mod tests {
                 49,
             )?
             else {
-                anyhow::bail!("expected tool append");
+                crate::error::bail!("expected tool append");
             };
             let patch = presentation
                 .append_tool_output(&exchange, output)?
@@ -7178,7 +7178,7 @@ mod tests {
                 },
             ] = patch.operation.as_slice()
             else {
-                anyhow::bail!("file-change output did not publish its addressed append");
+                crate::error::bail!("file-change output did not publish its addressed append");
             };
             assert_eq!(bytes, delta);
             assert_eq!(&call, projected_call);
@@ -7206,7 +7206,7 @@ mod tests {
                 50,
             )?
             else {
-                anyhow::bail!("expected tool metadata");
+                crate::error::bail!("expected tool metadata");
             };
             let patch = presentation
                 .update_tool_metadata(&exchange, &update)?
@@ -7395,7 +7395,7 @@ mod tests {
             assert!(text(&owner.snapshot(&document)?).contains("updated();"));
             let recovered = owner.dispatch(PresentationRequest::Snapshot { document })?;
             let PresentationReply::Snapshot { diff_view, .. } = recovered else {
-                anyhow::bail!("missing snapshot")
+                crate::error::bail!("missing snapshot")
             };
             assert_eq!(diff_view, Some(Default::default()));
             Ok(())
@@ -7885,7 +7885,7 @@ mod tests {
             Vec::new(),
         )?;
         let ExchangeChange::Usage(edit) = usage else {
-            anyhow::bail!("expected a usage edit");
+            crate::error::bail!("expected a usage edit");
         };
         let patch = owner
             .update_exchange_usage(

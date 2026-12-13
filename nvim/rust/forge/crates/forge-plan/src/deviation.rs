@@ -1,6 +1,6 @@
 use super::document::PlanDocument;
 use super::edit::{PlanEditRequest, PlanMutation, apply_plan_edit};
-use anyhow::Result;
+use crate::error::Result;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -61,20 +61,20 @@ pub struct PlanDeviationRequest {
 impl PlanDeviation {
     /// Validate deviation evidence before persistence or review.
     pub fn validate(&self) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             !self.summary.trim().is_empty(),
             "deviation summary cannot be empty"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             !self.reason.trim().is_empty(),
             "deviation reason cannot be empty"
         );
         match self.kind {
-            PlanDeviationKind::Informational => anyhow::ensure!(
+            PlanDeviationKind::Informational => crate::error::ensure!(
                 self.proposed_changes.is_empty(),
                 "informational deviation cannot change the plan"
             ),
-            PlanDeviationKind::Scope => anyhow::ensure!(
+            PlanDeviationKind::Scope => crate::error::ensure!(
                 !self.proposed_changes.is_empty(),
                 "scope deviation requires semantic changes"
             ),

@@ -12,7 +12,7 @@ use crate::protocol::input::{ApplyInput, InputIntent};
 use crate::provider::mock_response::{MockResponseCommand, MockResponseControl};
 use crate::storage::test::raw_connection;
 use crate::storage::writer::HistoryWriter;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::{
     identity::{DocumentId, ViewId},
     patch::BufferSnapshot,
@@ -525,7 +525,7 @@ async fn resident_stop(output_free: bool) -> Result<()> {
                         [exchange_id], |row| row.get(0),
                     )?;
                     if retracted_and_collected {
-                        return Ok::<(), anyhow::Error>(());
+                        return Ok::<(), crate::error::HarnessError>(());
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
@@ -542,7 +542,7 @@ async fn resident_stop(output_free: bool) -> Result<()> {
                             [exchange_id],
                             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
                         )?;
-                    anyhow::bail!(
+                    crate::error::bail!(
                         "output-free Stop did not collect its native receipt and retract. Command {:?}, row {row:?}",
                         stopped.outcome
                     );
@@ -1028,12 +1028,12 @@ impl SelectAudit {
         };
         let error = errors.first.lock().unwrap();
         if let Some((connection, phase)) = self.first.lock().unwrap().as_ref() {
-            anyhow::bail!(
+            crate::error::bail!(
                 "live history requested a SELECT on the {connection} while {phase}\nrequest error: {error:?}"
             );
         }
         if let Some(error) = error.as_deref() {
-            anyhow::bail!(
+            crate::error::bail!(
                 "live history request failed while {}: {error}",
                 self.phase.lock().unwrap()
             );

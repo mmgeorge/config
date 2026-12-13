@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_provider_api::{InvocationScope, ItemEvent, TurnAddress};
 
 use super::{
@@ -196,7 +196,7 @@ impl<'a> ExchangeEdit<'a> {
             rejected => {
                 self.record.restore_native_turn_start(&edit);
                 rejected?;
-                anyhow::bail!("native start lost its exchange owner")
+                crate::error::bail!("native start lost its exchange owner")
             }
         }
     }

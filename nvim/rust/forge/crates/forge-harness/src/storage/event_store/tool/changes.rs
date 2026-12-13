@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_harness_storage::tool::changes::{self, ChangeFacts};
 use forge_provider_api::ProviderChangeSet;
 
@@ -67,7 +67,7 @@ impl IndexedFileChanges {
             } => {
                 let objects = crate::storage::objects::open(root)?;
                 let retained = display::visible_notice(&snapshot, &self.session_id, *notice_id)?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     retained.is_some_and(
                         |notice| notice.kind == NoticeKind::HostFileChange(*artifact_id)
                     ),

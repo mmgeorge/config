@@ -1,5 +1,5 @@
 //! Drive one transcript through the same open, sync and input requests as the editor.
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_buffer::{
     identity::{DocumentId, DocumentRevision, InputSequence, ViewId},
     input::DocumentInput,
@@ -157,7 +157,7 @@ impl Transcript {
             })
             .await?;
         let DocumentReply::Presentation(PresentationReply::Action(action)) = reply else {
-            anyhow::bail!("expected a transcript action")
+            forge_harness::bail!("expected a transcript action")
         };
         Ok(*action)
     }

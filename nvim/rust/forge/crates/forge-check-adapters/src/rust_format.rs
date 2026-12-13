@@ -283,7 +283,7 @@ mod tests {
 
     /// Reject stale bytes instead of replacing a more recent edit.
     #[test]
-    fn apply_preserves_a_file_changed_since_formatting() -> anyhow::Result<()> {
+    fn apply_preserves_a_file_changed_since_formatting() -> Result<(), Box<dyn std::error::Error>> {
         let fixture = tempfile::tempdir()?;
         let path = dunce::canonicalize(fixture.path())?.join("lib.rs");
         fs::write(&path, "new source")?;

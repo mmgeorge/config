@@ -102,7 +102,7 @@ pub(super) async fn apply(
             let body = match &result.outcome {
                 CommandOutcome::Agent(outcome) => OwnerReply::Agent(agent_response(outcome)),
                 CommandOutcome::Rollback(outcome) => rollback_response(outcome),
-                _ => anyhow::bail!("owner returned a different command family"),
+                _ => crate::error::bail!("owner returned a different command family"),
             };
             Ok(CommandReply::Completed(Box::new(CommandCompletion {
                 body,
@@ -315,7 +315,7 @@ async fn capture_rollback(
             match requested_action(request) {
                 Some("continue") => Ok(RollbackCommand::ResumeRestore(revision)),
                 Some("undo") => Ok(RollbackCommand::PrepareUndoRestore(revision)),
-                _ => anyhow::bail!("recovery status is read-only"),
+                _ => crate::error::bail!("recovery status is read-only"),
             }
         }
         RuntimeMethod::SessionCommandApply => Ok(RollbackCommand::Apply(
@@ -323,7 +323,7 @@ async fn capture_rollback(
                 .rollback
                 .conversation_token()?,
         )),
-        _ => anyhow::bail!("unsupported owner command alias"),
+        _ => crate::error::bail!("unsupported owner command alias"),
     }
 }
 

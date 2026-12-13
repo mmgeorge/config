@@ -3,7 +3,7 @@ pub mod summary;
 
 use std::collections::BTreeMap;
 
-use anyhow::Result;
+use crate::error::Result;
 use forge_checks::{CheckCategory, CheckState};
 use serde::Serialize;
 

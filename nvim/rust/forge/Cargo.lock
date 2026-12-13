@@ -1058,7 +1058,6 @@ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 name = "forge"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base64 0.22.1",
  "clap",
  "forge-buffer",
@@ -1086,6 +1085,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror",
  "tiny-skia",
  "tokio",
  "tracing",
@@ -1107,7 +1107,6 @@ dependencies = [
 name = "forge-check-adapters"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "dunce",
  "forge-checks",
@@ -1132,7 +1131,6 @@ dependencies = [
 name = "forge-checkpoint"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "dunce",
  "forge-diff",
  "forge-git",
@@ -1142,6 +1140,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "thiserror",
  "tokio",
  "uuid",
  "windows",
@@ -1151,7 +1150,6 @@ dependencies = [
 name = "forge-checks"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "dunce",
  "forge-protocol",
  "forge-stream",
@@ -1183,7 +1181,6 @@ dependencies = [
 name = "forge-diff-view"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "forge-buffer",
  "forge-diff",
  "forge-markdown",
@@ -1192,6 +1189,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "thiserror",
  "tokio",
 ]
 
@@ -1199,7 +1197,6 @@ dependencies = [
 name = "forge-exchange"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "dunce",
  "forge-checkpoint",
  "forge-checks",
@@ -1225,7 +1222,6 @@ dependencies = [
 name = "forge-git"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "dunce",
  "forge-diff",
  "forge-git",
@@ -1236,6 +1232,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror",
  "tokio",
  "windows",
 ]
@@ -1244,7 +1241,6 @@ dependencies = [
 name = "forge-git-status"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "base64 0.22.1",
  "forge-buffer",
  "forge-diff",
@@ -1258,6 +1254,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "thiserror",
  "tokio",
  "uuid",
 ]
@@ -1266,7 +1263,6 @@ dependencies = [
 name = "forge-github"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "forge-git",
  "redb",
  "reqwest",
@@ -1274,6 +1270,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "thiserror",
  "tokio",
 ]
 
@@ -1281,7 +1278,6 @@ dependencies = [
 name = "forge-github-issues"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "forge-buffer",
  "forge-github",
  "forge-github-review",
@@ -1289,6 +1285,7 @@ dependencies = [
  "forge-syntax",
  "serde",
  "tempfile",
+ "thiserror",
  "tokio",
  "uuid",
 ]
@@ -1297,12 +1294,12 @@ dependencies = [
 name = "forge-github-notifications"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "forge-buffer",
  "forge-github",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror",
  "tokio",
  "uuid",
 ]
@@ -1311,7 +1308,6 @@ dependencies = [
 name = "forge-github-review"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "forge-buffer",
  "forge-diff",
  "forge-diff-view",
@@ -1325,6 +1321,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "thiserror",
  "tokio",
  "uuid",
 ]
@@ -1333,7 +1330,6 @@ dependencies = [
 name = "forge-harness"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "dunce",
  "forge-buffer",
@@ -1389,7 +1385,6 @@ dependencies = [
 name = "forge-harness-service"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "forge-buffer",
  "forge-checks",
@@ -1415,7 +1410,6 @@ dependencies = [
 name = "forge-harness-storage"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "dunce",
  "forge-checkpoint",
  "forge-checks",
@@ -1453,19 +1447,18 @@ dependencies = [
 name = "forge-permissions"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "dunce",
  "forge-provider-api",
  "forge-shell",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
 name = "forge-plan"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "forge-checks",
  "forge-diff",
  "forge-plan",
@@ -1489,7 +1482,6 @@ dependencies = [
 name = "forge-plan-review"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "forge-buffer",
  "forge-checks",
  "forge-diff",
@@ -1501,6 +1493,7 @@ dependencies = [
  "serde",
  "serde_json",
  "similar",
+ "thiserror",
  "tokio",
  "toml",
  "uuid",
@@ -1535,7 +1528,6 @@ name = "forge-provider-antigravity"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
- "anyhow",
  "async-trait",
  "base64 0.22.1",
  "dunce",
@@ -1571,7 +1563,6 @@ dependencies = [
 name = "forge-provider-api"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "forge-process",
  "forge-protocol",
@@ -1589,9 +1580,9 @@ dependencies = [
 name = "forge-provider-bridge"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "forge-provider-api",
  "forge-thread-identity",
+ "thiserror",
  "tokio",
  "uuid",
 ]
@@ -1600,7 +1591,6 @@ dependencies = [
 name = "forge-provider-claude"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "base64 0.22.1",
  "forge-process",
@@ -1632,7 +1622,6 @@ dependencies = [
 name = "forge-provider-codex"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "forge-process",
  "forge-protocol",
@@ -1669,7 +1658,6 @@ dependencies = [
 name = "forge-provider-copilot"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "dunce",
  "forge-diff",
@@ -1690,6 +1678,7 @@ dependencies = [
  "sha2 0.10.9",
  "strip-ansi-escapes",
  "tempfile",
+ "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1762,7 +1751,6 @@ dependencies = [
 name = "forge-session-view"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "forge-buffer",
  "forge-checks",
  "forge-diff-view",
@@ -1774,6 +1762,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror",
 ]
 
 [[package]]
@@ -1798,7 +1787,6 @@ dependencies = [
 name = "forge-source-view"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "forge-buffer",
  "forge-diff",
  "forge-diff-view",
@@ -1806,6 +1794,7 @@ dependencies = [
  "forge-syntax",
  "forge-test-support",
  "serde",
+ "thiserror",
  "tokio",
 ]
 
@@ -1875,7 +1864,6 @@ dependencies = [
 name = "forge-test"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "forge-buffer",
  "forge-checks",
@@ -1930,7 +1918,6 @@ dependencies = [
 name = "forge-tools"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "forge-checks",
  "forge-provider-api",
  "forge-test-support",
@@ -1947,7 +1934,6 @@ dependencies = [
 name = "forge-trace"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "dunce",
  "hex",
  "regex",
@@ -1955,6 +1941,7 @@ dependencies = [
  "serde_json",
  "serde_stacker",
  "tempfile",
+ "thiserror",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1965,7 +1952,6 @@ dependencies = [
 name = "forge-transcript"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "forge-buffer",
  "forge-checks",
  "forge-diff",
@@ -1979,6 +1965,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strip-ansi-escapes",
+ "thiserror",
  "tree-sitter",
 ]
 
@@ -1986,7 +1973,6 @@ dependencies = [
 name = "forge-walkthrough"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "forge-buffer",
  "forge-diff",
  "forge-diff-view",
@@ -1996,6 +1982,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror",
  "tokio",
 ]
 

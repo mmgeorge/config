@@ -1,7 +1,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use super::reply;
-use anyhow::Result;
+use crate::error::Result;
 use forge_buffer::edit::RegionEdit;
 use forge_buffer::{
     identity::{DocumentId, ViewId},

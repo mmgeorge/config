@@ -49,7 +49,7 @@ pub(super) fn reconcile_plan_effect(
     recorded: Option<PlanRecord>,
 ) -> Result<()> {
     let recorded = recorded.context("applied plan effect has no retained plan state")?;
-    anyhow::ensure!(
+    crate::error::ensure!(
         current.id == recorded.id,
         "plan effect receipt belongs to another plan"
     );
@@ -59,14 +59,14 @@ pub(super) fn reconcile_plan_effect(
     let newer = current.model_revision > recorded.model_revision
         || current.user_revision > recorded.user_revision
         || current.document_version > recorded.document_version;
-    anyhow::ensure!(
+    crate::error::ensure!(
         !(older && newer),
         "plan effect receipt conflicts with durable plan progress"
     );
     if older {
         *current = recorded;
     } else if !newer {
-        anyhow::ensure!(
+        crate::error::ensure!(
             current.state == recorded.state,
             "plan effect receipt conflicts with durable plan state"
         );
@@ -111,12 +111,12 @@ fn applicable_host_effects(
         dispatched_entry_id,
         structured_plan,
     );
-    anyhow::ensure!(
+    crate::error::ensure!(
         matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion)
             || (plan_edit.is_empty() && design_patch.is_empty() && plan_submit.is_none()),
         "planning effects are not authorized for this interaction"
     );
-    anyhow::ensure!(
+    crate::error::ensure!(
         usize::from(plan_submit.is_some())
             + usize::from(plan_question.is_some())
             + usize::from(question_answer.is_some())
@@ -150,7 +150,7 @@ fn applicable_host_effects(
             }),
         );
     }
-    anyhow::ensure!(
+    crate::error::ensure!(
         expected
             .iter()
             .filter(|id| id.kind == HostEffectKind::FileChange)
@@ -158,7 +158,7 @@ fn applicable_host_effects(
             == host_file_changes.len(),
         "host file effects do not match their retained batch provenance"
     );
-    anyhow::ensure!(
+    crate::error::ensure!(
         expected
             .iter()
             .filter(|id| id.kind == HostEffectKind::PlanEdit)
@@ -463,7 +463,7 @@ impl HarnessBroker {
             None => self
                 .presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("check presentation lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("check presentation lock poisoned")))?
                 .running_root_exchange_id()
                 .map(str::to_owned),
         };
@@ -547,7 +547,7 @@ impl HarnessBroker {
             && input_message_id.is_some();
         let selected_result_resume = selected_user_resume || delivers_result;
         if selected_result_resume {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 selected.is_some_and(|owner| owner.as_str() == interaction.id)
                     && interaction.session_id == self.session.id
                     && interaction.is_waiting()
@@ -555,7 +555,7 @@ impl HarnessBroker {
                 "result delivery or steering requires its original parked exchange"
             );
             if selected_user_resume {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     self.exchange_waiting_for_deliverables()?.as_ref() == selected,
                     "steering lost its exchange waiting for deliverables"
                 );
@@ -582,7 +582,7 @@ impl HarnessBroker {
             )
         });
         if let Some(answer) = answer {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 resume.is_some(),
                 "the required answer did not select an open exchange"
             );
@@ -671,7 +671,7 @@ impl HarnessBroker {
                 self.agent_registry.insert(run);
             }
         } else {
-            anyhow::bail!("retained exchange admission has no recorded resume");
+            crate::error::bail!("retained exchange admission has no recorded resume");
         }
         effects.push(self.prepare_prompt_admission(true)?);
         if let Some(owner) = admission.and_then(|value| value.automatic_owner.as_deref()) {
@@ -750,7 +750,7 @@ impl HarnessBroker {
         let status = self.live_interaction_status(Some(source))?;
         self.presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .admit_root_exchange(
                 source.clone(),
                 &status,
@@ -767,7 +767,7 @@ impl HarnessBroker {
         let status = self.live_interaction_status(Some(source))?;
         self.presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .resume_root_exchange(
                 source,
                 previous,
@@ -789,7 +789,7 @@ impl HarnessBroker {
         match result.response {
             PreparedResponse::Success(_, reply) => Ok((reply, result.event)),
             PreparedResponse::Failure(response) => {
-                anyhow::bail!("local foreground dispatch failed: {:?}", response.error())
+                crate::error::bail!("local foreground dispatch failed: {:?}", response.error())
             }
         }
     }
@@ -824,7 +824,7 @@ impl HarnessBroker {
             if let Some(guard) = &mut guard {
                 guard.begin_mutation();
             }
-            anyhow::bail!("native child file effect has no managed assignment");
+            crate::error::bail!("native child file effect has no managed assignment");
         }
         if let Some(guard) = guard {
             guard.commit_output(HostEffectOutput {
@@ -921,7 +921,7 @@ impl HarnessBroker {
         }
 
         if let Some(control_error) = output.control_error.take() {
-            anyhow::bail!(control_error);
+            crate::error::bail!(control_error);
         }
 
         if let (Some(cell), Some(batches)) = (&settlement, &batches) {
@@ -932,12 +932,12 @@ impl HarnessBroker {
             + usize::from(output.question_withdrawal.is_some());
         let refresh_elicitation =
             interaction.elicitation().is_some() && elicitation_control_count > 0;
-        anyhow::ensure!(
+        crate::error::ensure!(
             elicitation_control_count <= 1,
             "provider turn emitted multiple Harness question control actions"
         );
         if mode == PromptMode::Plan {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 output.question_answer.is_none() && output.question_withdrawal.is_none(),
                 "planning generation cannot answer or withdraw a pending question"
             );
@@ -1063,7 +1063,7 @@ mod receipt_tests {
             .stage_host_completion(&mut exchange, completion(), PromptMode::Chat)
             .err()
             .context("failed storage unexpectedly acknowledged the mutation")?;
-        assert!(format!("{error:#}").contains("file change refused"));
+        assert!(crate::broker::display_error_chain(&error).contains("file change refused"));
         assert!(exchange.host_file_changes.is_empty());
         assert!(
             broker

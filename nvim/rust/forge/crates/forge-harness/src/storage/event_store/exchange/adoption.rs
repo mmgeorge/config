@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use rusqlite::TransactionBehavior;
 
 use crate::{
@@ -46,7 +46,7 @@ impl SqliteStore {
         for position in transfer.source_start..exchange.source_node_count() {
             let Some(ExchangeNode::ExchangeInput { prompt }) = exchange.source_node(position)
             else {
-                anyhow::bail!("steering transfer staged unrelated source content");
+                crate::error::bail!("steering transfer staged unrelated source content");
             };
             let message = selected
                 .remove(prompt.id.as_str())

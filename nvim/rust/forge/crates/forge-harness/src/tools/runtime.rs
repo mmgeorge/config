@@ -139,7 +139,7 @@ impl ControlTurnContext {
         }
     }
 
-    pub(crate) fn current_task_permit(&self) -> anyhow::Result<Option<crate::task::TaskPermit>> {
+    pub(crate) fn current_task_permit(&self) -> crate::error::Result<Option<crate::task::TaskPermit>> {
         self.task_authority_progress
             .as_ref()
             .map(|progress| progress.permit())

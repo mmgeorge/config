@@ -1,4 +1,3 @@
-use anyhow::Result;
 use clap::Parser;
 use forge::Command;
 
@@ -12,7 +11,7 @@ struct Argument {
     command: Option<Command>,
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<(), forge::HostError> {
     let argument = Argument::parse();
     forge::run(
         argument.command.unwrap_or(Command::Nvim),

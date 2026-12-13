@@ -105,7 +105,7 @@ async fn open_root_binding_through_prompt(
                 && !controller.observer.session_events().has_pending()?
                 && provider.event_sink(owner).await.is_ok()
             {
-                break Ok::<(), anyhow::Error>(());
+                break Ok::<(), crate::error::HarnessError>(());
             }
             tokio::task::yield_now().await;
         }
@@ -249,7 +249,7 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
             assert_eq!(error.text, format!("observation-{expected_sequence}"));
             expected_sequence += 1;
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, crate::error::HarnessError>(())
     }
     .await?;
     let store = SqliteStore::read_only(&controller.data_root)?;
@@ -258,7 +258,7 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
         .load_session_compaction(&session_id, thread_id.as_str(), "durable-observation")?
         .context("session observation was not persisted")?;
     let crate::timeline::SessionEventKind::Compaction { compaction } = persisted.detail else {
-        anyhow::bail!("durable observation did not retain a compaction");
+        crate::error::bail!("durable observation did not retain a compaction");
     };
     assert_eq!(compaction.state, CompactionState::Completed);
     assert_eq!(compaction.result.context_tokens_before, Some(100));
@@ -405,7 +405,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
     let (message_sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move {
         while output.recv().await?.is_some() {}
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, crate::error::HarnessError>(())
     });
     controller.attach_session_events(&message_sink).await?;
     controller.attach_input(&message_sink).await?;
@@ -442,7 +442,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
                     .any(|turn| turn.completed_at_ms().is_some())
             {
                 assert_eq!(exchange.state(), crate::exchange::ExchangeState::Running);
-                break Ok::<_, anyhow::Error>(scope.exchange_id.as_str().to_owned());
+                break Ok::<_, crate::error::HarnessError>(scope.exchange_id.as_str().to_owned());
             }
             tokio::task::yield_now().await;
         }
@@ -472,20 +472,20 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
         execution.retire_for_shutdown(&shutdown_owner).await?;
         shutdown_controller.finish_session_events().await?;
         shutdown_controller.broker.lock().await.release_lease()?;
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, crate::error::HarnessError>(())
     });
     while !controller.observer.session_events().has_pending()? {
         if shutdown.is_finished() {
             drop(broker_guard);
             shutdown.await.context("shutdown worker failed")??;
-            anyhow::bail!("shutdown finished without publishing terminal evidence");
+            crate::error::bail!("shutdown finished without publishing terminal evidence");
         }
         tokio::task::yield_now().await;
     }
     if shutdown.is_finished() {
         drop(broker_guard);
         let outcome = shutdown.await.context("shutdown worker failed")?;
-        anyhow::bail!("shutdown released its owner before queued evidence drained: {outcome:?}");
+        crate::error::bail!("shutdown released its owner before queued evidence drained: {outcome:?}");
     }
     assert!(SqliteStore::read_only(&data_root)?.session_owner_live(&session_id)?);
     drop(broker_guard);

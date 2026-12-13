@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use anyhow::Result;
+use crate::error::Result;
 use forge_buffer::block::{
     BlockAnchor, BufferBlock, Decoration, TargetRange, TextChunk, TextPosition, TextRange,
 };

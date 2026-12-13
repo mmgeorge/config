@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 use forge_syntax::syntax::DeclarationPosition;
 use serde::{Deserialize, Serialize};
 

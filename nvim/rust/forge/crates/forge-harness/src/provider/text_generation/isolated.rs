@@ -1146,7 +1146,7 @@ mod tests {
     /// Preserve worker ownership after dropped waiters and close history after validator rejection.
     #[tokio::test]
     async fn dropped_waiter_and_validator_rejection_collect_temporary_sessions()
-    -> anyhow::Result<()> {
+    -> crate::error::Result<()> {
         for (drop_waiter, reject) in [(true, false), (false, true)] {
             let entered = Arc::new(tokio::sync::Notify::new());
             let release = Arc::new(tokio::sync::Semaphore::new(0));

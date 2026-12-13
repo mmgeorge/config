@@ -7,7 +7,6 @@ license.workspace = true
 
 [dependencies]
 forge-provider-api = { workspace = true }
-anyhow = { workspace = true }
 forge-buffer = { workspace = true }
 forge-diff = { workspace = true }
 forge-git = { workspace = true }

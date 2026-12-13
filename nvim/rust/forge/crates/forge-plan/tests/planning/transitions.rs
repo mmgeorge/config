@@ -1,7 +1,7 @@
 use forge_plan::{PlanEvent as Event, PlanState as State, PlanTransition};
 
 #[test]
-fn feedback_and_retry_resume_the_right_revision() -> anyhow::Result<()> {
+fn feedback_and_retry_resume_the_right_revision() -> forge_plan::error::Result<()> {
     for (revision, next_state) in [(0, State::Generating), (2, State::Revising)] {
         assert_eq!(
             State::AwaitingInput.transition(Event::FeedbackConsumed, revision, None)?,
@@ -22,7 +22,7 @@ fn feedback_and_retry_resume_the_right_revision() -> anyhow::Result<()> {
 }
 
 #[test]
-fn abandoning_a_revision_requires_a_submitted_review() -> anyhow::Result<()> {
+fn abandoning_a_revision_requires_a_submitted_review() -> forge_plan::error::Result<()> {
     let event = Event::RevisionAbandoned;
     assert!(State::Revising.transition(event, 0, Some("draft")).is_err());
     assert!(State::Revising.transition(event, 1, None).is_err());
@@ -42,7 +42,7 @@ fn abandoning_a_revision_requires_a_submitted_review() -> anyhow::Result<()> {
 }
 
 #[test]
-fn review_cycle_distinguishes_retained_and_consumed_questions() -> anyhow::Result<()> {
+fn review_cycle_distinguishes_retained_and_consumed_questions() -> forge_plan::error::Result<()> {
     let mut state = State::ConfiguringChecks;
     let mut revision = 0;
     for (event, next_state, clear_elicitation) in [
@@ -73,7 +73,7 @@ fn review_cycle_distinguishes_retained_and_consumed_questions() -> anyhow::Resul
 }
 
 #[test]
-fn transition_failure_clears_questions_and_still_allows_cancellation() -> anyhow::Result<()> {
+fn transition_failure_clears_questions_and_still_allows_cancellation() -> forge_plan::error::Result<()> {
     let failure = State::AwaitingInput.transition(Event::TransitionFailed, 1, None)?;
     assert_eq!(
         failure,

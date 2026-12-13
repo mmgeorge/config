@@ -57,8 +57,8 @@ fn parked_exchange_transfers_an_unsent_prompt_and_its_attachment() -> Result<()>
         .commit_unsent_steering(vec![adopted.clone()], commit_transfer)
         .expect_err("trigger must reject adoption");
     assert!(
-        format!("{error:#}").contains("adoption refused"),
-        "{error:#}"
+        crate::storage::distinct_cause_message(&error).contains("adoption refused"),
+        "{error}"
     );
     assert!(exchange.input_node("queued-steering").is_none());
     assert!(pending_messages::load(&store.connection, "session", "queued-steering")?.is_none());

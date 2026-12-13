@@ -1,6 +1,6 @@
 //! Store current question state and keyed operation receipts.
 
-use anyhow::Result;
+use crate::error::Result;
 use rusqlite::{Connection, Transaction};
 
 use super::{QuestionId, QuestionOutbox, QuestionRuntime, QuestionSnapshot, QuestionState};
@@ -123,7 +123,7 @@ pub(super) fn replay_current(
     receipt: &OperationReceipt,
 ) -> Result<QuestionSnapshot> {
     let current = snapshot(connection, session_id)?;
-    anyhow::ensure!(
+    crate::error::ensure!(
         current.revision >= receipt.committed_revision,
         "question receipt is ahead of its session revision"
     );

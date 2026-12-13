@@ -1,6 +1,6 @@
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_provider_api::registry::ProviderCatalog;
 
 use super::{
@@ -528,7 +528,7 @@ fn resolve_spawn_write_scope(
         (Some(SpawnAccess::Read), _) | (None, AgentProfileAccess::Read) => Ok(WriteScope::Off),
         (None, AgentProfileAccess::Inherit) => Ok(parent),
         (Some(SpawnAccess::Write), AgentProfileAccess::Read) => {
-            anyhow::bail!("subagent profile {profile_name} is read-only")
+            crate::error::bail!("subagent profile {profile_name} is read-only")
         }
         (Some(SpawnAccess::Write), AgentProfileAccess::Inherit | AgentProfileAccess::Write)
         | (None, AgentProfileAccess::Write) => {

@@ -1,5 +1,5 @@
 use super::{super::settled, native::capture};
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_checks::{
     adapter_result::AdapterResult,
     request::{DetailCursor, DetailRequest},
@@ -200,7 +200,7 @@ async fn verify_access(turn: &PromptRequest, cursor: &DetailCursor) -> Result<()
         },
     ] {
         if let Ok(run) = detail::<SavedRun>(turn, &invalid).await {
-            anyhow::bail!("invalid request returned details for {}", run.run_id);
+            forge_harness::bail!("invalid request returned details for {}", run.run_id);
         }
     }
     Ok(())

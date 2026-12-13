@@ -914,7 +914,7 @@ impl TrackedInput {
             now_ms()?,
         ) {
             Ok(_) => Ok(()),
-            Err(error) if error.is::<crate::task::StaleTask>() => Ok(()),
+            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => Ok(()),
             Err(error) => Err(InputReceiptError::Task(error)),
         }
     }
@@ -970,13 +970,13 @@ pub(crate) enum InputReceiptError {
     AcceptanceUnconfirmed,
     /// The existing receipt journal could not supply durable evidence.
     #[error("input receipt evidence is unavailable")]
-    Receipt(#[source] anyhow::Error),
+    Receipt(#[source] crate::error::HarnessError),
     /// A queue commit failed; the owner retains the registered receipt for reconciliation.
     #[error("input delivery state could not be committed")]
-    Queue(#[source] anyhow::Error),
+    Queue(#[source] crate::error::HarnessError),
     /// A revision-scoped task acknowledgment or failure settlement did not commit.
     #[error("input task state could not be committed")]
-    Task(#[source] anyhow::Error),
+    Task(#[source] crate::error::HarnessError),
     /// The host clock cannot produce the persisted event timestamp.
     #[error("input receipt timestamp is unavailable")]
     Clock,

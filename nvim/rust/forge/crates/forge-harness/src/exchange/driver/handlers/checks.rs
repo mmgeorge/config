@@ -205,9 +205,9 @@ impl ExchangeDriver {
             && let Some(checks) = automatic_checks.as_mut()
         {
             let result = if self.commands.storage_unavailable() {
-                Err(anyhow::anyhow!(
+                Err(crate::error::HarnessError::Rejected(format!(
                     "owner storage is unavailable for automatic check completion"
-                ))
+                )))
             } else {
                 match result {
                     Ok(result) => checks.apply(&mut *broker.lock().await, result),
@@ -286,16 +286,16 @@ impl ExchangeDriver {
             let result = result.and_then(|result| match result.response {
                 crate::broker::PreparedResponse::Success(_, reply) => Ok((reply, result.event)),
                 crate::broker::PreparedResponse::Failure(_) => {
-                    Err(anyhow::anyhow!("automatic repair foreground failed"))
+                    Err(crate::error::HarnessError::Rejected(format!("automatic repair foreground failed")))
                 }
             });
             let result = match result {
                 Ok(result) if !self.commands.storage_unavailable() => {
                     checks.repaired(&mut *broker.lock().await, result)
                 }
-                Ok(_) => Err(anyhow::anyhow!(
+                Ok(_) => Err(crate::error::HarnessError::Rejected(format!(
                     "owner storage is unavailable for automatic repair"
-                )),
+                ))),
                 Err(error) => Err(error),
             };
             if let Err(error) = result {

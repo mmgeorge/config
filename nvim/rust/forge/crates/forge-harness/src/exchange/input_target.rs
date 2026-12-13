@@ -9,7 +9,7 @@ pub(crate) fn is_current(
     session: &str,
     target: &InputSubmissionTarget,
     allow_started: bool,
-) -> anyhow::Result<bool> {
+) -> crate::error::Result<bool> {
     let store = crate::storage::HistoryReader::current(root)?;
     let valid =
         |questions: &crate::plan::PlanElicitation, set: &str, revision: u32, question: &str| {

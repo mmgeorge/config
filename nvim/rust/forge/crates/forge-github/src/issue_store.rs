@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use crate::error::{Context, Result};
 use redb::{Database, ReadableTable, TableDefinition};
 
 use crate::completion::snapshot_matches;
@@ -146,9 +146,9 @@ impl IssueStore {
 
     fn validate_snapshot_output(&self, output: &Path) -> Result<()> {
         if output.exists() && fs::canonicalize(output)? == fs::canonicalize(&self.database_path)? {
-            return Err(anyhow!(
+            return Err(GithubError::Invalid(format!(
                 "issue snapshot output must not replace its database"
-            ));
+            )));
         }
         Ok(())
     }
@@ -159,7 +159,7 @@ impl IssueStore {
     /// Contention and database failures preserve the directory. Filesystem removal errors can leave
     /// a partially removed directory and are reported without an automatic retry.
     pub fn delete_repository_cache(&self) -> Result<bool> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.database_path.file_name() == Some(std::ffi::OsStr::new("issues.redb"))
                 && self.database_path.parent().and_then(Path::file_name)
                     == Some(std::ffi::OsStr::new("issues")),
@@ -173,19 +173,19 @@ impl IssueStore {
             Err(failure) => return Err(failure).context("resolve repository cache for deletion"),
         };
         let issue_directory = directory.join("issues");
-        anyhow::ensure!(
+        crate::error::ensure!(
             !issue_directory.join("sync.lock").try_exists()?,
             "Busy: repository issue sync owns its cache"
         );
         if issue_directory.exists() {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 fs::canonicalize(&issue_directory)? == issue_directory,
                 "repository issue directory must not redirect deletion ownership"
             );
         }
         if self.database_path.exists() {
             let resolved = fs::canonicalize(&self.database_path)?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 resolved == issue_directory.join("issues.redb"),
                 "repository database must remain inside its cache directory"
             );
@@ -220,7 +220,7 @@ impl IssueStore {
     }
 
     pub(crate) fn validate_repository(&self, repository: &GithubRepositoryId) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.repo == repository.repository_name(),
             "sync identity differs from its issue store"
         );
@@ -231,7 +231,7 @@ impl IssueStore {
 #[derive(Debug)]
 enum OpenDatabaseError {
     Database(redb::DatabaseError),
-    Other(anyhow::Error),
+    Other(GithubError),
     Panic(String),
 }
 
@@ -270,7 +270,7 @@ fn open_database_observing_lock_waits(
             }
             Err(OpenDatabaseError::Database(error)) => {
                 let waited_ms = Instant::now().duration_since(started).as_millis();
-                return Err(anyhow!(error)).with_context(|| {
+                return Err(GithubError::from(error)).with_context(|| {
                     format!(
                         "open {} after waiting {}ms for database lock",
                         path.display(),
@@ -279,11 +279,11 @@ fn open_database_observing_lock_waits(
                 });
             }
             Err(OpenDatabaseError::Panic(message)) => {
-                return Err(anyhow!(
+                return Err(GithubError::Invalid(format!(
                     "redb panicked while opening {}, database retained for exclusive recovery: {}",
                     path.display(),
                     message
-                ));
+                )));
             }
             Err(OpenDatabaseError::Other(error)) => return Err(error),
         }
@@ -336,7 +336,7 @@ fn normalize_repo(repo: &str) -> Result<String> {
     let owner = parts.next().unwrap_or("").trim();
     let name = parts.next().unwrap_or("").trim();
     if owner.is_empty() || name.is_empty() || parts.next().is_some() {
-        return Err(anyhow!("invalid GitHub repo: {repo}"));
+        return Err(GithubError::Invalid(format!("invalid GitHub repo: {repo}")));
     }
     Ok(format!("{}/{}", owner.to_lowercase(), name.to_lowercase()))
 }
@@ -402,7 +402,7 @@ fn upsert_page(
     let state = {
         let mut sync = transaction.open_table(SYNC_TABLE)?;
         let mut state = state_from_table(repo, &sync)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             state.revision < MAX_ISSUE_REVISION,
             "issue revision exhausted its exact wire integer range"
         );
@@ -506,7 +506,7 @@ fn state_from_table(
     let key = sync_key(repo);
     if let Some(encoded) = sync.get(key.as_str())? {
         let mut state: RepoSyncState = serde_json::from_str(encoded.value())?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             state.revision <= MAX_ISSUE_REVISION,
             "issue revision exceeds its exact wire integer range"
         );

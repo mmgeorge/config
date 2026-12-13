@@ -13,8 +13,8 @@ const VERSION: u32 = crate::storage::state::VERSION;
 static QUARANTINED: Mutex<Vec<QuarantinedOwner>> = Mutex::new(Vec::new());
 
 /// Refuse to remove retired storage while a live owner holds a lease.
-pub(super) fn legacy_inspect(directory: &Path) -> anyhow::Result<()> {
-    use anyhow::Context;
+pub(super) fn legacy_inspect(directory: &Path) -> crate::error::Result<()> {
+    use crate::error::Context;
     let mut lease = Vec::new();
     let owners = directory.join("owners");
     if owners.try_exists()? {
@@ -30,8 +30,8 @@ pub(super) fn legacy_inspect(directory: &Path) -> anyhow::Result<()> {
 }
 
 /// Remove a retired operation directory after confirming no live owner holds a lease.
-pub(super) fn legacy_collect(directory: &Path) -> anyhow::Result<()> {
-    use anyhow::Context;
+pub(super) fn legacy_collect(directory: &Path) -> crate::error::Result<()> {
+    use crate::error::Context;
     legacy_inspect(directory)?;
     std::fs::remove_dir_all(directory).with_context(|| {
         format!(
@@ -711,7 +711,7 @@ mod tests {
 
     /// A completed borrowed operation cannot erase its enclosing writer's missing result.
     #[test]
-    fn child_publication_preserves_unresolved_parent() -> anyhow::Result<()> {
+    fn child_publication_preserves_unresolved_parent() -> crate::error::Result<()> {
         let directory = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
         let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Write);
@@ -743,7 +743,7 @@ mod tests {
 
     /// Recovery retires abandoned preparation and confirmed publication, retaining started work.
     #[test]
-    fn recovery_retires_only_safe_journals_after_owner_exit() -> anyhow::Result<()> {
+    fn recovery_retires_only_safe_journals_after_owner_exit() -> crate::error::Result<()> {
         for (started, published) in [(false, false), (true, false), (true, true)] {
             let directory = tempfile::tempdir()?;
             let workspace = tempfile::tempdir()?;
@@ -788,7 +788,7 @@ mod tests {
 
     /// Unknown versions and incomplete current records fail before even a live lease is accepted.
     #[test]
-    fn invalid_records_preserve_their_bytes_and_causes() -> anyhow::Result<()> {
+    fn invalid_records_preserve_their_bytes_and_causes() -> crate::error::Result<()> {
         let directory = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
         let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Write);
@@ -863,7 +863,7 @@ mod tests {
 
     /// Validate ancestry and access restrictions before replacing a previously valid record.
     #[test]
-    fn borrowed_ownership_rejects_upgrades_and_foreign_parents() -> anyhow::Result<()> {
+    fn borrowed_ownership_rejects_upgrades_and_foreign_parents() -> crate::error::Result<()> {
         let directory = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
         let journal = fixture(directory.path(), workspace.path(), RepositoryAccess::Read);

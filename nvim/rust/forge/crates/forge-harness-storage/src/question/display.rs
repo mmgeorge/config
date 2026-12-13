@@ -1,6 +1,7 @@
 //! Save historical question wording, choices, resolution, and discussion.
 
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use rusqlite::{Connection, Row, named_params, params};
 use serde::{Deserialize, Serialize};
 
@@ -321,7 +322,7 @@ pub(super) fn resolve(
 ) -> Result<()> {
     super::require_transaction(transaction)?;
     let (state, source, option_id, message_id, reason) = match resolution {
-        Resolution::Pending => anyhow::bail!("question settlement requires a terminal state"),
+        Resolution::Pending => crate::bail!("question settlement requires a terminal state"),
         Resolution::Answered {
             source,
             selected_option_id,
@@ -414,7 +415,7 @@ pub(super) fn retire_interaction_for_exchange(
     let (state, reason) = match resolution {
         Resolution::Retired(reason) => (QuestionState::Retired, reason),
         Resolution::Withdrawn(reason) => (QuestionState::Withdrawn, reason),
-        _ => anyhow::bail!("interaction retirement requires a terminal reason"),
+        _ => crate::bail!("interaction retirement requires a terminal reason"),
     };
     transaction.execute(
         "UPDATE question SET state = ?2, resolution_reason = ?3
@@ -642,7 +643,7 @@ pub(super) fn record(
                 message_id: answer_message_id,
             }
         }
-        Resolution::Skipped(_) => anyhow::bail!("operational question has a skipped decision"),
+        Resolution::Skipped(_) => crate::bail!("operational question has a skipped decision"),
     };
     Ok(Some(QuestionRecord {
         id: question.id,
@@ -727,7 +728,7 @@ fn decode_question(row: &Row<'_>) -> Result<SavedQuestion> {
             _,
             _,
         ) => {
-            anyhow::bail!("invalid resolution payload for question {key}")
+            crate::bail!("invalid resolution payload for question {key}")
         }
     };
     let StateCode(requirement) = row.get("requirement")?;

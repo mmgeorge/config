@@ -62,7 +62,7 @@ impl HarnessBroker {
                     let presentation = self
                         .presentation
                         .lock()
-                        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+                        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
                     let owner = presentation
                         .resident_exchange(&question.exchange_id)
                         .map(TimelineOwner::exchange)
@@ -99,7 +99,7 @@ impl HarnessBroker {
         };
         let target = target.clone();
         if !matches!(&target, InputSubmissionTarget::Interaction { .. }) {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 crate::exchange::input_target::is_current(
                     &self.data_root,
                     &self.session.id,
@@ -113,7 +113,7 @@ impl HarnessBroker {
         let text = admission.text.clone();
         let staged = match target {
             InputSubmissionTarget::Plan { .. } => {
-                anyhow::bail!("plan question clarification requires a retained discussion");
+                crate::error::bail!("plan question clarification requires a retained discussion");
             }
             InputSubmissionTarget::Interaction {
                 id,
@@ -129,7 +129,7 @@ impl HarnessBroker {
                     .questions
                     .interaction(id.as_str())
                     .context("selected exchange questions are missing")?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     questions.question_set.id == set_id.as_str()
                         && questions.revision == revision.get()
                         && questions.question(question_id.as_str()).is_some(),
@@ -187,7 +187,7 @@ impl HarnessBroker {
             InputSubmissionTarget::Conversation
             | InputSubmissionTarget::StatusDiff { .. }
             | InputSubmissionTarget::Question { .. } => {
-                anyhow::bail!("clarification source is not supported")
+                crate::error::bail!("clarification source is not supported")
             }
         };
         admission.question_discussion = discussion;

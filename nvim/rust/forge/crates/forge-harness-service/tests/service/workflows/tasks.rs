@@ -32,7 +32,7 @@ async fn compaction_restarts_the_interrupted_turn_even_when_declined() -> Result
                 assert!(error.contains(explanation), "{error}")
             }
             (false, CompactionReceipt::Completed) => {}
-            (_, receipt) => anyhow::bail!("unexpected compaction receipt: {receipt:?}"),
+            (_, receipt) => forge_harness::bail!("unexpected compaction receipt: {receipt:?}"),
         }
         let exchanges = settled(&test.store, &test.session, 1).await?;
         let exchange = &exchanges[0];

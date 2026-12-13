@@ -1,4 +1,4 @@
-use anyhow::Result;
+use forge_harness_storage::Result;
 use rusqlite::{Connection, params};
 
 use forge_exchange::{ExchangeOutcome, ExchangeState, HistoryDisposition};
@@ -52,7 +52,7 @@ fn session_name_uses_only_saved_exchange_summaries() -> Result<()> {
         ],
     );
     transcript::session_name_lines(&connection, "other", |_, _| {
-        anyhow::bail!("unrelated session produced a name")
+        forge_harness_storage::bail!("unrelated session produced a name")
     })?;
     Ok(())
 }

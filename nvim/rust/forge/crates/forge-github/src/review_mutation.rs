@@ -1,6 +1,6 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::queue::{RemoteCompletion, RemoteIntent, RemoteResource, RemoteScope};
@@ -718,7 +718,7 @@ impl GithubService {
                         !plan.is_empty() && plan.len() <= 4,
                         "remote write plan exceeds four steps"
                     );
-                    Ok::<_, anyhow::Error>(plan)
+                    Ok::<_, GithubError>(plan)
                 }
                 .await;
                 let plan = match preflight {
@@ -780,7 +780,7 @@ impl GithubService {
                                 "authenticated actor changed between confirmed mutation steps"
                             );
                             remote.validate_review_write(step.clone()).await?;
-                            Ok::<_, anyhow::Error>(())
+                            Ok::<_, GithubError>(())
                         }
                         .await;
                         if let Err(failure) = checked {

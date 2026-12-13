@@ -108,10 +108,10 @@ impl From<std::fmt::Error> for ToolError {
     }
 }
 
-impl From<anyhow::Error> for ToolError {
-    fn from(error: anyhow::Error) -> Self {
-        // Preserve downcasting to the domain error used by response classification.
-        Self::Operation(error.reallocate_into_boxed_dyn_error_without_backtrace())
+impl From<crate::error::HarnessError> for ToolError {
+    fn from(error: crate::error::HarnessError) -> Self {
+        // Preserve the classified Harness error and its typed source chain.
+        Self::Operation(Box::new(error))
     }
 }
 

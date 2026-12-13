@@ -10,7 +10,7 @@ mod schema;
 mod snapshots;
 mod transcript;
 
-use anyhow::Result;
+use forge_harness_storage::Result;
 use rusqlite::{
     Connection,
     hooks::{AuthAction, AuthContext, Authorization},

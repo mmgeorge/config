@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 use super::{SessionRuntimeOwner, SqliteStore};
 use crate::session::HarnessSession;
@@ -107,7 +107,14 @@ impl SqliteStore {
                     owners.push(owner);
                     pending.push(session_id);
                 }
-                Err(error) if error.is::<crate::session::SessionLeaseConflict>() => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        crate::HarnessError::SessionLeaseConflict(_)
+                    ) =>
+                {
+                    continue;
+                }
                 Err(error) => return Err(error),
             }
         }

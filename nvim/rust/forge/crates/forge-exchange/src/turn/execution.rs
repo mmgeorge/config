@@ -1,5 +1,5 @@
 use super::{Message, MessageKind, MessageState, TurnItem};
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_provider_api::{AgentMessageRole, MessageClassification};
 use forge_thread_identity::ScopeOwner;
 use serde::{Deserialize, Serialize};
@@ -779,8 +779,8 @@ impl Turn {
     }
 
     /// Install the message retained under this turn for explicit saved inspection.
-    pub fn restore_message(&mut self, message: Message) -> anyhow::Result<()> {
-        anyhow::ensure!(
+    pub fn restore_message(&mut self, message: Message) -> crate::error::Result<()> {
+        crate::error::ensure!(
             !self.message_by_provider.contains_key(message.provider_id())
                 && !self.message_by_id.contains_key(message.id())
                 && !self.has_tool(message.provider_id().as_str()),

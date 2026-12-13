@@ -11,7 +11,7 @@ use crate::session::{
 };
 
 use crate::protocol::session::ForkSession;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_protocol::message::SessionEvent;
 
 use std::time::Instant;
@@ -206,14 +206,14 @@ impl HarnessBroker {
         match (params.exchange_id.as_deref(), params.turn_id.as_deref()) {
             (None, None) => Ok(None),
             (Some(exchange), Some(turn)) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     !exchange.is_empty(),
                     "exchange_id must be a nonempty string"
                 );
-                anyhow::ensure!(!turn.is_empty(), "turn_id must be a nonempty string");
+                crate::error::ensure!(!turn.is_empty(), "turn_id must be a nonempty string");
                 Ok(Some((exchange, turn)))
             }
-            _ => anyhow::bail!("historical fork requires both exchange_id and turn_id"),
+            _ => crate::error::bail!("historical fork requires both exchange_id and turn_id"),
         }
     }
 
@@ -236,11 +236,11 @@ impl HarnessBroker {
             .context("source session not found")?;
         let native_fork =
             source.native_fork || (source.id == default_source && capability.native_fork);
-        anyhow::ensure!(
+        crate::error::ensure!(
             native_fork || matches!(&target, ForkTarget::InlineDiscussion { .. }),
             "native fork is unavailable for this provider session"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             source.provider == configured_provider,
             "source session uses a different configured provider"
         );
@@ -308,9 +308,9 @@ impl HarnessBroker {
                 // The source has completed no turn of its own, so its inherited history has no
                 // checkpoint and only its idle live conversation can be copied.
                 let busy = || {
-                    anyhow::anyhow!(
+                    crate::error::HarnessError::Rejected(format!(
                         "cannot fork until this chat completes its first turn; wait for it to finish"
-                    )
+                    ))
                 };
                 let execution = source_execution.ok_or_else(busy)?;
                 idle_reservation = Some(execution.try_acquire().map_err(|_| busy())?);
@@ -350,7 +350,7 @@ impl HarnessBroker {
         source: &str,
         turn: &str,
     ) -> Result<ProviderForkState> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             matches!(&self.session.provider_fork_state, ProviderForkState::WaitingForTurn {
                 source_session_id, turn_id: selected_turn,
             } if source_session_id == source && selected_turn == turn),
@@ -379,7 +379,7 @@ impl HarnessBroker {
         turn: &str,
         state: ProviderForkState,
     ) -> Result<Option<ProviderForkRequest>> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             matches!(
                 &self.session.provider_fork_state,
                 ProviderForkState::WaitingForTurn { source_session_id, turn_id }
@@ -408,7 +408,7 @@ impl HarnessBroker {
                 turn_id,
                 ..
             } if source_session_id == source_session && turn_id == turn => None,
-            _ => anyhow::bail!("durable fork boundary disagrees with source turn {turn}"),
+            _ => crate::error::bail!("durable fork boundary disagrees with source turn {turn}"),
         };
         self.session.provider_fork_state = state;
         Ok(request)
@@ -423,13 +423,13 @@ impl HarnessBroker {
         let (source_session_id, point) = match self.session.provider_fork_state.clone() {
             ProviderForkState::Ready => return Ok(None),
             ProviderForkState::WaitingForTurn { turn_id, .. } => {
-                anyhow::bail!("fork is waiting for source turn {turn_id}")
+                crate::error::bail!("fork is waiting for source turn {turn_id}")
             }
             ProviderForkState::BoundaryUnavailable { message, .. } => {
-                anyhow::bail!("{message}")
+                crate::error::bail!("{message}")
             }
             ProviderForkState::Preparing { .. } => {
-                anyhow::bail!("provider fork preparation is already running")
+                crate::error::bail!("provider fork preparation is already running")
             }
             ProviderForkState::Failed {
                 source_session_id,
@@ -437,7 +437,7 @@ impl HarnessBroker {
                 ..
             } => (source_session_id, point),
         };
-        anyhow::ensure!(
+        crate::error::ensure!(
             point.checkpoint_id.is_some(),
             "inherited native fork boundary is unavailable for retry"
         );
@@ -467,7 +467,7 @@ impl HarnessBroker {
             point,
         } = &self.session.provider_fork_state
         else {
-            anyhow::bail!("session does not have a pending provider fork")
+            crate::error::bail!("session does not have a pending provider fork")
         };
         let Some(checkpoint_id) = point.checkpoint_id.clone() else {
             return Ok(None);
@@ -497,7 +497,7 @@ impl HarnessBroker {
             let inherited = self
                 .presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                 .refresh_fork_history(&self.store)?;
             if !inherited.is_empty() {
                 events.push(self.event(
@@ -516,7 +516,7 @@ impl HarnessBroker {
     ) -> Result<SessionEvent> {
         let ProviderForkState::Preparing { point, .. } = self.session.provider_fork_state.clone()
         else {
-            anyhow::bail!("session does not have a pending provider fork")
+            crate::error::bail!("session does not have a pending provider fork")
         };
         {
             let timing = result

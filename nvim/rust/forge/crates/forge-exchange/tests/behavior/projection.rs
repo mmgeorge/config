@@ -10,7 +10,7 @@ use forge_exchange::{
 use std::time::{Duration, Instant};
 
 #[test]
-fn only_the_current_running_turn_accepts_a_measurement() -> anyhow::Result<()> {
+fn only_the_current_running_turn_accepts_a_measurement() -> forge_exchange::error::Result<()> {
     let mut record = running_exchange("context-owner");
     let address = test_support::address(&record, "1");
     let other = test_support::address(&record, "2");
@@ -33,7 +33,7 @@ fn only_the_current_running_turn_accepts_a_measurement() -> anyhow::Result<()> {
 }
 
 #[test]
-fn exchange_rate_includes_only_normally_completed_turns() -> anyhow::Result<()> {
+fn exchange_rate_includes_only_normally_completed_turns() -> forge_exchange::error::Result<()> {
     use forge_provider_api::{
         error::{ProviderFailure, ProviderFailureKind, ProviderOperation},
         turn::{RetryDecision, TurnCompletionReason, TurnOutcome},

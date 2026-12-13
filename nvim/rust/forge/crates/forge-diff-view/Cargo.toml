@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-anyhow = { workspace = true }
 forge-buffer = { workspace = true }
 forge-diff = { workspace = true }
 forge-markdown = { workspace = true }
@@ -16,6 +15,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 forge-diff = { workspace = true, features = ["test-fixtures"] }

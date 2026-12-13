@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use crate::error::Result;
 use forge_protocol::outbound::MessageSender;
 use tokio::sync::{mpsc, oneshot};
 
@@ -295,7 +295,7 @@ impl ExchangeOwner {
         self.sender
             .send(OwnerEvent::ApprovalTimeout { schedule_revision })
             .await
-            .map_err(|_| anyhow::anyhow!("exchange owner closed before timeout feedback"))
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("exchange owner closed before timeout feedback")))
     }
 
     /// Get a non-owning event handle for scoped tool callbacks and user question decisions.
@@ -525,7 +525,7 @@ impl ExchangeOwner {
         self.sender
             .send(OwnerEvent::AttachPublications { messages })
             .await
-            .map_err(|_| anyhow::anyhow!("session publication owner is closed"))
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session publication owner is closed")))
     }
 
     /// Apply an internal input receipt fact and await its host commit acknowledgment.

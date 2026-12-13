@@ -288,7 +288,7 @@ impl ExchangeStop {
 
     /// Prompt preparation collects the previous provider invocation. Commands and shutdown
     /// also collect the session's independently owned check processes.
-    fn collect_checks(services: &OwnerServices, collect: bool) -> anyhow::Result<Vec<String>> {
+    fn collect_checks(services: &OwnerServices, collect: bool) -> crate::error::Result<Vec<String>> {
         if !collect {
             return Ok(Vec::new());
         }
@@ -835,7 +835,7 @@ impl ExchangeStop {
     fn abandon_settlement(
         &mut self,
         broker: &mut HarnessBroker,
-        error: anyhow::Error,
+        error: crate::error::HarnessError,
     ) -> TransitionFailure {
         match self.stage.abandon_settlement(broker, &error) {
             Ok(()) => transition_failure(error),
@@ -1164,10 +1164,10 @@ impl RetainedTransition {
     /// Call this after `drain_host` joined the settlement's job. No owner advances a retained
     /// settlement again, so its host-settlement fence is released here and the exchange stays
     /// finalizing with the recorded error, for the next admission to retry.
-    pub(super) fn abandon_settlement(&mut self, broker: &mut HarnessBroker) -> anyhow::Result<()> {
+    pub(super) fn abandon_settlement(&mut self, broker: &mut HarnessBroker) -> crate::error::Result<()> {
         self.stage.abandon_settlement(
             broker,
-            &anyhow::anyhow!("cancellation settlement ended before it finalized the exchange"),
+            &crate::error::HarnessError::Rejected(format!("cancellation settlement ended before it finalized the exchange")),
         )
     }
 
@@ -1243,7 +1243,7 @@ pub(super) enum TransitionFailure {
     #[error("execution collection remains uncertain")]
     Uncertain,
     #[error("cancellation state could not be committed: {0}")]
-    Domain(#[source] anyhow::Error),
+    Domain(#[source] crate::error::HarnessError),
 }
 
 /// Carry one fact from a retained cancellation effect to the owner update step.
@@ -1263,11 +1263,11 @@ pub(super) enum TransitionEvent {
     /// A local finalization stage is ready for the next owner update.
     AdvanceSettlement,
     /// An identified observation wait ended while checkpoint ownership stayed retained.
-    Observed(anyhow::Result<()>),
+    Observed(crate::error::Result<()>),
     /// Initial checkpoint work ended without mutating broker state in its worker.
-    Initial(anyhow::Result<Box<crate::checkpoint::CheckpointRecord>>),
+    Initial(crate::error::Result<Box<crate::checkpoint::CheckpointRecord>>),
     /// Final checkpoint work ended without mutating broker state in its worker.
-    Final(anyhow::Result<Box<crate::broker::FinalCheckpointResult>>),
+    Final(crate::error::Result<Box<crate::broker::FinalCheckpointResult>>),
 }
 
 /// Distinguish acquired resource guards from failed prerequisite collection.
@@ -1372,8 +1372,8 @@ impl TransitionStage {
     fn abandon_settlement(
         &mut self,
         broker: &mut HarnessBroker,
-        error: &anyhow::Error,
-    ) -> anyhow::Result<()> {
+        error: &crate::error::HarnessError,
+    ) -> crate::error::Result<()> {
         if !matches!(self, Self::Settling { .. }) {
             return Ok(());
         }
@@ -1394,9 +1394,9 @@ impl TransitionStage {
 
 enum SettlementJob {
     Advance,
-    Observation(tokio::task::JoinHandle<anyhow::Result<()>>),
-    Initial(tokio::task::JoinHandle<anyhow::Result<crate::checkpoint::CheckpointRecord>>),
-    Final(tokio::task::JoinHandle<anyhow::Result<crate::broker::FinalCheckpointResult>>),
+    Observation(tokio::task::JoinHandle<crate::error::Result<()>>),
+    Initial(tokio::task::JoinHandle<crate::error::Result<crate::checkpoint::CheckpointRecord>>),
+    Final(tokio::task::JoinHandle<crate::error::Result<crate::broker::FinalCheckpointResult>>),
 }
 
 impl TransitionEvent {
@@ -1484,7 +1484,7 @@ async fn collect_resources(
                 }
             }
         }
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), crate::error::HarnessError>(())
     };
     let children = async {
         if let Some(id) = child_operation {
@@ -1493,7 +1493,7 @@ async fn collect_resources(
             let mut changed = services.children.activity();
             children_settled(&services.children, &mut changed).await?;
         }
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), crate::error::HarnessError>(())
     };
     // Keep the root interrupt independent of the child command lane and check cleanup.
     let (native, checks, children) = tokio::join!(native, checks, children);
@@ -1524,7 +1524,7 @@ async fn collect_resources(
 async fn interrupt_children(
     children: &crate::agent::AgentCoordinator,
     id: &TransitionIdentity,
-) -> anyhow::Result<()> {
+) -> crate::error::Result<()> {
     if !children.collection_count().has_work() {
         return Ok(());
     }
@@ -1549,11 +1549,11 @@ async fn interrupt_children(
 async fn children_settled(
     children: &crate::agent::AgentCoordinator,
     changed: &mut tokio::sync::watch::Receiver<u64>,
-) -> anyhow::Result<()> {
+) -> crate::error::Result<()> {
     loop {
         let count = children.collection_count();
         if count.running == 0 && count.queued == 0 {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 count.cleanup_failed == 0,
                 "{} child agent cleanup failed during collection",
                 count.cleanup_failed
@@ -1565,7 +1565,7 @@ async fn children_settled(
 }
 
 /// Normalize an existing host-effect error at the generic collection boundary.
-fn collection_failure(error: anyhow::Error) -> ProviderError {
+fn collection_failure(error: crate::error::HarnessError) -> ProviderError {
     let error = crate::provider::lifecycle_error::classify(
         forge_provider_api::ProviderOperation::TurnInterrupt,
         error,
@@ -1583,8 +1583,8 @@ fn collection_failure(error: anyhow::Error) -> ProviderError {
 }
 
 /// Keep native observation loss distinct from an uncommitted host-state write.
-fn transition_failure(error: anyhow::Error) -> TransitionFailure {
-    if error.downcast_ref::<ProviderError>().is_some() {
+fn transition_failure(error: crate::error::HarnessError) -> TransitionFailure {
+    if matches!(error.kind(), crate::error::HarnessError::ProviderError(_)) {
         TransitionFailure::Uncertain
     } else {
         TransitionFailure::Domain(error)

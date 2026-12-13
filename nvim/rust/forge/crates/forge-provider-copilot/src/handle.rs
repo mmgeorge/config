@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use crate::failure::{Context, Result};
 use forge_provider_api::catalog::{
     McpDefinition, McpStatus, McpToolDefinition, McpTransportKind, SkillDefinition,
 };
@@ -170,7 +170,7 @@ impl CopilotClient {
         }
         .await;
         result.map_err(|error| {
-            error.downcast::<ProviderError>().unwrap_or_else(|error| {
+            error.into_provider().unwrap_or_else(|error| {
                 super::error::contextual_failure(
                     ProviderOperation::ThreadFork,
                     ProviderFailureKind::Transport,
@@ -657,7 +657,7 @@ impl CopilotSession {
                     error,
                 ))
             })?;
-            anyhow::ensure!(
+            crate::failure::ensure!(
                 identities.iter().any(|terminal| terminal.as_str() == id),
                 "Background terminal is no longer running"
             );
@@ -669,7 +669,7 @@ impl CopilotSession {
                 self.inner.rpc().tasks().cancel(github_copilot_sdk::rpc::TasksCancelRequest { id: id.into() }),
             )
                 .await?;
-            anyhow::ensure!(
+            crate::failure::ensure!(
                 result.cancelled,
                 "Background terminal could not be cancelled"
             );
@@ -678,7 +678,7 @@ impl CopilotSession {
         }
         .await;
         result.map_err(|error| {
-            error.downcast::<ProviderError>().unwrap_or_else(|error| {
+            error.into_provider().unwrap_or_else(|error| {
                 contextual_transport_failure(
                     forge_provider_api::ProviderOperation::TerminalTerminate,
                     &error,
@@ -752,7 +752,7 @@ impl CopilotSession {
                 )
                     .await
                     .context("check exact cancelled input before native truncation")?;
-                anyhow::ensure!(
+                crate::failure::ensure!(
                     history.cursor_status == EventsCursorStatus::Ok,
                     "Copilot retraction boundary expired"
                 );
@@ -761,7 +761,7 @@ impl CopilotSession {
                     if event.agent_id.is_some() || event.event_type != "user.message" {
                         continue;
                     }
-                    anyhow::ensure!(
+                    crate::failure::ensure!(
                         !found
                             && event.id == event_id
                             && crate::transport::wire::fields::<crate::transport::wire::Identity>(&event.data).message_id
@@ -773,13 +773,13 @@ impl CopilotSession {
                 if !history.has_more {
                     break;
                 }
-                anyhow::ensure!(
+                crate::failure::ensure!(
                     history.cursor != cursor && seen.insert(history.cursor.clone()),
                     "Copilot history cursor did not advance"
                 );
                 cursor = history.cursor;
             }
-            anyhow::ensure!(
+            crate::failure::ensure!(
                 found && last_event.as_deref() == Some(boundary.as_str()),
                 "Copilot retraction history boundary changed"
             );
@@ -790,7 +790,7 @@ impl CopilotSession {
             )
                 .await
                 .context("rewind output-free Copilot turn")?;
-            anyhow::ensure!(
+            crate::failure::ensure!(
                 result.events_removed > 0,
                 "Copilot rewind removed no history events"
             );
@@ -799,7 +799,7 @@ impl CopilotSession {
         }
         .await;
         result.map_err(|error| {
-            error.downcast::<ProviderError>().unwrap_or_else(|error| {
+            error.into_provider().unwrap_or_else(|error| {
                 contextual_transport_failure(
                     forge_provider_api::ProviderOperation::InputRetract,
                     &error,
@@ -995,13 +995,13 @@ impl CopilotSession {
                         .skills
                         .iter()
                         .any(|candidate| candidate.name == skill.name && candidate.enabled);
-                    anyhow::ensure!(
+                    crate::failure::ensure!(
                         enabled == skill.enabled,
                         "Copilot did not apply skill selection for {}",
                         skill.name
                     );
                 }
-                Ok::<_, anyhow::Error>(())
+                Ok::<_, crate::CopilotError>(())
             })
             .await
             .with_context(|| {
@@ -1306,7 +1306,7 @@ fn native_compaction_result(
     }
 }
 
-fn mcp_query_failure(error: anyhow::Error) -> ProviderError {
+fn mcp_query_failure(error: crate::CopilotError) -> ProviderError {
     contextual_transport_failure(ProviderOperation::McpList, &error)
 }
 
@@ -1363,7 +1363,7 @@ where
 /// Extract native messages through the context attached to a typed SDK error.
 fn contextual_transport_failure(
     operation: ProviderOperation,
-    error: &anyhow::Error,
+    error: &crate::CopilotError,
 ) -> ProviderError {
     super::error::contextual_failure(operation, ProviderFailureKind::Transport, error)
 }

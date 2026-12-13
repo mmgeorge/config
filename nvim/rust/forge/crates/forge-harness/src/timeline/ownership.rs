@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 pub use forge_exchange::timeline::{TimelineEvent, TimelineOwner};
 
 use crate::exchange::{Exchange, ExchangeNode};
@@ -21,7 +21,7 @@ impl AnchoredEvent {
         let position = match event.owner() {
             TimelineOwner::Exchange { node_count, .. } => *node_count,
             TimelineOwner::Session { .. } => {
-                anyhow::bail!("a session event cannot be attached to an exchange")
+                crate::error::bail!("a session event cannot be attached to an exchange")
             }
         };
         Ok(Self { event, position })

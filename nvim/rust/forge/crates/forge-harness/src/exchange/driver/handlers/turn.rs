@@ -175,12 +175,12 @@ impl ExchangeDriver {
                             match settled {
                                 Ok(settled) => settled,
                                 Err(error) => (
-                                    Err(anyhow::anyhow!(
+                                    Err(crate::error::HarnessError::Rejected(format!(
                                         "foreground settlement worker failed: {error}"
-                                    )),
-                                    Err(anyhow::anyhow!(
+                                    ))),
+                                    Err(crate::error::HarnessError::Rejected(format!(
                                         "foreground settlement worker failed: {error}"
-                                    )),
+                                    ))),
                                 ),
                             }
                         };
@@ -403,7 +403,7 @@ impl ExchangeDriver {
                         notify(
                             queued.completion,
                             queued.id,
-                            Err(anyhow::anyhow!(reason.clone())),
+                            Err(crate::error::HarnessError::Rejected((reason.clone()).to_string())),
                             session_id,
                             step,
                         );

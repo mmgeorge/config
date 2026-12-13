@@ -13,7 +13,7 @@ fn score_identity(index: &PlanReferenceIndex) -> String {
 }
 
 #[test]
-fn reviewer_renames_keep_walkthrough_type_and_method_anchors() -> anyhow::Result<()> {
+fn reviewer_renames_keep_walkthrough_type_and_method_anchors() -> forge_plan::error::Result<()> {
     let mut plan = forge_plan::test_fixture("plan", "Worker");
     let mut design = forge_plan::DeclarationDesign::scratch(std::collections::BTreeMap::from([(
         "worker.rs".into(),

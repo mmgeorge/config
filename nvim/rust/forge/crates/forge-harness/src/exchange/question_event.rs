@@ -464,7 +464,7 @@ impl QuestionCreation {
             .validate_scope()
             .map_err(QuestionEventError::Authority)?;
         let presentation = services.presentation.lock().map_err(|_| {
-            QuestionEventError::State(anyhow::anyhow!("session presentation lock poisoned"))
+            QuestionEventError::State(crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))
         })?;
         let source = presentation
             .resident_exchange(self.exchange.as_str())
@@ -530,10 +530,10 @@ pub(crate) enum QuestionEventError {
     ObservationLost,
     /// Captured task generation or permission authority was revoked before mutation.
     #[error("question tool authority is no longer available")]
-    Authority(#[source] anyhow::Error),
+    Authority(#[source] crate::error::HarnessError),
     /// The legacy question store rejected or failed the mutation; preserve its cause for local diagnosis.
     #[error("question mutation could not be committed")]
-    State(#[source] anyhow::Error),
+    State(#[source] crate::error::HarnessError),
 }
 
 impl QuestionEventError {

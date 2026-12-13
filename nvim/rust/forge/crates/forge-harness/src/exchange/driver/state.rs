@@ -77,7 +77,7 @@ pub(super) struct DriverState {
     /// The publication stream of the running automatic check.
     pub(super) automatic_publication: Option<AutomaticPublication>,
     /// The response of a repair turn that automatic checks started.
-    pub(super) automatic_repair: Option<oneshot::Receiver<anyhow::Result<ForegroundResult>>>,
+    pub(super) automatic_repair: Option<oneshot::Receiver<crate::error::Result<ForegroundResult>>>,
 }
 
 /// Own the background jobs whose results the driver must collect before it restarts the provider

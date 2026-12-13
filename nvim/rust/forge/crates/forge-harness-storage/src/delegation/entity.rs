@@ -1,7 +1,8 @@
 //! Settle child results and queue their prepared provider input together.
 
 use super::{decode_source, source_code};
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use forge_provider_api::forge::{AgentResult, ROOT_AGENT_PATH, TurnInput};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -32,7 +33,7 @@ pub fn settle_unfinished(
         (resident.state() == ExchangeState::Cancelled).then_some(InterruptionCause::Stopped);
     for turn in &resident.turn {
         let TurnState::Finished { outcome } = turn.state() else {
-            anyhow::bail!("closed child retains a live native turn");
+            crate::bail!("closed child retains a live native turn");
         };
         if matches!(outcome, TurnOutcome::Completed { .. }) {
             continue;
@@ -284,7 +285,7 @@ pub fn response(connection: &Connection, owner: ExchangeOwner<'_>) -> Result<Opt
             Ok(Some(String::from_utf8(page.content)?))
         }
         None | Some((None, None) | (Some(_), Some(0))) => Ok(None),
-        Some(_) => anyhow::bail!("child response has no complete range"),
+        Some(_) => crate::bail!("child response has no complete range"),
     }
 }
 

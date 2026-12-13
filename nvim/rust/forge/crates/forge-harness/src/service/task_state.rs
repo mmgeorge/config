@@ -332,7 +332,7 @@ async fn submit_continuation(
     let previous = controller.exchange_owner.command_status(id.clone()).await?;
     let request = if let Some(previous) = previous {
         let Command::ContinueWorkflow(request) = previous.request.command else {
-            anyhow::bail!("command identity was reused for a different intent");
+            crate::error::bail!("command identity was reused for a different intent");
         };
         ensure!(
             continuation_matches(&ingress, &request),
@@ -553,7 +553,7 @@ fn capture_continuation(
             Default::default(),
         )?))
     } else {
-        anyhow::bail!("Continue requires a question target or a plan awaiting review");
+        crate::error::bail!("Continue requires a question target or a plan awaiting review");
     };
     Ok(WorkflowContinuationRequest {
         target,
@@ -615,7 +615,7 @@ async fn apply_plan_edit_inner(
     let previous = controller.exchange_owner.command_status(id.clone()).await?;
     let edit = if let Some(previous) = previous {
         let Command::Task(TaskCommand::EditPlan(edit)) = previous.request.command else {
-            anyhow::bail!("command identity was reused for a different edit");
+            crate::error::bail!("command identity was reused for a different edit");
         };
         ensure!(
             edit.request() == &intent,
@@ -775,7 +775,7 @@ fn decode_plan_edit(request: &Request) -> Result<crate::exchange::command::PlanE
             test_scopes,
             tests,
         },
-        _ => anyhow::bail!("unsupported plan edit method"),
+        _ => crate::error::bail!("unsupported plan edit method"),
     };
     Ok(PlanEditRequest {
         plan: PlanId::new(plan_id)?,
@@ -871,7 +871,7 @@ pub(super) async fn normalize_review_retry(
                 }),
             )
         }
-        _ => anyhow::bail!("command identity was reused for a different intent"),
+        _ => crate::error::bail!("command identity was reused for a different intent"),
     };
     ensure!(
         request.method == method,
@@ -907,7 +907,7 @@ async fn refresh_edited_review(
         },
     ) = &result.outcome
     else {
-        anyhow::bail!("plan edit returned another command outcome");
+        crate::error::bail!("plan edit returned another command outcome");
     };
     let validate = || -> Result<()> {
         let current = crate::storage::HistoryReader::current(&controller.data_root)?

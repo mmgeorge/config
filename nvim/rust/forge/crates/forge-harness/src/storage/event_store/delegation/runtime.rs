@@ -1,5 +1,5 @@
 use crate::storage::event_store::session::SessionProjection as _;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use rusqlite::TransactionBehavior;
 
 use crate::{
@@ -157,7 +157,7 @@ impl SqliteStore {
                 selection_json.as_deref(),
             )?
         else {
-            anyhow::bail!("child assignment changed during admission");
+            crate::error::bail!("child assignment changed during admission");
         };
         let mut admitted = task.clone();
         admitted.id = child_exchange_id;

@@ -43,10 +43,10 @@ async fn failed_native_copy_does_not_admit_a_fresh_child() -> Result<()> {
     );
     let forks = native.take_forks();
     let [fork] = forks.as_slice() else {
-        anyhow::bail!("expected one native copy request, got {forks:?}");
+        forge_harness::bail!("expected one native copy request, got {forks:?}");
     };
     let ForkSource::Checkpoint { checkpoint, .. } = &fork.source else {
-        anyhow::bail!("expected a settled checkpoint, got {:?}", fork.source);
+        forge_harness::bail!("expected a settled checkpoint, got {:?}", fork.source);
     };
     assert_eq!(checkpoint.as_str(), "first-checkpoint");
     assert!(test.store.list_agent_task(&test.session)?.is_empty());

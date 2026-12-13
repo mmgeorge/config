@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anyhow::Result;
+use forge_source_view::error::Result;
 use forge_buffer::{
     block::TextPosition,
     delivery::BodyState,

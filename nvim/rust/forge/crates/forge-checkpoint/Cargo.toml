@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-anyhow = { workspace = true }
+thiserror = { workspace = true }
 dunce = { workspace = true }
 forge-diff = { workspace = true }
 forge-git = { workspace = true }

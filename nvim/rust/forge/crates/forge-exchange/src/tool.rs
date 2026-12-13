@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_provider_api::{ItemEvent, TextUpdate, ToolItemEvent};
 
 use super::{
@@ -83,7 +83,7 @@ pub(super) fn stage(
                     previous_elapsed_ms: record.metrics.observed_elapsed_ms,
                 })
             }
-            ItemEvent::Message { .. } => anyhow::bail!("item cannot change content family"),
+            ItemEvent::Message { .. } => crate::error::bail!("item cannot change content family"),
         };
         if !record.record_tool_event(&turn_id, &call.turn, item, event, now_ms)? {
             return Ok(None);

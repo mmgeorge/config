@@ -1,6 +1,6 @@
 //! Owner transitions observed through the service, native adapter and saved history.
 use super::{Client, descriptor, settled};
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::buffer::session::PresentationRequest;
 use forge_test::{
     Test,

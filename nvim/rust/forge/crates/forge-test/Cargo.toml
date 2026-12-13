@@ -16,7 +16,6 @@ forge-checks = { workspace = true }
 forge-git = { workspace = true }
 forge-diff = { workspace = true }
 forge-syntax = { workspace = true }
-anyhow = { workspace = true }
 forge-protocol = { workspace = true }
 forge-provider-api = { workspace = true }
 forge-provider-antigravity-definition = { workspace = true }

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail, ensure};
+use crate::error::{Context, Result, bail, ensure};
 use forge_diff::engine::{DiffEngine, DiffRequest};
 use forge_git::content::{ContentRequest, ContentResult, ContentSource, WorktreeConversion};
 use forge_git::repository::RepositoryState;
@@ -259,7 +259,7 @@ pub async fn collect(
                 priority: WorkPriority::Speculative,
             })
             .await
-            .map_err(|error| anyhow::anyhow!("commit comparison failed: {error:?}"))?;
+            .map_err(|error| crate::HostError::Rejected(format!("commit comparison failed: {error:?}")))?;
         if analysis.hunks().is_empty() && old_mode == new_mode && relocation.is_none() {
             continue;
         }
@@ -321,12 +321,17 @@ fn background_comparison_prompt(
     )
 }
 
-pub(super) fn generation_was_superseded(failure: &anyhow::Error) -> bool {
-    let message = format!("{failure:#}");
-    forge_git::repository::transient_observation_failure(failure)
-        || message.contains("snapshot was invalidated")
-        || message.contains("repository read was superseded by invalidation")
-        || message.contains("repository changed during commit comparison")
+pub(super) fn generation_was_superseded(failure: &crate::HostError) -> bool {
+    let source = match failure.kind() {
+        crate::HostError::Git(source) => source,
+        crate::HostError::Harness(error) => match error.kind() {
+            forge_harness::HarnessError::ComparisonChanged => return true,
+            forge_harness::HarnessError::GitError(source) => source,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    forge_git::repository::transient_observation_failure(source)
 }
 
 async fn source(

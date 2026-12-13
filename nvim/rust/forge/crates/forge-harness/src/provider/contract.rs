@@ -2,7 +2,7 @@ use super::*;
 use crate::goal::TurnEvidence;
 use crate::plan::{PlanQuestionAnswer, PlanQuestionSet, PlanQuestionWithdrawal};
 use crate::session::ApprovalMode;
-use anyhow::Result;
+use crate::error::Result;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 

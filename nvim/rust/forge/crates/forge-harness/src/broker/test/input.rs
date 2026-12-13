@@ -3,7 +3,7 @@ use super::test_support::{completed_message, fixture_broker, repository};
 use crate::input::{InputAction, InputMessage, InputOperation, InputRoute, SessionInputQueue};
 use crate::provider::ScopeOwner;
 use crate::provider::test_support::host_fixture_provider;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -264,7 +264,7 @@ async fn cancelled_terminal_releases_undispatched_steering_before_retention() ->
         started = await_boundary_barrier(&provider.initial_started) => started?,
         finished = &mut running => {
             let (_, result) = finished?;
-            anyhow::bail!("foreground ended before initial native start: {result:?}");
+            crate::error::bail!("foreground ended before initial native start: {result:?}");
         }
     }
     let pending = lane.steer(crate::provider::SteeringInput::User {
@@ -280,10 +280,12 @@ async fn cancelled_terminal_releases_undispatched_steering_before_retention() ->
     let rejected = pending.await.unwrap_err();
     assert!(
         matches!(
-            rejected.downcast_ref::<crate::provider::ProviderError>(),
-            Some(crate::provider::ProviderError::Cancelled)
+            rejected.kind(),
+            crate::error::HarnessError::ProviderError(provider_error)
+                if matches!(provider_error.as_ref(), crate::provider::ProviderError::Cancelled)
         ),
-        "steering failed with {rejected:#}, foreground returned {result:?}",
+        "steering failed with {}, foreground returned {result:?}",
+        crate::broker::display_error_chain(&rejected),
     );
     assert_eq!(
         submission.record()?.delivery,
@@ -324,7 +326,7 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
             started = await_boundary_barrier(&provider.initial_started) => started?,
             finished = &mut running => {
                 let (_, result) = finished?;
-                anyhow::bail!("boundary foreground ended before initial native start: {result:?}");
+                crate::error::bail!("boundary foreground ended before initial native start: {result:?}");
             }
         }
         let mut input = input;
@@ -354,14 +356,18 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
         assert!(futures_util::poll!(steering.as_mut()).is_pending());
         tokio::select! {
             deferred = await_boundary_barrier(&provider.steering_deferred) => deferred?,
-            settled = &mut steering => anyhow::bail!("steering settled before native deferral: {settled:?}"),
+            settled = &mut steering => crate::error::bail!("steering settled before native deferral: {settled:?}"),
         }
         provider.initial_release.add_permits(1);
         if ordinary {
             let (_, result) = running.await?;
             result?;
             let error = steering.await.expect_err("ordinary steer was dispatched in the closing exchange");
-            assert!(matches!(error.downcast_ref::<crate::provider::ProviderError>(), Some(crate::provider::ProviderError::NotConsumed)));
+            assert!(matches!(
+                error.kind(),
+                crate::error::HarnessError::ProviderError(provider_error)
+                    if matches!(provider_error.as_ref(), crate::provider::ProviderError::NotConsumed)
+            ));
             assert_eq!(submission.record()?.delivery, crate::provider::submission::SendAttemptState::Prepared);
             assert_eq!(*provider.input.lock().unwrap(), ["initial request"]);
             return Ok(());
@@ -370,7 +376,7 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
             prepared = await_boundary_barrier(&provider.continuation_started) => prepared?,
             finished = &mut running => {
                 let (_, result) = finished?;
-                anyhow::bail!("foreground ended before continuation preparation: {result:?}");
+                crate::error::bail!("foreground ended before continuation preparation: {result:?}");
             }
         }
         assert!(matches!(submission.record()?.delivery, crate::provider::submission::SendAttemptState::Prepared));
@@ -398,6 +404,6 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
         assert!(exchange.input_node("boundary-message").is_none());
         let history = crate::storage::test::raw_connection(data.path())?;
         assert!(crate::storage::pending_messages::load(&history, &broker.session.id, "boundary-message")?.is_none());
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), crate::error::HarnessError>(())
     }.await
 }

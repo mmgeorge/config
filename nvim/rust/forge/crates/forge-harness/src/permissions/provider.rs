@@ -5,7 +5,7 @@ use crate::provider::approval::{
 };
 use crate::provider::{HarnessEventSink, ProviderError};
 use crate::session::ApprovalMode;
-use anyhow::Result;
+use crate::error::Result;
 use async_trait::async_trait;
 use forge_provider_api::permissions::{PermissionResponse, PermissionTarget, ProviderPermissions};
 use std::sync::{Arc, Mutex as StandardMutex};
@@ -107,7 +107,7 @@ impl ProviderPermissionContext {
     pub(crate) fn deny_all_tools(&self) -> Result<()> {
         self.state
             .lock()
-            .map_err(|_| anyhow::anyhow!("permission state lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("permission state lock poisoned")))?
             .tool_free = true;
         Ok(())
     }
@@ -119,7 +119,7 @@ impl ProviderPermissionContext {
     ) -> Result<()> {
         self.provider_fence
             .set(fence)
-            .map_err(|_| anyhow::anyhow!("provider permission fence already installed"))
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("provider permission fence already installed")))
     }
 
     /// Bind callbacks to the current invocation while retaining its native session directory.
@@ -130,14 +130,14 @@ impl ProviderPermissionContext {
         _workspace: String,
         event_sink: Option<HarnessEventSink>,
     ) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             !*self.retired.borrow(),
             "provider permission context is retired"
         );
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("provider permission context lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("provider permission context lock poisoned")))?;
         self.coordinator
             .record_approval_mode(&owner, approval_mode)?;
         *state = PermissionState {
@@ -170,7 +170,7 @@ impl ProviderPermissionContext {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("provider permission context lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("provider permission context lock poisoned")))?;
         state.checkpoint = context.and_then(|context| context.checkpoint.clone());
         state.lsp_mutations = context.is_some_and(|context| {
             crate::tools::lsp::allowed_mode(context.mode)
@@ -468,12 +468,12 @@ impl ProviderPermissionContext {
                 .coordinator
                 .store()
                 .read()
-                .map_err(|_| anyhow::anyhow!("permission store unavailable"))
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("permission store unavailable")))
                 .and_then(|store| {
                     store
                         .compiled()
                         .evaluate(&request)
-                        .map_err(anyhow::Error::from)
+                        .map_err(crate::error::HarnessError::from)
                 });
             return match evaluation {
                 Ok(evaluation)
@@ -555,16 +555,16 @@ impl ProviderPermissionContext {
                 RequestDecision::Respond(PermissionResponse::Cancelled)
             }
             Err(error) => {
-                if let Some(disabled) =
-                    error.downcast_ref::<crate::provider::approval::TuiTestDisabled>()
-                {
-                    return refuse(Denial::policy(disabled.to_string()));
-                }
-                match error.downcast_ref::<crate::permissions::matcher::CommandAnalysisError>() {
+                match error.kind() {
+                    crate::error::HarnessError::TuiTestDisabled(disabled) => {
+                        return refuse(Denial::policy(disabled.to_string()));
+                    }
                     // Analysis refused the command before any approval opened, so nothing has recorded
                     // the refusal on the tool row yet.
-                    Some(analysis) => refuse(Denial::command_analysis(analysis)),
-                    None => deny(Denial::unavailable(format!(
+                    crate::error::HarnessError::CommandAnalysisError(analysis) => {
+                        refuse(Denial::command_analysis(analysis))
+                    }
+                    _ => deny(Denial::unavailable(format!(
                         "Harness permission evaluation failed: {error:#}"
                     ))),
                 }
@@ -796,13 +796,13 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn terminal_seal_blocks_already_allowed_and_pending_native_writes() -> anyhow::Result<()>
+    async fn terminal_seal_blocks_already_allowed_and_pending_native_writes() -> crate::error::Result<()>
     {
         terminal_seal_permission_case(false).await?;
         terminal_seal_permission_case(true).await
     }
 
-    async fn terminal_seal_permission_case(approval_wait: bool) -> anyhow::Result<()> {
+    async fn terminal_seal_permission_case(approval_wait: bool) -> crate::error::Result<()> {
         let (root, _store, controller) = crate::task::SessionTaskController::test_goal();
         let coordinator =
             PermissionCoordinator::load(root.path().join("permissions.json"), root.path())?;
@@ -903,7 +903,7 @@ mod tests {
                 approval = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     loop {
                         if let Some(approval) = coordinator.pending_list()?.into_iter().next() {
-                            break anyhow::Ok(approval);
+                            break Ok(approval);
                         }
                         tokio::task::yield_now().await;
                     }

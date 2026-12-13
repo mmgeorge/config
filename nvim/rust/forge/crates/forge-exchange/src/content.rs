@@ -2,7 +2,7 @@ use super::source_sequence::{SourceHandle, SourceOrder, SourcePosition};
 use super::tool_duration::{ToolDurationIndex, ToolInterval};
 use super::{Exchange, ExchangeInput, ExchangeNode, InputIntent};
 use crate::turn::{ToolCall, ToolStore, TurnItem};
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
@@ -857,8 +857,8 @@ impl Exchange {
     pub fn commit_unsent_steering(
         &mut self,
         rows: Vec<ExchangeInput>,
-        commit: impl FnOnce(&Exchange) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
+        commit: impl FnOnce(&Exchange) -> crate::error::Result<()>,
+    ) -> crate::error::Result<()> {
         self.commit_unjournaled_input_tail(
             |exchange| {
                 for prompt in rows {
@@ -876,8 +876,8 @@ impl Exchange {
         text: String,
         question: super::QuestionInput,
         now_ms: i64,
-        commit: impl FnOnce(&Exchange) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
+        commit: impl FnOnce(&Exchange) -> crate::error::Result<T>,
+    ) -> crate::error::Result<T> {
         self.commit_unjournaled_input_tail(
             |exchange| exchange.append_question_input(InputIntent::Answer, text, question, now_ms),
             commit,
@@ -886,9 +886,9 @@ impl Exchange {
 
     fn commit_unjournaled_input_tail<T>(
         &mut self,
-        append: impl FnOnce(&mut Self) -> anyhow::Result<()>,
-        commit: impl FnOnce(&Self) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
+        append: impl FnOnce(&mut Self) -> crate::error::Result<()>,
+        commit: impl FnOnce(&Self) -> crate::error::Result<T>,
+    ) -> crate::error::Result<T> {
         let start = self.node_list.len();
         let entry_next = self.entry.next;
         let result = append(self).and_then(|()| commit(self));
@@ -917,8 +917,8 @@ impl Exchange {
     pub fn commit_agent_task<T>(
         &mut self,
         task: &crate::agent::AgentTask,
-        commit: impl FnOnce(&Exchange) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
+        commit: impl FnOnce(&Exchange) -> crate::error::Result<T>,
+    ) -> crate::error::Result<T> {
         let entry_next = self.entry.next;
         let appended = self.append_agent_task(task)?;
         let result = commit(self);
@@ -936,8 +936,8 @@ impl Exchange {
         &mut self,
         artifacts: Vec<ExchangeNode>,
         report: Option<ExchangeNode>,
-        commit: impl FnOnce(&Exchange) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
+        commit: impl FnOnce(&Exchange) -> crate::error::Result<T>,
+    ) -> crate::error::Result<T> {
         let mut ids = BTreeSet::new();
         for artifact in &artifacts {
             ensure!(
@@ -2526,7 +2526,7 @@ impl Exchange {
             }
             return Ok(true);
         }
-        anyhow::bail!("tool has no owned commentary")
+        crate::error::bail!("tool has no owned commentary")
     }
 
     pub(super) fn prepare_turn_tool_finishes(

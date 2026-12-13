@@ -5,7 +5,8 @@ use std::{
 };
 
 use super::state::RetiredJournals;
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 
 const MARKER: &str = "{\"layout\":\"harness-settings-and-versioned-state\"}\n";
 const RESET_NOTICE: &str = "Forge cleared the retired Harness history.";
@@ -145,7 +146,7 @@ fn initialize(root: &Path, operation: Initialization) -> Result<bool> {
     let mut owners = CleanupOwnership::default();
     if resetting {
         let Initialization::HistoryClear(journals) = operation else {
-            anyhow::bail!(
+            crate::bail!(
                 "An incompatible Harness storage layout was detected at {}. Run :ForgeHistoryClear to discard retired sessions and retain previous settings before starting Harness.",
                 root.display()
             );

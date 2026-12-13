@@ -482,19 +482,19 @@ impl ConfigurationReconcileJob {
         worker
             .await
             .map_err(|error| {
-                anyhow::Error::new(error)
+                crate::error::HarnessError::from(error)
                     .context(crate::provider::ProviderError::MutationUnconfirmed)
             })?
             .map_err(|error| {
-                anyhow::Error::new(error)
+                crate::error::HarnessError::from(error)
                     .context(crate::provider::ProviderError::MutationUnconfirmed)
             })?;
         guard.registry.collect_cleanup().await.map_err(|error| {
-            anyhow::Error::new(error).context(crate::provider::ProviderError::MutationUnconfirmed)
+            crate::error::HarnessError::from(error).context(crate::provider::ProviderError::MutationUnconfirmed)
         })?;
         let receipt = receipt
             .lock()
-            .map_err(|_| anyhow::anyhow!("configuration receipt lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("configuration receipt lock poisoned")))?
             .take()
             .context("configuration worker did not retain its binding receipt")?;
         let receipt = match receipt {
@@ -547,7 +547,7 @@ impl HarnessBroker {
         &mut self,
         config: &crate::generation::TextGenerationConfig,
     ) -> Result<crate::settings::ValidatedModelSelection> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.session.background,
             "Background request requires a Background session"
         );
@@ -729,7 +729,7 @@ impl HarnessBroker {
             &self.session.id,
             &self.session.provider,
         )?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             snapshot.revision == revision,
             "settings changed before application confirmation"
         );
@@ -803,7 +803,7 @@ impl HarnessBroker {
         &self,
         mut params: SettingsFields,
     ) -> Result<Box<ConfigurationPreparation>> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.store
                 .pending_configuration_intent(&self.session.id)?
                 .is_none(),
@@ -817,7 +817,7 @@ impl HarnessBroker {
                 &self.session.id,
                 &self.session.provider,
             )?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 params.settings_revision == Some(settings.revision),
                 ConfigurationRejection::SettingsChanged
             );
@@ -867,7 +867,7 @@ impl HarnessBroker {
             policy
                 .validate(configured.context_usage.as_ref())
                 .context(ConfigurationRejection::CompactionPolicyInvalid)?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 !policy.enabled || self.capability.native_compact,
                 ConfigurationRejection::CompactionUnavailable
             );
@@ -910,12 +910,12 @@ impl HarnessBroker {
             SelectionChange::Clear | SelectionChange::Keep => None,
         };
         let context_changed = !matches!(params.context_window, SelectionChange::Keep);
-        anyhow::ensure!(
+        crate::error::ensure!(
             !requested_model.is_some_and(|model| model != self.session.model)
                 || self.capability.model_selection,
             ConfigurationRejection::ModelUnavailable,
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             !requested_effort
                 .is_some_and(|effort| effort != "default" && effort != self.session.effort)
                 || self.capability.effort_selection,
@@ -925,7 +925,7 @@ impl HarnessBroker {
         let mut plan_compact = self.session.plan_compact;
         if let Some(enabled) = params.plan_compact {
             if enabled {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     self.capability.native_compact,
                     ConfigurationRejection::CompactionUnavailable
                 );
@@ -934,7 +934,7 @@ impl HarnessBroker {
         }
         if let Some(enabled) = params.plan_executor_enabled {
             if enabled {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     self.capability.model_selection,
                     ConfigurationRejection::PlanExecutorUnavailable
                 );
@@ -965,7 +965,7 @@ impl HarnessBroker {
             .as_ref()
             .map(|model| model.0.as_str())
         {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 !model.trim().is_empty(),
                 "plan executor model cannot be empty"
             );
@@ -976,7 +976,7 @@ impl HarnessBroker {
             .as_ref()
             .map(|effort| effort.0.as_str())
         {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 !effort.trim().is_empty(),
                 "plan executor thinking cannot be empty"
             );
@@ -1011,7 +1011,7 @@ impl HarnessBroker {
                 }
             });
             if let Some(model) = requested_model {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     target_model
                         .is_some_and(|candidate| model == "default" || candidate.id == model),
                     ConfigurationRejection::ModelUnavailable
@@ -1041,7 +1041,7 @@ impl HarnessBroker {
             }
             if let Some(effort) = requested_effort {
                 let model = target_model.context(ConfigurationRejection::ModelUnavailable)?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     effort == "default"
                         || model.reasoning.iter().any(|candidate| candidate == effort),
                     ConfigurationRejection::EffortUnavailable
@@ -1049,7 +1049,7 @@ impl HarnessBroker {
             }
             if let Some(context_window) = requested_context_window {
                 let model = target_model.context(ConfigurationRejection::ModelUnavailable)?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     model
                         .context_window
                         .iter()
@@ -1059,7 +1059,7 @@ impl HarnessBroker {
             }
         }
         if let Some(model) = requested_model {
-            anyhow::ensure!(!model.trim().is_empty(), "model cannot be empty");
+            crate::error::ensure!(!model.trim().is_empty(), "model cannot be empty");
             if model != configured.model {
                 configured.select_model(
                     model.to_owned(),
@@ -1070,7 +1070,7 @@ impl HarnessBroker {
         // An alias such as `opus` can name a newer model than the saved label describes.
         configured.refresh_model_label(models);
         if let Some(effort) = requested_effort {
-            anyhow::ensure!(!effort.trim().is_empty(), "effort cannot be empty");
+            crate::error::ensure!(!effort.trim().is_empty(), "effort cannot be empty");
             configured.effort = effort.to_owned();
         }
         if context_changed {
@@ -1088,7 +1088,7 @@ impl HarnessBroker {
         };
         if let Some(selection) = &question_model {
             if selection.model.is_some() {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     self.capability.model_selection,
                     ConfigurationRejection::ModelUnavailable
                 );
@@ -1263,7 +1263,7 @@ impl HarnessBroker {
         &mut self,
         mut candidate: Box<ConfigurationCandidate>,
     ) -> Result<ConfigurationCommit> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             candidate.reconciled.load(Ordering::Acquire),
             "configuration provider reconciliation has not completed"
         );
@@ -1441,7 +1441,7 @@ impl HarnessBroker {
             provider_setting: provider_setting.clone(),
         };
         let committed = controller.with_task_snapshot(|current| {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 execution::failure::same_retraction_task(current.as_ref(), expected_task.as_ref()),
                 "configuration task authority changed before commit"
             );
@@ -1618,7 +1618,7 @@ impl HarnessBroker {
         executor: &PlanExecutor,
         model_list: &[crate::provider::ProviderModel],
     ) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.capability.model_selection,
             ConfigurationRejection::PlanExecutorUnavailable
         );
@@ -1634,7 +1634,7 @@ impl HarnessBroker {
             .iter()
             .find(|candidate| candidate.id == model)
             .context(ConfigurationRejection::PlanExecutorUnavailable)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             effort == "default"
                 || selected
                     .reasoning
@@ -1698,7 +1698,7 @@ impl HarnessBroker {
         }
         self.validate_reconciled_configuration_authority(&candidate.authority, &result.receipt)
             .map_err(|error| error.context(crate::provider::ProviderError::MutationUnconfirmed))?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             result.uncertainty.is_some(),
             "configuration reconciliation has no write guard"
         );
@@ -1706,7 +1706,7 @@ impl HarnessBroker {
             .completed
             .take()
             .context("configuration reconciliation has no candidate receipt")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             Arc::ptr_eq(&completed, &candidate.reconciled),
             "configuration reconciliation belongs to another candidate"
         );
@@ -1731,7 +1731,7 @@ impl HarnessBroker {
     ) -> Result<()> {
         let expected = &authority.session;
         let current = &self.session;
-        anyhow::ensure!(
+        crate::error::ensure!(
             current.id == expected.id
                 && Arc::ptr_eq(&self.provider, &authority.provider)
                 && current.workspace == expected.workspace
@@ -1758,7 +1758,7 @@ impl HarnessBroker {
             let revision = crate::settings::SettingsStore::read_only(&self.data_root)?
                 .get(&current.workspace, &current.id, &current.provider)?
                 .revision;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 revision == expected,
                 ConfigurationRejection::SettingsChanged
             );
@@ -1772,7 +1772,7 @@ impl HarnessBroker {
         authority: &ConfigurationAuthority,
     ) -> Result<()> {
         self.validate_configuration_authority(authority)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.session.provider_session_id == authority.session.provider_session_id,
             "native configuration binding changed during provider work"
         );
@@ -1794,11 +1794,11 @@ impl HarnessBroker {
         let after = receipt.after_history().map(|id| id.as_str());
         let captured = authority.session.provider_session_id.as_deref();
         let current = self.session.provider_session_id.as_deref();
-        anyhow::ensure!(
+        crate::error::ensure!(
             captured.is_none() || captured == before,
             "configuration receipt belongs to another native history"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             current == captured || current == after || captured.is_none() && current == before,
             "native history changed outside the configured binding receipt"
         );
@@ -1811,7 +1811,7 @@ impl HarnessBroker {
         owner: &crate::provider::ThreadOwner,
         identity: &forge_provider_api::ProviderSessionId,
     ) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             owner == &crate::provider::ThreadOwner::root(&self.session.id),
             "session identity crosses root ownership"
         );
@@ -1834,7 +1834,7 @@ impl HarnessBroker {
             updated.updated_at_ms = now_ms;
             self.store.save_owned_session(&updated, &self.client_id)?;
         } else {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 self.session.provider_fork_state == crate::session::ProviderForkState::Ready,
                 "fork preparation still owns the native conversation"
             );
@@ -1856,7 +1856,7 @@ impl HarnessBroker {
         selection: Option<crate::task::PermissionSelection>,
         operation_id: Option<String>,
     ) -> Result<PermissionConfiguration> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.store
                 .pending_configuration_intent(&self.session.id)?
                 .is_none(),
@@ -1952,7 +1952,7 @@ impl HarnessBroker {
     ) -> Result<CommittedPermission> {
         let controller = self.task_controller.clone();
         controller.with_task_snapshot(|current| {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 execution::failure::same_retraction_task(
                     current.as_ref(),
                     captured.expected_task.as_ref()
@@ -2023,14 +2023,14 @@ impl HarnessBroker {
         text: String,
         steering: Option<&[crate::exchange::command::InputId]>,
     ) -> Result<SelectedContinuation> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.owner_resume_selected(selected)?,
             "selected exchange no longer requires resumption"
         );
         let interaction = self
             .owner_live_exchange(selected.as_str())?
             .context("no Harness interaction is available to resume")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             interaction.is_waiting(),
             "the selected Harness exchange is not paused for resumption"
         );
@@ -2089,7 +2089,7 @@ impl HarnessBroker {
                 planning: None,
             });
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             !interaction.awaiting_input(),
             "the selected Harness exchange is awaiting a user decision"
         );
@@ -2097,7 +2097,7 @@ impl HarnessBroker {
         let planning = match self.task_controller.current()? {
             Some(task) => self.planning_context(&task, mode)?,
             None if matches!(mode, PromptMode::Plan | PromptMode::PlanDiscussion) => {
-                anyhow::bail!("planning requires an active task")
+                crate::error::bail!("planning requires an active task")
             }
             None => None,
         };
@@ -2260,7 +2260,7 @@ mod owned_tests {
                 }
                 tokio::task::yield_now().await;
             }
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, crate::error::HarnessError>(())
         }
         .await?;
         let prior_identity = retained

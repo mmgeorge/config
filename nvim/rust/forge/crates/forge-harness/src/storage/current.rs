@@ -40,7 +40,7 @@ impl SqliteStore {
                             let turn_id = forge_provider_api::TurnId::new(turn_id)?;
                             let thread_id =
                                 crate::provider::ThreadOwner::root(session_id).thread_id();
-                            Ok::<_, anyhow::Error>(crate::provider::TurnAddress {
+                            Ok::<_, crate::HarnessError>(crate::provider::TurnAddress {
                                 scope: forge_provider_api::InvocationScope {
                                     thread_id: thread_id.clone(),
                                     exchange_id: id.as_str().into(),

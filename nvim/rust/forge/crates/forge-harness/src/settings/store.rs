@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -861,7 +861,7 @@ impl SettingsStore {
                 let scope = match scope.as_str() {
                     "global" => crate::provider::ResourceScope::Global,
                     "workspace" => crate::provider::ResourceScope::Workspace,
-                    _ => anyhow::bail!("unsupported resource scope {scope}"),
+                    _ => crate::error::bail!("unsupported resource scope {scope}"),
                 };
                 Ok((scope, serde_json::from_str(&payload)?))
             })
@@ -882,7 +882,7 @@ impl SettingsStore {
             SettingScope::Global => "global".to_owned(),
             SettingScope::Workspace => format!("workspace:{workspace}"),
             SettingScope::Session => {
-                anyhow::bail!("Resource imports require global or workspace scope")
+                crate::error::bail!("Resource imports require global or workspace scope")
             }
         };
         let mut preview =

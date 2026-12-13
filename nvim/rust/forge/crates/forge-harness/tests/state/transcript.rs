@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use anyhow::Result;
+use forge_harness::error::Result;
 use forge_buffer::width::WidthProfile;
 use forge_exchange::{
     test_support::running_exchange,
@@ -321,7 +321,7 @@ fn native_echo_of_a_submission_renders_one_prompt_row() -> Result<()> {
 /// their text without the marker that response reveal anchors on.
 #[test]
 fn early_native_echo_is_replaced_once_when_steering_is_confirmed() -> Result<()> {
-    use anyhow::Context as _;
+    use forge_harness::error::Context;
     let (mut exchange, address) = steering_turn()?;
     let early = forge_provider_api::SubmissionId::try_from("early".to_owned())?;
     exchange.observe_event(
@@ -371,7 +371,7 @@ fn early_native_echo_is_replaced_once_when_steering_is_confirmed() -> Result<()>
 
 #[test]
 fn consumed_steering_uses_prompt_styling() -> Result<()> {
-    use anyhow::Context as _;
+    use forge_harness::error::Context;
     let (mut exchange, _) = steering_turn()?;
     exchange.append_input(
         forge_harness::exchange::InputIntent::user_text("Use a short title".into()),
@@ -406,7 +406,7 @@ fn consumed_steering_uses_prompt_styling() -> Result<()> {
 
 #[test]
 fn interrupted_steering_exposes_the_unconfirmed_prompt_for_navigation() -> Result<()> {
-    use anyhow::Context as _;
+    use forge_harness::error::Context;
     let (mut exchange, address) = steering_turn()?;
     exchange.append_acknowledged_input(
         &address.scope,
@@ -491,7 +491,7 @@ fn a_stop_leaves_the_newest_thought_open_until_the_exchange_settles() -> Result<
     let updates =
         test_support::tool_updates(&start, ToolStatus::Succeeded, None, Default::default());
     test_support::tool(&mut exchange, &address, "read", start, updates, 2)?;
-    let thought_display = |exchange: &Exchange| -> anyhow::Result<forge_buffer::node::NodeDisplay> {
+    let thought_display = |exchange: &Exchange| -> forge_harness::error::Result<forge_buffer::node::NodeDisplay> {
         project_exchange_at(exchange, 3)?
             .entry
             .block
@@ -499,7 +499,7 @@ fn a_stop_leaves_the_newest_thought_open_until_the_exchange_settles() -> Result<
             .filter_map(|block| block.metadata.node.as_ref())
             .find(|node| node.kind == forge_buffer::node::NodeKind::Thought)
             .map(|node| node.default_display)
-            .ok_or_else(|| anyhow::anyhow!("the commentary has no thought node"))
+            .ok_or_else(|| forge_harness::HarnessError::Rejected(format!("the commentary has no thought node")))
     };
     assert_eq!(
         thought_display(&exchange)?,
@@ -646,7 +646,7 @@ fn closed_output_free_task_start_draws_no_empty_heading() -> Result<()> {
     let address = test_support::address(&exchange, "turn");
     exchange.start_turn(address, 0)?;
     exchange.pause_for_restart(1)?;
-    let rows = |exchange: &Exchange| -> anyhow::Result<Vec<String>> {
+    let rows = |exchange: &Exchange| -> forge_harness::error::Result<Vec<String>> {
         let projected = project_exchange_at(exchange, 2)?;
         Ok(projected
             .entry

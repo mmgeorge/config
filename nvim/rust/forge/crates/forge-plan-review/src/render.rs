@@ -1,6 +1,6 @@
 use super::document::*;
 use super::{PlanGraph, validate_plan_render};
-use anyhow::Result;
+use crate::error::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;

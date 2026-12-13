@@ -41,7 +41,7 @@ async fn fail_rewind(
             .context("missing restore journal")?;
         assert!(!status.pending && status.applying, "{status:?}");
         observer.provider(session).cancel_hold(id).await?;
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, forge_harness::HarnessError>(())
     })?;
     let message = &response
         .error()
@@ -258,7 +258,7 @@ fn host_loss_does_not_treat_offline_edits_as_a_closing_checkpoint() -> Result<()
             .pop()
             .context("turn missing")?;
         assert!(exchange.checkpoint_before.is_some());
-        Ok::<_, anyhow::Error>((session, exchange.id))
+        Ok::<_, forge_harness::HarnessError>((session, exchange.id))
     })?;
     let file = workspace.path().join("seed.txt");
     std::fs::write(&file, "Offline change")?;
@@ -280,7 +280,7 @@ fn host_loss_does_not_treat_offline_edits_as_a_closing_checkpoint() -> Result<()
         );
         options.session_id = Some(session.clone());
         let reopened = host.open_session(3, options).await?;
-        anyhow::ensure!(reopened.is_success(), "reopen failed");
+        forge_harness::ensure!(reopened.is_success(), "reopen failed");
         let response = client
             .rpc_response(Some(&session), PrepareRollback::new(id))
             .await?;
@@ -327,7 +327,7 @@ async fn losing_the_fork_reply_still_finishes_the_native_copy() -> Result<()> {
         match child.provider_fork_state {
             ProviderForkState::Preparing { .. } => tokio::task::yield_now().await,
             ProviderForkState::Ready => break,
-            state => anyhow::bail!("fork did not finish: {state:?}"),
+            state => forge_harness::bail!("fork did not finish: {state:?}"),
         }
     }
     test.shutdown().await

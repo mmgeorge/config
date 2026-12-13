@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::transcript::TranscriptRenderer;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_buffer::block::{
     BlockAnchor, BlockMetadata, BufferBlock, Conceal, Decoration, FoldRange, TargetRange,
     TextPosition, TextRange,

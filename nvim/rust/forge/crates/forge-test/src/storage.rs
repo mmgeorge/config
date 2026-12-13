@@ -1,6 +1,6 @@
 //! Operate on disposable history through fixture-owned failure and seeding boundaries.
 use crate::Test;
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::{
     checks::CheckRun,
     plan::PlanState,

@@ -1,5 +1,5 @@
 use crate::inventory::SemInventory;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::{
     admission::{DocumentAdmission, DocumentAdmissionStore},
     block::{
@@ -341,7 +341,7 @@ impl WalkthroughService {
             forge_git::content::ContentResult::Failed(failure) => {
                 return Err(failure).context("Walkthrough source acquisition failed");
             }
-            other => anyhow::bail!("Walkthrough source is unavailable: {other:?}"),
+            other => crate::error::bail!("Walkthrough source is unavailable: {other:?}"),
         };
         if let Some(expected) = worktree_stamp {
             ensure!(

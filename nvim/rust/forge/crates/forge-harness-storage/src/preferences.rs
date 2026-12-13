@@ -1,4 +1,5 @@
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use std::collections::BTreeSet;
@@ -337,7 +338,7 @@ pub fn load_preference<T: serde::de::DeserializeOwned>(
     }
     let header: Header =
         forge_protocol::codec::from_str(&raw).context("decode Harness storage payload")?;
-    anyhow::ensure!(
+    crate::ensure!(
         header.format_version == PREFERENCE_FORMAT_VERSION,
         "unsupported saved workspace preference format"
     );

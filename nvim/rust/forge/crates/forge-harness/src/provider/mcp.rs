@@ -1,5 +1,5 @@
 use super::{McpDefinition, McpStatus, Provider, ProviderError};
-use anyhow::Result;
+use crate::error::Result;
 use forge_provider_api::SanitizedMessage;
 use forge_provider_api::catalog::{McpQuery, QueryContext};
 

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail, ensure};
+use crate::error::{Context, Result, bail, ensure};
 use std::collections::HashSet;
 
 use crate::RepositoryPath;

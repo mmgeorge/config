@@ -60,7 +60,7 @@ pub(crate) struct ForegroundAdmission {
     task_compaction: Option<TaskCompaction>,
     task_compaction_job: Option<TaskCompactionJob>,
     task_compacted: bool,
-    task_compaction_failure: Option<anyhow::Error>,
+    task_compaction_failure: Option<crate::error::HarnessError>,
     pub(crate) workspace_prepared: bool,
     pub(crate) automatic_check_owner: Option<String>,
     pub(crate) completion_checks: Option<crate::checks::owner::AutomaticCheckRequest>,
@@ -92,7 +92,7 @@ impl ForegroundAdmission {
         &mut self,
         attachments: Vec<crate::attachment::InputAttachment>,
     ) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             matches!(self.phase, AdmissionPhase::Begin),
             "attachments arrived after admission began"
         );
@@ -157,7 +157,7 @@ impl ForegroundAdmission {
             | AdmissionCollection::Failed(prior),
         ) = &self.collection
         {
-            anyhow::ensure!(prior == disposition, "admission collection owner changed");
+            crate::error::ensure!(prior == disposition, "admission collection owner changed");
         }
         self.collection = Some(next);
         Ok(())
@@ -444,7 +444,7 @@ impl HarnessBroker {
         steering: Option<&[crate::exchange::command::InputId]>,
         sink: publication::SessionUpdateSink,
     ) -> Result<Option<TurnTransaction>> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.prompt_admission.is_none(),
             "another prompt admission is active"
         );
@@ -492,7 +492,7 @@ impl HarnessBroker {
         &mut self,
         admission: &mut ForegroundAdmission,
     ) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.owner_finalizing_exchange()?.is_none(),
             "previous exchange finalization is still pending"
         );
@@ -525,7 +525,7 @@ impl HarnessBroker {
         &mut self,
         admission: &mut ForegroundAdmission,
     ) -> Result<ForegroundAction> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             matches!(admission.phase, AdmissionPhase::Waiting),
             "provider preparation is not ready"
         );
@@ -533,7 +533,7 @@ impl HarnessBroker {
             .staged_interaction
             .as_ref()
             .context("interaction admission is missing")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.owner_finalizing_exchange()?.is_none(),
             "previous exchange finalization is still pending"
         );
@@ -542,7 +542,7 @@ impl HarnessBroker {
             .exchange_runtime
             .as_mut()
             .context("interaction runtime is missing")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             runtime.exchange_id == staged.exchange.id,
             "provider preparation crosses exchange ownership"
         );
@@ -681,7 +681,7 @@ impl HarnessBroker {
         let catalog = match (&selection.model, &admission.question_catalog) {
             (Some(_), Some(catalog)) => catalog.as_slice(),
             (Some(_), None) => {
-                anyhow::bail!("question model selection changed before catalog admission")
+                crate::error::bail!("question model selection changed before catalog admission")
             }
             (None, _) => &[],
         };
@@ -736,7 +736,7 @@ impl HarnessBroker {
     ) -> Result<ForegroundAction> {
         match signal {
             ForegroundSignal::AdmissionRequested => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     matches!(admission.phase, AdmissionPhase::Waiting),
                     "unexpected admission request"
                 );
@@ -785,7 +785,7 @@ impl HarnessBroker {
                 Ok(ForegroundAction::Wait)
             }
             ForegroundSignal::QuestionCatalog(result) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     matches!(admission.phase, AdmissionPhase::Catalog),
                     "unexpected question catalog"
                 );
@@ -797,7 +797,7 @@ impl HarnessBroker {
                 Ok(ForegroundAction::Wait)
             }
             ForegroundSignal::AdmissionEventsForwarded(result) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     matches!(admission.phase, AdmissionPhase::AdmissionForwarding),
                     "unexpected admission event acknowledgment"
                 );
@@ -806,7 +806,7 @@ impl HarnessBroker {
                 Ok(ForegroundAction::Wait)
             }
             ForegroundSignal::PermissionPublished(result) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     matches!(admission.phase, AdmissionPhase::PermissionPublishing),
                     "unexpected permission publication"
                 );
@@ -834,7 +834,7 @@ impl HarnessBroker {
                 Ok(ForegroundAction::Wait)
             }
             ForegroundSignal::PriorObservationReady(result) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     matches!(admission.phase, AdmissionPhase::Prior),
                     "unexpected prior observation"
                 );
@@ -845,7 +845,7 @@ impl HarnessBroker {
                 Ok(ForegroundAction::Wait)
             }
             ForegroundSignal::PriorInitialCompleted(result) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     matches!(admission.phase, AdmissionPhase::Prior),
                     "unexpected prior checkpoint"
                 );
@@ -863,7 +863,7 @@ impl HarnessBroker {
                 Ok(ForegroundAction::Wait)
             }
             ForegroundSignal::PriorFinalCompleted(result) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     matches!(admission.phase, AdmissionPhase::Prior),
                     "unexpected prior final capture"
                 );
@@ -881,7 +881,7 @@ impl HarnessBroker {
                 }
             }
             ForegroundSignal::AdmissionWorkspaceCompleted(result) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     matches!(admission.phase, AdmissionPhase::Workspace),
                     "unexpected workspace preparation result"
                 );
@@ -890,7 +890,7 @@ impl HarnessBroker {
                 Ok(ForegroundAction::Wait)
             }
             ForegroundSignal::TaskCompacted(result) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     matches!(admission.phase, AdmissionPhase::CompactRunning),
                     "unexpected task compaction result"
                 );
@@ -907,7 +907,7 @@ impl HarnessBroker {
                 )))
             }
             ForegroundSignal::CommandEventsForwarded(result) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     matches!(admission.phase, AdmissionPhase::Publishing),
                     "unexpected command event acknowledgment"
                 );
@@ -921,7 +921,7 @@ impl HarnessBroker {
                 )))
             }
             ForegroundSignal::CommandPublished(result) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     matches!(admission.phase, AdmissionPhase::Publishing)
                         && admission.command_response.is_some(),
                     "unexpected command publication"
@@ -932,7 +932,7 @@ impl HarnessBroker {
                 Ok(ForegroundAction::Wait)
             }
             ForegroundSignal::PublicationDelivered(events) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     matches!(admission.phase, AdmissionPhase::Publishing),
                     "unexpected admission publication"
                 );
@@ -942,7 +942,7 @@ impl HarnessBroker {
                 Ok(ForegroundAction::Wait)
             }
             ForegroundSignal::ProviderPrepared(result) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     matches!(admission.phase, AdmissionPhase::ProviderPrepare),
                     "unexpected provider preparation"
                 );
@@ -959,7 +959,7 @@ impl HarnessBroker {
                     .exchange_runtime
                     .as_ref()
                     .context("interaction runtime is missing")?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     runtime.exchange_id == staged.exchange.id,
                     "provider preparation owner changed"
                 );
@@ -971,7 +971,7 @@ impl HarnessBroker {
                 admission.phase = AdmissionPhase::Prepared;
                 Ok(ForegroundAction::Wait)
             }
-            signal => anyhow::bail!(
+            signal => crate::error::bail!(
                 "unexpected {} signal during foreground admission",
                 signal.diagnostic_name()
             ),
@@ -1004,7 +1004,7 @@ impl HarnessBroker {
         sink: publication::SessionUpdateSink,
         turn: Option<forge_provider_api::forge::TurnInput>,
     ) -> Result<TurnTransaction> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             RuntimeMethod::decode(&request.method)? == RuntimeMethod::SessionPromptSubmit,
             "foreground dispatch requires a prompt submission"
         );
@@ -1107,7 +1107,7 @@ impl HarnessBroker {
             self.data_root.clone(),
             self.permission_store
                 .read()
-                .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("permission store lock poisoned")))?
                 .open()
                 .0,
             policy.clone(),
@@ -1194,16 +1194,16 @@ impl HarnessBroker {
                 .latest_exchange(&self.session.id)?
                 .context("required answer lost its originating exchange")?,
         };
-        anyhow::ensure!(
+        crate::error::ensure!(
             exchange.id == question.exchange_id,
             "required answer cannot replace a newer exchange"
         );
         let task = self.task_controller.current()?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             task.as_ref().map(|task| task.id.as_str()) == question.task_id.as_deref(),
             "required answer task authority changed"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             task.as_ref().is_none_or(|task| task.entry_accepted()
                 && matches!(
                     task.status(),
@@ -1339,7 +1339,7 @@ impl HarnessBroker {
             crate::input::InputPurpose::QuestionContinuation { .. }
                 | crate::input::InputPurpose::ExplicitQuestionContinuation { .. }
         ) {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 self.task_controller.current()?.is_none(),
                 "question continuation cannot replace an active task"
             );
@@ -1381,7 +1381,7 @@ impl HarnessBroker {
                 .task_controller
                 .current()?
                 .context("task input was cleared before dispatch")?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 &task.revision == revision,
                 "task input was replaced before dispatch"
             );
@@ -1414,7 +1414,7 @@ impl HarnessBroker {
                         &execution.record.plan_id
                     }
                     crate::task::WorkflowSnapshot::Goal { .. } => {
-                        anyhow::bail!("revision entry requires a plan")
+                        crate::error::bail!("revision entry requires a plan")
                     }
                 };
                 exchange_admission.plan_event_id = self
@@ -1461,7 +1461,7 @@ impl HarnessBroker {
                 input,
             );
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             matches!(&admission.purpose, crate::input::InputPurpose::User),
             "unsupported prompt purpose"
         );
@@ -1562,7 +1562,7 @@ impl HarnessBroker {
         dispatch: &mut TurnTransaction,
     ) -> Result<ForegroundAction> {
         let TurnTransaction::Admitting(admission) = dispatch else {
-            anyhow::bail!("foreground admission has no owner");
+            crate::error::bail!("foreground admission has no owner");
         };
         if admission.collection.is_some() {
             return Ok(ForegroundAction::Wait);
@@ -1610,9 +1610,9 @@ impl HarnessBroker {
                         .as_ref()
                         .expect("preparation captured");
                     captured.validate(Some(&task))?;
-                    anyhow::ensure!(saved == &preparation, "task execution preparation changed");
+                    crate::error::ensure!(saved == &preparation, "task execution preparation changed");
                     if preparation.executor.enabled && admission.task_model_selection.is_none() {
-                        anyhow::ensure!(
+                        crate::error::ensure!(
                             self.capability.model_selection,
                             "current provider does not support model selection"
                         );
@@ -1727,7 +1727,7 @@ impl HarnessBroker {
             let mut staged = match staged {
                 // A refused prompt settles like a rejected command: no turn ran, so none fails
                 // and the provider is not restarted, and the response carries the reason.
-                Err(error) if error.is::<crate::broker::PromptRefused>() => {
+                Err(error) if matches!(error.kind(), crate::error::HarnessError::PromptRefused(_)) => {
                     admission.command_result = Some(Err(error));
                     let action = self.prepare_foreground_command(admission)?;
                     admission.phase = AdmissionPhase::Publishing;
@@ -1811,7 +1811,7 @@ impl HarnessBroker {
         permit: crate::task::TaskPermit,
     ) -> Result<(TaskCompaction, TaskCompactionJob, PendingProviderDelivery)> {
         permit.validate(self.task_controller.current()?.as_ref())?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.capability.native_compact,
             "current provider does not support context compaction"
         );
@@ -1869,7 +1869,7 @@ impl HarnessBroker {
         mut state: TaskCompaction,
         result: Result<crate::provider::Compaction, crate::provider::ProviderError>,
         allow_metadata: bool,
-    ) -> Result<(PendingProviderDelivery, Option<anyhow::Error>)> {
+    ) -> Result<(PendingProviderDelivery, Option<crate::error::HarnessError>)> {
         state.compaction.completed_at_ms = Some(self.clock.now_ms());
         let evidence = match result {
             Ok(evidence) => evidence,
@@ -1894,7 +1894,7 @@ impl HarnessBroker {
             .permit
             .validate(self.task_controller.current()?.as_ref())
             .and_then(|()| {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     self.session.provider_session_id.as_deref()
                         == Some(state.compaction.thread_id.as_str()),
                     "provider conversation changed during task compaction"
@@ -1909,7 +1909,7 @@ impl HarnessBroker {
         self.store.save_session_event(&state.record)?;
         let failure = authority
             .err()
-            .or_else(|| settlement.err().map(anyhow::Error::from));
+            .or_else(|| settlement.err().map(crate::error::HarnessError::from));
         if failure.is_some() || !allow_metadata {
             let patch = self.reconcile_timeline()?;
             return Ok((
@@ -1934,12 +1934,12 @@ impl HarnessBroker {
     fn abort_admission_prior(
         &mut self,
         admission: &mut ForegroundAdmission,
-        error: anyhow::Error,
-    ) -> anyhow::Error {
+        error: crate::error::HarnessError,
+    ) -> crate::error::HarnessError {
         if let Some(mut prior) = admission.prior_finalization.take()
             && let Err(cleanup) = self.abort_prior_finalization(&mut prior, &error)
         {
-            return error.context(format!("prior finalization cleanup failed: {cleanup:#}"));
+            return error.context(format!("prior finalization cleanup failed: {}", crate::broker::display_error_chain(&cleanup)));
         }
         error
     }
@@ -2048,7 +2048,7 @@ impl HarnessBroker {
                 let presentation = self
                     .presentation
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
                 let exchange = presentation.latest_executed_root_exchange();
                 (
                     feedback.display(exchange)?,
@@ -2080,7 +2080,7 @@ impl HarnessBroker {
                     )?;
                 }
             } else {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     self.prompt_admission.is_none(),
                     "another prompt admission is active"
                 );
@@ -2112,7 +2112,7 @@ impl HarnessBroker {
                     };
                     state.staged_interaction = Some(interaction);
                     state.phase = AdmissionPhase::Prepared;
-                    Ok::<_, anyhow::Error>(owned)
+                    Ok::<_, crate::error::HarnessError>(owned)
                 })();
                 self.input_purpose = previous_purpose;
                 self.input_submission = previous_submission;
@@ -2142,7 +2142,7 @@ impl HarnessBroker {
         staged_interaction: &mut Option<StagedInteraction>,
         engine: Arc<crate::provider::session_execution::SessionExecution>,
     ) -> Result<ForegroundTransaction> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.pending_host_settlement.is_none(),
             "prior host settlement is still pending"
         );
@@ -2160,7 +2160,7 @@ impl HarnessBroker {
             entry_id,
         } = self.prepare_foreground_provider_context(staged)?;
         if let Some(prepared_execution) = staged.prepared_execution.as_ref() {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 Arc::ptr_eq(prepared_execution, &engine),
                 "prepared continuation execution owner changed"
             );
@@ -2479,7 +2479,7 @@ impl HarnessBroker {
                         responses.as_slice()
                     }
                     _ => {
-                        anyhow::bail!("pending question reply has a different provider input kind")
+                        crate::error::bail!("pending question reply has a different provider input kind")
                     }
                 };
                 if self.questions.reply_disposition(
@@ -2591,7 +2591,7 @@ mod tests {
             ForegroundAction::Effect(ForegroundJob::Publication(_))
         ));
         let TurnTransaction::Admitting(admission) = &dispatch else {
-            anyhow::bail!("opening must still own foreground admission");
+            crate::error::bail!("opening must still own foreground admission");
         };
         let exchange = admission
             .staged_interaction
@@ -2629,7 +2629,7 @@ mod tests {
         )?;
         let exchanges = recovered.store.list_exchange(&session)?;
         let [opening] = exchanges.as_slice() else {
-            anyhow::bail!("recovery must keep exactly one exchange for the opening");
+            crate::error::bail!("recovery must keep exactly one exchange for the opening");
         };
         assert_eq!(opening.id, exchange);
         assert_eq!(opening.prompt, text);

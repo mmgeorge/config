@@ -1,5 +1,5 @@
 use super::{CheckConfig, RunRequest};
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -231,7 +231,7 @@ pub fn resolve_selection(
                 let prerequisite = result
                     .iter_mut()
                     .find(|result| &result.id == dependency)
-                    .ok_or_else(|| anyhow::anyhow!("missing prerequisite {dependency}"))?;
+                    .ok_or_else(|| crate::error::rejected!("missing prerequisite {dependency}"))?;
                 if !prerequisite.selected {
                     prerequisite.selected = true;
                     prerequisite.reason = format!("Required by {}", check.name);

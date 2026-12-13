@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
+use crate::error::Result;
 use forge_buffer::block::BufferBlock;
 use forge_buffer::width::WidthProfile;
 use forge_session_view::staging::{StagingRow, render};

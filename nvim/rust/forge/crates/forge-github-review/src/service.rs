@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::identity::DocumentId;
 use forge_github::comment::GithubCommentRemote;
 use forge_github::pull_request::{
@@ -774,7 +774,7 @@ impl ReviewService {
                         .remote
                         .validate_review_write(request.clone())
                         .await?;
-                    anyhow::Ok(guard.owner.remote.mutate_review(request).await)
+                    Ok(guard.owner.remote.mutate_review(request).await)
                 }
                 .await;
                 // Success clears the draft; any failure reports it and leaves the draft editable.
@@ -872,7 +872,7 @@ impl ReviewService {
                 }
                 RecoveryPhase::Rejected { .. } => (false, "rejected", false),
                 RecoveryPhase::UserClosedUnknown { .. } => (false, "closed_unknown", true),
-                _ => anyhow::bail!("review submission recovery remains unresolved"),
+                _ => crate::error::bail!("review submission recovery remains unresolved"),
             }
         } else {
             ensure!(
@@ -1156,7 +1156,7 @@ impl ReviewService {
                     "review service closed while opening document"
                 );
                 if sender.is_closed() {
-                    anyhow::bail!("review open receiver closed");
+                    crate::error::bail!("review open receiver closed");
                 }
                 state.document.insert(id.clone(), owner);
                 Ok(snapshot)
@@ -1199,7 +1199,7 @@ impl ReviewService {
                 service
                     .write_owned(lifecycle_resource(&target), patch)
                     .await?;
-                Ok::<_, anyhow::Error>(acknowledgement)
+                Ok::<_, ReviewDocumentError>(acknowledgement)
             }
             .await;
             let _ = sender.send(result);
@@ -1455,7 +1455,7 @@ impl ReviewService {
                 .expect("review document poisoned");
             document.complete_save(Some(&remote_result))?;
             outcome?;
-            Ok::<_, anyhow::Error>(ReviewSaveResult {
+            Ok::<_, ReviewDocumentError>(ReviewSaveResult {
                 snapshot: document.snapshot()?,
                 remote: Some(remote_result),
             })
@@ -1541,7 +1541,7 @@ impl ReviewService {
                     let Some(forge_github::review_api::ReviewRecord::RequestedReviewers(record)) =
                         page.records.into_iter().next()
                     else {
-                        anyhow::bail!("requested reviewer observation is missing");
+                        crate::error::bail!("requested reviewer observation is missing");
                     };
                     let detail = snapshot::reviewer_details(record)?;
                     let observed = guard
@@ -1950,7 +1950,7 @@ fn lifecycle_from_result(result: &PullRequestResult) -> Result<Option<ReviewLife
     match (result.state, result.is_draft) {
         (Some(state), Some(is_draft)) => Ok(Some(ReviewLifecycle { state, is_draft })),
         (None, None) => Ok(None),
-        _ => anyhow::bail!("review lifecycle observation is incomplete"),
+        _ => crate::error::bail!("review lifecycle observation is incomplete"),
     }
 }
 

@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 use serde::Serialize;
 
 pub(crate) fn serialized_size(value: &impl Serialize) -> Result<usize> {

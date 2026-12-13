@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, LINK, USER_AGENT};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,7 @@ use tokio::sync::Semaphore;
 use super::{
     GithubRemote, IssueDetailRequest, IssuePage, IssuePageRequest, RemoteFailure, RemoteFailureKind,
 };
+use crate::error::RequestNotSent;
 use crate::model::{IssueDetail, IssueRecord, LabelRecord, SyncScope};
 use crate::pull_request::{
     PullRequestMutation, PullRequestMutationOutcome, PullRequestState, PullRequestTarget,
@@ -55,23 +56,8 @@ pub struct GithubClient {
     tokens: TokenStore,
 }
 
-/// Proves that a request never left the host, so a mutation that failed with it was not applied.
-#[derive(Debug)]
-pub(super) struct RequestNotSent {
-    kind: RemoteFailureKind,
-    message: String,
-}
-
-impl std::fmt::Display for RequestNotSent {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for RequestNotSent {}
-
 /// Reports whether a transport error proves its request never reached GitHub.
-pub(super) fn request_not_sent(error: &anyhow::Error) -> bool {
+pub(super) fn request_not_sent(error: &GithubError) -> bool {
     error.downcast_ref::<RequestNotSent>().is_some()
 }
 
@@ -425,7 +411,7 @@ impl GithubClient {
                     .into());
                 }
                 Err(failure) => {
-                    return Err(anyhow::Error::new(failure).context("GitHub request failed"));
+                    return Err(GithubError::from(failure).context("GitHub request failed"));
                 }
             };
             if response.status() == StatusCode::UNAUTHORIZED && !refreshed {

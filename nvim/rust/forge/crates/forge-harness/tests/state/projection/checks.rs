@@ -1,5 +1,5 @@
 use super::{ProjectedEntry, project_at};
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_buffer::block::BufferBlock;
 use forge_buffer::{
     identity::TargetId,
@@ -1171,7 +1171,7 @@ fn check_headings(rows: &[String]) -> usize {
         .count()
 }
 
-fn project_rows(entry: &TimelineEntry) -> anyhow::Result<Vec<String>> {
+fn project_rows(entry: &TimelineEntry) -> forge_harness::error::Result<Vec<String>> {
     Ok(project_at(entry, &WidthProfile::default(), 6_000)?
         .entry
         .block
@@ -1181,7 +1181,7 @@ fn project_rows(entry: &TimelineEntry) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
-fn project_rows_expanded(entry: &TimelineEntry) -> anyhow::Result<Vec<String>> {
+fn project_rows_expanded(entry: &TimelineEntry) -> forge_harness::error::Result<Vec<String>> {
     let mut expansion = HashMap::new();
     loop {
         let projected = project(

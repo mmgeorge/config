@@ -25,7 +25,7 @@ pub(crate) fn automatic_session_name(session_title: &str) -> String {
 
 mod checkpoint_settlement;
 pub(crate) use checkpoint_settlement::FinalCheckpointCommit;
-mod compaction;
+pub(crate) mod compaction;
 mod configuration;
 pub(crate) use compaction::{CompactionEvidenceError, CompactionProvenance, CompactionResult};
 pub(crate) use configuration::InheritedModelCatalog;
@@ -119,7 +119,7 @@ use crate::timeline::{
     SessionEventKind, SessionEventRecord, TimelineEntry, TimelineProjection, TimelineProjector,
 };
 use crate::workspace::WorkspaceKind;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_protocol::message::{Request, Response, SessionEvent};
 use forge_trace::TraceStore;
 use serde::{Deserialize, Serialize};
@@ -132,6 +132,22 @@ use std::sync::{
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 use uuid::Uuid;
+
+/// Render an error followed by its causal chain for diagnostics.
+pub(crate) fn display_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut message = String::new();
+    for cause in std::iter::successors(Some(error), |cause| cause.source()) {
+        let detail = cause.to_string();
+        if message.ends_with(&detail) {
+            continue;
+        }
+        if !message.is_empty() {
+            message.push_str(": ");
+        }
+        message.push_str(&detail);
+    }
+    message
+}
 
 /// Defines wall-clock access consumed by durable timelines.
 pub trait Clock: Send + Sync {
@@ -533,7 +549,7 @@ impl<T: Send + 'static> ForegroundWait<T> {
         &mut self,
         submission: impl std::future::Future<Output = Result<T>> + Send + 'static,
     ) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.task.is_empty() && self.pending_submission.is_none(),
             "previous provider attempt is still running or awaiting authorization"
         );
@@ -547,7 +563,7 @@ impl<T: Send + 'static> ForegroundWait<T> {
         &mut self,
         observation: impl std::future::Future<Output = Result<T>> + Send + 'static,
     ) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.task.is_empty() && self.pending_submission.is_none(),
             "previous provider attempt is still running or awaiting authorization"
         );
@@ -688,9 +704,9 @@ pub(crate) enum ForegroundSignal {
     SettlementCommitted(Result<(), crate::provider::session_execution::SettlementError>),
     SessionObservationsReady,
     PublicationFailed(std::io::Error),
-    EffectFailed(anyhow::Error),
+    EffectFailed(crate::error::HarnessError),
     CleanupCompleted {
-        original: anyhow::Error,
+        original: crate::error::HarnessError,
         cleanup: Result<(), ProviderError>,
     },
     FailurePublicationCompleted(Result<Vec<SessionEvent>>),
@@ -867,7 +883,7 @@ pub(crate) enum ForegroundAction {
     WaitForPublicationDrain,
     Effect(ForegroundJob),
     Finish,
-    FinishFailure(anyhow::Error),
+    FinishFailure(crate::error::HarnessError),
 }
 
 /// Retain effect receipts until a caller has forwarded their session events.
@@ -907,7 +923,7 @@ pub(crate) struct AgentCompletion {
 /// reply reports every target's failure together.
 pub(crate) struct AgentInterrupt {
     items: Vec<AgentInterruptItem>,
-    failures: Vec<anyhow::Error>,
+    failures: Vec<crate::error::HarnessError>,
     request: OwnedAgentRequest,
     result: AgentReply,
 }
@@ -981,7 +997,7 @@ pub(crate) enum ForegroundJob {
     CleanupForeground {
         engine: Arc<crate::provider::session_execution::SessionExecution>,
         native: tokio::task::JoinSet<Result<ProviderAttempt>>,
-        original: anyhow::Error,
+        original: crate::error::HarnessError,
         scope: crate::provider::InvocationScope,
     },
     QuestionStop {
@@ -1485,7 +1501,7 @@ impl ForegroundJob {
                             })
                             .await
                             .context("child cleanup retry exceeded 30 seconds")
-                            .and_then(|result| result.map_err(anyhow::Error::from));
+                            .and_then(|result| result.map_err(crate::error::HarnessError::from));
                         match cleanup {
                             Ok(()) => item.cleanup_succeeded = true,
                             Err(error) => operation
@@ -1539,7 +1555,7 @@ impl ForegroundJob {
                             authority,
                         )
                         .await
-                        .map_err(anyhow::Error::from),
+                        .map_err(crate::error::HarnessError::from),
                     Err(error) => Err(error.into()),
                 };
                 Ok(ForegroundSignal::AgentMessageSteered {
@@ -1615,7 +1631,7 @@ impl ForegroundJob {
                     Ok(()) => engine
                         .steer(scope, input.input.clone(), flight.publication.clone())
                         .await
-                        .map_err(anyhow::Error::from),
+                        .map_err(crate::error::HarnessError::from),
                     Err(error) => Err(error),
                 };
                 Ok(match input.settle_delivery(result).await {
@@ -1990,7 +2006,7 @@ impl std::fmt::Display for RuntimeShutdownFailure {
             write!(formatter, "; admission fence: {error}")?;
         }
         if let Some(error) = &self.native {
-            write!(formatter, "; native shutdown: {error:#}")?;
+            write!(formatter, "; native shutdown: {}", crate::broker::display_error_chain(&error))?;
         }
         if let Some(error) = &self.execution {
             write!(formatter, "; execution collection: {error}")?;
@@ -2084,7 +2100,7 @@ impl BrokerRuntime {
                 kind: kind.clone(),
                 command: Vec::new(),
             });
-        anyhow::ensure!(
+        crate::error::ensure!(
             launch.kind == kind,
             "configured launch has a different provider identity"
         );
@@ -2146,7 +2162,7 @@ impl BrokerRuntime {
             .filter_map(Result::err)
             .map(|error| crate::provider::lifecycle_error::display(&error))
             .collect();
-        anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+        crate::error::ensure!(failures.is_empty(), "{}", failures.join("\n"));
         Ok(())
     }
 
@@ -2324,32 +2340,28 @@ impl std::fmt::Display for SessionNotFound {
 impl std::error::Error for SessionNotFound {}
 
 /// Classify a request failure into the stable wire code clients use to choose retry behavior.
-pub fn request_failure_code(error: &anyhow::Error) -> &'static str {
-    if error.is::<RequestNotAdmitted>() {
-        "not_admitted"
-    } else if error.is::<TurnCancelled>() {
-        "turn_cancelled"
-    } else if error.is::<PromptRefused>() {
-        "prompt_refused"
-    } else if error.is::<crate::provider::tool_timeout::ToolTimeout>() {
-        "tool_timeout"
-    } else if error.is::<SessionNotFound>() {
-        "session_not_found"
-    } else if error.is::<crate::session::SessionOwnerUnavailable>() {
-        "session_not_active"
-    } else if matches!(
-        error.downcast_ref::<crate::exchange::provider_lifecycle::ProviderLifecycleFailure>(),
-        Some(crate::exchange::provider_lifecycle::ProviderLifecycleFailure::SessionUnavailable(_))
-    ) {
-        // The same code a command rejected by a failed owner carries.
-        "session_unavailable"
-    } else {
-        "request_failed"
+pub fn request_failure_code(error: &crate::error::HarnessError) -> &'static str {
+    use crate::HarnessError;
+    use crate::exchange::provider_lifecycle::ProviderLifecycleFailure;
+
+    match error.kind() {
+        HarnessError::RequestNotAdmitted(_) => "not_admitted",
+        HarnessError::TurnCancelled(_) => "turn_cancelled",
+        HarnessError::PromptRefused(_) => "prompt_refused",
+        HarnessError::ToolTimeout(_) => "tool_timeout",
+        HarnessError::SessionNotFound(_) => "session_not_found",
+        HarnessError::SessionOwnerUnavailable(_) => "session_not_active",
+        HarnessError::ProviderLifecycleFailure(failure)
+            if matches!(failure.as_ref(), ProviderLifecycleFailure::SessionUnavailable(_)) =>
+        {
+            "session_unavailable"
+        }
+        _ => "request_failed",
     }
 }
 
 #[derive(Debug, Serialize)]
-struct TurnRetracted {
+pub(crate) struct TurnRetracted {
     prompt: String,
 }
 
@@ -2585,13 +2597,13 @@ impl HarnessBroker {
         &mut self,
         settlement: &Arc<crate::provider::session_execution::SettlementCell>,
     ) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.pending_host_settlement
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, settlement)),
             "host settlement belongs to another transaction"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             settlement.is_empty()?,
             "host settlement ticket is still retained"
         );
@@ -2660,7 +2672,7 @@ impl HarnessBroker {
             .context("retained Background presentation requires an existing Background session")?;
         let clock = presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .session_clock(session_id)?;
         Self::initialize_with_runtime_and_clock(
             request,
@@ -2767,16 +2779,16 @@ impl HarnessBroker {
             request.session_id.as_deref().filter(|_| !force_new_session)
         {
             let selected = SessionNotFound::require(store.load_session(session_id)?, session_id)?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 selected.background == request.background,
                 "Background and interactive sessions cannot share a provider conversation"
             );
-            anyhow::ensure!(
+            crate::error::ensure!(
                 crate::workspace::same(&selected.workspace, &workspace),
                 "session uses a different workspace"
             );
             if request.background {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     selected.provider == request.provider.kind.as_str(),
                     "session uses a different configured provider"
                 );
@@ -3252,7 +3264,7 @@ impl HarnessBroker {
             let mut presentation = broker
                 .presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
             presentation.set_heading_display(heading_display)?;
             if presentation.revision() == 0 {
                 presentation.initialize(initial_timeline)?;
@@ -3314,7 +3326,7 @@ impl HarnessBroker {
         let permission_policy = self
             .permission_store
             .write()
-            .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("permission store lock poisoned")))?
             .refreshed()?;
         if mode == PromptMode::Background {
             let mut context = crate::tools::ControlTurnContext::inactive(mode);
@@ -3497,7 +3509,7 @@ impl HarnessBroker {
         policy: crate::session::AutoCompaction,
         sink: publication::SessionUpdateSink,
     ) -> Result<String> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.session.background,
             "Background request requires a Background session"
         );
@@ -3584,9 +3596,9 @@ impl HarnessBroker {
             self.active_operation_id = None;
         }
         let command = if method == RuntimeMethod::SessionQuestionContinue {
-            Err(anyhow::anyhow!(
+            Err(crate::error::HarnessError::Rejected(format!(
                 "workflow continuation must route through the session coordinator"
-            ))
+            )))
         } else {
             crate::task::command::SessionCommand::parse_request(&request)
         };
@@ -3663,7 +3675,7 @@ impl HarnessBroker {
                 {
                     event.push(timeline_event);
                 }
-                if let Some(retracted) = error.downcast_ref::<TurnRetracted>() {
+                if let crate::error::HarnessError::TurnRetracted(retracted) = error.kind() {
                     return DispatchResult {
                         response: Response::failure_with_details(
                             id,
@@ -3730,7 +3742,7 @@ impl HarnessBroker {
                     .and_then(|reply| encode_reply(id, reply))
             }),
             RuntimeMethod::SessionCheckOverride => Box::pin(async {
-                anyhow::bail!(
+                crate::error::bail!(
                     "check preferences must be submitted through the session command owner"
                 )
             }),
@@ -3776,10 +3788,10 @@ impl HarnessBroker {
                             .await
                             .and_then(|reply| encode_reply(id, reply))
                     }
-                    "permission" | "configure" | "compact" => anyhow::bail!(
+                    "permission" | "configure" | "compact" => crate::error::bail!(
                         "configuration changes must be submitted through the session command owner"
                     ),
-                    _ => anyhow::bail!("unknown task action"),
+                    _ => crate::error::bail!("unknown task action"),
                 }
             }),
             RuntimeMethod::SessionProviderModelList => Box::pin(async move {
@@ -3795,7 +3807,7 @@ impl HarnessBroker {
             RuntimeMethod::SessionPlanEntityRename
             | RuntimeMethod::SessionPlanTestDelete
             | RuntimeMethod::SessionPlanCheckUpdate => Box::pin(async {
-                anyhow::bail!("review edits must be submitted through the task command owner")
+                crate::error::bail!("review edits must be submitted through the task command owner")
             }),
             RuntimeMethod::SessionQuestionContinue => Box::pin(async move {
                 #[derive(Deserialize)]
@@ -3812,14 +3824,14 @@ impl HarnessBroker {
                         .active_elicitation
                         .context("question set is no longer active")?;
                     let owner_id = active.exchange_id.as_ref().or(active.plan_id.as_ref());
-                    anyhow::ensure!(
+                    crate::error::ensure!(
                         active.owner == target.owner.elicitation_owner()
                             && owner_id == Some(&target.id)
                             && active.elicitation.question_set.id == target.set_id
                             && active.elicitation.revision == target.revision,
                         "question target changed before continuation"
                     );
-                    anyhow::ensure!(
+                    crate::error::ensure!(
                         active
                             .elicitation
                             .question_set
@@ -3882,10 +3894,10 @@ impl HarnessBroker {
         }
         match method {
             RuntimeMethod::SessionCheckEditingSet => {
-                anyhow::bail!("check editing policy requires the session exchange owner")
+                crate::error::bail!("check editing policy requires the session exchange owner")
             }
             RuntimeMethod::SessionTuiTestToggle => {
-                anyhow::bail!("tui-test policy requires the session exchange owner")
+                crate::error::bail!("tui-test policy requires the session exchange owner")
             }
             RuntimeMethod::SessionTaskGet => {
                 encode_reply(id, (self.task_controller.current()?, Vec::new()))
@@ -3895,7 +3907,7 @@ impl HarnessBroker {
             | RuntimeMethod::SessionLspAnalyze
             | RuntimeMethod::SessionCommandOperationGet
             | RuntimeMethod::SessionHealthGet => {
-                anyhow::bail!("control requires the service coordinator")
+                crate::error::bail!("control requires the service coordinator")
             }
             RuntimeMethod::SessionStateGet => encode_reply(id, (self.snapshot()?, Vec::new())),
             RuntimeMethod::HostTraceStatus => encode_reply(id, (self.trace.status(), Vec::new())),
@@ -3914,10 +3926,10 @@ impl HarnessBroker {
                 (self.trace.clear_session(&self.session.id)?, Vec::new()),
             ),
             RuntimeMethod::ProviderModelPinList | RuntimeMethod::ProviderModelPinSet => {
-                anyhow::bail!("model pins require the service coordinator")
+                crate::error::bail!("model pins require the service coordinator")
             }
             RuntimeMethod::ProviderModelJumplistGet | RuntimeMethod::ProviderModelJumplistSet => {
-                anyhow::bail!("model jumplists require the service coordinator")
+                crate::error::bail!("model jumplists require the service coordinator")
             }
             RuntimeMethod::SessionAgentMessageSend
             | RuntimeMethod::SessionAgentFollowup
@@ -4059,7 +4071,7 @@ impl HarnessBroker {
                 .and_then(|reply| encode_reply(id, reply))
             }
             RuntimeMethod::SessionInputTimeoutConfigure => {
-                anyhow::bail!("input timeout settings require the service coordinator")
+                crate::error::bail!("input timeout settings require the service coordinator")
             }
             RuntimeMethod::SessionExchangeRollbackPreview => encode_reply(
                 id,
@@ -4092,10 +4104,10 @@ impl HarnessBroker {
                 self.session.name.clone_from(&renamed.name);
                 encode_reply(id, (renamed, Vec::new()))
             }
-            RuntimeMethod::SessionStop => anyhow::bail!(
+            RuntimeMethod::SessionStop => crate::error::bail!(
                 "session.active.stop must route through the process-wide session coordinator"
             ),
-            RuntimeMethod::SessionFork => anyhow::bail!(
+            RuntimeMethod::SessionFork => crate::error::bail!(
                 "session.fork must route through the process-wide session coordinator"
             ),
             RuntimeMethod::HostShutdown => {
@@ -4122,9 +4134,9 @@ impl HarnessBroker {
             | RuntimeMethod::SettingsImportPreview
             | RuntimeMethod::SettingsImportApply
             | RuntimeMethod::SettingsMcpSetEnabled => {
-                anyhow::bail!("Harness control method requires the process coordinator")
+                crate::error::bail!("Harness control method requires the process coordinator")
             }
-            _ => anyhow::bail!("method requires asynchronous handler routing"),
+            _ => crate::error::bail!("method requires asynchronous handler routing"),
         }
     }
 
@@ -4238,7 +4250,7 @@ impl HarnessBroker {
         &mut self,
         rollback: RollbackTarget,
     ) -> Result<(RestoreReceipt, Vec<SessionEvent>)> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             rollback.scope.as_deref() == Some("conversation"),
             "undo requires conversation rollback scope"
         );
@@ -4308,17 +4320,20 @@ impl HarnessBroker {
             None => MessageOutcome::Pending,
             Some(Ok(())) => MessageOutcome::Steered,
             Some(Err(error)) => {
-                let outcome = match error.downcast_ref::<ProviderError>() {
-                    Some(
+                let outcome = match error.kind() {
+                    crate::error::HarnessError::ProviderError(provider_error) => {
+                        match provider_error.as_ref() {
                         ProviderError::PreparationFailed(_)
                         | ProviderError::NotConsumed
-                        | ProviderError::Unsupported(_),
-                    ) => MessageOutcome::Pending,
-                    Some(ProviderError::Failure { failure, .. })
+                        | ProviderError::Unsupported(_) => MessageOutcome::Pending,
+                        ProviderError::Failure { failure, .. }
                         if failure.disposition()
                             == forge_provider_api::FailureDisposition::Unchanged =>
-                    {
-                        MessageOutcome::Pending
+                        {
+                            MessageOutcome::Pending
+                        }
+                        _ => MessageOutcome::Unconfirmed,
+                        }
                     }
                     _ => MessageOutcome::Unconfirmed,
                 };
@@ -4357,7 +4372,7 @@ impl HarnessBroker {
         event: &mut Vec<SessionEvent>,
     ) -> Result<AgentReply> {
         use crate::agent::{AgentOperation, AgentSource};
-        anyhow::ensure!(
+        crate::error::ensure!(
             request.source != AgentSource::Model || self.agent_coordinator.enabled(),
             "model-facing subagent tools are disabled"
         );
@@ -4390,7 +4405,7 @@ impl HarnessBroker {
                 }
                 _ => false,
             };
-            anyhow::ensure!(
+            crate::error::ensure!(
                 same_work
                     && task.source == request.source
                     && parent
@@ -4457,7 +4472,7 @@ impl HarnessBroker {
             }
             AgentOperation::List { prefix } => return self.list_managed_agents(prefix.as_deref()),
             AgentOperation::Message { target, message } => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     !message.trim().is_empty(),
                     "informational message must contain nonempty text"
                 );
@@ -4481,7 +4496,7 @@ impl HarnessBroker {
                                 receipt.provider_message(),
                             ))
                             .await
-                            .map_err(anyhow::Error::from),
+                            .map_err(crate::error::HarnessError::from),
                         Err(error) => Err(error.into()),
                     };
                     return self.settle_managed_message(&agent_id, receipt, Some(result));
@@ -4553,7 +4568,7 @@ impl HarnessBroker {
                     request.selection.as_ref(),
                 ))
                 .await?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     request.source != AgentSource::Model || self.agent_coordinator.enabled(),
                     "model-facing subagent tools are disabled"
                 );
@@ -4674,7 +4689,7 @@ impl HarnessBroker {
             (Err(error), Some(admission)) => {
                 Err(match admission.cancel() {
                     Ok(()) => error,
-                    Err(cancel) => error.context(format!("release child reservation: {cancel:#}")),
+                    Err(cancel) => error.context(format!("release child reservation: {}", crate::broker::display_error_chain(&cancel))),
                 })
             }
             (result, _) => result,
@@ -4702,7 +4717,7 @@ impl HarnessBroker {
         let presentation = Arc::clone(&self.presentation);
         let mut presentation = presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
         let (snapshot, patch) = self.project_resident_agent_state(&mut presentation, parent)?;
         Ok(AppliedProviderEvent::Effects(vec![
             AppliedProviderEvent::Update(SessionUpdate::Agent { snapshot }),
@@ -4781,7 +4796,7 @@ impl HarnessBroker {
             .execution_owner
             .clone()
             .context("approval lost original owner")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             execution_owner == self.managed_execution_owner(owner),
             "approval cancellation crosses managed child ownership"
         );
@@ -4798,7 +4813,7 @@ impl HarnessBroker {
                         .invocation()
                         .is_some_and(|scope| scope.exchange_id.as_str() == runtime.exchange.id)
                 {
-                    anyhow::ensure!(
+                    crate::error::ensure!(
                         scope.owner() == execution_owner,
                         "approval cancellation crosses original execution scope"
                     );
@@ -4901,7 +4916,7 @@ impl HarnessBroker {
         mut task: crate::agent::AgentTask,
         cancellation: QueuedTaskCancellation,
     ) -> Result<(crate::agent::AgentTask, Exchange)> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             task.state == ExchangeState::Queued,
             "child cancellation must name queued work"
         );
@@ -4964,7 +4979,7 @@ impl HarnessBroker {
             let presentation = self
                 .presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
             Self::resident_assignment_parent(
                 &presentation,
                 self.stopped_exchange.as_deref(),
@@ -5039,9 +5054,9 @@ impl HarnessBroker {
     fn begin_managed_agent(
         &mut self,
         mut admission: crate::agent::AgentWork,
-    ) -> Result<Option<(crate::provider::ThreadOwner, String, anyhow::Error)>> {
+    ) -> Result<Option<(crate::provider::ThreadOwner, String, crate::error::HarnessError)>> {
         let owner = admission.owner().clone();
-        anyhow::ensure!(
+        crate::error::ensure!(
             *owner.session_id() == crate::provider::SessionId::from(self.session.id.as_str()),
             "child execution belongs to another session"
         );
@@ -5055,7 +5070,7 @@ impl HarnessBroker {
                     Ok(assignment.into_prompt())
                 })
                 .transpose()?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 builtin_prompt.is_some()
                     == admission
                         .agent
@@ -5114,7 +5129,7 @@ impl HarnessBroker {
             request.pending_message_ids = pending_message_ids;
 
             {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     admission
                         .agent
                         .selection
@@ -5177,7 +5192,7 @@ impl HarnessBroker {
                 let policy = self
                     .permission_store
                     .read()
-                    .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("permission store lock poisoned")))?
                     .compiled()
                     .clone();
                 let (scope, lease) = self.lsp.scope(
@@ -5342,7 +5357,7 @@ impl HarnessBroker {
                 forge_protocol::contract::SessionEventName::ProviderEvent,
                 ProviderErrorEvent {
                     kind: "error",
-                    text: format!("Agent coordinator failed: {error:#}"),
+                    text: format!("Agent coordinator failed: {}", crate::broker::display_error_chain(&error)),
                 },
             )
             .expect("provider error contains only text"),
@@ -5409,9 +5424,9 @@ impl HarnessBroker {
                 } else if authenticated {
                     self.handle_agent_request(*request, parent, event).await
                 } else {
-                    Err(anyhow::anyhow!(
+                    Err(crate::error::HarnessError::Rejected(format!(
                         "agent request has no active authenticated root authority"
-                    ))
+                    )))
                 };
                 self.agent_coordinator
                     .retain_task_admission(&operation, task_admission);
@@ -5469,9 +5484,9 @@ impl HarnessBroker {
                 && !owner.is_root()
                 && runtime.exchange.id == task_id
         }) else {
-            let _ = ready.send(Err(anyhow::anyhow!(
+            let _ = ready.send(Err(crate::error::HarnessError::Rejected(format!(
                 "background wait has no original child exchange"
-            )));
+            ))));
             return;
         };
         if !runtime.exchange.has_running_background_terminals() {
@@ -5481,9 +5496,9 @@ impl HarnessBroker {
             .as_ref()
             .is_some_and(|previous| !previous.is_closed())
         {
-            let _ = ready.send(Err(anyhow::anyhow!(
+            let _ = ready.send(Err(crate::error::HarnessError::Rejected(format!(
                 "child already awaits background terminals"
-            )));
+            ))));
         } else {
             runtime.background_settled = Some(ready);
         }
@@ -5521,7 +5536,7 @@ impl HarnessBroker {
             .agent_coordinator
             .task(&task_id)
             .context("child completion has no admitted task")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             *owner.session_id() == crate::provider::SessionId::from(self.session.id.as_str())
                 && task.agent_id.as_str() == owner.agent_id().as_str(),
             "child completion crosses execution ownership"
@@ -5561,7 +5576,7 @@ impl HarnessBroker {
             .agent_coordinator
             .task(&task_id)
             .context("child completion has no admitted task")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             *owner.session_id() == crate::provider::SessionId::from(self.session.id.as_str())
                 && task.agent_id.as_str() == owner.agent_id().as_str(),
             "child completion crosses execution ownership"
@@ -5580,7 +5595,7 @@ impl HarnessBroker {
                 .is_ok_and(|cancel| *cancel.borrow());
         let provider_cancelled = output
             .as_ref()
-            .is_err_and(|error| error.is::<TurnCancelled>());
+            .is_err_and(|error| matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)));
         // The task keeps the child's own outcome; a cleanup failure is a separate obligation
         // recorded on the exchange, so a later cleanup retry cannot erase the original cause.
         // A host interrupt states who cancelled, because the provider's own cancellation error
@@ -5603,7 +5618,7 @@ impl HarnessBroker {
         let presentation = Arc::clone(&self.presentation);
         let mut presentation = presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
         let settled_at_ms = self.clock.now_ms();
         task.completed_at_ms = Some(settled_at_ms);
         if let Ok(output) = &output
@@ -5625,7 +5640,7 @@ impl HarnessBroker {
             if runtime.exchange.id != task_id {
                 self.child_exchange_runtime_by_agent
                     .insert(owner.agent_id().to_string(), runtime);
-                anyhow::bail!("child completion crosses assignment ownership");
+                crate::error::bail!("child completion crosses assignment ownership");
             }
             let ChildExchangeRuntime {
                 exchange,
@@ -5639,7 +5654,7 @@ impl HarnessBroker {
                 Some((identity_source, pending, pending_offer, background_settled)),
             )
         } else {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 task.state == ExchangeState::Queued,
                 "child completion lost its resident exchange"
             );
@@ -5659,7 +5674,7 @@ impl HarnessBroker {
                         Ok(())
                     })?;
                 } else {
-                    anyhow::bail!("native child file effect has no managed assignment");
+                    crate::error::bail!("native child file effect has no managed assignment");
                 }
             }
             let file_changes = staged_file_changes.values().copied().collect::<Vec<_>>();
@@ -5978,7 +5993,7 @@ impl HarnessBroker {
                     if let Some(before) = change.before {
                         self.store.save_plan_execution(&before)?;
                     } else {
-                        anyhow::bail!("cannot retract a committed plan execution");
+                        crate::error::bail!("cannot retract a committed plan execution");
                     }
                 }
             }
@@ -6130,7 +6145,7 @@ impl HarnessBroker {
         event: &mut Vec<SessionEvent>,
     ) -> Result<()> {
         let reason = withdrawal.reason.trim();
-        anyhow::ensure!(!reason.is_empty(), "question withdrawal reason is required");
+        crate::error::ensure!(!reason.is_empty(), "question withdrawal reason is required");
         if self.active_plan_awaits_input()? {
             let mut plan = self.active_elicitation_plan()?;
             let elicitation = plan
@@ -6273,7 +6288,7 @@ impl HarnessBroker {
     fn active_plan_review(&self) -> Result<PlanRecord> {
         let runtime = self.observer.admission.runtime()?;
         let plan = runtime.active_plan.as_deref().context("no active plan")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             plan.review_questions().is_some(),
             "active plan has no review questions"
         );
@@ -6313,7 +6328,7 @@ impl HarnessBroker {
             return self.continue_plan_review().await;
         }
         if self.active_plan_awaits_input()? {
-            anyhow::bail!("plan questions must continue through the session command owner");
+            crate::error::bail!("plan questions must continue through the session command owner");
         }
         let mut interaction = self.active_interaction_elicitation()?;
         let elicitation = interaction
@@ -6432,7 +6447,7 @@ impl HarnessBroker {
     fn active_elicitation_plan(&self) -> Result<PlanRecord> {
         let runtime = self.observer.admission.runtime()?;
         let plan = runtime.active_plan.as_deref().context("no active plan")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             plan.state == PlanState::AwaitingInput && plan.elicitation.is_some(),
             "active plan is not awaiting planning input"
         );
@@ -6465,7 +6480,7 @@ impl HarnessBroker {
             .current()?
             .context("planning requires an active task")?;
         let crate::task::WorkflowSnapshot::Plan { plan } = &task.workflow else {
-            anyhow::bail!("planning requires a Plan task");
+            crate::error::bail!("planning requires a Plan task");
         };
         let mode = if plan.artifact.state == PlanState::AwaitingReview {
             PromptMode::PlanDiscussion
@@ -6474,7 +6489,7 @@ impl HarnessBroker {
         };
         let result = self.run_interaction(prompt, mode, admission).await;
         if let Err(error) = &result
-            && !error.is::<TurnCancelled>()
+            && !matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_))
             && let Some(current) = self.task_controller.current()?
             && task.permit().validate_observation(Some(&current)).is_ok()
             && let Err(persistence) = self.task_controller.apply(
@@ -6483,7 +6498,7 @@ impl HarnessBroker {
                 crate::task::TaskEvent::PlanGenerationFailed,
                 self.clock.now_ms(),
             )
-            && !persistence.is::<crate::task::StaleTask>()
+            && !matches!(persistence.kind(), crate::error::HarnessError::StaleTask(_))
         {
             return Err(persistence).context("persist planning failure");
         }
@@ -6582,7 +6597,7 @@ impl HarnessBroker {
                 return Ok(result);
             }
             if self.turn_cancellation.is_requested() {
-                return Err(anyhow::Error::new(TurnCancelled));
+                return Err(crate::error::HarnessError::from(TurnCancelled));
             }
             if let Some(id) = self.check_runner.active()? {
                 self.check_runner.status(&id, 30_000, false).await?;
@@ -6630,7 +6645,7 @@ impl HarnessBroker {
                 self.refresh_settlement(&mut interaction, scope).await?;
             }
             if run.state == CheckState::Interrupted {
-                return Err(anyhow::Error::new(TurnCancelled));
+                return Err(crate::error::HarnessError::from(TurnCancelled));
             }
             if !settings
                 .get(
@@ -6776,7 +6791,7 @@ impl HarnessBroker {
     ) -> Result<()> {
         runtime.checkpoint.take();
         let saved = result.and_then(|mut checkpoint| {
-            anyhow::ensure!(crate::workspace::same(&checkpoint.workspace, &self.session.workspace),
+            crate::error::ensure!(crate::workspace::same(&checkpoint.workspace, &self.session.workspace),
                 "initial checkpoint crossed a worktree boundary");
             let task = self.task_controller.current()?.filter(|task| runtime.task_permit.as_ref()
                 .is_some_and(|permit| permit.task_id() == &task.id));
@@ -6854,7 +6869,7 @@ impl HarnessBroker {
         let result = (&mut task.0)
             .await
             .context("checkpoint worker failed")
-            .and_then(|result| result.map_err(anyhow::Error::new));
+            .and_then(|result| result.map_err(crate::error::HarnessError::from));
         self.finish_initial_checkpoint(runtime, interaction, result)
     }
 
@@ -6912,7 +6927,7 @@ impl HarnessBroker {
             let patch = self
                 .presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                 .refresh_settled_task_notice_exchanges(&self.store, &notice_owners)?;
             if !patch.is_empty() {
                 event.push(self.event(
@@ -6933,7 +6948,7 @@ impl HarnessBroker {
             .store
             .exchange_in_state(&self.session.id, ExchangeState::Running)?
         {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 exchange.execution_started_at_ms().is_none()
                     && exchange
                         .turn
@@ -6988,7 +7003,7 @@ impl HarnessBroker {
             .require_settled_resident_descendants(&exchange)
             .context("finalization retry requires settled child work")
         {
-            exchange.finalization_error = Some(format!("{error:#}"));
+            exchange.finalization_error = Some(crate::broker::display_error_chain(&error));
             self.store
                 .save_event_finalization(&exchange, self.clock.now_ms())?;
             return Err(error);
@@ -7056,7 +7071,7 @@ impl HarnessBroker {
                             Some("closing checkpoint became stale".into());
                     }
                     Err(error) if interaction.is_finished() => return Err(error),
-                    Err(error) => interaction.finalization_error = Some(format!("{error:#}")),
+                    Err(error) => interaction.finalization_error = Some(crate::broker::display_error_chain(&error)),
                 }
             }
             self.require_settled_resident_descendants(interaction)?;
@@ -7113,7 +7128,7 @@ impl HarnessBroker {
         let presentation = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
         let mut visited = HashSet::new();
         visited.insert(interaction.id.clone());
         while let Some((parent_id, child_session_id, exchange_id)) = pending.pop() {
@@ -7200,7 +7215,7 @@ impl HarnessBroker {
             .as_ref()
             .context("staged interaction is missing")?
             .exchange;
-        anyhow::ensure!(
+        crate::error::ensure!(
             scope.owner() == crate::provider::ThreadOwner::root(&self.session.id)
                 && scope.exchange_id
                     == forge_provider_api::ExchangeId::from(interaction.id.as_str()),
@@ -7210,7 +7225,7 @@ impl HarnessBroker {
             .exchange_runtime
             .as_ref()
             .context("active interaction timeline is missing")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             runtime.exchange_id == interaction.id,
             "foreground runtime belongs to another exchange"
         );
@@ -7244,7 +7259,7 @@ impl HarnessBroker {
         if provider_event.scope().owner() != transaction.scope.owner() {
             return Ok((self.apply_observed_child(&provider_event)?, Vec::new()));
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             transaction.scope.owner() == crate::provider::ThreadOwner::root(&self.session.id)
                 && provider_event.scope().owner() == transaction.scope.owner(),
             "foreground event crosses execution ownership"
@@ -7253,7 +7268,7 @@ impl HarnessBroker {
             .scope()
             .invocation()
             .filter(|scope| *scope != &transaction.scope);
-        anyhow::ensure!(
+        crate::error::ensure!(
             previous_invocation
                 .is_none_or(|scope| transaction.interaction.record().has_invocation(scope)),
             "foreground event crosses invocation ownership"
@@ -7289,7 +7304,7 @@ impl HarnessBroker {
     ) -> Result<PendingProviderDelivery> {
         let observation = match observation {
             OwnerObservation::HostFileChange { .. } => {
-                anyhow::bail!("native child file effect has no managed assignment");
+                crate::error::bail!("native child file effect has no managed assignment");
             }
             OwnerObservation::Event(event) => event,
             OwnerObservation::InputAcceptance {
@@ -7301,7 +7316,7 @@ impl HarnessBroker {
                 // the provider refused is resent as a successor's prompt, and that continuation's
                 // receipt is published under the successor invocation. Any invocation this
                 // owner admitted for the exchange is this foreground's own.
-                anyhow::ensure!(
+                crate::error::ensure!(
                     scope == transaction.state.scope
                         || scope.owner() == transaction.state.scope.owner()
                             && scope.exchange_id == transaction.state.scope.exchange_id
@@ -7366,7 +7381,7 @@ impl HarnessBroker {
             && scope != &transaction.state.scope
             && !transaction.state.interaction.record().has_invocation(scope)
         {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 scope.owner() == transaction.state.scope.owner()
                     && scope.exchange_id == transaction.state.scope.exchange_id
                     && transaction.engine.admitted_invocation(scope)?,
@@ -7492,7 +7507,7 @@ impl HarnessBroker {
             .agent_coordinator
             .task(&task_id)
             .context("child completion has no admitted task")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             *owner.session_id() == crate::provider::SessionId::from(self.session.id.as_str())
                 && task.agent_id.as_str() == owner.agent_id().as_str(),
             "child completion crosses execution ownership"
@@ -7530,7 +7545,7 @@ impl HarnessBroker {
             Ok(approvals) => approvals,
             Err(error) => {
                 if let Some((response, _)) = transaction.pending_agent_reply.take() {
-                    let _ = response.send(Err(anyhow::anyhow!("{error:#}")));
+                    let _ = response.send(Err(crate::error::HarnessError::Rejected(crate::broker::display_error_chain(&error))));
                 }
                 return Err(error);
             }
@@ -7546,7 +7561,7 @@ impl HarnessBroker {
             .agent_coordinator
             .task(&task_id)
             .context("child completion disappeared")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             *owner.session_id() == crate::provider::SessionId::from(self.session.id.as_str())
                 && task.agent_id.as_str() == owner.agent_id().as_str(),
             "child completion owner changed during approval cancellation"
@@ -7554,7 +7569,7 @@ impl HarnessBroker {
         if task.completed_at_ms.is_some() {
             return Ok(ForegroundAction::Wait);
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.child_exchange_runtime_by_agent
                 .get(owner.agent_id().as_str())
                 .is_none_or(|runtime| runtime.exchange.id == task_id),
@@ -7733,7 +7748,7 @@ impl HarnessBroker {
         if let Some(target) = &owned.target {
             self.agent_coordinator.validate_target(target)?;
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             owned.parent_id == transaction.state.interaction.record().id,
             "child request belongs to another parent exchange"
         );
@@ -7742,7 +7757,7 @@ impl HarnessBroker {
                 .authority
                 .as_ref()
                 .context("agent request has no active authenticated root authority")?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 !*authority.expired.borrow()
                     && authority.owner == crate::provider::ThreadOwner::root(&self.session.id)
                     && authority.parent_exchange_id == owned.parent_id
@@ -7750,7 +7765,7 @@ impl HarnessBroker {
                 "agent request has no active authenticated root authority"
             );
         } else {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 owned.authority.is_none(),
                 "manual agent request has unexpected authority"
             );
@@ -7898,7 +7913,7 @@ impl HarnessBroker {
                     }
                     _ => false,
                 };
-                anyhow::ensure!(
+                crate::error::ensure!(
                     same && task.source == owned.request.source
                         && task.parent_exchange_id == owned.parent_id,
                     "operation identity was reused for different child work"
@@ -7982,7 +7997,7 @@ impl HarnessBroker {
                         ProviderInput::from_user_text(String::new()),
                         PromptMode::Chat,
                     )?;
-                    Ok::<_, anyhow::Error>((root, selected))
+                    Ok::<_, crate::error::HarnessError>((root, selected))
                 })();
                 match prepared {
                     Ok((root, selected)) => Ok(ForegroundAction::Effect(
@@ -8006,9 +8021,9 @@ impl HarnessBroker {
             }
             AgentOperation::Message { target, message } => {
                 if message.trim().is_empty() {
-                    let _ = owned.response.send(Err(anyhow::anyhow!(
+                    let _ = owned.response.send(Err(crate::error::HarnessError::Rejected(format!(
                         "informational message must contain nonempty text"
-                    )));
+                    ))));
                     return Ok(ForegroundAction::Wait);
                 }
                 let (agent_id, task_id) = match self.agent_coordinator.inbox_owner(target) {
@@ -8124,7 +8139,7 @@ impl HarnessBroker {
                 offset,
                 limit,
             } => self.read_resident_agent_tool_output(&call_ref, offset, limit),
-            _ => anyhow::bail!("agent operation is not an inspection"),
+            _ => crate::error::bail!("agent operation is not an inspection"),
         }
     }
 
@@ -8136,7 +8151,7 @@ impl HarnessBroker {
         limit: usize,
     ) -> Result<AgentReply> {
         let reference = crate::agent::AgentToolReference::decode(call_ref)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             reference.session_id == self.session.id,
             "tool reference belongs to another root session"
         );
@@ -8145,14 +8160,14 @@ impl HarnessBroker {
             .agent_coordinator
             .task(&reference.exchange_id)
             .context("tool reference has no admitted child run")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             task.agent_id == agent.id && task.session_id == self.session.id,
             "tool reference crosses child ownership"
         );
         let presentation = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
         let exchange = self
             .child_exchange_runtime_by_agent
             .get(&agent.id)
@@ -8160,7 +8175,7 @@ impl HarnessBroker {
             .filter(|exchange| exchange.id == reference.exchange_id)
             .or_else(|| presentation.resident_exchange(&reference.exchange_id))
             .context("tool output is available while its exchange is resident")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             exchange.agent_id == agent.id && exchange.session_id == self.session.id,
             "tool reference crosses exchange ownership"
         );
@@ -8272,7 +8287,7 @@ impl HarnessBroker {
                         .inspect_err(|error| {
                         })?
                 }
-                _ => anyhow::bail!("child admission has another operation"),
+                _ => crate::error::bail!("child admission has another operation"),
             }
             .with_builtin_assignment(builtin_assignment);
             let (work, newly_admitted) = match parent.admit_child(self, admission)? {
@@ -8358,7 +8373,7 @@ impl HarnessBroker {
         let patch = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .publish_child_spawn(
                 parent,
                 run,
@@ -8455,13 +8470,13 @@ impl HarnessBroker {
             // The unlocked job already reported this child's approval cancellation failure.
             return Ok(Vec::new());
         };
-        anyhow::ensure!(
+        crate::error::ensure!(
             *owner.session_id() == crate::provider::SessionId::from(self.session.id.as_str())
                 && self.agent_coordinator.resolve(&agent.id)?.id == agent.id,
             "interrupted child authority changed during cleanup"
         );
         if let Some(expected) = &provider {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 self.child_provider_by_agent
                     .get(&agent.id)
                     .is_some_and(|current| Arc::ptr_eq(current, expected)),
@@ -8479,7 +8494,7 @@ impl HarnessBroker {
                 .agent_coordinator
                 .task(&task.id)
                 .context("interrupted queued task disappeared")?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 current == task,
                 "interrupted queued task changed during cleanup"
             );
@@ -8494,7 +8509,7 @@ impl HarnessBroker {
                 .agent_coordinator
                 .cleanup_task(&agent.id)
                 .context("child cleanup obligation disappeared")?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 current == task,
                 "child cleanup obligation changed during cleanup"
             );
@@ -8553,7 +8568,7 @@ impl HarnessBroker {
             crate::plan::execution::ExecutionOperation::Submit { .. }
         );
         let job = (|| {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 scope.thread_id == transaction.state.scope.thread_id
                     && scope.exchange_id == transaction.state.scope.exchange_id,
                 "execution control belongs to another foreground"
@@ -8604,7 +8619,7 @@ impl HarnessBroker {
             )),
             Ok(plan_execution::ExecutionControlStage::Pending(pending)) => {
                 let result = (|| -> Result<ExecutionControlReply> {
-                    anyhow::ensure!(
+                    crate::error::ensure!(
                         transaction.pending_execution_phase.is_none(),
                         "a phase request is already pending"
                     );
@@ -8662,7 +8677,7 @@ impl HarnessBroker {
         match result {
             Ok(report) if !submission => {
                 let result = (|| -> Result<ExecutionControlReply> {
-                    anyhow::ensure!(
+                    crate::error::ensure!(
                         transaction.pending_execution_phase.is_none(),
                         "a phase request is already pending"
                     );
@@ -8842,12 +8857,12 @@ impl HarnessBroker {
             return self.apply_observed_child(&observation);
         }
 
-        anyhow::ensure!(
+        crate::error::ensure!(
             scope.owner() == crate::provider::ThreadOwner::root(&self.session.id),
             "root event crosses original owner"
         );
         if let Some(invocation) = scope.invocation() {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 invocation.exchange_id
                     == forge_provider_api::ExchangeId::from(interaction.id.as_str())
                     || interaction.has_invocation(invocation),
@@ -8986,7 +9001,7 @@ impl HarnessBroker {
                         thread_id: thread_id.clone(),
                         turn_id: turn_id.clone(),
                     };
-                    anyhow::ensure!(
+                    crate::error::ensure!(
                         interaction.has_turn(&parent),
                         "child wait does not address its original parent turn"
                     );
@@ -9038,7 +9053,7 @@ impl HarnessBroker {
             .observer
             .metadata
             .write()
-            .map_err(|_| anyhow::anyhow!("observation metadata lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("observation metadata lock poisoned")))?;
         published.capability = capability.clone();
         published.manifest = None;
         self.capability = capability;
@@ -9084,7 +9099,7 @@ impl HarnessBroker {
         manifest: forge_provider_api::CapabilityManifest,
     ) -> Result<()> {
         use forge_provider_api::capability::{CapabilityId, Support};
-        anyhow::ensure!(
+        crate::error::ensure!(
             manifest.provider == self.provider.descriptor().kind,
             "capability snapshot crosses provider ownership"
         );
@@ -9139,7 +9154,7 @@ impl HarnessBroker {
             .observer
             .metadata
             .write()
-            .map_err(|_| anyhow::anyhow!("observation metadata lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("observation metadata lock poisoned")))?;
         published.capability = capability.clone();
         published.manifest = Some(manifest.clone());
         if let Some((name, updated_at_ms)) = committed {
@@ -9168,7 +9183,7 @@ impl HarnessBroker {
         let patch = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .update_provider_retry(
                 exchange,
                 &address,
@@ -9258,7 +9273,7 @@ impl HarnessBroker {
         let patch = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .update_approval_observation(
                 interaction,
                 &update,
@@ -9325,7 +9340,7 @@ impl HarnessBroker {
             let patch = self
                 .presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                 .update_agent_wait(interaction, previous, &status, status_thoughts)?;
             match patch {
                 Some(patch) => patch,
@@ -9377,7 +9392,7 @@ impl HarnessBroker {
                 let patch = self
                     .presentation
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                     .publish_task_start(
                         interaction,
                         task_event,
@@ -9439,7 +9454,7 @@ impl HarnessBroker {
                     let status = self.live_interaction_status(Some(interaction))?;
                     self.presentation
                         .lock()
-                        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                         .publish_root_input_acceptance(
                             interaction,
                             &prompt_id,
@@ -9499,7 +9514,7 @@ impl HarnessBroker {
         presentation: &InputPresentation,
         now_ms: i64,
     ) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             scope.exchange_id.as_str() == interaction.id
                 && scope.owner().session_id().as_str() == interaction.session_id
                 && scope.owner().agent_id().as_str() == interaction.agent_id,
@@ -9678,7 +9693,7 @@ impl HarnessBroker {
                 self.child_exchange_runtime_by_agent.insert(child_id, child);
                 match result {
                     Ok(patch) => return Ok(Some(patch)),
-                    Err(error) if error.is::<crate::storage::ExistingCompactionOwner>() => {
+                    Err(error) if matches!(error.kind(), crate::error::HarnessError::ExistingCompactionOwner(_)) => {
                         retained_elsewhere = true
                     }
                     Err(error) => return Err(error),
@@ -9707,7 +9722,7 @@ impl HarnessBroker {
                                 .map(Some),
                         };
                     }
-                    Err(error) if error.is::<crate::storage::ExistingCompactionOwner>() => {
+                    Err(error) if matches!(error.kind(), crate::error::HarnessError::ExistingCompactionOwner(_)) => {
                         retained_elsewhere = true
                     }
                     Err(error) => return Err(error),
@@ -9743,7 +9758,7 @@ impl HarnessBroker {
             let patch = self
                 .presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                 .update_retained_exchange_compaction(
                     (&interaction.id, ExchangeState::Running),
                     edit,
@@ -9870,7 +9885,7 @@ impl HarnessBroker {
         if let Some(patch) = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .update_turn_metadata(exchange_id, edit)?
         {
             return Ok(patch);
@@ -9899,12 +9914,12 @@ impl HarnessBroker {
                 .or(self
                     .presentation
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                     .retained_native_exchange(address.scope.exchange_id.as_str())
                     .and_then(|exchange| exchange.turn_by_address(address))
                     .map(crate::turn::Turn::started_at_ms));
             if let Some(resident_start) = resident_start {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     resident_start == start.started_at_ms,
                     "native start timestamp cannot change"
                 );
@@ -9949,7 +9964,7 @@ impl HarnessBroker {
                     let patch = self
                         .presentation
                         .lock()
-                        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                         .update_exchange_usage(&exchange_id, turn_count, elapsed_ms, *mutation)?;
                     let patch = match patch {
                         Some(patch) => patch,
@@ -9973,7 +9988,7 @@ impl HarnessBroker {
                 let patch = self
                     .presentation
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                     .update_resident_tool_output(call(), update)?;
                 Ok(Some(patch))
             }
@@ -9992,7 +10007,7 @@ impl HarnessBroker {
                     let patch = self
                         .presentation
                         .lock()
-                        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                         .update_background_tool(&exchange_id, *record)?;
                     let patch = match patch {
                         Some(patch) => patch,
@@ -10025,7 +10040,7 @@ impl HarnessBroker {
             let mut presentation = self
                 .presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
             if let Some(exchange) = presentation.retained_native_exchange(exchange_id)
                 && exchange
                     .turn_by_address(address)
@@ -10104,7 +10119,7 @@ impl HarnessBroker {
         self.settle_late_projection_writes()?;
         self.presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .refresh_indexed_exchange(&self.store, exchange_id)
     }
 
@@ -10141,7 +10156,7 @@ impl HarnessBroker {
         let patch = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .update_live_with_questions(
                 Some(exchange),
                 status,
@@ -10174,7 +10189,7 @@ impl HarnessBroker {
         let patch = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .replace_owned_exchange(
                 exchange,
                 status,
@@ -10221,7 +10236,7 @@ impl HarnessBroker {
                 let patch = self
                     .presentation
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                     .update_question_waits(
                         interaction,
                         &status,
@@ -10316,7 +10331,7 @@ impl HarnessBroker {
                 let patch = self
                     .presentation
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                     .append_retained_read_rows(address, edit)?;
                 if patch.is_some() || !appended {
                     return Ok(Some(patch));
@@ -10367,14 +10382,14 @@ impl HarnessBroker {
             let retained = self
                 .presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                 .live_root_exchange_ids();
             self.observer.reconcile(self, &retained)?
         };
         let patch = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .reconcile_with_status_thoughts(
                 &self.store,
                 snapshot.timeline,
@@ -10390,7 +10405,7 @@ impl HarnessBroker {
             let revision = self
                 .presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                 .revision();
             return Ok(TimelinePatch {
                 session_id: self.session.id.clone(),
@@ -10408,7 +10423,7 @@ impl HarnessBroker {
         let patch = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .publish_root_status(interaction, &status, status_thoughts)?;
         match patch {
             Some(patch) => Ok(patch),
@@ -10420,7 +10435,7 @@ impl HarnessBroker {
         let status = self.live_interaction_status(None)?;
         self.presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .update_live_with_questions(
                 None,
                 status,
@@ -10441,7 +10456,7 @@ impl HarnessBroker {
         let presentation = Arc::clone(&self.presentation);
         let mut presentation = presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
         let previous = exchange.clock;
         let now_ms = self.clock.now_ms();
         exchange.pause(now_ms);
@@ -10674,7 +10689,7 @@ impl HarnessBroker {
         {
             self.retire_superseded_check_results(parked)?;
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             !self.exchange_waits_for_deliverables()?,
             "the current exchange is waiting for check results"
         );
@@ -11099,7 +11114,7 @@ impl HarnessBroker {
         &mut self,
         params: crate::protocol::rollback::PrepareRollback,
     ) -> Result<(crate::protocol::rollback::RestorePreview, Vec<SessionEvent>)> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.agent_coordinator.active_count() == 0,
             "child execution must settle before workspace rollback"
         );
@@ -11112,11 +11127,11 @@ impl HarnessBroker {
             .iter()
             .position(|item| item.id == exchange_id)
             .context("interaction not found")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             interaction[target_index].disposition() == crate::exchange::HistoryDisposition::Current,
             "selected exchange no longer belongs to the current workspace history"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             interaction
                 .iter()
                 .skip(target_index)
@@ -11159,12 +11174,12 @@ impl HarnessBroker {
             .store
             .load_exchange_checkpoint(&interaction[target_index], ExchangeCheckpointRole::Initial)?
             .context("selected interaction has no checkpoint")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             expected.session_id == self.session.id && target.session_id == self.session.id,
             "workspace rollback checkpoint belongs to another session"
         );
         let WorkspaceKind::Git(workspace) = &self.workspace_kind else {
-            anyhow::bail!("rollback is unavailable because this session has NO CHECKPOINT")
+            crate::error::bail!("rollback is unavailable because this session has NO CHECKPOINT")
         };
         self.require_restore_recovered()?;
         let objects = self.store.objects.clone();
@@ -11180,7 +11195,7 @@ impl HarnessBroker {
             )?;
             preview.exchange_ids = exchange_ids;
             preview.save(&objects)?;
-            Ok::<_, anyhow::Error>(preview)
+            Ok::<_, crate::error::HarnessError>(preview)
         })
         .await
         .context("restore preparation worker failed")??;
@@ -11197,7 +11212,7 @@ impl HarnessBroker {
         if let Some(progress) =
             crate::checkpoint::RestoreJournal::progress(&self.store.objects, &self.session.id)?
         {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 progress.state == crate::checkpoint::RestoreState::Complete,
                 "an interrupted restore requires recovery before new workspace work; open Harness undo"
             );
@@ -11212,9 +11227,9 @@ impl HarnessBroker {
         match params.scope.as_deref().unwrap_or("workspace") {
             "conversation" => return self.rollback_conversation(params).await,
             "workspace" => {}
-            _ => anyhow::bail!("unknown rollback scope"),
+            _ => crate::error::bail!("unknown rollback scope"),
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.agent_coordinator.active_count() == 0,
             "child execution must settle before workspace rollback"
         );
@@ -11226,12 +11241,12 @@ impl HarnessBroker {
         })
         .await
         .context("restore preview read failed")??;
-        anyhow::ensure!(
+        crate::error::ensure!(
             crate::workspace::same(&preview.workspace, &self.session.workspace),
             "restore preview belongs to another workspace"
         );
         let exchanges = self.store.list_exchange(&self.session.id)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             exchanges.iter().all(|exchange| exchange.is_finished()),
             "cancel or finish the active exchange before restoring files"
         );
@@ -11240,7 +11255,7 @@ impl HarnessBroker {
                 .iter()
                 .position(|exchange| &exchange.id == first)
                 .context("restore exchange disappeared")?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 exchanges[position..]
                     .iter()
                     .map(|exchange| &exchange.id)
@@ -11309,7 +11324,7 @@ impl HarnessBroker {
         &mut self,
         params: RollbackTarget,
     ) -> Result<(RestoreReceipt, Vec<SessionEvent>)> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.agent_coordinator.active_count() == 0,
             "child execution must settle before conversation rollback"
         );
@@ -11320,7 +11335,7 @@ impl HarnessBroker {
             .latest_exchange_id
             .context("latest_exchange_id is required")?;
         let exchanges = self.store.list_exchange(&self.session.id)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             exchanges
                 .last()
                 .is_some_and(|exchange| exchange.id == expected_latest),
@@ -11330,11 +11345,11 @@ impl HarnessBroker {
             .iter()
             .position(|exchange| exchange.id == target)
             .context("rollback interaction disappeared")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             exchanges[position].disposition() == crate::exchange::HistoryDisposition::Current,
             "selected interaction has already been rolled back"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             exchanges.iter().all(|exchange| exchange.is_finished()),
             "cancel or finish active work before conversation rollback"
         );
@@ -11372,7 +11387,7 @@ impl HarnessBroker {
             self.provider
                 .thread_rewind(native.request.clone(), native.after.clone())
                 .await
-                .map_err(|error| anyhow::anyhow!("provider conversation rewind failed: {error}"))?;
+                .map_err(|error| crate::error::HarnessError::Rejected(format!("provider conversation rewind failed: {error}")))?;
         }
         let mut session = self.session.clone();
         if let Some(task) = self.task_controller.current()? {
@@ -11426,7 +11441,7 @@ impl HarnessBroker {
             let patch = self
                 .presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                 .refresh_rolled_back_exchanges(&self.store, exchange_ids)?;
             if !patch.is_empty() {
                 events.push(self.event(
@@ -11524,7 +11539,7 @@ impl HarnessBroker {
         let patch = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .update_exchange_compaction(
                 exchange,
                 position,
@@ -11682,7 +11697,7 @@ impl HarnessBroker {
             Some(
                 self.presentation
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                     .refresh_indexed_compaction(&self.store, thread_id, operation_id)?,
             )
         };
@@ -11715,7 +11730,7 @@ impl HarnessBroker {
         };
         self.presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .update_retained_exchange_compaction(
                 (&root, state),
                 edit,
@@ -11746,7 +11761,7 @@ impl HarnessBroker {
     ) -> Result<Vec<SessionEvent>> {
         let observation = match observation {
             OwnerObservation::HostFileChange { .. } => {
-                anyhow::bail!("native child file effect has no managed assignment");
+                crate::error::bail!("native child file effect has no managed assignment");
             }
             OwnerObservation::Event(event) => event,
             OwnerObservation::InputAcceptance {
@@ -11816,7 +11831,7 @@ impl HarnessBroker {
             }
         };
 
-        anyhow::ensure!(
+        crate::error::ensure!(
             observation.scope().owner().session_id().as_str() == self.session.id,
             "session observation crosses original ownership"
         );
@@ -12127,7 +12142,7 @@ impl HarnessBroker {
     ) -> Result<(BrokerSnapshot, Vec<SessionEvent>)> {
         // The first input opens the native conversation, so compacting an unused chat would
         // open an empty provider conversation solely to compact it.
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.session.provider_session_id.is_some()
                 || !self.store.list_exchange(&self.session.id)?.is_empty(),
             "Nothing to compact: this conversation has no provider history yet"
@@ -12391,7 +12406,7 @@ enum QueuedTaskCancellation {
 }
 
 /// Report every failure of a multi-target operation, keeping a lone failure's original error.
-fn aggregate_failures(mut failures: Vec<anyhow::Error>) -> Result<()> {
+fn aggregate_failures(mut failures: Vec<crate::error::HarnessError>) -> Result<()> {
     match failures.len() {
         0 => Ok(()),
         1 => Err(failures.remove(0)),
@@ -12401,7 +12416,7 @@ fn aggregate_failures(mut failures: Vec<anyhow::Error>) -> Result<()> {
                 .map(crate::provider::lifecycle_error::display)
                 .collect::<Vec<_>>()
                 .join("; ");
-            Err(anyhow::anyhow!("{count} child operations failed: {detail}"))
+            Err(crate::error::HarnessError::Rejected(format!("{count} child operations failed: {detail}")))
         }
     }
 }
@@ -12687,7 +12702,7 @@ impl CheckSettlement {
         let checks = match response {
             CommandReply::Snapshot { checks, .. } => checks,
             CommandReply::Prompt(receipt) => &mut receipt.checks,
-            _ => anyhow::bail!("automatic checks require a session snapshot or a prompt receipt"),
+            _ => crate::error::bail!("automatic checks require a session snapshot or a prompt receipt"),
         };
         *checks = Some(self);
         Ok(())

@@ -2,7 +2,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use crate::rpc::{HostInitialize, InitializeSession, RevisionPage, RevisionRequest};
 use crate::runtime::repository_write::receipt;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use forge_buffer::edit::RegionEdit;
 use forge_buffer::identity::DocumentId;
@@ -553,7 +553,7 @@ fn decode_method(method: &str) -> Result<RoutedMethod> {
         "github.review.document.close" => Ok(RoutedMethod::GithubReviewDocumentClose),
         "github.review.document.comment" => Ok(RoutedMethod::GithubReviewDocumentComment),
         "host.shutdown" => Ok(RoutedMethod::HostShutdown),
-        "host.initialize" => anyhow::bail!("Forge host is already initialized"),
+        "host.initialize" => crate::error::bail!("Forge host is already initialized"),
         method => RuntimeMethod::decode(method).map(|_| RoutedMethod::Runtime),
     }
 }
@@ -619,7 +619,7 @@ impl HostRouter {
             let mut subscription = self
                 .status_events
                 .lock()
-                .map_err(|_| anyhow::anyhow!("Forge status subscription owner poisoned"))?;
+                .map_err(|_| crate::HostError::Rejected(format!("Forge status subscription owner poisoned")))?;
             match &*subscription {
                 StatusSubscription::Idle { delivery_timing } => {
                     let updates = self.host.status.subscribe_updates();
@@ -635,7 +635,7 @@ impl HostRouter {
                 }
                 StatusSubscription::Active { .. } => {}
                 StatusSubscription::Closed => {
-                    anyhow::bail!("Forge status subscription is closed")
+                    crate::error::bail!("Forge status subscription is closed")
                 }
             }
         }
@@ -1119,7 +1119,7 @@ impl HostRouter {
                                 .await?
                         }
                     }
-                    _ => anyhow::bail!(
+                    _ => crate::error::bail!(
                         "review open requires exactly one captured target or repository and number"
                     ),
                 };
@@ -1562,7 +1562,7 @@ impl HostRouter {
                 send_completed_result(sink, request.id, page).await?;
             }
             RoutedMethod::HostShutdown => {
-                anyhow::bail!("shutdown must route through the Forge connection host")
+                crate::error::bail!("shutdown must route through the Forge connection host")
             }
             RoutedMethod::Runtime => {
                 self.host
@@ -1587,7 +1587,7 @@ impl HostRouter {
         let mut subscription = self
             .status_events
             .lock()
-            .map_err(|_| anyhow::anyhow!("Forge status subscription owner poisoned"))?;
+            .map_err(|_| crate::HostError::Rejected(format!("Forge status subscription owner poisoned")))?;
         match std::mem::replace(&mut *subscription, StatusSubscription::Closed) {
             StatusSubscription::Active { stop, task } => {
                 // Preserve task collection when it completed before the stop signal.
@@ -1633,9 +1633,9 @@ impl HostRouter {
         let mut subscription = self
             .status_events
             .lock()
-            .map_err(|_| anyhow::anyhow!("Forge status subscription owner poisoned"))?;
+            .map_err(|_| crate::HostError::Rejected(format!("Forge status subscription owner poisoned")))?;
         let StatusSubscription::Idle { delivery_timing } = &mut *subscription else {
-            anyhow::bail!("Status subscription already started");
+            crate::error::bail!("Status subscription already started");
         };
         if let Some(command) = initialize.math_converter.take() {
             self.host.markdown_math.configure(command)?;

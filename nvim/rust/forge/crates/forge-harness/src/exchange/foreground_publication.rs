@@ -1,7 +1,7 @@
 //! Forward committed foreground publication without owning transitions.
 
 use crate::broker::ForegroundSignal;
-use anyhow::Result;
+use crate::error::Result;
 use forge_protocol::outbound::MessageSender;
 
 use super::publication::SessionPublications;
@@ -120,5 +120,5 @@ pub(super) async fn run_foreground_job(
 ) -> Result<crate::broker::ForegroundSignal> {
     use futures_util::FutureExt;
     let result = std::panic::AssertUnwindSafe(job.run()).catch_unwind().await;
-    result.unwrap_or_else(|_| Err(anyhow::anyhow!("foreground effect task panicked")))
+    result.unwrap_or_else(|_| Err(crate::error::HarnessError::Rejected(format!("foreground effect task panicked"))))
 }

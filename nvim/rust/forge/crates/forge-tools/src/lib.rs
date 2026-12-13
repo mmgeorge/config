@@ -19,7 +19,7 @@ pub mod toolsets;
 
 pub use failure::{ControlToolArgumentError, ControlToolViolation, Expectation, ExpectedType};
 pub use forge_provider_api::control::ControlToolDefinition;
-pub use invocation::{ArgumentError, ToolRequest, decode_arguments};
+pub use invocation::{ArgumentError, LspDecodeError, ToolRequest, decode_arguments};
 pub use registry::{Catalog, Eligibility, allows_discussion_tool, is_read_only};
 
 /// Measure tool output against a transport byte budget without allocating the encoded payload.

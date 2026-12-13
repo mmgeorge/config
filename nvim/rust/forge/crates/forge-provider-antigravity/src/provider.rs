@@ -337,7 +337,7 @@ fn wrong_invocation() -> ProviderError {
 }
 
 /// Explain how to resolve an unavailable runtime without exposing launch arguments.
-fn runtime_unavailable(operation: ProviderOperation, error: anyhow::Error) -> ProviderError {
+fn runtime_unavailable(operation: ProviderOperation, error: crate::runtime::RuntimeError) -> ProviderError {
     ProviderError::from_failure(
         ProviderFailure::new(operation, ProviderFailureKind::Runtime),
         Some(error.to_string()),

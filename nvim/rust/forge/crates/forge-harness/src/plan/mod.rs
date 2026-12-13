@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 pub use forge_plan::audit::{
     PlanAudit, PlanAuditPathDifference, PlanAuditTask, build_plan_audit, render_plan_audit,
 };
@@ -273,7 +273,7 @@ pub struct PlanReview {
 impl PlanReview {
     /// Create review questions from the normalized execution approval modes.
     pub fn new(review_digest: String, approval_mode_list: &[ApprovalMode]) -> Result<Self> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             !approval_mode_list.is_empty(),
             "the active provider exposes no execution mode"
         );
@@ -325,7 +325,7 @@ impl PlanReview {
             "ask" => Ok(ApprovalMode::Ask),
             "deny" => Ok(ApprovalMode::Deny),
             "allow" => Ok(ApprovalMode::Allow),
-            option => anyhow::bail!("unsupported execution access choice {option:?}"),
+            option => crate::error::bail!("unsupported execution access choice {option:?}"),
         }
     }
 }
@@ -386,14 +386,14 @@ fn selected_option<'a>(elicitation: &'a PlanElicitation, question_id: &str) -> R
         .iter()
         .find(|answer| answer.question_id == question_id)
         .with_context(|| format!("review question {question_id:?} has no answer"))?;
-    anyhow::ensure!(
+    crate::error::ensure!(
         answer.source == crate::session::ResolutionSource::User,
         "review approval requires an explicit user decision"
     );
     match &answer.response {
         PlanQuestionResponse::Selected { option, .. } => Ok(option),
         PlanQuestionResponse::Other { .. } | PlanQuestionResponse::Skipped => {
-            anyhow::bail!("review question {question_id:?} requires a selected option")
+            crate::error::bail!("review question {question_id:?} requires a selected option")
         }
     }
 }
@@ -531,7 +531,7 @@ impl WorkingDocumentCommit<'_> {
     }
 
     pub(crate) fn claim_artifacts(&self, plan: &PlanRecord) -> Result<bool> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.matches(plan),
             "artifact commit changed its held document identity"
         );
@@ -539,7 +539,7 @@ impl WorkingDocumentCommit<'_> {
     }
 
     pub(crate) fn reconcile(&self, plan: &PlanRecord) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.matches(plan),
             "artifact commit changed its held document identity"
         );
@@ -562,7 +562,7 @@ impl WorkingDocumentGuard<'_> {
             .working_document_gate(session_id, &self.expected.plan_id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
         if self
             .files
             .read_working_document(session_id, &self.expected.plan_id)?
@@ -612,7 +612,7 @@ impl PlanFileStore {
         let mut gates = GATES
             .get_or_init(Default::default)
             .lock()
-            .map_err(|_| anyhow::anyhow!("plan mutation gate registry poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate registry poisoned")))?;
         if let Some(gate) = gates.get(&key).and_then(std::sync::Weak::upgrade) {
             return Ok(gate);
         }
@@ -657,7 +657,7 @@ impl PlanFileStore {
         let mut cache = self
             .implementation_report_cache
             .lock()
-            .map_err(|_| anyhow::anyhow!("report cache lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("report cache lock poisoned")))?;
         if let Some(report) = cache.get(&reference.object_id) {
             return Ok(report.clone());
         }
@@ -677,7 +677,7 @@ impl PlanFileStore {
         plan_id: &str,
         document: &PlanDocument,
     ) -> Result<PathBuf> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             document.plan_id == plan_id,
             "working document plan id mismatch"
         );
@@ -685,7 +685,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(session_id, plan_id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
         self.write_working_document_locked(session_id, plan_id, document)
     }
 
@@ -696,7 +696,7 @@ impl PlanFileStore {
         plan_id: &str,
         document: &PlanDocument,
     ) -> Result<PathBuf> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             document.plan_id == plan_id,
             "working document plan id mismatch"
         );
@@ -704,8 +704,8 @@ impl PlanFileStore {
         let gate = self.working_document_gate(session_id, plan_id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
-        anyhow::ensure!(
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
+        crate::error::ensure!(
             !self
                 .plan_dir(session_id, plan_id)
                 .join("working.json")
@@ -723,7 +723,7 @@ impl PlanFileStore {
         expected: &PlanDocument,
         document: &PlanDocument,
     ) -> Result<PathBuf> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             expected.plan_id == plan_id && document.plan_id == plan_id,
             "working document plan id mismatch"
         );
@@ -731,7 +731,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(session_id, plan_id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
         let current = self.read_working_document(session_id, plan_id)?;
         if &current != expected {
             return Err(WorkingDocumentChanged.into());
@@ -892,7 +892,7 @@ impl PlanFileStore {
         current: &PlanDocument,
         source: PlanSubmissionSource,
     ) -> Result<PreparedPlanSubmission> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             current.version == expected_version,
             "plan version changed before validated submission"
         );
@@ -903,7 +903,7 @@ impl PlanFileStore {
             }
             PlanSubmissionSource::Document(document) => *document,
         };
-        anyhow::ensure!(
+        crate::error::ensure!(
             document.plan_id == plan_id
                 && (document.version == expected_version
                     || (document
@@ -923,7 +923,7 @@ impl PlanFileStore {
                 .context("submission snapshot has no captured authoring inputs")?;
             design.check_workspace(&self.workspace)?;
             let configuration = crate::checks::load_effective(&self.workspace, &self.root)?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 design.check_configuration.as_ref() == Some(&configuration),
                 "configured checks changed during planning submission; submit the current draft again"
             );
@@ -932,7 +932,7 @@ impl PlanFileStore {
                 .validation
                 .as_ref()
                 .context("submission snapshot has no declaration validation report")?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 report.fingerprint == forge_plan::declaration::fingerprint(design)?,
                 "submission snapshot validation does not match its declarations"
             );
@@ -969,7 +969,7 @@ impl PlanFileStore {
         document.validate_for_submission()?;
         if let Some(design) = &mut document.design {
             let configuration = crate::checks::load_effective(&self.workspace, &self.root)?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 design.authoring_fingerprint.is_none()
                     || design
                         .check_configuration
@@ -1026,7 +1026,7 @@ impl PlanFileStore {
         current: &PlanDocument,
         document: PlanDocument,
     ) -> Result<(PlanDocument, RenderedPlan, String)> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             document.plan_id == plan_id && current.plan_id == plan_id,
             "execution revision changed before submission"
         );
@@ -1103,7 +1103,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(session_id, plan_id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
         if let Some(expected) = expected
             && self.read_working_document(session_id, plan_id)? != *expected
         {
@@ -1145,14 +1145,14 @@ impl PlanFileStore {
         expected: &PlanDocument,
         revision: PlanReviewRevision,
     ) -> Result<(PlanDocument, RenderedPlan, String)> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             expected.plan_id == revision.document.plan_id,
             "review plan identity changed"
         );
         let gate = self.working_document_gate(session_id, &revision.document.plan_id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
         if self.read_working_document(session_id, &expected.plan_id)? != *expected {
             return Err(WorkingDocumentChanged.into());
         }
@@ -1249,11 +1249,11 @@ impl PlanFileStore {
             removed_tests: tests,
         } = selection;
         let mut document = self.read_working_document(session_id, plan_id)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             document.version == expected_version,
             "plan version changed before check selection"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             forge_plan::digest_serialized(&document)? == expected_digest,
             "plan changed before check selection"
         );
@@ -1280,7 +1280,7 @@ impl PlanFileStore {
                     .iter()
                     .find(|definition| definition.name() == request.check)
                     .with_context(|| format!("unknown check: {}", request.check))?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     request.operation != forge_protocol::checks::Operation::Fix,
                     "fix is not a verification operation"
                 );
@@ -1298,7 +1298,7 @@ impl PlanFileStore {
                 .check_configuration
                 .as_ref()
                 .context("plan has no configured checks")?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 snapshot.explicit.is_none(),
                 "Edit the ordered invocations in docs/checks.md to change check coverage"
             );
@@ -1338,7 +1338,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(session_id, &expected.plan_id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
         if self.read_working_document(session_id, &expected.plan_id)? != *expected {
             return Err(WorkingDocumentChanged.into());
         }
@@ -1401,7 +1401,7 @@ impl PlanFileStore {
     pub fn delete_session(&self, session_id: &str) -> Result<()> {
         let session_path = PathBuf::from(session_id);
         let mut component = session_path.components();
-        anyhow::ensure!(
+        crate::error::ensure!(
             matches!(component.next(), Some(std::path::Component::Normal(_)))
                 && component.next().is_none(),
             "invalid Harness session identifier"
@@ -1488,7 +1488,7 @@ impl PlanFileStore {
 fn read_optional_review_file(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 metadata.is_file(),
                 "plan review path is not a regular file: {}",
                 path.display()

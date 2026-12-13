@@ -1,8 +1,8 @@
 use super::PlanSourceDrift;
 use super::design::validate_relative_path;
 use super::{DeclarationDesign, design::ValidatedDesign};
-use anyhow::Result;
-use anyhow::{Context, ensure};
+use crate::error::Result;
+use crate::error::{Context, ensure};
 use forge_plan::design::DesignSources;
 use std::path::Path;
 

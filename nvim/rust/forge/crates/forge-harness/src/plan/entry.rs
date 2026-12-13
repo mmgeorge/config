@@ -13,7 +13,7 @@ impl PlanFileStore {
         document: Option<PlanDocument>,
         now_ms: i64,
     ) -> Result<PreparedPlan> {
-        anyhow::ensure!(!request.trim().is_empty(), "task objective is required");
+        crate::error::ensure!(!request.trim().is_empty(), "task objective is required");
         let checks_ready = crate::checks::ConfigSnapshot::load(&self.workspace).is_ok();
         let seeded = document.is_some();
         let mut document = document.unwrap_or_else(|| PlanDocument {

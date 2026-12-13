@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::Result;
 use rusqlite::{Connection, params};
 
 use super::{

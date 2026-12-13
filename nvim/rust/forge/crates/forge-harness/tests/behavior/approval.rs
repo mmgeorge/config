@@ -1,4 +1,4 @@
-use anyhow::Result;
+use forge_harness::error::Result;
 use forge_harness::permissions::{
     document::{CATEGORY_BASH, CATEGORY_MCP, PermissionDecision},
     store::PermissionStore,
@@ -136,7 +136,7 @@ fn malformed_permissions_block_a_rule_merge() -> Result<()> {
             PermissionDecision::Allow,
         )])
         .unwrap_err();
-    assert!(format!("{error:#}").contains("validate permission document"));
+    assert!(forge_harness::storage::distinct_cause_message(&error).contains("validate permission document"));
     assert_eq!(std::fs::read_to_string(path)?, "{ not json");
     Ok(())
 }
@@ -164,7 +164,10 @@ async fn invalid_shell_syntax_cannot_bypass_analysis_or_change_saved_rules() -> 
             .authorize(mode, command("probe 'unfinished"), None, None)
             .await
             .unwrap_err();
-        assert!(error.is::<forge_provider_api::permissions::CommandAnalysisError>());
+        assert!(matches!(
+            error.kind(),
+            forge_harness::HarnessError::CommandAnalysisError(_)
+        ));
         assert!(error.to_string().contains("shell_command_parse_error"));
         assert!(coordinator.pending_list()?.is_empty());
         assert_eq!(

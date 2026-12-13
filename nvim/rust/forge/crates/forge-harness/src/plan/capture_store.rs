@@ -2,7 +2,7 @@
 
 use super::{DeclarationFile, PlanFileStore, authoring::checked_destination, codec};
 use crate::storage::objects::ObjectStore;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,

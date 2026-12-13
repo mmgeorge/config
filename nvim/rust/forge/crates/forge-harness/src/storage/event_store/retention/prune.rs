@@ -1,5 +1,5 @@
 use crate::storage::SqliteStore;
-use anyhow::Result;
+use crate::error::Result;
 use forge_harness_storage::retention::sweep;
 
 impl SqliteStore {

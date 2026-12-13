@@ -2,7 +2,7 @@ mod configuration;
 mod discovery;
 mod selection;
 
-use anyhow::Result;
+use forge_checks::error::Result;
 use forge_checks::explicit::{
     Builtin, CaseAddress, Command, Definition, Invocation, Mapping, Mappings, Operation, Selector,
     SelectorType,

@@ -17,7 +17,7 @@ pub(crate) use forge_exchange::checks::completion;
 mod discovery;
 use forge_exchange::checks::model;
 pub(crate) mod explicit;
-mod failure;
+pub(crate) mod failure;
 mod output;
 pub(crate) mod owner;
 mod planned;
@@ -50,6 +50,7 @@ pub(crate) use queue::CompletionQueue;
 pub(crate) use reservation::CheckReservation;
 pub(crate) use reservation::MutationReservation;
 pub(crate) use supervisor::CheckAdmission;
+pub(crate) use supervisor::CommandTimeout;
 #[cfg(test)]
 pub(crate) use supervisor::test_support::hold_tool_check;
 pub use supervisor::{CheckSupervisor, CheckSupervisorContext};

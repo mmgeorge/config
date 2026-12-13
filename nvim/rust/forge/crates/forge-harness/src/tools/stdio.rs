@@ -1,6 +1,6 @@
 use super::ControlToolRegistry;
 use super::mcp::{CallResult, Empty, Initialization, Response, Tools};
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};

@@ -9,7 +9,7 @@ mod sources;
 mod typescript;
 
 use crate::DeclarationDesign;
-use anyhow::Result;
+use crate::error::Result;
 use forge_syntax::syntax::{
     DeclarationIndex, DeclarationPosition, DeclarationReference,
     DeclarationSymbol, LanguageSpec, SymbolVisibility, SyntaxLanguage,

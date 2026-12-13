@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 use crate::{
     RepositoryPath,
@@ -407,7 +407,7 @@ fn ensure_mergeable(
     match output.status.code() {
         Some(0) => Ok(()),
         Some(1) => Err(MergeConflict.into()),
-        _ => anyhow::bail!(
+        _ => crate::error::bail!(
             "merge conflict check failed: {}",
             String::from_utf8_lossy(&output.stderr)
         ),
@@ -450,7 +450,7 @@ pub(super) fn parse(bytes: &[u8], worktree: bool) -> Result<Vec<PathRecord>> {
             Some(b'R') => ChangeKind::Renamed,
             Some(b'C') => ChangeKind::Copied,
             Some(b'U') => ChangeKind::Unmerged,
-            _ => anyhow::bail!("unsupported raw comparison status"),
+            _ => crate::error::bail!("unsupported raw comparison status"),
         };
         let first =
             RepositoryPath::new(segment.next().context("comparison path missing")?.to_vec())?;

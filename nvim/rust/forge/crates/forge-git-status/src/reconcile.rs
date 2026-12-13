@@ -1,7 +1,7 @@
 use crate::StatusSection;
 use crate::document::{FileTarget, StatusDocument, context_cost, inventory};
 use crate::protocol::*;
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_git::snapshot::PathState;
 use std::collections::HashSet;
 
@@ -281,7 +281,7 @@ pub(crate) fn paths(
             };
             let start = doc
                 .path_position(kind, &previous.record.path)
-                .map_err(|_| anyhow::anyhow!("missing ordered file"))?;
+                .map_err(|_| crate::error::rejected!("missing ordered file"))?;
             let edit = splices
                 .entry((start, section_rank(kind)))
                 .or_insert_with(|| SectionEdit {

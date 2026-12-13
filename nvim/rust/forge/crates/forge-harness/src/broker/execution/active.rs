@@ -15,7 +15,7 @@ use crate::provider::{
     HarnessEvent, PromptMode, ProviderRequest, session_execution::InputPresentation,
 };
 use crate::timeline::stream::TimelinePatch;
-use anyhow::Result;
+use crate::error::Result;
 use forge_protocol::message::SessionEvent;
 use std::sync::Arc;
 
@@ -151,8 +151,8 @@ impl ActiveExchange {
         &mut self,
         outcome: ExchangeOutcome,
         now_ms: i64,
-        commit: impl FnOnce(&Exchange, Option<CheckpointSettlement<'_>>) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
+        commit: impl FnOnce(&Exchange, Option<CheckpointSettlement<'_>>) -> crate::error::Result<T>,
+    ) -> crate::error::Result<T> {
         self.record.commit_finish(outcome, now_ms, commit)
     }
 
@@ -160,7 +160,7 @@ impl ActiveExchange {
         &mut self,
         outcome: ExchangeOutcome,
         now_ms: i64,
-    ) -> anyhow::Result<()> {
+    ) -> crate::error::Result<()> {
         self.record.begin_finalization(outcome, now_ms)
     }
 
@@ -168,7 +168,7 @@ impl ActiveExchange {
         &mut self,
         outcome: ExchangeOutcome,
         now_ms: i64,
-    ) -> anyhow::Result<()> {
+    ) -> crate::error::Result<()> {
         self.record.settle_running_turns(outcome, now_ms)
     }
 

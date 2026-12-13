@@ -1,5 +1,5 @@
 use crate::storage::{RetainedRead, SqliteStore};
-use anyhow::Result;
+use crate::error::Result;
 use forge_exchange::{Exchange, ExchangeNode, ReadEvidence};
 use forge_harness_storage::exchange::read;
 use forge_provider_api::TurnAddress;

@@ -4,7 +4,7 @@ use forge_diff::patch::PatchStats;
 use forge_exchange::ExchangeState;
 
 use crate::transcript::TranscriptRenderer;
-use anyhow::Result;
+use crate::error::Result;
 use forge_buffer::{
     block::{BufferBlock, Decoration, TextPosition, TextRange},
     identity::BlockId,

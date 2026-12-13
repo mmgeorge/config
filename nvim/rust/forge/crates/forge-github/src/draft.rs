@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -208,7 +208,7 @@ impl DraftStore {
         let mut bytes = Vec::new();
         File::open(&self.path)?.read_to_end(&mut bytes)?;
         let value = serde_json::from_slice(&bytes).map_err(|error| {
-            anyhow::anyhow!("review draft is malformed and was preserved: {error}")
+            GithubError::Invalid(format!("review draft is malformed and was preserved: {error}"))
         })?;
         Ok(Some(value))
     }
@@ -376,7 +376,7 @@ mod tests {
         let error = store
             .update(|fields: &mut DraftFields<Review>| -> Result<()> {
                 fields.review.summary = Some("discarded".into());
-                anyhow::bail!("closure rejected the change")
+                crate::error::bail!("closure rejected the change")
             })
             .unwrap_err();
         assert!(error.to_string().contains("closure rejected the change"));

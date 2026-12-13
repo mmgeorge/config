@@ -1,7 +1,7 @@
 //! Preserve one check's authoritative inventory and optional source-only supplementation.
 
 use crate::checks::CheckOwnerFailure;
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_checks::discovery::{DiscoverMode, Discovery, TestItemId};
 use serde::{Deserialize, Serialize};
 
@@ -158,7 +158,7 @@ struct RawInventory {
 }
 
 impl TryFrom<RawInventory> for PlannedInventory {
-    type Error = anyhow::Error;
+    type Error = crate::ExchangeError;
 
     /// Reject missing check identities and unusable diagnostics before resolving restored entries.
     fn try_from(raw: RawInventory) -> Result<Self> {
@@ -284,7 +284,7 @@ mod tests {
         .unwrap();
         let mut inventory = PlannedInventory::new("tests".into(), Ok(primary)).unwrap();
         inventory.supplement(Err(CheckOwnerFailure::Worker(
-            anyhow::anyhow!("native static list unavailable").context("read source index"),
+            crate::error::rejected!("native static list unavailable").context("read source index"),
         )));
         let SupplementaryResult::Failed { reason: diagnostic } = &inventory.supplementary else {
             panic!("expected a retained discovery failure")

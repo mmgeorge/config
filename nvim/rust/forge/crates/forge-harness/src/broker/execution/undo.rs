@@ -30,7 +30,7 @@ impl ConversationRewind {
     /// The native request is idempotent, so a failed or uncertain attempt leaves the rollback
     /// uncommitted and a later attempt repeats the same rewind.
     pub(crate) async fn run(&mut self) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             execution::failure::same_retraction_task(
                 self.goal_controller.current()?.as_ref(),
                 self.expected_task.as_ref()
@@ -91,7 +91,7 @@ impl HarnessBroker {
         expected_latest: &str,
         recovering: bool,
     ) -> Result<ConversationRewind> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.agent_coordinator.active_count() == 0,
             "child execution must settle before conversation rollback"
         );
@@ -100,7 +100,7 @@ impl HarnessBroker {
         }
         let target = self.store.checkpoint_owner(&self.session.id, requested)?;
         let exchanges = self.store.list_exchange(&self.session.id)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             exchanges
                 .last()
                 .is_some_and(|exchange| exchange.id == expected_latest),
@@ -110,11 +110,11 @@ impl HarnessBroker {
             .iter()
             .position(|exchange| exchange.id == target)
             .context("rollback interaction disappeared")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             exchanges[position].disposition() == crate::exchange::HistoryDisposition::Current,
             "selected interaction has already been rolled back"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             exchanges.iter().all(|exchange| exchange.is_finished()),
             "cancel or finish active work before conversation rollback"
         );
@@ -143,7 +143,7 @@ impl HarnessBroker {
         &mut self,
         rewind: ConversationRewind,
     ) -> Result<Vec<SessionEvent>> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.session.id == rewind.session_id
                 && Arc::ptr_eq(&self.provider, &rewind.provider)
                 && Arc::ptr_eq(&self.observer.session_events(), &rewind.inbox)
@@ -154,7 +154,7 @@ impl HarnessBroker {
             "rollback owner changed during conversation rewind"
         );
         let exchanges = self.store.list_exchange(&self.session.id)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             exchanges
                 .last()
                 .is_some_and(|exchange| exchange.id == rewind.expected_latest)

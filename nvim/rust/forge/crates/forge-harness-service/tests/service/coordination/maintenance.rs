@@ -289,7 +289,7 @@ async fn replayed_cumulative_usage_charges_only_its_first_exchange() -> Result<(
             Some(cumulative.clone()),
             Some(total),
         )
-        .map_err(anyhow::Error::from)
+        .map_err(forge_harness::HarnessError::from)
     };
 
     let mut session = None;

@@ -28,9 +28,11 @@ impl GoalWorkspace {
         match reserved.run_reserved().await {
             Ok(workspace) => Ok(Self::Reserved(workspace)),
             Err(error)
-                if error
-                    .downcast_ref::<crate::workspace_lock::RepositoryAccessError>()
-                    .is_some_and(crate::workspace_lock::RepositoryAccessError::is_busy) =>
+                if matches!(
+                    error.kind(),
+                    crate::error::HarnessError::RepositoryAccessError(error)
+                        if error.is_busy()
+                ) =>
             {
                 Ok(Self::Unprotected {
                     checkpoint: unprotected.run().await?,

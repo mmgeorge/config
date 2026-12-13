@@ -1684,7 +1684,7 @@ mod native_agent_replay_tests {
     }
 
     #[tokio::test]
-    async fn capture_failure_preserves_output_and_explains_missing_errors() -> anyhow::Result<()> {
+    async fn capture_failure_preserves_output_and_explains_missing_errors() -> crate::failure::Result<()> {
         let scope = InvocationScope::new(
             forge_provider_api::testing::root_thread("session"),
             "exchange",
@@ -1766,7 +1766,7 @@ mod native_agent_replay_tests {
     }
 
     #[tokio::test]
-    async fn descriptor_updates_publish_normalized_arguments_once() -> anyhow::Result<()> {
+    async fn descriptor_updates_publish_normalized_arguments_once() -> crate::failure::Result<()> {
         let scope = InvocationScope::new(
             forge_provider_api::testing::root_thread("session"),
             "exchange",
@@ -1973,7 +1973,7 @@ mod native_agent_replay_tests {
     /// Replay native envelopes through the decoder and collect published observations.
     async fn replay(
         events: impl IntoIterator<Item = SessionEvent>,
-    ) -> anyhow::Result<Vec<forge_provider_api::ProviderEvent>> {
+    ) -> crate::failure::Result<Vec<forge_provider_api::ProviderEvent>> {
         let scope = InvocationScope::new(
             forge_provider_api::testing::root_thread("session"),
             "exchange",
@@ -1991,7 +1991,7 @@ mod native_agent_replay_tests {
             decoder
                 .decode(&event, &mut output, &writer)
                 .await
-                .map_err(|error| anyhow::anyhow!("{} was refused: {error}", event.event_type))?;
+                .map_err(|error| crate::CopilotError::Rejected(format!("{} was refused: {error}", event.event_type)))?;
         }
         let mut published = Vec::new();
         while let Some(envelope) = stream.try_next()? {
@@ -2001,7 +2001,7 @@ mod native_agent_replay_tests {
     }
 
     #[tokio::test]
-    async fn native_child_events_do_not_enter_the_root_stream() -> anyhow::Result<()> {
+    async fn native_child_events_do_not_enter_the_root_stream() -> crate::failure::Result<()> {
         let published = replay(search_subagent()).await?;
         assert!(
             !published
@@ -2030,7 +2030,7 @@ mod native_agent_replay_tests {
     /// published it again under the native event identity, so the transcript drew two
     /// `Context compacted` rows for one compaction.
     #[tokio::test]
-    async fn root_compaction_notifications_are_left_to_the_compaction_monitor() -> anyhow::Result<()>
+    async fn root_compaction_notifications_are_left_to_the_compaction_monitor() -> crate::failure::Result<()>
     {
         let published = replay([
             native(

@@ -1,5 +1,5 @@
 use crate::transport::connection::CodexConnection;
-use anyhow::{Context, Result};
+use crate::error::CodexError;
 use forge_process::process;
 use forge_provider_api::{ProviderError, error::RuntimeLaunchFailure};
 use process_wrap::tokio::ChildWrapper;
@@ -11,6 +11,8 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
+
+type Result<T> = std::result::Result<T, CodexError>;
 
 /// Retain what the app-server writes to its diagnostic pipe while the server runs.
 struct DiagnosticReader {
@@ -53,7 +55,7 @@ impl DiagnosticReader {
             self.task.take();
             match result {
                 Err(error) if !error.is_cancelled() => {
-                    return Err(error).context("collect Codex diagnostic reader");
+                    return Err(CodexError::DiagnosticReader(error));
                 }
                 _ => {}
             }
@@ -90,11 +92,11 @@ impl CodexAppServer {
     async fn collect(&mut self) -> Result<()> {
         self.child
             .start_kill()
-            .context("terminate shared Codex app-server")?;
+            .map_err(CodexError::TerminateServer)?;
         self.child
             .wait()
             .await
-            .context("collect shared Codex app-server")?;
+            .map_err(CodexError::CollectServer)?;
         self.diagnostics.stop().await
     }
 
@@ -209,10 +211,9 @@ impl CodexRuntime {
     /// Connect one session channel without starting another app-server.
     pub async fn connect(&self) -> Result<CodexConnection> {
         let mut server = self.server.lock().await;
-        anyhow::ensure!(
-            !self.closed.load(Ordering::Acquire),
-            "shared Codex runtime is shut down"
-        );
+        if self.closed.load(Ordering::Acquire) {
+            return Err(CodexError::RuntimeClosed);
+        }
         let command = match &self.source {
             ServerSource::Managed(command) => command,
             ServerSource::Local { port, models } => {
@@ -236,12 +237,10 @@ impl CodexRuntime {
         let endpoint = server
             .as_ref()
             .map(|server| server.endpoint.clone())
-            .context("shared Codex app-server did not retain its endpoint")?;
+            .ok_or(CodexError::MissingEndpoint)?;
         loop {
-            crate::operation::check().map_err(anyhow::Error::from)?;
-            let result = CodexConnection::connect(&endpoint)
-                .await
-                .map_err(anyhow::Error::from);
+            crate::operation::check()?;
+            let result = CodexConnection::connect(&endpoint).await;
             match result {
                 Ok(mut connection) => {
                     connection.models = server
@@ -256,12 +255,13 @@ impl CodexRuntime {
                         && let Some(status) = running
                             .child
                             .try_wait()
-                            .context("collect Codex app-server during startup")?
+                            .map_err(CodexError::StartupCollection)?
                     {
-                        anyhow::bail!(
-                            "shared Codex app-server exited during startup with {status}: {error:#}\n{}",
-                            running.diagnostic()
-                        );
+                        return Err(CodexError::StartupExit {
+                            status,
+                            error,
+                            diagnostics: running.diagnostic(),
+                        });
                     }
                     // The websocket is not listening yet. Retry a failed connection inside
                     // the adapter; established sessions use pushed native observations.
@@ -284,13 +284,13 @@ impl CodexRuntime {
 
     fn start(&self, command: &[String]) -> Result<CodexAppServer> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
-            .context("reserve a loopback port for the shared Codex app-server")?;
+            .map_err(CodexError::ReservePort)?;
         let address = listener.local_addr()?;
         drop(listener);
         let endpoint = format!("ws://{address}");
         let (program, argument_list) = command
             .split_first()
-            .context("Codex provider launch command is empty")?;
+            .ok_or(CodexError::EmptyCommand)?;
         let mut command = process::command(program, argument_list);
         command
             .arg("--listen")
@@ -314,10 +314,10 @@ impl CodexRuntime {
         })?;
         // SAFETY: Taking stderr preserves the process identity and lifecycle owned by the wrappers.
         let stderr_pipe = unsafe { child.try_inner_child_mut() }
-            .context("owned Codex app-server has no native child")?
+            .ok_or(CodexError::MissingChild)?
             .stderr
             .take()
-            .context("owned Codex app-server has no stderr pipe")?;
+            .ok_or(CodexError::MissingStderr)?;
         Ok(CodexAppServer {
             models: Default::default(),
             child,

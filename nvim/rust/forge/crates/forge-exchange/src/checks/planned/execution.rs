@@ -2,7 +2,7 @@
 
 use super::inventory::{InventoryResult, PlannedInventory};
 use super::resolution::{Outcome, Resolution};
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_checks::discovery::{DiscoverMode, TestItemId, TestSelection};
 use forge_checks::results::CaseStatus;
 use forge_plan::{PlanTestChange, PlanTestFile};
@@ -67,7 +67,7 @@ impl PlannedTestExecution {
     ) -> Result<()> {
         if let Some(inputs) = &self.inputs {
             inputs.validate_context(
-                context.ok_or_else(|| anyhow::anyhow!("planned execution has no run context"))?,
+                context.ok_or_else(|| crate::error::rejected!("planned execution has no run context"))?,
                 &self.test_scopes,
             )?;
             inputs.verification().validate_owner(owner, workspace)?;
@@ -356,7 +356,7 @@ struct RawExecution {
 }
 
 impl TryFrom<RawExecution> for PlannedTestExecution {
-    type Error = anyhow::Error;
+    type Error = crate::ExchangeError;
 
     /// Reject mismatched inventories and outcomes that claim impossible presence or absence.
     fn try_from(raw: RawExecution) -> Result<Self> {
@@ -376,7 +376,7 @@ impl TryFrom<RawExecution> for PlannedTestExecution {
                 result
                     .inputs
                     .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("planned resolution inputs are missing"))?
+                    .ok_or_else(|| crate::error::rejected!("planned resolution inputs are missing"))?
                     .validate_snapshot(snapshot)?;
             }
             ResolutionState::Invalidated {
@@ -397,7 +397,7 @@ impl TryFrom<RawExecution> for PlannedTestExecution {
         let inputs = result
             .inputs
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("planned resolution inputs are missing"))?;
+            .ok_or_else(|| crate::error::rejected!("planned resolution inputs are missing"))?;
         let expected_checks = if result.needs_discovery() {
             inputs.participants()
         } else {

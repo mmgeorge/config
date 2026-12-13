@@ -17,14 +17,20 @@ enum LiveHostRejection {
     MultipleMutations,
 }
 
-fn live_host_failure(error: &anyhow::Error) -> ProviderError {
+impl From<LiveHostRejection> for crate::error::HarnessError {
+    fn from(error: LiveHostRejection) -> Self {
+        Self::Rejected(error.to_string())
+    }
+}
+
+fn live_host_failure(error: &crate::error::HarnessError) -> ProviderError {
     use forge_provider_api::error::{ProviderFailure, ProviderFailureKind, ProviderOperation};
-    if error.is::<LiveHostRejection>() {
+    if matches!(error.kind(), crate::error::HarnessError::Rejected(_)) {
         ProviderError::from(ProviderFailure::new(
             ProviderOperation::TurnStart,
             ProviderFailureKind::Rejected,
         ))
-    } else if error.is::<rusqlite::Error>() {
+    } else if matches!(error.kind(), crate::error::HarnessError::Sqlite(_)) {
         ProviderError::from(
             ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Runtime)
                 .at_phase(
@@ -35,7 +41,7 @@ fn live_host_failure(error: &anyhow::Error) -> ProviderError {
     } else {
         crate::provider::lifecycle_error::classify_source(
             ProviderOperation::TurnStart,
-            error.as_ref(),
+            error,
         )
     }
 }
@@ -92,13 +98,13 @@ impl HarnessBroker {
         }
         if !request.batch.completion.host_file_changes.is_empty() {
             let committed = (|| -> Result<_> {
-                anyhow::ensure!(transaction.live_host.is_none(), LiveHostRejection::Busy);
-                anyhow::ensure!(
+                crate::error::ensure!(transaction.live_host.is_none(), LiveHostRejection::Busy);
+                crate::error::ensure!(
                     request.batch.completion.host_file_changes.len() == 1,
                     LiveHostRejection::MultipleMutations
                 );
                 let change = &request.batch.completion.host_file_changes[0];
-                anyhow::ensure!(
+                crate::error::ensure!(
                     change.scope == request.scope && change.call_id == request.call_id,
                     "live file effect crosses original callback ownership"
                 );
@@ -155,7 +161,7 @@ impl HarnessBroker {
             return Ok(ForegroundAction::Wait);
         }
         let prepared = (|| -> Result<_> {
-            anyhow::ensure!(transaction.live_host.is_none(), LiveHostRejection::Busy);
+            crate::error::ensure!(transaction.live_host.is_none(), LiveHostRejection::Busy);
             let task = self
                 .task_controller
                 .current()?
@@ -203,7 +209,7 @@ impl HarnessBroker {
                     },
                 ))
             } else {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     completion.plan_edit.len() + completion.design_patch.len() == 1,
                     LiveHostRejection::MultipleMutations
                 );
@@ -258,11 +264,11 @@ impl HarnessBroker {
         let (TurnTransaction::Running { transaction, .. }
         | TurnTransaction::Finalizing { transaction, .. }) = dispatch
         else {
-            anyhow::bail!("live host effect lost its foreground");
+            crate::error::bail!("live host effect lost its foreground");
         };
         if result
             .as_ref()
-            .is_err_and(|error| error.is::<crate::plan::resolution_deadline::ResolutionTimeout>())
+            .is_err_and(|error| matches!(error.kind(), crate::error::HarnessError::ResolutionTimeout(_)))
         {
             let mut live = transaction
                 .live_host
@@ -320,7 +326,7 @@ impl HarnessBroker {
             let status = self.live_interaction_status(Some(interaction))?;
             self.presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                 .publish_plan_submission(
                     interaction,
                     projection.source_start,
@@ -354,7 +360,7 @@ impl HarnessBroker {
         let (TurnTransaction::Running { transaction, .. }
         | TurnTransaction::Finalizing { transaction, .. }) = dispatch
         else {
-            anyhow::bail!("live mutation lost its foreground");
+            crate::error::bail!("live mutation lost its foreground");
         };
         let live = transaction
             .live_host
@@ -405,7 +411,7 @@ impl HarnessBroker {
         let (TurnTransaction::Running { transaction, .. }
         | TurnTransaction::Finalizing { transaction, .. }) = dispatch
         else {
-            anyhow::bail!("live host publication lost its foreground");
+            crate::error::bail!("live host publication lost its foreground");
         };
         let mut live = transaction
             .live_host

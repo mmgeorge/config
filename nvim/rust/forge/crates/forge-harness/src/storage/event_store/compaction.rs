@@ -4,7 +4,7 @@ use crate::{
     storage::{AutomaticCompactionSource, RetainedCompaction, SqliteStore},
     timeline::SessionEventRecord,
 };
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 pub(super) use compaction::{Scope, settle_running, unconfirm_detached_session};
 use forge_harness_storage::compaction::{self, DisplayFacts};
 use forge_provider_api::{Compaction, TurnAddress};

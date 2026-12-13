@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::num::NonZeroU32;
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use merman::{
     MermaidEngine, OperationControl, ParseOptions, PngRequest, RenderOutput, RenderRequest,
     Renderer, SourcePresentationConfig, SvgRequest,
@@ -96,9 +96,12 @@ pub(super) fn write(
     let fonts = NativeFontOptions::default()
         .with_system_fonts(true)
         .load(&control)
-        .context("Load fonts for the plan diagram")?;
+        .map_err(|source| crate::HostError::Diagram { operation: "Load fonts for the plan diagram", source: Box::new(source) })?;
     let environment =
-        merman::svg::SvgEnvironment::deterministic().with_native_font_context(fonts)?;
+        merman::svg::SvgEnvironment::deterministic().with_native_font_context(fonts).map_err(|source| crate::HostError::Diagram {
+            operation: "Configure fonts for the plan diagram",
+            source: Box::new(source),
+        })?;
     let config = diagram_theme()?;
     let renderer = Renderer::new()
         .with_presentation_engine(MermaidEngine::new().with_site_config(config))
@@ -120,7 +123,7 @@ pub(super) fn write(
         .render(RenderRequest::png(&source, control, request))
         .context("Render Mermaid plan flow")?
     else {
-        anyhow::bail!("Expected a Mermaid plan flow");
+        crate::error::bail!("Expected a Mermaid plan flow");
     };
     let plan = image.plan();
     let png = match grid {
@@ -141,7 +144,7 @@ fn align_to_grid(png: Vec<u8>, width: u32, height: u32, grid: &InlineGrid) -> Re
         return Ok(png);
     }
 
-    let image = Pixmap::decode_png(&png).context("Decode diagram PNG for padding")?;
+    let image = Pixmap::decode_png(&png).map_err(|source| crate::HostError::Diagram { operation: "Decode diagram PNG for padding", source: Box::new(source) })?;
     let mut canvas = Pixmap::new(padded_width, padded_height).context("Allocate padded diagram")?;
     canvas.fill(Color::BLACK);
     canvas.draw_pixmap(
@@ -152,7 +155,7 @@ fn align_to_grid(png: Vec<u8>, width: u32, height: u32, grid: &InlineGrid) -> Re
         Transform::identity(),
         None,
     );
-    canvas.encode_png().context("Encode padded diagram PNG")
+    canvas.encode_png().map_err(|source| crate::HostError::Diagram { operation: "Encode padded diagram PNG", source: Box::new(source) })
 }
 
 #[cfg(test)]

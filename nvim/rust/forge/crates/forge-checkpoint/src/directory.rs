@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 use super::{CheckpointFile, CheckpointRecord};
 use crate::objects::ObjectStore;
@@ -79,7 +79,7 @@ pub fn capture_directory(
                     mode,
                 )
             } else {
-                anyhow::bail!(
+                crate::error::bail!(
                     "workspace snapshot cannot capture special file {}",
                     path.display()
                 );

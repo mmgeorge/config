@@ -1,6 +1,6 @@
 use crate::exchange::{Exchange, TerminalTurn};
 use crate::turn::TurnState;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_provider_api::{CompletedTurn, TurnAddress};
 
 use super::SqliteStore;
@@ -336,8 +336,8 @@ mod tests {
             .save_terminal_turn(&exchange, &terminal, &[])
             .unwrap_err();
         assert!(
-            format!("{error:#}").contains("terminal exchange rejected"),
-            "{error:#}"
+            crate::storage::distinct_cause_message(&error).contains("terminal exchange rejected"),
+            "{error}"
         );
         assert_eq!(terminal_rows(&store, turn_id)?, before);
         assert!(exchange.can_apply_terminal_turn(&terminal));
@@ -518,7 +518,7 @@ mod tests {
             .save_retained_terminal_turn(&exchange, &terminal)
             .err()
             .context("fixture must reject final usage after staging the native receipt")?;
-        assert!(format!("{failure:#}").contains("rejected_late_usage.receipt"));
+        assert!(crate::storage::distinct_cause_message(&failure).contains("rejected_late_usage.receipt"));
         assert_eq!(turn()?, (None, 3, None, 1));
         assert_eq!(summary()?, (4, 3, None, 3, 1));
         assert!(exchange.can_apply_terminal_turn(&terminal));
@@ -610,7 +610,7 @@ mod tests {
             .save_settled_terminal_turn(&exchange.session_id, &address, &received, 18)
             .err()
             .context("late usage trigger must fail")?;
-        assert!(format!("{failure:#}").contains("late usage rejected"));
+        assert!(crate::storage::distinct_cause_message(&failure).contains("late usage rejected"));
         assert_eq!(retained_turn(&store, turn_id)?, before);
         assert_eq!(retained_tool(&store, turn_id)?, original_tool);
         assert!(!store.settled_terminal_replay(&exchange.session_id, &address, &received)?);
@@ -668,7 +668,7 @@ mod tests {
             let error = store
                 .settled_terminal_replay(&exchange.session_id, &address, &conflict)
                 .expect_err("an evicted receipt must retain all its original facts");
-            assert!(format!("{error:#}").contains("collected turn result cannot change"));
+            assert!(crate::storage::distinct_cause_message(&error).contains("collected turn result cannot change"));
             assert!(
                 store
                     .save_settled_terminal_turn(&exchange.session_id, &address, &conflict, 19)

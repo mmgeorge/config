@@ -1,7 +1,19 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use std::result::Result;
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub(crate) enum CopilotMessageStateError {
+    #[error("Copilot message changed phase from {from:?} to {to:?}")]
+    PhaseConflict { from: CopilotPhaseMetadata, to: CopilotPhaseMetadata },
+    #[error("Copilot message identity is empty")]
+    EmptyIdentity,
+    #[error("completed Copilot message rejects a text delta")]
+    CompletedDelta,
+    #[error("completed Copilot message rejects a conflicting snapshot")]
+    ConflictingSnapshot,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CopilotPhase {
@@ -27,14 +39,16 @@ impl CopilotPhaseMetadata {
         }
     }
 
-    fn reconcile(&mut self, incoming: Self) -> Result<()> {
+    fn reconcile(&mut self, incoming: Self) -> Result<(), CopilotMessageStateError> {
         if incoming == Self::Missing {
             return Ok(());
         }
-        ensure!(
-            !matches!(self, Self::Known(_)) || *self == incoming,
-            "Copilot message changed phase from {self:?} to {incoming:?}"
-        );
+        if matches!(self, Self::Known(_)) && *self != incoming {
+            return Err(CopilotMessageStateError::PhaseConflict {
+                from: self.clone(),
+                to: incoming,
+            });
+        }
         *self = incoming;
         Ok(())
     }
@@ -82,8 +96,10 @@ impl CopilotMessageStore {
         id: &str,
         phase: CopilotPhaseMetadata,
         root: bool,
-    ) -> Result<&mut CopilotMessageState> {
-        ensure!(!id.is_empty(), "Copilot message identity is empty");
+    ) -> Result<&mut CopilotMessageState, CopilotMessageStateError> {
+        if id.is_empty() {
+            return Err(CopilotMessageStateError::EmptyIdentity);
+        }
         let order = self.message.len();
         let message = self
             .message
@@ -121,20 +137,24 @@ impl CopilotMessageStore {
         Some((id, text))
     }
 
-    pub fn append(message: &mut CopilotMessageState, text: &str) -> Result<()> {
-        ensure!(
-            !message.completed,
-            "completed Copilot message rejects a text delta"
-        );
+    pub fn append(
+        message: &mut CopilotMessageState,
+        text: &str,
+    ) -> Result<(), CopilotMessageStateError> {
+        if message.completed {
+            return Err(CopilotMessageStateError::CompletedDelta);
+        }
         Arc::make_mut(&mut message.text).push_str(text);
         Ok(())
     }
 
-    pub fn complete(message: &mut CopilotMessageState, text: &str) -> Result<()> {
-        ensure!(
-            !message.completed || message.text.as_str() == text,
-            "completed Copilot message rejects a conflicting snapshot"
-        );
+    pub fn complete(
+        message: &mut CopilotMessageState,
+        text: &str,
+    ) -> Result<(), CopilotMessageStateError> {
+        if message.completed && message.text.as_str() != text {
+            return Err(CopilotMessageStateError::ConflictingSnapshot);
+        }
         if message.text.as_str() != text {
             message.text = Arc::new(text.to_owned());
         }
@@ -148,7 +168,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn interruption_preserves_text_and_checks_late_completions() -> Result<()> {
+    fn interruption_preserves_text_and_checks_late_completions() -> Result<(), CopilotMessageStateError> {
         let mut store = CopilotMessageStore::default();
         let message = store.observe("thread", "reply", CopilotPhaseMetadata::Missing, true)?;
         CopilotMessageStore::append(message, "α reply")?;

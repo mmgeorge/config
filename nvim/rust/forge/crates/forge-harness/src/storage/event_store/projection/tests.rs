@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_buffer::{
     identity::{BlockId, FoldId, TargetId},
     width::WidthProfile,
@@ -206,7 +206,7 @@ fn target(targets: Vec<SavedTranscriptTarget>, block: &str) -> Result<SavedTrans
             return Ok(target);
         }
     }
-    anyhow::bail!("missing target {block}")
+    crate::error::bail!("missing target {block}")
 }
 
 /// Reading a tool must not hydrate the exchange bodies. The SQL guard makes hidden reads fail.
@@ -227,7 +227,7 @@ fn tool_detail_skips_unrelated_prompt_response_and_notice_bodies() -> Result<()>
         target: children, ..
     } = store.saved_transcript_detail("session", &width, SHOWN, thought)?
     else {
-        anyhow::bail!("could not expand the thought section");
+        crate::error::bail!("could not expand the thought section");
     };
     let tool = target(children, "history-tools:8")?;
     connection.flush_prepared_statement_cache();
@@ -249,7 +249,7 @@ fn tool_detail_skips_unrelated_prompt_response_and_notice_bodies() -> Result<()>
     let SavedTranscriptDetail::Ok { block, .. } =
         store.saved_transcript_detail("session", &width, SHOWN, tool)?
     else {
-        anyhow::bail!("could not expand the tool");
+        crate::error::bail!("could not expand the tool");
     };
     assert!(
         block

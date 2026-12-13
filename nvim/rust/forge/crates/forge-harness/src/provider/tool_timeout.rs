@@ -1,5 +1,5 @@
 use super::{HarnessEvent, ProviderEvent, ToolAddress};
-use anyhow::{Result, anyhow};
+use crate::error::Result;
 use forge_provider_api::{ItemCompletion, ItemEvent, ItemStart, ToolItemEvent, TurnEvent};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{
@@ -50,7 +50,7 @@ impl WriteScopeDrain {
                     .0
                     .state
                     .lock()
-                    .map_err(|_| anyhow!("tool deadline lock poisoned"))?;
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("tool deadline lock poisoned")))?;
                 if state.permission_calls == 0
                     && state.approved.is_empty()
                     && state
@@ -235,8 +235,8 @@ impl ToolWatchdog {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow!("tool deadline lock poisoned"))?;
-        anyhow::ensure!(
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("tool deadline lock poisoned")))?;
+        crate::error::ensure!(
             !state.permission_drain,
             "write-scope drain already owns this turn"
         );
@@ -253,7 +253,7 @@ impl ToolWatchdog {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow!("tool deadline lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("tool deadline lock poisoned")))?;
         if state.permission_drain {
             return Ok(None);
         }
@@ -329,7 +329,7 @@ impl ToolWatchdog {
             let mut state = self
                 .state
                 .lock()
-                .map_err(|_| anyhow!("tool deadline lock poisoned"))?;
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("tool deadline lock poisoned")))?;
             if !state.idle_retired {
                 state.foreground_finished = false;
                 state.active_native = Some(turn);
@@ -355,7 +355,7 @@ impl ToolWatchdog {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow!("tool deadline lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("tool deadline lock poisoned")))?;
         if (state.foreground_finished || state.idle_retired) && !state.tools.contains_key(&address)
         {
             return Ok(());
@@ -502,7 +502,7 @@ impl ToolWatchdog {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow!("tool deadline lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("tool deadline lock poisoned")))?;
         let admitted = state
             .tools
             .keys()
@@ -594,7 +594,7 @@ impl ToolWatchdog {
             if !self
                 .state
                 .lock()
-                .map_err(|_| anyhow!("tool deadline lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("tool deadline lock poisoned")))?
                 .foreground_attached
             {
                 return Ok(());
@@ -607,7 +607,7 @@ impl ToolWatchdog {
     fn set_foreground_attached(&self, attached: bool) -> Result<()> {
         self.state
             .lock()
-            .map_err(|_| anyhow!("tool deadline lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("tool deadline lock poisoned")))?
             .foreground_attached = attached;
         self.changed.notify_waiters();
         Ok(())
@@ -618,7 +618,7 @@ impl ToolWatchdog {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow!("tool deadline lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("tool deadline lock poisoned")))?;
         state.idle_retired = true;
         state.foreground_finished = true;
         drop(state);
@@ -641,7 +641,7 @@ impl ToolWatchdog {
         Ok(self
             .state
             .lock()
-            .map_err(|_| anyhow!("tool expiration lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("tool expiration lock poisoned")))?
             .expiration
             .clone())
     }
@@ -656,7 +656,7 @@ impl ToolWatchdog {
                 let state = self
                     .state
                     .lock()
-                    .map_err(|_| anyhow!("tool deadline lock poisoned"))?;
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("tool deadline lock poisoned")))?;
                 if state.idle_retired {
                     return Ok(false);
                 }
@@ -673,7 +673,7 @@ impl ToolWatchdog {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow!("tool deadline lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("tool deadline lock poisoned")))?;
         for (tool, deadline) in state.tools.iter_mut() {
             if &tool.turn == address && deadline.is_foreground() {
                 *deadline = ToolDeadline::Finished;
@@ -701,7 +701,7 @@ impl ToolWatchdog {
                 let state = self
                     .state
                     .lock()
-                    .map_err(|_| anyhow!("tool deadline lock poisoned"))?;
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("tool deadline lock poisoned")))?;
                 let next = state
                     .tools
                     .iter()
@@ -727,7 +727,7 @@ impl ToolWatchdog {
             tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(deadline) => {
-                    let mut state = self.state.lock().map_err(|_| anyhow!("tool deadline lock poisoned"))?;
+                    let mut state = self.state.lock().map_err(|_| crate::error::HarnessError::Rejected(format!("tool deadline lock poisoned")))?;
                     if matches!(state.tools.get(&address), Some(ToolDeadline::Running { deadline, .. }) if *deadline <= Instant::now()) {
                         let timeout = state.expiration.get_or_insert_with(|| ToolTimeout {
                             address, title, duration: self.duration, reported: self.timeout_reported.clone(),
@@ -745,7 +745,7 @@ impl ToolWatchdog {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow!("tool deadline lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("tool deadline lock poisoned")))?;
         // A certified continuation can start between host commit and result delivery.
         if state.active_native.is_none() {
             for deadline in state.tools.values_mut() {

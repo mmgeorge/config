@@ -101,7 +101,7 @@ impl super::MockProvider {
         &self,
         provider: &str,
         model: &str,
-    ) -> anyhow::Result<mpsc::UnboundedReceiver<PromptRequest>> {
+    ) -> forge_harness::error::Result<mpsc::UnboundedReceiver<PromptRequest>> {
         let catalog = super::catalog();
         let id = catalog.select(provider)?;
         let (peer, received) = recording_provider(catalog.descriptor(&id)?);

@@ -61,7 +61,7 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionControlle
     controller
         .presentation
         .lock()
-        .map_err(|_| anyhow::anyhow!("question fixture presentation unavailable"))?
+        .map_err(|_| crate::error::HarnessError::Rejected(format!("question fixture presentation unavailable")))?
         .update_live(
             Some(exchange),
             crate::session::state_machine::SessionPhase::Idle,
@@ -97,7 +97,7 @@ fn close_fixture_exchange(
     controller
         .presentation
         .lock()
-        .map_err(|_| anyhow::anyhow!("question fixture presentation unavailable"))?
+        .map_err(|_| crate::error::HarnessError::Rejected(format!("question fixture presentation unavailable")))?
         .update_live(
             Some(exchange),
             crate::session::state_machine::SessionPhase::Idle,
@@ -152,12 +152,12 @@ async fn resolved_chat_continuation_dispatches_without_entering_the_user_queue()
         )
         .await?;
     let crate::provider::mock_response::MockReply::Held { id } = held else {
-        anyhow::bail!("missing continuation hold")
+        crate::error::bail!("missing continuation hold")
     };
     let (sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move {
         while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), crate::error::HarnessError>(())
     });
     {
         let history = crate::storage::HistoryReader::current(&controller.data_root)?;

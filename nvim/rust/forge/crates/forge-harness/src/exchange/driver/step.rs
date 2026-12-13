@@ -493,7 +493,7 @@ impl ExchangeDriver {
         // provider to stop a turn. Child agents are the one exception, because a root
         // interrupt does not reach their sessions.
         let mut interrupt = !child_work;
-        let result = (|| -> anyhow::Result<_> {
+        let result = (|| -> crate::error::Result<_> {
             let mut observed = Vec::new();
             background_interrupt = match state.foreground.as_ref() {
                 Some(runtime) => runtime
@@ -509,7 +509,7 @@ impl ExchangeDriver {
             if let Some(pause) = pause {
                 let task = task
                     .as_ref()
-                    .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+                    .map_err(|error| crate::error::HarnessError::Rejected(format!("{error:#}")))?;
                 pause.validate_target(task.as_ref())?;
             }
             let selected = task.as_ref().ok().and_then(Option::as_ref);
@@ -825,12 +825,12 @@ impl ExchangeDriver {
             Ok(committed) => committed,
             Err(error) => {
                 publish_control(cleanup_events, None, env.context(step), &id);
-                if let Some(failure) = error.downcast_ref::<CommandFailure>() {
+                if let crate::error::HarnessError::CommandFailure(failure) = error.kind() {
                     self.commands
                         .finish(queued, Err(failure.clone()), session_id, step);
                     return;
                 }
-                if let Some(failure) = error.downcast_ref::<TaskCommandFailure>() {
+                if let crate::error::HarnessError::TaskCommandFailure(failure) = error.kind() {
                     self.commands.finish(
                         queued,
                         Err(CommandFailure::Task(failure.clone())),
@@ -1075,7 +1075,7 @@ impl ExchangeDriver {
             let permissions = broker.lock().await.permission_coordinator();
             failed_foregrounds.spawn(collect_failed_foreground(
                 Some(runtime),
-                anyhow::anyhow!("foreground state cannot be committed after owner storage failure"),
+                crate::error::HarnessError::Rejected(format!("foreground state cannot be committed after owner storage failure")),
                 ForegroundRetirement::Interrupt,
                 permissions,
                 session_id.clone(),

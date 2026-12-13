@@ -55,7 +55,7 @@ pub(crate) struct SessionObservationInbox {
 
 impl SessionObservationInbox {
     /// Match only the native loss already owned by this generation's observer.
-    pub(crate) fn is_terminal_failure(&self, error: &anyhow::Error) -> bool {
+    pub(crate) fn is_terminal_failure(&self, error: &crate::error::HarnessError) -> bool {
         let Some(ObservationEnd::Lost { failure }) = self.end() else {
             return false;
         };
@@ -591,7 +591,7 @@ mod tests {
     use crate::provider::ScopeOwner;
 
     use super::*;
-    use anyhow::Result;
+    use crate::error::Result;
 
     /// Create an original-owner tool observation for deadline fixtures.
     fn tool_observation(
@@ -704,7 +704,7 @@ mod tests {
                 tokio::spawn(async move { running.run_once(input, sink, &store).await });
             tokio::select! {
                 started = crate::provider::test_support::wait_gate(&started) => started?,
-                outcome = &mut result => anyhow::bail!("timeout fixture settled before native start: {:?}", outcome?),
+                outcome = &mut result => crate::error::bail!("timeout fixture settled before native start: {:?}", outcome?),
             }
             Ok(Self {
                 _directory: directory,

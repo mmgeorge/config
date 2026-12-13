@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use rusqlite::{Connection, Row, params};
 
 use super::{PlanRow, PlanState};
@@ -151,8 +152,11 @@ mod tests {
         transaction.execute("UPDATE plan SET state = 256", [])?;
         assert!(counts(&transaction)?.is_empty());
         let error = get(&transaction, &plan.id).unwrap_err();
-        let rusqlite::Error::FromSqlConversionFailure(_, _, source) = error.downcast()? else {
-            anyhow::bail!("expected SQLite conversion failure");
+        let crate::StorageError::Sqlite(
+            rusqlite::Error::FromSqlConversionFailure(_, _, source),
+        ) = error
+        else {
+            crate::bail!("expected SQLite conversion failure");
         };
         assert_eq!(
             source.downcast_ref::<UnknownStateCode>(),

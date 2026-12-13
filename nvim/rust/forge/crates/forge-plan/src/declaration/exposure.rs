@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::Path;
 
-use anyhow::Result;
+use crate::error::Result;
 use forge_syntax::syntax::{DeclarationRole, SymbolVisibility};
 
 use super::{DeclarationResolution, DeclarationResolver, IndexedFile};
@@ -235,7 +235,7 @@ pub fn snapshot_symbols(
         .filter(|(path, _)| path.ends_with(".lua"))
     {
         let index =
-            crate::analysis::index(path, text).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            crate::analysis::index(path, text).map_err(|error| crate::error::rejected!("{error:?}"))?;
         for symbol in index
             .symbol
             .iter()

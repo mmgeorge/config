@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_buffer::identity::BlockId;
 use forge_buffer::width::WidthProfile;
 use rusqlite::Connection;

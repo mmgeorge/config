@@ -4,7 +4,7 @@
 
 use std::{hint::black_box, path::Path, time::Instant};
 
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::{
     session::state_machine::SessionPhase, storage::SqliteStore, timeline::stream::TimelineStream,
 };
@@ -14,7 +14,7 @@ const SAMPLE_COUNT: usize = 5;
 /// Read one exchange as diagnostic input and measure independent processing stages.
 fn main() -> Result<()> {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
-    anyhow::ensure!(
+    forge_harness::error::ensure!(
         arguments.len() == 2,
         "usage: exchange_profile DATABASE EXCHANGE_ID"
     );
@@ -23,7 +23,7 @@ fn main() -> Result<()> {
         .ancestors()
         .nth(3)
         .context("expected a Forge history database path")?;
-    anyhow::ensure!(
+    forge_harness::error::ensure!(
         forge_harness::storage::state::database(data_root) == database,
         "expected the current Forge history database at state/v{}/harness.sqlite3",
         forge_harness::storage::state::VERSION,

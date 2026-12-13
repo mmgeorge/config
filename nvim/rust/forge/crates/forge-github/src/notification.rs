@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
@@ -44,7 +44,7 @@ impl GithubService {
             remote
                 .read_actor(repository)
                 .await
-                .map_err(anyhow::Error::from)
+                .map_err(GithubError::from)
         })
         .await
     }
@@ -60,7 +60,7 @@ impl GithubService {
             remote
                 .notification_detail(request)
                 .await
-                .map_err(anyhow::Error::from)
+                .map_err(GithubError::from)
         })
         .await
     }
@@ -76,7 +76,7 @@ impl GithubService {
             remote
                 .notification_page(request)
                 .await
-                .map_err(anyhow::Error::from)
+                .map_err(GithubError::from)
         })
         .await
     }
@@ -93,7 +93,7 @@ pub struct NotificationReadRequest {
 impl NotificationReadRequest {
     /// Validates and normalizes host routing and the bounded REST page cursor.
     pub fn validate(&mut self) -> Result<()> {
-        self.hostname = normalize_hostname(&self.hostname).map_err(anyhow::Error::msg)?;
+        self.hostname = normalize_hostname(&self.hostname).map_err(GithubError::Invalid)?;
         ensure!(
             self.cursor.is_none_or(|page| page > 0),
             "invalid notification page cursor"
@@ -212,7 +212,7 @@ fn decode_record(raw: Notification, hostname: &str) -> Result<NotificationRecord
     let (owner, name) = full_name
         .split_once('/')
         .context("notification repository omits owner")?;
-    let repository = GithubRepositoryId::new(hostname, owner, name).map_err(anyhow::Error::msg)?;
+    let repository = GithubRepositoryId::new(hostname, owner, name).map_err(GithubError::Invalid)?;
     let subject_endpoint =
         validate_endpoint(raw.subject.url.as_deref().unwrap_or_default(), &repository)?;
     let comment_endpoint = validate_endpoint(

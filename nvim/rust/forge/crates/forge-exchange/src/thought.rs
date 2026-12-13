@@ -2,7 +2,7 @@ use super::{CommentarySource, ConversationSection, Exchange, ExchangeEntry, Exch
 use crate::turn::{
     Message, MessageState, ToolCall, ToolState, Turn, TurnItem, TurnOutcome, TurnState,
 };
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use std::collections::{HashMap, HashSet};
 
 pub struct ThoughtCall<'source> {

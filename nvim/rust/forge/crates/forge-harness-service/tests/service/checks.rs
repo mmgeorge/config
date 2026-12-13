@@ -1,5 +1,5 @@
 use super::{Client, initialize, service, settled};
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::protocol::CommandCompletionState;
 use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::configuration::{
@@ -31,12 +31,12 @@ use tokio::sync::mpsc;
 async fn parked(store: &SqliteStore, session: &str, turns: usize) -> Result<Exchange> {
     loop {
         let mut exchanges = store.list_exchange(session)?;
-        anyhow::ensure!(
+        forge_harness::ensure!(
             exchanges.len() <= 1,
             "a continuation opened another exchange"
         );
         if let Some(exchange) = exchanges.pop() {
-            anyhow::ensure!(
+            forge_harness::ensure!(
                 !exchange.is_finished(),
                 "exchange settled early: {:?}",
                 exchange.finalization_error
@@ -230,7 +230,7 @@ async fn resume_over_a_turn_with_cancelled_checks_starts_the_task() -> Result<()
     let collect = async {
         check.cancelled().await?;
         check.exit(0)?;
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, forge_harness::HarnessError>(())
     };
     let (response, ()) = tokio::try_join!(resume, collect)?;
     assert_eq!(

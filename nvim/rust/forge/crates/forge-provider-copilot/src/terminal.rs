@@ -1,5 +1,5 @@
 use crate::events::stream;
-use anyhow::Context;
+use crate::failure::Context;
 use forge_provider_api::ProviderError;
 use std::sync::Arc;
 
@@ -311,8 +311,8 @@ impl CopilotTerminalMonitor {
                         })?)
                     }
                     .await
-                    .map_err(|error: anyhow::Error| {
-                        error.downcast::<ProviderError>().unwrap_or_else(|_| {
+                    .map_err(|error: crate::CopilotError| {
+                        error.into_provider().unwrap_or_else(|_| {
                             native_failure(
                                 forge_provider_api::ProviderOperation::TerminalList,
                                 forge_provider_api::ProviderFailureKind::Runtime,

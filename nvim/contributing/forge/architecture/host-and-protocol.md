@@ -6,6 +6,8 @@ The host embeds [protocol-version.txt](../../../forge/protocol-version.txt) at c
 
 ## Ownership split
 
+The host keeps connection failures in `HostError`. When a request fails inside Harness, the host passes the underlying `HarnessError` to the service and broker to select the response code and any structured details. Adding a diagnostic description must preserve that decision. For example, a session lease conflict still carries the lease details, and a transcript projection failure still produces `invalid_state`.
+
 The Rust host serves repository operations, GitHub operations, generated documents, analysis, and Harness sessions. Lua owns Neovim buffers, windows, editing callbacks, and editor effects. The [Lua client API](../api/lua-client.md) has one request-object entry point, and each request carries explicit session context. The host reader admits each request into its own tracked task before waiting on normalization or provider preparation, so a waiting request never blocks other requests or transport credit.
 
 ## Executable

@@ -50,7 +50,7 @@ fn reserve(
     operation_id: &str,
     task_name: &str,
     parent_exchange_id: &str,
-) -> anyhow::Result<AgentAdmission> {
+) -> crate::error::Result<AgentAdmission> {
     let (request, spawn) = request(operation_id, task_name);
     coordinator.reserve_spawn(
         &request,
@@ -120,7 +120,7 @@ async fn send_interrupt(
     work: &AgentWork,
     source: AgentSource,
     target: AgentTarget,
-) -> tokio::sync::oneshot::Receiver<anyhow::Result<crate::agent::AgentReply>> {
+) -> tokio::sync::oneshot::Receiver<crate::error::Result<crate::agent::AgentReply>> {
     let (response, receiver) = tokio::sync::oneshot::channel();
     coordinator
         .sender()
@@ -204,7 +204,7 @@ async fn user_interrupt_signals_the_child_when_its_command_is_captured() {
     assert!(*sibling_cancel.borrow());
 }
 
-fn commit(reservation: AgentAdmission) -> anyhow::Result<AgentCommit> {
+fn commit(reservation: AgentAdmission) -> crate::error::Result<AgentCommit> {
     let task = reservation.task.clone();
     reservation.commit(task)
 }

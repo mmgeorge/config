@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 use forge_diff::declaration_change::{DeclarationAlignment, DeclarationBoundary};
 use forge_diff::display::{DisplayRow, RowKind};
 use forge_syntax::source::SourceSide;

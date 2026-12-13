@@ -1,5 +1,5 @@
 use super::PendingMessage;
-use anyhow::Result;
+use crate::Result;
 
 /// Pending inputs must survive a restart under their original, byte-for-byte envelope.
 #[test]

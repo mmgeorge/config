@@ -1,6 +1,6 @@
 //! Exercise persisted settings and saved history through the service router.
 use super::{Client, initialize, service};
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::{
     protocol::history::{DetailRequest, TokenUsage, TranscriptRequest},
     storage::SavedTranscriptDetail,
@@ -41,14 +41,14 @@ async fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() 
     let SavedTranscriptDetail::Ok { mut target, .. } =
         test.client.rpc(owner, detail(target)).await?
     else {
-        anyhow::bail!("could not read first page");
+        forge_harness::bail!("could not read first page");
     };
     let next = target.pop().context("missing continuation")?;
     assert_eq!(next.continuation(), Some((edge, prefix.as_str())));
     let SavedTranscriptDetail::Ok { target, block, .. } =
         test.client.rpc(owner, detail(next)).await?
     else {
-        anyhow::bail!("could not read last page");
+        forge_harness::bail!("could not read last page");
     };
     assert!(target.is_empty());
     let rows = block
@@ -349,7 +349,7 @@ async fn streamed_history_reopens_in_provider_order_with_final_usage() -> Result
         .load_exchange(&exchange.id)?
         .context("saved exchange missing")?;
     let [turn] = saved.turn.as_slice() else {
-        anyhow::bail!("expected one turn")
+        forge_harness::bail!("expected one turn")
     };
     assert!(turn.completed_normally());
     let messages = turn
@@ -420,7 +420,7 @@ async fn session_token_spend_matches_editor_recording() -> Result<()> {
     original.shutdown().await?;
     forge_test::storage::seed_token_history(&root.path().join("data"), &session)?;
     let reader = service();
-    anyhow::ensure!(
+    forge_harness::ensure!(
         reader
             .initialize_services(1, initialize(&root)?)
             .await?
@@ -438,7 +438,7 @@ async fn imports_are_atomic_scoped_and_disabled_until_selected() -> Result<()> {
     let root = tempfile::tempdir()?;
     let host = service();
     let mut client = Client::new(&host);
-    anyhow::ensure!(
+    forge_harness::ensure!(
         host.initialize_services(1, initialize(&root)?)
             .await?
             .is_success(),

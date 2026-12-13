@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 use crate::{
     GitStorageId,
@@ -182,7 +182,7 @@ fn enumerate(
     for reference in references {
         check()?;
         let reference =
-            reference.map_err(|error| anyhow::anyhow!("enumerate revision reference: {error}"))?;
+            reference.map_err(|error| crate::error::rejected!("enumerate revision reference: {error}"))?;
         let name = reference.name().as_bstr().as_bytes().to_vec();
         if name.starts_with(b"refs/heads/") || name.starts_with(b"refs/remotes/") {
             branches.push(name.clone());

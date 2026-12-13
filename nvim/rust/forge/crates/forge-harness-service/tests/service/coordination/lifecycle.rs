@@ -41,7 +41,7 @@ async fn parent_settings_preserve_the_running_child_and_resume_with_its_result()
                 .is_none()
         );
         child.release().await?;
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, forge_harness::HarnessError>(())
     };
     tokio::try_join!(change, release)?;
     let exchanges = settled(&test.store, &test.session, 1).await?;
@@ -81,7 +81,7 @@ async fn editor_exit_during_child_work_reopens_a_cancelled_parent() -> Result<()
     let replacement = service();
     let mut options = super::super::initialize(&state)?;
     options.session_id = Some(id.clone());
-    anyhow::ensure!(
+    forge_harness::ensure!(
         replacement.open_session(1, options).await?.is_success(),
         "could not reopen session"
     );

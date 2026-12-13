@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::Result;
+use forge_github::error::Result;
 use forge_github::{
     comment::*, model::GithubRepositoryId, pull_request::PullRequestTarget, remote::RemoteFailure,
     service::GithubService,

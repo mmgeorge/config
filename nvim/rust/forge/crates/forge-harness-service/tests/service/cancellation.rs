@@ -1,5 +1,5 @@
 use super::{history::undo, settled};
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::{exchange::HistoryDisposition, session::SessionStore};
 use serde::Deserialize;
 
@@ -103,7 +103,7 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
         use forge_protocol::message::Message;
         match client.frame().await? {
             Message::Response(response) => {
-                anyhow::ensure!(response.is_success(), "{response:?}");
+                forge_harness::ensure!(response.is_success(), "{response:?}");
                 if requested == Some(response.id) {
                     break response
                         .decode_result::<Snapshot>()?

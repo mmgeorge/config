@@ -4,8 +4,16 @@ use forge_provider_api::{
 use forge_provider_bridge::observation::{ObservationState, WatermarkProgress, binding_metadata};
 use forge_thread_identity::ThreadOwner;
 
+#[derive(Debug, thiserror::Error)]
+enum TestError {
+    #[error(transparent)]
+    Provider(#[from] ProviderError),
+    #[error(transparent)]
+    SessionId(#[from] forge_provider_api::ProviderSessionIdError),
+}
+
 #[test]
-fn later_consumption_skips_rejected_and_unrelated_identity_changes() -> anyhow::Result<()> {
+fn later_consumption_skips_rejected_and_unrelated_identity_changes() -> Result<(), TestError> {
     let owner = ThreadOwner::root("owner");
     let other = ThreadOwner::root("other");
     let mut state = ObservationState::default();
@@ -80,7 +88,7 @@ fn input_rejection_preserves_the_cause_and_requires_matching_delivery_proof() {
 }
 
 #[test]
-fn discarded_child_ranges_wait_for_their_own_predecessors() -> anyhow::Result<()> {
+fn discarded_child_ranges_wait_for_their_own_predecessors() -> Result<(), TestError> {
     let mut state = ObservationState::default();
     let [first, second, third, fourth, fifth] = [1, 2, 3, 4, 5].map(EventSequence::new);
     state.publish(first, None);
@@ -110,7 +118,7 @@ fn discarded_child_ranges_wait_for_their_own_predecessors() -> anyhow::Result<()
 }
 
 #[test]
-fn closing_the_stream_preserves_the_published_prefix_only() -> anyhow::Result<()> {
+fn closing_the_stream_preserves_the_published_prefix_only() -> Result<(), TestError> {
     let mut state = ObservationState::default();
     let first = EventSequence::new(1);
     let missing = EventSequence::new(2);

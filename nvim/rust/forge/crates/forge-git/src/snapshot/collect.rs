@@ -7,7 +7,7 @@ use std::{
     time::{Instant, SystemTime},
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 use crate::{
     RepositoryIdentity, RepositoryPath,
@@ -209,18 +209,17 @@ fn collect_with(
     // belongs to verified observations and mutation preconditions, not opening a view.
     let verification_status_ms = if verify_metadata {
         let verified = status(check)?;
-        ensure!(
-            initial.provider == verified.provider,
-            "status provider changed during observation"
-        );
-        ensure!(
-            path.len() == verified.path.len()
-                && path
-                    .iter()
-                    .zip(&verified.path)
-                    .all(|(initial, verified)| initial.change == *verified),
-            "status changed during observation"
-        );
+        if initial.provider != verified.provider {
+            return Err(crate::GitError::StatusProviderChangedDuringObservation);
+        }
+        if path.len() != verified.path.len()
+            || !path
+                .iter()
+                .zip(&verified.path)
+                .all(|(initial, verified)| initial.change == *verified)
+        {
+            return Err(crate::GitError::StatusChangedDuringObservation);
+        }
         phase_started.elapsed().as_millis()
     } else {
         0
@@ -255,26 +254,22 @@ fn collect_with(
         let stamp = read_path_stamps(root, path.iter().map(|observed| &observed.change), check)?;
         for (observed, stamp) in path.iter().zip(stamp) {
             check()?;
-            ensure!(
-                observed.worktree == stamp.worktree,
-                "worktree metadata changed during observation"
-            );
-            ensure!(
-                observed.origin == stamp.origin,
-                "rename origin changed during observation"
-            );
+            if observed.worktree != stamp.worktree {
+                return Err(crate::GitError::WorktreeMetadataChangedDuringObservation);
+            }
+            if observed.origin != stamp.origin {
+                return Err(crate::GitError::RenameOriginChangedDuringObservation);
+            }
         }
     }
     let verification_metadata_ms = phase_started.elapsed().as_millis();
     let phase_started = Instant::now();
-    ensure!(
-        index == read_index_stamp(&identity.index, check)?,
-        "index changed during observation"
-    );
-    ensure!(
-        head == read_head(repository)?,
-        "HEAD changed during observation"
-    );
+    if index != read_index_stamp(&identity.index, check)? {
+        return Err(crate::GitError::IndexChangedDuringObservation);
+    }
+    if head != read_head(repository)? {
+        return Err(crate::GitError::HeadChangedDuringObservation);
+    }
     check()?;
     let identity_verification_ms = phase_started.elapsed().as_millis();
     Ok(CollectedObservation {
@@ -313,7 +308,7 @@ fn read_path_stamps<'a>(
             let mut prefix = PathBuf::new();
             for component in parent.components() {
                 let std::path::Component::Normal(name) = component else {
-                    anyhow::bail!("repository path escapes worktree");
+                    crate::error::bail!("repository path escapes worktree");
                 };
                 let previous = prefix.clone();
                 prefix.push(name);
@@ -369,10 +364,9 @@ fn read_path_stamps<'a>(
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error).context("verify repository path parent"),
         };
-        ensure!(
-            current == *expected,
-            "worktree metadata changed during observation"
-        );
+        if current != *expected {
+            return Err(crate::GitError::WorktreeMetadataChangedDuringObservation);
+        }
     }
     Ok(stamps)
 }
@@ -423,7 +417,7 @@ pub(crate) fn read_head(repository: &gix::Repository) -> Result<HeadState> {
         (Some(reference), None) => Ok(HeadState::Unborn { reference }),
         (Some(reference), Some(target)) => Ok(HeadState::Attached { reference, target }),
         (None, Some(target)) => Ok(HeadState::Detached { target }),
-        (None, None) => anyhow::bail!("HEAD has neither a reference nor an object"),
+        (None, None) => crate::error::bail!("HEAD has neither a reference nor an object"),
     }
 }
 

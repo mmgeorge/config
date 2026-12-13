@@ -6,7 +6,7 @@ use crate::{
     storage::objects::ObjectStore,
     tools::lsp::HostFileChange,
 };
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_harness_storage::exchange::host_effect;
 pub(in crate::storage::event_store) use host_effect::read_saved;
 use rusqlite::Connection;

@@ -1,5 +1,5 @@
 use super::{Client, initialize, service};
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::protocol::configuration::ConfigureSession;
 use forge_harness::protocol::history::{
     ListExchanges, ListPlans, SessionPerformance, TranscriptRequest, UsageBreakdown, UsageView,
@@ -285,7 +285,7 @@ async fn lsp_callbacks_enforce_session_and_request_ownership() -> Result<()> {
             )
             .await?;
         let Analysis::Complete { declarations, .. } = analyzed else {
-            anyhow::bail!("complete buffer did not produce declarations");
+            forge_harness::bail!("complete buffer did not produce declarations");
         };
         assert!(
             declarations
@@ -299,9 +299,9 @@ async fn lsp_callbacks_enforce_session_and_request_ownership() -> Result<()> {
         };
         assert!(test.client.rpc(session, reply.clone()).await?.accepted);
         assert!(test.client.rpc(session, reply).await.is_err());
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, forge_harness::HarnessError>(())
     };
-    let (result, ()) = tokio::try_join!(async { Ok::<_, anyhow::Error>(query.await?) }, callback)?;
+    let (result, ()) = tokio::try_join!(async { Ok::<_, forge_harness::HarnessError>(query.await?) }, callback)?;
     assert!(
         !result.is_failure() && result.text.contains("callback_source"),
         "{}",

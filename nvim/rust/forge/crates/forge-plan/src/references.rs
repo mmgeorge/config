@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_syntax::syntax::{DeclarationIndex, DeclarationRole, LanguageSpec, SyntaxLanguage};
 use serde::Serialize;
 
@@ -66,7 +66,7 @@ impl PlanReferenceIndex {
         let design = document
             .design
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("rename requires a declaration plan"))?;
+            .ok_or_else(|| crate::error::rejected!("rename requires a declaration plan"))?;
         Self::extract(
             design,
             false,
@@ -336,7 +336,7 @@ impl PlanReferenceIndex {
                 let lines = behavior.text().lines().collect::<Vec<_>>();
                 for reference in behavior
                     .references()
-                    .map_err(|error| anyhow::anyhow!("{error:?}"))?
+                    .map_err(|error| crate::error::rejected!("{error:?}"))?
                 {
                     let key = AlgorithmLocation {
                         path: path.clone(),
@@ -579,7 +579,7 @@ impl PlanReferenceIndex {
         let design = document
             .design
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("rename requires a declaration plan"))?;
+            .ok_or_else(|| crate::error::rejected!("rename requires a declaration plan"))?;
         let parsed = design.parsed()?;
         let candidates = self
             .definition
@@ -587,12 +587,12 @@ impl PlanReferenceIndex {
             .filter(|(_, (symbol, _))| symbol == identity)
             .collect::<Vec<_>>();
         let [((path, line, column), _)] = candidates.as_slice() else {
-            anyhow::bail!("select a unique symbol defined in the plan");
+            crate::error::bail!("select a unique symbol defined in the plan");
         };
         let index = self
             .declaration
             .get(path)
-            .ok_or_else(|| anyhow::anyhow!("selected declaration index is unavailable"))?;
+            .ok_or_else(|| crate::error::rejected!("selected declaration index is unavailable"))?;
         let symbol = index
             .symbol
             .iter()
@@ -604,7 +604,7 @@ impl PlanReferenceIndex {
                     .flatten()
             })
             .ok_or_else(|| {
-                anyhow::anyhow!("selected definition is not a renameable declaration")
+                crate::error::rejected!("selected definition is not a renameable declaration")
             })?;
         ensure!(
             !symbol.parameter && !symbol.conditional,
@@ -656,11 +656,11 @@ impl PlanReferenceIndex {
         let original_design = document
             .design
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("rename requires a declaration plan"))?;
+            .ok_or_else(|| crate::error::rejected!("rename requires a declaration plan"))?;
         let (definition_path, symbol) = self.rename_definition(document, identity)?;
         let identifier = if symbol.name.starts_with('#') {
             name.strip_prefix('#').ok_or_else(|| {
-                anyhow::anyhow!("private property names must retain their # prefix")
+                crate::error::rejected!("private property names must retain their # prefix")
             })?
         } else {
             name
@@ -707,14 +707,14 @@ impl PlanReferenceIndex {
                 .into_iter()
                 .flatten()
                 .find(|body| body.owner == owner)
-                .ok_or_else(|| anyhow::anyhow!("Behavior owner is unavailable"))?;
+                .ok_or_else(|| crate::error::rejected!("Behavior owner is unavailable"))?;
             let Some(behavior) = &mut body.behavior else {
                 continue;
             };
             let source = behavior.text_mut();
             *source = super::source_edit::SourceRevision::new(source)
                 .prepare_tokens(positions, &symbol.name, name)
-                .map_err(|error| anyhow::anyhow!("Behavior rename token changed: {error:#}"))?
+                .map_err(|error| crate::error::rejected!("Behavior rename token changed: {error:#}"))?
                 .apply();
         }
         ensure!(
@@ -799,7 +799,7 @@ impl PlanReferenceIndex {
                 let position = before
                     .iter()
                     .position(|callable| callable.owner == function.owner)
-                    .ok_or_else(|| anyhow::anyhow!("call owner is unavailable"))?;
+                    .ok_or_else(|| crate::error::rejected!("call owner is unavailable"))?;
                 function.owner.clone_from(&after.ordered()[position].owner);
             }
         }
@@ -904,7 +904,7 @@ impl PlanReferenceIndex {
         output.version = output
             .version
             .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("plan version overflow"))?;
+            .ok_or_else(|| crate::error::rejected!("plan version overflow"))?;
         Ok(output)
     }
 

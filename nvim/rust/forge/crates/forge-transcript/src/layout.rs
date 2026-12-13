@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::block::{BufferBlock, GutterPlacement, TextPosition, TextRange};
 use forge_buffer::text::BufferText;
 

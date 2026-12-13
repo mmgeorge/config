@@ -1,5 +1,5 @@
 use super::completed_event;
-use anyhow::Result;
+use forge_exchange::error::Result;
 use forge_exchange::turn::test_support::{NativeEvent, ObserveEvent as _};
 use forge_exchange::{Exchange, ExchangeNode, InputIntent};
 
@@ -171,7 +171,7 @@ fn commentary_tool_groups_retain_order_after_reload_and_admission_rollback() -> 
                 staged.tool_history_location(&second_id, &call.item_id),
                 Some((commentary.as_str(), 1, 0))
             );
-            anyhow::bail!("reject second tool group")
+            Err(forge_exchange::ExchangeError::Rejected("reject second tool group".into()))
         });
     assert_eq!(
         rejected.unwrap_err().to_string(),
@@ -225,7 +225,7 @@ fn failed_child_admission_removes_only_the_staged_delegation() -> Result<()> {
                 matches!(staged.node_list.last(), Some(ExchangeNode::AgentReference { agent })
             if agent.child_exchange_id == task.id)
             );
-            anyhow::bail!("child admission refused")
+            Err(forge_exchange::ExchangeError::Rejected("child admission refused".into()))
         })
         .unwrap_err();
     assert_eq!(error.to_string(), "child admission refused");
@@ -274,7 +274,7 @@ fn failed_execution_content_restores_report_position_and_entry() -> Result<()> {
                 assert_eq!(position(staged, "retained"), Some(0));
                 assert_eq!(position(staged, "new"), Some(1));
                 assert_eq!(position(staged, report_id), Some(2));
-                anyhow::bail!("execution commit refused")
+                Err(forge_exchange::ExchangeError::Rejected("execution commit refused".into()))
             },
         )
         .unwrap_err();

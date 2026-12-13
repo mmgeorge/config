@@ -4,7 +4,7 @@ mod catalog;
 mod replies;
 mod support;
 mod test_peer;
-use anyhow::Result;
+type Result<T, E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
 use forge_provider_api::{
     BindingId, CancelRequest, ForkSource, OpenedSession, OperationContext, ProviderError,
     ProviderEvent, ProviderEventStream, ProviderFailureKind, SessionConfiguration,
@@ -455,7 +455,6 @@ async fn absent_or_unsupported_attribution_uses_aggregate_context_without_invent
 
 #[tokio::test]
 async fn checkpoint_lookup_rejects_foreign_history_and_delegated_events() -> Result<()> {
-    use anyhow::Context;
 
     let (provider, opened, _root, peer) = opened_fixture(HelperBehavior::InheritedCheckpoint).await;
     let binding = &opened.binding.id;
@@ -463,7 +462,7 @@ async fn checkpoint_lookup_rejects_foreign_history_and_delegated_events() -> Res
         .binding
         .provider_session_id
         .as_ref()
-        .context("fixture has no history")?;
+        .ok_or("fixture has no history")?;
     let checkpoint = forge_provider_api::CheckpointId::new("inherited-checkpoint")?;
     let foreign_history = forge_provider_api::ProviderSessionId::try_from("foreign-history")?;
     let foreign_event = forge_provider_api::CheckpointId::new("foreign-agent-checkpoint")?;
@@ -538,9 +537,8 @@ async fn attach_persisted_history(
 
 /// Both attempts translate the selected native event to the same exclusive successor.
 #[tokio::test]
-async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event() -> anyhow::Result<()>
+async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event() -> Result<()>
 {
-    use anyhow::Context;
 
     let (provider, opened, root, peer) = opened_fixture(HelperBehavior::InheritedCheckpoint).await;
     let binding = &opened.binding.id;
@@ -548,7 +546,7 @@ async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event() -
         .binding
         .provider_session_id
         .as_ref()
-        .context("fixture has no history")?;
+        .ok_or("fixture has no history")?;
     let checkpoint = forge_provider_api::CheckpointId::new("inherited-checkpoint")?;
     let target = inherited_target(root.path());
     let forked = provider
@@ -607,7 +605,6 @@ async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event() -
 
 #[tokio::test]
 async fn tip_fork_requires_a_live_binding_to_guard_the_source() -> Result<()> {
-    use anyhow::Context;
 
     let (provider, opened, root, peer) = opened_fixture(HelperBehavior::InheritedCheckpoint).await;
     let binding = &opened.binding.id;
@@ -615,7 +612,7 @@ async fn tip_fork_requires_a_live_binding_to_guard_the_source() -> Result<()> {
         .binding
         .provider_session_id
         .as_ref()
-        .context("fixture has no history")?;
+        .ok_or("fixture has no history")?;
     let persisted_peer = attach_persisted_history(&provider, root.path()).await?;
     let tip = SessionForkRequest {
         source: ForkSource::Checkpoint {
@@ -631,7 +628,7 @@ async fn tip_fork_requires_a_live_binding_to_guard_the_source() -> Result<()> {
     let tip_fork = tip_requests
         .iter()
         .find(|row| row.method == "sessions.fork")
-        .context("the ready tip was forked through the live binding")?;
+        .ok_or("the ready tip was forked through the live binding")?;
     assert_eq!(tip_fork.session_id(), history.as_str());
     assert!(tip_fork.params::<Fork>().to_event_id.is_none());
     provider

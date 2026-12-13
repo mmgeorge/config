@@ -251,7 +251,7 @@ impl BrokerObserver {
             SessionAction::RequestChanges { review } | SessionAction::CancelPlan { review } => {
                 review
             }
-            _ => anyhow::bail!("command is not a plan review decision"),
+            _ => crate::error::bail!("command is not a plan review decision"),
         };
         let store = crate::storage::HistoryReader::current(&self.data_root)?;
         let plan_id = review
@@ -270,12 +270,12 @@ impl BrokerObserver {
         let mut plan = store
             .load_plan(plan_id)?
             .context("plan record is missing")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             plan.session_id == self.session_id,
             "plan belongs to another session"
         );
         if let Some(digest) = &review.digest {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 plan.review_digest.as_ref() == Some(digest),
                 "plan changed after the review action began"
             );
@@ -306,7 +306,7 @@ impl BrokerObserver {
                     .context("review digest is missing")?;
                 let source = self.capture_plan_review(&plan.id, digest)?;
                 if let Some(expected) = &review.saved_source_digest {
-                    anyhow::ensure!(
+                    crate::error::ensure!(
                         expected == &source.saved_digest,
                         "saved plan source changed before rejection"
                     );
@@ -381,7 +381,7 @@ impl BrokerObserver {
                 return Ok(super::plan_entry::PreparedTaskChange { change, effects });
             }
         } else {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 matches!(plan.state, PlanState::AwaitingReview | PlanState::Accepted),
                 "plan does not await review"
             );
@@ -391,7 +391,7 @@ impl BrokerObserver {
                 .context("submitted plan digest is missing")?;
             let reviewed = self.capture_plan_review(&plan.id, digest)?;
             if let Some(expected) = &review.saved_source_digest {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     expected == &reviewed.saved_digest,
                     "saved plan source changed after the review action"
                 );
@@ -556,7 +556,7 @@ impl BrokerObserver {
         if !self.review_changed_submission(plan, reviewed)? {
             return Ok(());
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             plan.document_version == reviewed.document.version,
             "plan version changed before review decision"
         );
@@ -617,7 +617,7 @@ impl BrokerObserver {
         now_ms: i64,
     ) -> Result<()> {
         let crate::task::WorkflowSnapshot::Implement { execution } = &mut task.workflow else {
-            anyhow::bail!("review no longer owns an execution task")
+            crate::error::bail!("review no longer owns an execution task")
         };
         let resume = execution.record.resume_after_review;
         execution.record.resume_after_review = false;
@@ -873,11 +873,11 @@ impl BrokerObserver {
             store.load_plan(selected)?
         }
         .context("plan is missing")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             plan.session_id == session.id,
             "plan belongs to another session"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             matches!(plan.state, PlanState::AwaitingReview | PlanState::Accepted),
             "plan does not await review"
         );
@@ -886,14 +886,14 @@ impl BrokerObserver {
             .clone()
             .context("submitted plan digest is missing")?;
         if let Some(expected) = selection.digest.as_deref() {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 expected == digest,
                 "plan changed after the accept action began"
             );
         }
         let reviewed = self.capture_plan_review(&plan.id, &digest)?;
         if let Some(expected) = selection.saved_source_digest.as_deref() {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 expected == reviewed.saved_digest,
                 "saved plan source changed during acceptance"
             );
@@ -910,7 +910,7 @@ impl BrokerObserver {
         })?;
         // The reviewed snapshot describes project defaults; task preferences apply at execution admission.
         let checks = crate::checks::load_effective(Path::new(&session.workspace), &self.data_root)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             design.check_configuration.as_ref() == Some(&checks),
             "Configured checks changed. Reopen /plan to review them before acceptance."
         );
@@ -918,25 +918,25 @@ impl BrokerObserver {
         let metadata = self
             .metadata
             .read()
-            .map_err(|_| anyhow::anyhow!("observation metadata lock poisoned"))?;
-        anyhow::ensure!(
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("observation metadata lock poisoned")))?;
+        crate::error::ensure!(
             !metadata.capability.approval_mode_list.is_empty(),
             "execution has no available approval mode"
         );
         if let Some(mode) = selection.approval_mode {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 metadata.capability.approval_mode_list.contains(&mode),
                 "requested execution approval mode is unavailable"
             );
         }
         if session.plan_compact {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 metadata.capability.native_compact && session.provider_session_id.is_some(),
                 "current session cannot compact before execution"
             );
         }
         if session.plan_executor.enabled {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 session.plan_executor.model.is_some() && session.plan_executor.effort.is_some(),
                 "plan executor model and thinking must be configured"
             );
@@ -955,7 +955,7 @@ impl BrokerObserver {
             .as_ref()
             .filter(|acceptance| !acceptance.annotations.is_empty())
         {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 acceptance.review_digest == digest
                     && acceptance.saved_source_digest.as_deref()
                         == Some(reviewed.saved_digest.as_str()),
@@ -1007,11 +1007,11 @@ impl BrokerObserver {
             approval_modes,
             feedback,
         } = self.capture_execution(selection)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             approval_modes.contains(&approval_mode),
             "execution requires an available approval decision"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             !session
                 .active_task
                 .as_ref()
@@ -1120,7 +1120,7 @@ impl BrokerObserver {
                 crate::task::TaskChange::Update(task) | crate::task::TaskChange::Install(task) => {
                     task.draft()
                 }
-                _ => anyhow::bail!("accepted feedback did not produce a revision task"),
+                _ => crate::error::bail!("accepted feedback did not produce a revision task"),
             };
             task.plan_execution = Some(crate::task::PlanExecutionChoice {
                 execution: crate::task::ExecutionEntry {
@@ -1143,7 +1143,7 @@ impl BrokerObserver {
             review_digest: plan.review_digest.clone(),
         });
         if self.review_changed_submission(&plan, &reviewed)? {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 plan.document_version == reviewed.document.version,
                 "plan version changed before the review decision"
             );
@@ -1367,7 +1367,7 @@ impl HarnessBroker {
         if let Some(previous) = &self.recorded_plan_approval
             && previous.exchange_id == exchange_id
         {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 previous.selection == *selection,
                 "another review decision is already recorded for this exchange"
             );
@@ -1436,7 +1436,7 @@ impl HarnessBroker {
         let current = self.task_controller.current()?;
         let runtime = self.observer.admission.runtime()?;
         let checked = (|| -> Result<()> {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 outcome == crate::exchange::ExchangeOutcome::Complete
                     && crate::task::latest_turn_completed_normally(exchange)
                     && !self.questions.snapshot()?.required_pending(),
@@ -1455,7 +1455,7 @@ impl HarnessBroker {
                     .then_some(plan.model_revision),
                 approval.selection.source().execution_digest()?,
             )?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 approval.saved_digest.as_deref() == Some(source.saved_digest.as_str()),
                 "saved plan source changed before exchange close"
             );
@@ -1890,12 +1890,12 @@ mod tests {
         let crate::broker::plan_execution::ExecutionControlStage::Report(job) =
             broker.apply_execution_control(evidence, &mut fixture.exchange)?
         else {
-            anyhow::bail!("matched completion must capture a report");
+            crate::error::bail!("matched completion must capture a report");
         };
         let crate::broker::plan_execution::ReportDecision::Ready(pending) =
             broker.defer_execution_control_report(job.run().await?)?
         else {
-            anyhow::bail!("matched completion requires no explanations");
+            crate::error::bail!("matched completion requires no explanations");
         };
         assert!(matches!(
             pending.acknowledgement(),

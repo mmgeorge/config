@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use anyhow::Result;
+use crate::error::Result;
 use forge_provider_api::{ExchangeId, InvocationScope};
 
 use super::{InputSnapshot, UserInputContent};

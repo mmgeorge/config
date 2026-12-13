@@ -1,6 +1,6 @@
 use super::CheckOwner;
 use crate::storage::{SqliteStore, pending_messages::PendingMessage};
-use anyhow::Result;
+use crate::error::Result;
 use forge_exchange::checks::CheckRun;
 use forge_harness_storage::check::runtime;
 

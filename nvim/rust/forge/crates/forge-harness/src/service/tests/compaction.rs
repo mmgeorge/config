@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 
 /// The turn a compaction stopped has no live execution, but the compaction is the work in
 /// progress, so the exchange heading reads `Compacting` as the status row does rather than

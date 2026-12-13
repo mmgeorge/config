@@ -1,6 +1,6 @@
 use std::{fs, path::Path};
 
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::protocol::{
     configuration::ConfigureSession,
     input::SubmitPrompt,

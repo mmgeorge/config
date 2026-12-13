@@ -4,7 +4,7 @@ use crate::provider::ScopeOwner;
 use std::sync::Arc;
 
 use crate::provider::ThreadOwner;
-use anyhow::Result;
+use crate::error::Result;
 use forge_provider_api::testing::{
     ProviderTestControl, TestControlCommand, TestControlResult, TestHoldId, TestPromptScript,
 };
@@ -116,7 +116,7 @@ impl MockResponseControl {
                 TestControlCommand::CancelOwner,
             )
             .await
-            .map_err(|error| anyhow::Error::msg(error.to_string()))?;
+            .map_err(|error| crate::error::HarnessError::Rejected(error.to_string()))?;
         Ok(())
     }
 
@@ -153,14 +153,14 @@ impl MockResponseControl {
                 TestControlCommand::RequireBindingModelCatalog
             }
             MockResponseCommand::ExpireApproval => {
-                anyhow::bail!("expire_approval requires the session permission coordinator")
+                crate::error::bail!("expire_approval requires the session permission coordinator")
             }
         };
         let result = self
             .control
             .dispatch(&owner.thread_id(), command)
             .await
-            .map_err(|error| anyhow::Error::msg(error.to_string()))?;
+            .map_err(|error| crate::error::HarnessError::Rejected(error.to_string()))?;
         let reply = match result {
             TestControlResult::Held { id } => MockReply::Held {
                 id: id.as_str().into(),

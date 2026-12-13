@@ -2,7 +2,7 @@ use super::super::SessionController;
 use super::bootstrap::initialize;
 use super::owner_fixture::owner_transition_fixture;
 use crate::protocol::input::{ApplyInput, CancelTurn, InputIntent};
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_protocol::RpcRequest;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -190,7 +190,7 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
             .context("provider did not start the next prompt")?;
         assert_ne!(next, exchange);
         let [carried] = carried.as_slice() else {
-            anyhow::bail!("expected exactly one committed reply in the next native request");
+            crate::error::bail!("expected exactly one committed reply in the next native request");
         };
         (next.clone(), next, carried.input.clone())
     } else {
@@ -543,7 +543,7 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
     while !controller
         .presentation
         .lock()
-        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
         .live_exchange(opening.scope.exchange_id.as_str())
         .is_some_and(|exchange| {
             exchange
@@ -604,7 +604,7 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
         while !controller
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .live_exchange(opening.scope.exchange_id.as_str())
             .is_some_and(|exchange| {
                 exchange

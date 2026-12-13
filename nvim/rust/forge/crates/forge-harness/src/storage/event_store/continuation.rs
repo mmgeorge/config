@@ -26,7 +26,7 @@ use crate::{
     checks::{CheckRun, CheckState, completion},
     storage::{SqliteStore, objects::ObjectStore},
 };
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_provider_api::forge::{
     HANDOFF_BYTE_BUDGET, Handoff, HandoffCheck, HandoffCheckState, HandoffEntry, HandoffExchange,
     HandoffRecipient,

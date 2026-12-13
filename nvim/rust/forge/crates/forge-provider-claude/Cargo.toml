@@ -7,7 +7,6 @@ license.workspace = true
 
 [dependencies]
 forge-provider-claude-definition = { workspace = true }
-anyhow = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 forge-process = { workspace = true }

@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 forge-provider-copilot-definition = { workspace = true }
-anyhow = { workspace = true }
+thiserror = { workspace = true }
 async-trait = { workspace = true }
 dunce = { workspace = true }
 forge-diff = { workspace = true }

@@ -158,8 +158,8 @@ pub fn task_payload(
 pub fn task<T: serde::de::DeserializeOwned>(
     connection: &rusqlite::Connection,
     id: &str,
-) -> anyhow::Result<Option<T>> {
-    use anyhow::Context;
+) -> crate::Result<Option<T>> {
+    use crate::Context;
     use rusqlite::OptionalExtension;
     let payload = task_payload(connection, id)
         .optional()?
@@ -174,7 +174,7 @@ mod tests {
     use super::task_payload;
 
     #[test]
-    fn task_slot_distinguishes_an_empty_task_from_an_unavailable_session() -> anyhow::Result<()> {
+    fn task_slot_distinguishes_an_empty_task_from_an_unavailable_session() -> crate::Result<()> {
         let connection = crate::tests::history_database()?;
         crate::tests::seed_session(&connection, "source")?;
         assert_eq!(task_payload(&connection, "source")?, None);

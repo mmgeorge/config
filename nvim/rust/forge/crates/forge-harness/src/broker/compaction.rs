@@ -129,7 +129,7 @@ impl HarnessBroker {
         let session_owned =
             self.store
                 .load_session_compaction(&self.session.id, thread.as_str(), id)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             session_owned.is_some() || self.attempt_exchange(id)?.is_some(),
             "retained compaction attempt is missing"
         );
@@ -202,7 +202,7 @@ impl HarnessBroker {
         if !policy.enabled || !self.context_usage_fresh {
             return Ok(None);
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.capability.native_compact,
             "This provider does not support automatic compaction"
         );
@@ -298,7 +298,7 @@ impl HarnessBroker {
         provenance: CompactionProvenance,
         interrupted: Option<&crate::provider::ExchangeId>,
     ) -> Result<(CompactionJob, PendingProviderDelivery)> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.capability.native_compact,
             "current provider does not support context compaction"
         );
@@ -332,7 +332,7 @@ impl HarnessBroker {
             let presentation = self
                 .presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
             if let Some(exchange) = presentation.unfinished_exchange().filter(|exchange| {
                 exchange.id == id.as_str()
                     && exchange.state() == crate::exchange::ExchangeState::Running
@@ -395,7 +395,7 @@ impl HarnessBroker {
                     Ok(()) => Err(error),
                     Err(persistence) => {
                         Err(error
-                            .context(format!("record failed compaction start: {persistence:#}")))
+                            .context(format!("record failed compaction start: {}", crate::broker::display_error_chain(&persistence))))
                     }
                 };
             }
@@ -483,7 +483,7 @@ impl HarnessBroker {
                     self.clock.now_ms(),
                 )
                 .and_then(|retained| {
-                    anyhow::ensure!(
+                    crate::error::ensure!(
                         retained,
                         "the retained compaction attempt is missing from its exchange"
                     );
@@ -561,7 +561,7 @@ impl HarnessBroker {
         let patch = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .publish_resident_compaction(
                 *row_id,
                 record.created_at_ms,
@@ -643,7 +643,7 @@ impl HarnessBroker {
         result: CompactionResult,
     ) -> Result<(
         PendingProviderDelivery,
-        Option<anyhow::Error>,
+        Option<crate::error::HarnessError>,
         CompactionProvenance,
     )> {
         let CompactionResult { mut state, output } = result;
@@ -674,17 +674,17 @@ impl HarnessBroker {
         let authority = match &state.task {
             Some(permit) => permit.validate(current_task.as_ref()),
             None if current_task.is_none() => Ok(()),
-            None => Err(anyhow::anyhow!("task changed during compaction")),
+            None => Err(crate::error::HarnessError::Rejected(format!("task changed during compaction"))),
         }
         .and_then(|()| {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 Arc::ptr_eq(&state.observer, &self.observer.session_events())
                     && self.session.provider_session_id.as_deref()
                         == Some(state.provider_session_id.as_str()),
                 "provider generation changed during compaction"
             );
             if let CompactionProvenance::Automatic { turn_id } = &state.provenance {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     self.session.last_compaction_turn.as_deref() == Some(turn_id.as_str()),
                     "automatic compaction turn changed"
                 );
@@ -700,7 +700,7 @@ impl HarnessBroker {
         let failure = authority
             .err()
             .map(|error| error.context(CompactionEvidenceError::AuthorityChanged))
-            .or_else(|| settlement.err().map(anyhow::Error::from));
+            .or_else(|| settlement.err().map(crate::error::HarnessError::from));
         if let Some(error) = failure {
             self.settle_running_root_compactions()?;
             let patch = self.reconcile_owned_compaction(&state)?;
@@ -1097,7 +1097,7 @@ mod tests {
         )?;
         let error = retain_root_compaction(&mut broker, &mut exchange, &update, 50, None, &root)
             .unwrap_err();
-        assert!(format!("{error:#}").contains("rejected compaction"));
+        assert!(crate::broker::display_error_chain(&error).contains("rejected compaction"));
         assert_eq!(exchange.compactions().count(), 0);
         assert_eq!(exchange.context_endpoints(), (Some(500), Some(800)));
         fixture_connection(&broker.store).execute_batch("DROP TRIGGER refuse_compaction")?;
@@ -1252,10 +1252,10 @@ mod tests {
             output: Ok(unconfirmed),
         })?;
         assert!(matches!(
-            failure
-                .as_ref()
-                .and_then(|error| error.downcast_ref::<CompactionEvidenceError>()),
-            Some(CompactionEvidenceError::Unconfirmed)
+            failure.as_ref().map(|error| error.kind()),
+            Some(crate::error::HarnessError::CompactionEvidenceError(
+                CompactionEvidenceError::Unconfirmed
+            ))
         ));
         assert!(
             !terminal

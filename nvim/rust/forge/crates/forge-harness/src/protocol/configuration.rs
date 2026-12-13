@@ -121,7 +121,7 @@ impl ConfigurationReceipt {
         id: CommandId,
         action: ConfigurationAction,
         result: Result<CommandResult, ExecuteCommandError>,
-    ) -> anyhow::Result<Response> {
+    ) -> crate::error::Result<Response> {
         let mut receipt = Self {
             id: id.as_str().to_owned(),
             action,

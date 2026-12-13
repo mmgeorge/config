@@ -1,4 +1,4 @@
-use anyhow::Result;
+use forge_source_view::error::Result;
 use forge_buffer::block::TextPosition;
 use forge_buffer::{
     identity::{DocumentId, InputSequence, ViewId},

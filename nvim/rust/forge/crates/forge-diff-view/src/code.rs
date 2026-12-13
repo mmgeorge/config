@@ -2,12 +2,27 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::Result;
 use forge_buffer::block::{BlockMetadata, BufferBlock};
 use forge_markdown::markdown::MarkdownCode;
 use forge_syntax::source::{Representation, SourceVersion};
 use forge_syntax::syntax::{HighlightedSource, ParseRequest, SourceAnalysis, SyntaxLanguage};
 use forge_syntax::workers::WorkPriority;
+use thiserror::Error;
+
+/// Failures produced while analyzing and decorating Markdown code.
+#[derive(Debug, Error)]
+pub enum CodeDecorationError {
+    /// Syntax analysis rejected the captured source.
+    #[error("Markdown code syntax analysis failed: {0}")]
+    SyntaxAnalysis(String),
+    /// The source bytes could not be represented as valid syntax input.
+    #[error(transparent)]
+    Source(#[from] forge_syntax::source::SourceError),
+    /// The rendered syntax spans violate the buffer decoration contract.
+    #[error(transparent)]
+    Contract(#[from] forge_buffer::ContractError),
+}
+
 /// Identify a fenced code fragment independently of its rendered position.
 #[derive(Hash, PartialEq, Eq)]
 pub struct MarkdownCodeSource {
@@ -33,7 +48,7 @@ impl MarkdownCodeSource {
         &self,
         engine: &Arc<SourceAnalysis>,
         deadline: Instant,
-    ) -> Result<HighlightedSource> {
+    ) -> std::result::Result<HighlightedSource, CodeDecorationError> {
         engine
             .analyze(ParseRequest {
                 source: SourceVersion::new(self.text.as_bytes().to_vec(), Representation::Raw)?,
@@ -42,7 +57,7 @@ impl MarkdownCodeSource {
                 deadline: Some(deadline),
             })
             .await
-            .map_err(|error| anyhow::anyhow!("Markdown code syntax analysis failed: {error:?}"))
+            .map_err(|error| CodeDecorationError::SyntaxAnalysis(format!("{error:?}")))
     }
 }
 
@@ -52,7 +67,7 @@ pub async fn markdown_code_decorate(
     code_blocks: &[MarkdownCode],
     engine: &Arc<SourceAnalysis>,
     deadline: Instant,
-) -> Result<()> {
+) -> std::result::Result<(), CodeDecorationError> {
     analyze_code(block, code_blocks, engine, deadline).await?;
     Ok(())
 }
@@ -62,7 +77,7 @@ pub async fn analyze_code(
     code_blocks: &[MarkdownCode],
     engine: &Arc<SourceAnalysis>,
     deadline: Instant,
-) -> Result<HashMap<MarkdownCodeSource, CodeCaptures>> {
+) -> std::result::Result<HashMap<MarkdownCodeSource, CodeCaptures>, CodeDecorationError> {
     let mut analyzed = HashMap::new();
     for code in code_blocks {
         let Some(source) = MarkdownCodeSource::capture(code) else {
@@ -84,7 +99,10 @@ pub async fn analyze_code(
 pub struct CodeCaptures(Vec<forge_buffer::block::Decoration>);
 
 impl CodeCaptures {
-    fn new(code: &MarkdownCode, syntax: &HighlightedSource) -> Result<Self> {
+    fn new(
+        code: &MarkdownCode,
+        syntax: &HighlightedSource,
+    ) -> std::result::Result<Self, CodeDecorationError> {
         let mut metadata = BlockMetadata::default();
         for (index, row) in code.row.iter().enumerate() {
             crate::projection::append_syntax_row(&mut metadata, syntax, index, index, &row.text)?;
@@ -110,7 +128,7 @@ pub fn markdown_code_apply(
     metadata: &mut BlockMetadata,
     code: &MarkdownCode,
     syntax: &HighlightedSource,
-) -> Result<()> {
+) -> std::result::Result<(), CodeDecorationError> {
     CodeCaptures::new(code, syntax)?.apply(metadata, code);
     Ok(())
 }

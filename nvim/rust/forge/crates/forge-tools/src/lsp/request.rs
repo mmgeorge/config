@@ -1,5 +1,45 @@
-use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+
+/// Classify invalid LSP workspace selections.
+#[derive(Debug, thiserror::Error)]
+pub enum WorkspaceSelectionError {
+    #[error("workspace path must be nonempty")]
+    EmptyPath,
+}
+
+/// Classify malformed symbol and position targets.
+#[derive(Debug, thiserror::Error)]
+pub enum TargetError {
+    #[error("symbol must be nonempty")]
+    EmptySymbol,
+    #[error("path must be nonempty")]
+    EmptyPath,
+    #[error("positions are one-based")]
+    ZeroPosition,
+    #[error("column requires line")]
+    ColumnWithoutLine,
+    #[error("line requires a file path")]
+    LineWithoutPath,
+    #[error("target requires a symbol or path, line, and column")]
+    MissingTarget,
+}
+
+/// Report malformed query options for an LSP operation.
+#[derive(Debug, thiserror::Error)]
+pub enum QueryError {
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error(transparent)]
+    Target(#[from] TargetError),
+}
+
+macro_rules! ensure {
+    ($condition:expr, $message:literal) => {
+        if !$condition {
+            return Err(QueryError::Invalid($message));
+        }
+    };
+}
 
 /// Supported project language families, independent of configured server names.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -41,20 +81,24 @@ impl WorkspaceSelection {
     }
 
     /// Replace the project directory after host authorization.
-    pub fn path_replace(&mut self, path: String) -> Result<()> {
-        ensure!(!path.trim().is_empty(), "workspace path must be nonempty");
+    pub fn path_replace(&mut self, path: String) -> Result<(), WorkspaceSelectionError> {
+        if path.trim().is_empty() {
+            return Err(WorkspaceSelectionError::EmptyPath);
+        }
         self.path = path;
         Ok(())
     }
 }
 
 impl TryFrom<WorkspaceSelectionWire> for WorkspaceSelection {
-    type Error = anyhow::Error;
+    type Error = WorkspaceSelectionError;
 
     /// Reject empty project paths at every public decode boundary.
-    fn try_from(value: WorkspaceSelectionWire) -> Result<Self> {
+    fn try_from(value: WorkspaceSelectionWire) -> Result<Self, Self::Error> {
         let WorkspaceSelectionWire { path, language } = value;
-        ensure!(!path.trim().is_empty(), "workspace path must be nonempty");
+        if path.trim().is_empty() {
+            return Err(WorkspaceSelectionError::EmptyPath);
+        }
         Ok(Self { path, language })
     }
 }
@@ -116,23 +160,18 @@ pub(super) struct TargetWire {
 }
 
 impl TryFrom<TargetWire> for Target {
-    type Error = anyhow::Error;
+    type Error = TargetError;
 
-    fn try_from(target: TargetWire) -> Result<Self> {
-        ensure!(
-            target
-                .symbol
-                .as_ref()
-                .is_none_or(|symbol| !symbol.trim().is_empty()),
-            "symbol must be nonempty"
-        );
-        ensure!(
-            target.path.as_ref().is_none_or(|path| !path.is_empty()),
-            "path must be nonempty"
-        );
+    fn try_from(target: TargetWire) -> Result<Self, Self::Error> {
+        if target.symbol.as_ref().is_some_and(|symbol| symbol.trim().is_empty()) {
+            return Err(TargetError::EmptySymbol);
+        }
+        if target.path.as_ref().is_some_and(String::is_empty) {
+            return Err(TargetError::EmptyPath);
+        }
         let position = |value| {
             std::num::NonZeroU32::new(value)
-                .ok_or_else(|| anyhow::anyhow!("positions are one-based"))
+                .ok_or(TargetError::ZeroPosition)
         };
         match (target.path, target.symbol, target.line, target.column) {
             (path, Some(symbol), None, None) => Ok(Self::Symbol { path, symbol }),
@@ -147,9 +186,9 @@ impl TryFrom<TargetWire> for Target {
                 symbol,
                 line: position(line)?,
             }),
-            (_, _, None, Some(_)) => anyhow::bail!("column requires line"),
-            (None, _, Some(_), _) => anyhow::bail!("line requires a file path"),
-            _ => anyhow::bail!("target requires a symbol or path, line, and column"),
+            (_, _, None, Some(_)) => Err(TargetError::ColumnWithoutLine),
+            (None, _, Some(_), _) => Err(TargetError::LineWithoutPath),
+            _ => Err(TargetError::MissingTarget),
         }
     }
 }
@@ -223,7 +262,7 @@ pub struct Query {
 }
 
 impl Query {
-    pub(crate) fn select(mut self, operation: Operation) -> Result<Arguments> {
+    pub(crate) fn select(mut self, operation: Operation) -> Result<Arguments, QueryError> {
         self.validate(operation)?;
         if self.path.is_none()
             && matches!(operation, Operation::Overview | Operation::SourceSymbols)
@@ -236,7 +275,7 @@ impl Query {
         })
     }
 
-    fn validate(&self, operation: Operation) -> Result<()> {
+    fn validate(&self, operation: Operation) -> Result<(), QueryError> {
         let needs_workspace = !matches!(
             operation,
             Operation::Overview | Operation::SourceSymbols | Operation::WorkspaceList

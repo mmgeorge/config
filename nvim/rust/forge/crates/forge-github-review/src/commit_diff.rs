@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
 
-use anyhow::{Result, ensure};
 use forge_github::review_source::{ReviewCommitDetail, ReviewComparisonRequest};
 use serde::Serialize;
+
+use crate::error::ReviewDocumentError;
+
+type Result<T> = std::result::Result<T, ReviewDocumentError>;
 
 pub const MAX_COMMIT_DIFF_RECORDS: usize = 64;
 pub const MAX_COMMIT_DIFF_BYTES: usize = 16 * 1024 * 1024;
@@ -53,10 +56,10 @@ pub struct CommitDiffStore {
 
 impl CommitDiffStore {
     pub fn new(limits: CommitDiffLimits) -> Result<Self> {
-        ensure!(
+        require(
             limits.records > 0 && limits.bytes > 0,
-            "commit diff limits must be nonzero"
-        );
+            "commit diff limits must be nonzero",
+        )?;
         Ok(Self {
             records: BTreeMap::new(),
             retained_bytes: 0,
@@ -88,10 +91,10 @@ impl CommitDiffStore {
     }
 
     pub fn retain_root(&mut self, detail: &ReviewCommitDetail, path: String) -> Result<()> {
-        ensure!(
+        require(
             detail.parent.is_none(),
-            "non-root commit cannot use the root boundary"
-        );
+            "non-root commit cannot use the root boundary",
+        )?;
         self.retain(detail, path, Vec::new(), CommitDiffAvailability::RootCommit)
     }
 
@@ -101,11 +104,11 @@ impl CommitDiffStore {
         path: String,
         diff: Vec<u8>,
     ) -> Result<()> {
-        ensure!(
+        require(
             detail.parent.is_some(),
-            "root commit diff expansion is unavailable"
-        );
-        ensure!(!diff.is_empty(), "expanded commit diff is empty");
+            "root commit diff expansion is unavailable",
+        )?;
+        require(!diff.is_empty(), "expanded commit diff is empty")?;
         self.retain(detail, path, diff, CommitDiffAvailability::Expanded)
     }
 
@@ -114,15 +117,15 @@ impl CommitDiffStore {
         detail: &ReviewCommitDetail,
         diff: Vec<(String, Vec<u8>)>,
     ) -> Result<()> {
-        ensure!(
+        require(
             detail.parent.is_some(),
-            "root commit diff expansion is unavailable"
-        );
-        ensure!(!diff.is_empty(), "expanded commit diff is empty");
+            "root commit diff expansion is unavailable",
+        )?;
+        require(!diff.is_empty(), "expanded commit diff is empty")?;
         let mut candidate = self.records.clone();
         for (path, bytes) in diff {
-            ensure!(valid_path(&path), "invalid commit diff path");
-            ensure!(!bytes.is_empty(), "expanded commit diff is empty");
+            require(valid_path(&path), "invalid commit diff path")?;
+            require(!bytes.is_empty(), "expanded commit diff is empty")?;
             let key = CommitDiffKey {
                 commit: detail.commit.clone(),
                 path,
@@ -161,7 +164,7 @@ impl CommitDiffStore {
         diff: Vec<u8>,
         availability: CommitDiffAvailability,
     ) -> Result<()> {
-        ensure!(valid_path(&path), "invalid commit diff path");
+        require(valid_path(&path), "invalid commit diff path")?;
         let key = CommitDiffKey {
             commit: detail.commit.clone(),
             path,
@@ -187,6 +190,13 @@ impl CommitDiffStore {
             self.retained_bytes -= retained_bytes(&record);
         }
     }
+}
+
+fn require(condition: bool, message: &'static str) -> Result<()> {
+    if condition {
+        return Ok(());
+    }
+    Err(ReviewDocumentError::Invalid(message.into()))
 }
 
 fn valid_path(path: &str) -> bool {

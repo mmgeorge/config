@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 
 /// Give an immutable prompt its SQLite identity and global recall order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

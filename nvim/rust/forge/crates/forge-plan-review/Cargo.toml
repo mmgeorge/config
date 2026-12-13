@@ -12,7 +12,7 @@ test-fixtures = []
 similar = { workspace = true }
 toml = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
-anyhow = { workspace = true }
+thiserror = { workspace = true }
 forge-diff = { workspace = true }
 forge-protocol = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }

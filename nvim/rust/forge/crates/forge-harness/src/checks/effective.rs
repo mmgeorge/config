@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 use forge_checks::{ConfigSnapshot, explicit::Definition};
 use std::{collections::BTreeSet, path::Path};
 

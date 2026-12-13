@@ -1,4 +1,5 @@
-use anyhow::{Result, ensure};
+use crate::{Result};
+use crate::ensure;
 use forge_provider_api::forge::StatusDiffSource;
 use rusqlite::{Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -187,7 +188,7 @@ impl SourceAnchor {
                 );
                 validate_walkthrough(walkthrough.as_ref())?;
             }
-            _ => anyhow::bail!("discussion anchor has a different source kind"),
+            _ => crate::bail!("discussion anchor has a different source kind"),
         }
         Ok(())
     }
@@ -322,7 +323,7 @@ pub fn status_change_list(
     scope: SourceScope,
 ) -> Result<Vec<StatusChangeLink>> {
     let SourceScope::Status { workspace, base } = scope else {
-        anyhow::bail!("change requests require a Status comparison");
+        crate::bail!("change requests require a Status comparison");
     };
     let mut statement = connection.prepare_cached(
             "SELECT entry.session_id, entry.id, entry.opening_input_id, entry.opening_stream_id, entry.opening_text,

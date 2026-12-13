@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::{
     agent::{
         AgentProfileStore, ModelSettings, ProfileHistory, ProfileMode, ProfileOverride,
@@ -184,7 +184,9 @@ fn stop_commit_restores_the_running_clock_on_rejection() -> Result<()> {
     let refused = exchange.commit_stop(80, |staged, _| -> Result<()> {
         assert_eq!(staged.state(), ExchangeState::Cancelled);
         assert!(staged.execution_started_at_ms().is_none());
-        anyhow::bail!("stop refused")
+        Err(forge_harness::HarnessError::Rejected(
+            "stop refused".into(),
+        ))
     });
     assert!(refused.is_err());
     assert_eq!(exchange.state(), ExchangeState::Running);

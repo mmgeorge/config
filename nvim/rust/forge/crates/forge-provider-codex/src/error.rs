@@ -2,6 +2,62 @@ use crate::transport::connection::CodexConnectionError;
 use forge_provider_api::error::{ProviderFailureKind, ProviderOperation};
 use forge_provider_api::{ProviderError, ProviderFailure};
 
+/// Preserve typed causes while retaining operation context inside the Codex adapter.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CodexError {
+    #[error(transparent)]
+    Provider(#[from] ProviderError),
+    #[error(transparent)]
+    Connection(#[from] CodexConnectionError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("collect Codex diagnostic reader: {0}")]
+    DiagnosticReader(#[source] tokio::task::JoinError),
+    #[error("terminate shared Codex app-server: {0}")]
+    TerminateServer(#[source] std::io::Error),
+    #[error("collect shared Codex app-server: {0}")]
+    CollectServer(#[source] std::io::Error),
+    #[error("shared Codex runtime is shut down")]
+    RuntimeClosed,
+    #[error("shared Codex app-server did not retain its endpoint")]
+    MissingEndpoint,
+    #[error("collect Codex app-server during startup: {0}")]
+    StartupCollection(#[source] std::io::Error),
+    #[error("shared Codex app-server exited during startup with {status}: {error}\n{diagnostics}")]
+    StartupExit {
+        status: std::process::ExitStatus,
+        #[source]
+        error: CodexConnectionError,
+        diagnostics: String,
+    },
+    #[error("reserve a loopback port for the shared Codex app-server: {0}")]
+    ReservePort(#[source] std::io::Error),
+    #[error("Codex provider launch command is empty")]
+    EmptyCommand,
+    #[error("owned Codex app-server has no native child")]
+    MissingChild,
+    #[error("owned Codex app-server has no stderr pipe")]
+    MissingStderr,
+    #[error("invalid Codex approval request: {0}")]
+    ApprovalRequest(#[source] serde_json::Error),
+    #[error("file proposal omitted its structured changes: {0}")]
+    ProposalChanges(#[source] serde_json::Error),
+    #[error("file proposal changed or retired while approval was pending")]
+    ProposalChanged,
+    #[error("file proposal has no affected paths")]
+    EmptyProposal,
+    #[error("file change omitted path")]
+    MissingPath,
+    #[error("file change has invalid move destination")]
+    InvalidMovePath,
+    #[error("file proposal target decoding failed: {0}")]
+    ProposalTargets(String),
+    #[error(transparent)]
+    CommandAnalysis(#[from] forge_provider_api::permissions::CommandAnalysisError),
+}
+
 /// Normalize a Codex transport failure at its requested operation boundary.
 ///
 /// A connection this side released is the expected end of every binding's reader; its waiters
@@ -25,10 +81,11 @@ pub(crate) fn codex(error: CodexConnectionError, operation: ProviderOperation) -
 }
 
 /// Preserve launch and cancellation evidence when normalizing connection failures.
-pub(crate) fn connection_failure(operation: ProviderOperation, error: anyhow::Error) -> ProviderError {
-    match error.downcast::<ProviderError>() {
-        Ok(error) => error.for_operation(operation),
-        Err(_) => failure(operation, ProviderFailureKind::Transport),
+pub(crate) fn connection_failure(operation: ProviderOperation, error: CodexError) -> ProviderError {
+    match error {
+        CodexError::Provider(error) => error.for_operation(operation),
+        CodexError::Connection(_) => failure(operation, ProviderFailureKind::Transport),
+        _ => failure(operation, ProviderFailureKind::Transport),
     }
 }
 

@@ -1,6 +1,6 @@
 use super::projection::SavedCheckpoint;
 use crate::{checkpoint::CheckpointRecord, storage::objects::ObjectStore};
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_diff::{
     patch::UnifiedPatch,
     saved_source::{SavedDiffSource, SavedFileSource},
@@ -106,7 +106,7 @@ fn capture_sources(
                     .context("complete captured sources are unavailable")?;
                 let (before, after, objects) = captured
                     .as_ref()
-                    .map_err(|failure| anyhow::anyhow!("{failure:#}"))?;
+                    .map_err(|failure| crate::error::HarnessError::Rejected(format!("{failure:#}")))?;
                 Ok(SourcePair {
                     old: read_source(before, objects, file.old_path.as_deref())?,
                     new: read_source(after, objects, file.new_path.as_deref())?,
@@ -161,7 +161,7 @@ fn read_source(
             .with_context(|| format!("captured source is unavailable: {path}"))?,
         None => Vec::new(),
     };
-    SourceVersion::new(bytes, Representation::Raw).map_err(anyhow::Error::from)
+    SourceVersion::new(bytes, Representation::Raw).map_err(crate::error::HarnessError::from)
 }
 
 #[cfg(test)]

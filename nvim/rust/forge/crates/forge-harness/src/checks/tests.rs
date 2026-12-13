@@ -1,5 +1,5 @@
 use super::*;
-use anyhow::Result;
+use crate::error::Result;
 use std::sync::{Arc, Mutex};
 
 /// Open a supervisor over disposable storage without starting a worker.

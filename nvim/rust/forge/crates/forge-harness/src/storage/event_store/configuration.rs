@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_harness_storage::session::configuration as effects;
 use rusqlite::{Connection, Transaction};
 use serde::{Deserialize, Serialize};

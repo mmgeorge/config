@@ -27,11 +27,11 @@ impl HarnessBroker {
         let completing = control.termination == crate::goal::GoalTermination::Complete;
         self.task_controller
             .admit_dispatched_goal(&control.permit, completing)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             !self.questions.snapshot()?.required_pending(),
             "required questions must be resolved before goal control"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             !control.message.trim().is_empty(),
             "goal completion requires a summary or blocking reason"
         );

@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use crate::error::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
@@ -25,25 +25,9 @@ use crate::queue::{
 use crate::remote::{GithubRemote, IssueDetailRequest};
 use crate::sync::{SyncOutcome, SyncProgress, SyncRequest};
 
-/// Error evidence that the current operation never crossed its remote-write boundary.
-/// Earlier uncertain operations on the same resource remain unresolved.
-#[derive(Debug)]
-pub struct MutationNotStarted {
-    message: String,
-}
-
-impl std::fmt::Display for MutationNotStarted {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for MutationNotStarted {}
-
 /// Classifies a failure only when the caller proves no remote mutation was dispatched.
-pub fn not_started(failure: anyhow::Error) -> anyhow::Error {
-    let message = failure.to_string();
-    failure.context(MutationNotStarted { message })
+pub fn not_started(failure: GithubError) -> GithubError {
+    failure.not_started()
 }
 
 const MAX_STORAGE_JOBS: usize = 8;
@@ -185,7 +169,7 @@ impl GithubService {
         }
         self.recovery
             .set(configured)
-            .map_err(|_| anyhow!("GitHub recovery directory was configured concurrently"))
+            .map_err(|_| GithubError::Invalid(format!("GitHub recovery directory was configured concurrently")))
     }
 
     pub(crate) fn recovery_store(&self) -> Result<crate::recovery::RecoveryStore> {
@@ -657,7 +641,7 @@ impl GithubService {
         ensure!(!state.closed, "GitHub storage admission is closed");
         match state.repository.get_mut(&directory) {
             Some(RepositoryActivity::Operation(count)) if !deletion => *count += 1,
-            Some(_) => return Err(anyhow!("Busy: repository has admitted issue storage work")),
+            Some(_) => return Err(GithubError::Invalid(format!("Busy: repository has admitted issue storage work"))),
             None => {
                 state.repository.insert(
                     directory.clone(),
@@ -789,7 +773,7 @@ impl GithubService {
                     .map(String::as_str)
                     .or_else(|| payload.downcast_ref::<&str>().copied())
                     .unwrap_or("unknown panic payload");
-                Err(anyhow!("GitHub storage operation panicked: {message}"))
+                Err(GithubError::Invalid(format!("GitHub storage operation panicked: {message}")))
             });
             let _ = sender.send(result);
         });

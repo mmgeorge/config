@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::protocol::lsp::{Analysis, Declaration};
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, oneshot, watch};
 
@@ -307,7 +307,7 @@ impl LspService {
                 let policy = scope
                     .mutation_policy
                     .read()
-                    .map_err(|_| anyhow::anyhow!("LSP permission lock poisoned"))?
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("LSP permission lock poisoned")))?
                     .clone();
                 policy.is_some_and(|policy| {
                     super::transaction::authorize(&scope, &policy, &path, false).is_ok()
@@ -425,9 +425,9 @@ impl LspService {
         let analysis = syntax.declarations(request);
         tokio::pin!(analysis);
         let handle = tokio::select! {
-            result = &mut analysis => result.map_err(|failure| anyhow::anyhow!("source analysis failed: {failure:?}"))?,
+            result = &mut analysis => result.map_err(|failure| crate::error::HarnessError::Rejected(format!("source analysis failed: {failure:?}")))?,
             failure = scope.invalidated() => return Err(failure),
-            _ = lifetime.changed() => anyhow::bail!("LSP request is no longer active"),
+            _ = lifetime.changed() => crate::error::bail!("LSP request is no longer active"),
         };
         scope.check()?;
         let declarations = handle
@@ -467,7 +467,7 @@ impl LspService {
                 .decode_params::<crate::protocol::lsp::Respond<Option<serde::de::IgnoredAny>>>()?;
         let mut pending = self.pending.lock().unwrap();
         let std::collections::hash_map::Entry::Occupied(entry) = pending.entry(id) else {
-            anyhow::bail!("LSP request is no longer active");
+            crate::error::bail!("LSP request is no longer active");
         };
         let request = entry.get();
         ensure!(
@@ -502,7 +502,7 @@ impl LspService {
         match request.result {
             PendingReply::Query(sender) => {
                 let reply = match failure {
-                    Some(failure) => Err(anyhow::anyhow!(failure)),
+                    Some(failure) => Err(crate::error::HarnessError::Rejected((failure).to_string())),
                     None => {
                         let decoded = if uploaded {
                             crate::codec::from_str(&request.response_upload)
@@ -518,7 +518,7 @@ impl LspService {
             }
             PendingReply::Mutation(sender) => {
                 let preparation = match failure {
-                    Some(failure) => Err(MutationError::Service(anyhow::anyhow!(failure))),
+                    Some(failure) => Err(MutationError::Service(crate::error::HarnessError::Rejected((failure).to_string()))),
                     None => {
                         let decoded = if uploaded {
                             crate::codec::from_str(&request.response_upload)
@@ -569,7 +569,7 @@ impl LspScope {
         if let Some(authority) = self
             .authority
             .read()
-            .map_err(|_| anyhow::anyhow!("LSP authority lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("LSP authority lock poisoned")))?
             .clone()
         {
             authority.validate_scope()?;
@@ -583,7 +583,7 @@ impl LspScope {
     }
 
     /// Wait for cancellation, lease release, or a changed tool-selection generation.
-    async fn invalidated(&self) -> anyhow::Error {
+    async fn invalidated(&self) -> crate::error::HarnessError {
         let mut cancelled = self.cancelled.clone();
         let mut active = self.active.subscribe();
         let mut selection = self.selection.0.subscribe();
@@ -598,7 +598,7 @@ impl LspScope {
         }
         self.check()
             .err()
-            .unwrap_or_else(|| anyhow::anyhow!("cancelled: LSP request cancelled."))
+            .unwrap_or_else(|| crate::error::HarnessError::Rejected(format!("cancelled: LSP request cancelled.")))
     }
 
     async fn authorize(&self, path: &str) -> Result<PathBuf> {
@@ -617,7 +617,7 @@ impl LspScope {
                     .context("invalid_path: Path has no parent.")?,
             )
             .await
-            .map_err(|_| anyhow::anyhow!("path_not_found: {}", path.display()))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("path_not_found: {}", path.display())))?
             .join(absolute.file_name().context("path has no file name")?),
         };
         let path = absolute
@@ -651,11 +651,11 @@ impl LspScope {
         *self
             .protected_path
             .write()
-            .map_err(|_| anyhow::anyhow!("LSP permission lock poisoned"))? = Some(protected_path);
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("LSP permission lock poisoned")))? = Some(protected_path);
         *self
             .mutation_policy
             .write()
-            .map_err(|_| anyhow::anyhow!("LSP permission lock poisoned"))? = Some(policy);
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("LSP permission lock poisoned")))? = Some(policy);
         Ok(())
     }
 
@@ -871,7 +871,7 @@ impl LspLease {
             .0
             .authority
             .write()
-            .map_err(|_| anyhow::anyhow!("LSP authority lock poisoned"))? = authority;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("LSP authority lock poisoned")))? = authority;
         Ok(())
     }
 }

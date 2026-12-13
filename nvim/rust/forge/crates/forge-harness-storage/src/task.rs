@@ -1,6 +1,6 @@
 //! Check committed task boundaries in the caller's snapshot.
 use crate::{identity::row_id, state_code::StateCode};
-use anyhow::{Context, Result};
+use crate::{Context, Result};
 use forge_exchange::{Exchange, ExchangeState, task::TaskTurnId};
 use rusqlite::{Connection, OptionalExtension, params};
 

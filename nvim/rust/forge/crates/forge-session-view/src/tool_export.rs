@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 
 pub struct OwnedToolExport {
     file: Option<tempfile::NamedTempFile>,

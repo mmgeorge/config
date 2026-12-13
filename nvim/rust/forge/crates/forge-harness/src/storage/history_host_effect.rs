@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 use rusqlite::TransactionBehavior;
 
 use crate::exchange::{Exchange, HostFileChangeEdit};
@@ -40,7 +40,7 @@ mod tests {
     use super::*;
     use crate::session::SessionStore;
     use crate::tools::lsp::HostFileChange;
-    use anyhow::Context;
+    use crate::error::Context;
     use forge_provider_api::{
         InspectableArguments, ItemId, ItemStart, ProviderChangeKind, ProviderFileChange,
         ToolDescriptor, TurnId, control::ToolCallId,
@@ -97,7 +97,7 @@ mod tests {
                     store.save_addressed_host_file_change(current, edit, false)
                 })
                 .unwrap_err();
-            assert!(format!("{error:#}").contains("no original admitted invocation"));
+            assert!(crate::storage::distinct_cause_message(&error).contains("no original admitted invocation"));
             assert!(exchange.host_file_changes.is_empty());
             super::super::test::seed_event_turn_request(&store, &address.scope, 29)?;
             deny_selects(&store)?;
@@ -145,7 +145,7 @@ mod tests {
                 store.save_addressed_host_file_change(current, edit, false)
             })
             .unwrap_err();
-        assert!(format!("{error:#}").contains("file correlation unavailable"));
+        assert!(crate::storage::distinct_cause_message(&error).contains("file correlation unavailable"));
         assert_eq!(exchange.host_file_changes, [first.clone(), last.clone()]);
         let retained = store
             .load_exchange(&exchange.id)?

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 
 use crate::exchange::{Exchange, ExchangeNode};
 
@@ -237,8 +237,8 @@ mod tests {
             .save_addressed_item_admission(&exchange, None, tool_open.as_ref())
             .unwrap_err();
         assert!(
-            format!("{error:#}").contains("tool admission unavailable"),
-            "{error:#}"
+            crate::storage::distinct_cause_message(&error).contains("tool admission unavailable"),
+            "{error}"
         );
         let loaded = store
             .load_exchange(&exchange.id)?
@@ -277,7 +277,7 @@ mod tests {
         let Some(crate::exchange::MessageUpdate::Appended(_)) =
             crate::exchange::fixture::message(append)
         else {
-            anyhow::bail!("expected an accepted append");
+            crate::error::bail!("expected an accepted append");
         };
         let output = apply(
             &mut exchange,

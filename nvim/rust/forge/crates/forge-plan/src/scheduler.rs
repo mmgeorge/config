@@ -168,9 +168,9 @@ impl PlanScheduler {
     }
 
     /// Adopt validated remaining work without reassigning persisted completion.
-    pub fn reconcile(&mut self, document: &PlanDocument) -> anyhow::Result<()> {
+    pub fn reconcile(&mut self, document: &PlanDocument) -> crate::error::Result<()> {
         document.validate_for_submission()?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.plan_id == document.plan_id,
             "cannot reconcile a different plan"
         );
@@ -186,7 +186,7 @@ impl PlanScheduler {
                     .iter()
                     .all(|task| task.state == PlanTaskState::Complete)
             {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     stage.tasks.len() == previous.len(),
                     "cannot add work to a completed stage"
                 );
@@ -199,9 +199,9 @@ impl PlanScheduler {
                 .find(|task| task.task_id == prior.task_id);
             if prior.state == PlanTaskState::Complete {
                 let next = next.ok_or_else(|| {
-                    anyhow::anyhow!("cannot remove completed task {}", prior.task_id)
+                    crate::error::rejected!("cannot remove completed task {}", prior.task_id)
                 })?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     next.definition == prior.definition
                         && next.entity_changes == prior.entity_changes
                         && next.task_path == prior.task_path
@@ -209,7 +209,7 @@ impl PlanScheduler {
                     "cannot redefine or move completed task {}",
                     prior.task_id
                 );
-                anyhow::ensure!(
+                crate::error::ensure!(
                     document
                         .tasks()
                         .nth(ordinal)
@@ -220,7 +220,7 @@ impl PlanScheduler {
             } else if let Some(next) = next {
                 let path = next.task_path.clone();
                 if matches!(prior.state, PlanTaskState::Active | PlanTaskState::Blocked) {
-                    anyhow::ensure!(path == prior.task_path, "cannot move the active task");
+                    crate::error::ensure!(path == prior.task_path, "cannot move the active task");
                 }
                 if next.definition == prior.definition
                     && next.entity_changes == prior.entity_changes
@@ -233,7 +233,7 @@ impl PlanScheduler {
                     next.started_at_ms = prior.started_at_ms;
                 }
             } else {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     prior.state == PlanTaskState::Pending,
                     "cannot remove the active task"
                 );
@@ -279,12 +279,12 @@ impl PlanScheduler {
         document: &'a PlanDocument,
         report: PlanTaskReport,
         now_ms: i64,
-    ) -> anyhow::Result<Option<&'a PlanTask>> {
-        anyhow::ensure!(
+    ) -> crate::error::Result<Option<&'a PlanTask>> {
+        crate::error::ensure!(
             self.plan_id == document.plan_id && self.plan_version == document.version,
             "scheduler does not target this plan revision"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             report.plan_version == document.version,
             "task report plan version is stale"
         );
@@ -292,12 +292,12 @@ impl PlanScheduler {
             .task
             .iter()
             .position(|task| task.task_id == report.task_id)
-            .ok_or_else(|| anyhow::anyhow!("canonical task id is invalid"))?;
+            .ok_or_else(|| crate::error::rejected!("canonical task id is invalid"))?;
         let planned_task = document
             .task_entries()
             .find(|entry| entry.path() == report.task_path)
-            .ok_or_else(|| anyhow::anyhow!("canonical task not found"))?;
-        anyhow::ensure!(
+            .ok_or_else(|| crate::error::rejected!("canonical task not found"))?;
+        crate::error::ensure!(
             planned_task.task().id == report.task_id,
             "task id and path disagree"
         );
@@ -305,12 +305,12 @@ impl PlanScheduler {
         let task = self
             .task
             .get_mut(task_index)
-            .ok_or_else(|| anyhow::anyhow!("scheduled task not found"))?;
-        anyhow::ensure!(
+            .ok_or_else(|| crate::error::rejected!("scheduled task not found"))?;
+        crate::error::ensure!(
             task.task_path == report.task_path,
             "task report path does not identify the scheduled task"
         );
-        anyhow::ensure!(task.state == PlanTaskState::Active, "task is not active");
+        crate::error::ensure!(task.state == PlanTaskState::Active, "task is not active");
         task.state = report.state.into();
         task.completed_at_ms = Some(now_ms);
         task.completed_subtask_paths = report.completed_subtask_paths;
@@ -330,7 +330,7 @@ fn validate_task_evidence(
     document: &PlanDocument,
     entry: &super::document::PlanTaskEntry<'_>,
     report: &PlanTaskReport,
-) -> anyhow::Result<()> {
+) -> crate::error::Result<()> {
     let task = entry.task();
     let planned_subtask_path = task
         .files
@@ -390,28 +390,28 @@ fn validate_task_evidence(
         })
         .collect::<HashSet<_>>();
 
-    anyhow::ensure!(
+    crate::error::ensure!(
         report
             .completed_subtask_paths
             .iter()
             .all(|path| planned_subtask_path.contains(path)),
         "task report contains an unknown subtask"
     );
-    anyhow::ensure!(
+    crate::error::ensure!(
         report
             .completed_entity_paths
             .iter()
             .all(|path| planned_entity_path.contains(path)),
         "task report contains an unknown entity"
     );
-    anyhow::ensure!(
+    crate::error::ensure!(
         report
             .changed_paths
             .iter()
             .all(|path| planned_path.contains(path.as_str())),
         "task report contains a path outside the active task"
     );
-    anyhow::ensure!(
+    crate::error::ensure!(
         report.test_results.iter().all(|result| {
             result
                 .test_subtask_path
@@ -431,7 +431,7 @@ fn validate_task_evidence(
             .iter()
             .map(String::as_str)
             .collect::<HashSet<_>>();
-        anyhow::ensure!(
+        crate::error::ensure!(
             planned_subtask_path
                 .iter()
                 .map(String::as_str)
@@ -439,7 +439,7 @@ fn validate_task_evidence(
                 == completed_subtask_path,
             "complete task report must account for every subtask"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             planned_entity_path
                 .iter()
                 .map(String::as_str)

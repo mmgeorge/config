@@ -73,7 +73,7 @@ pub(super) async fn apply(
         controller
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .begin_submission(
                 &document,
                 token,
@@ -104,7 +104,7 @@ pub(super) async fn apply(
                     let mut presentation = admission
                         .presentation
                         .lock()
-                        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+                        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
                     presentation.complete_submission(
                         &admission.document,
                         admission.token,
@@ -212,7 +212,7 @@ fn normalize(
     crate::protocol::validate_root_control(target.as_ref())?;
     let intent = match (queued, intent) {
         (true, Some(InputIntent::Auto)) => {
-            anyhow::bail!("queued prompt conflicts with automatic input intent")
+            crate::error::bail!("queued prompt conflicts with automatic input intent")
         }
         (true, _) => InputIntent::Queue,
         (false, intent) => intent.unwrap_or_default(),

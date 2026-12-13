@@ -190,9 +190,11 @@ pub(super) fn apply_input(
         return Ok(InputUpdate::question_committed(operation.id, policy));
     }
     services.input.apply(operation).map_err(|error| {
-        match error.downcast::<crate::input::InputRejection>() {
-            Ok(rejection) => InputCommandFailure::Rejected(rejection.into()),
-            Err(error) => InputCommandFailure::Domain(error),
+        match error.into_kind() {
+            crate::error::HarnessError::InputRejection(rejection) => {
+                InputCommandFailure::Rejected((*rejection).into())
+            }
+            error => InputCommandFailure::Domain(error),
         }
     })
 }
@@ -205,5 +207,5 @@ pub(super) enum InputCommandFailure {
     Rejected(CommandFailure),
     /// The existing domain API failed; the owner must treat its outcome as uncommitted.
     #[error("input domain commit failed: {0}")]
-    Domain(#[source] anyhow::Error),
+    Domain(#[source] crate::error::HarnessError),
 }

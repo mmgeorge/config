@@ -1,7 +1,7 @@
 use std::fs;
 use std::time::Duration;
 
-use anyhow::Result;
+use forge_github::error::Result;
 use forge_github::issue_store::IssueStore;
 use forge_github::lease::RepositoryLease;
 use forge_github::model::{IssueRecord, PageInput};

@@ -4,7 +4,7 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use gix::bstr::ByteSlice;
 use serde::{Deserialize, Serialize};
 
@@ -185,7 +185,7 @@ pub fn signature(
         let relative = std::path::PathBuf::from(crate::resolve_argument(&path.path)?);
         let parent = relative
             .parent()
-            .ok_or_else(|| anyhow::anyhow!("checkpoint path has no parent"))?;
+            .ok_or_else(|| crate::error::rejected!("checkpoint path has no parent"))?;
         let directory = if let Some(directory) = parents.get(parent) {
             directory
         } else {
@@ -206,7 +206,7 @@ pub fn signature(
         };
         let name = relative
             .file_name()
-            .ok_or_else(|| anyhow::anyhow!("checkpoint path has no filename"))?;
+            .ok_or_else(|| crate::error::rejected!("checkpoint path has no filename"))?;
         observation.push(crate::snapshot::worktree_stamp_at(&directory.join(name))?);
     }
     let mut attributes = Vec::new();
@@ -219,7 +219,7 @@ pub fn signature(
     let mut config = Vec::new();
     repository.config_snapshot().write_to(&mut config)?;
     let identity = crate::discover_identity(root)?
-        .ok_or_else(|| anyhow::anyhow!("checkpoint repository disappeared"))?;
+        .ok_or_else(|| crate::error::rejected!("checkpoint repository disappeared"))?;
     config.extend(crate::content::conversion::read_info(&identity, check)?.unwrap_or_default());
     let checkout = checkout_attributes(
         root,
@@ -413,7 +413,7 @@ fn checkout_attributes(
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<BTreeMap<String, [gix::attrs::State; 6]>> {
     let identity = crate::discover_identity(root)?
-        .ok_or_else(|| anyhow::anyhow!("checkpoint repository disappeared"))?;
+        .ok_or_else(|| crate::error::rejected!("checkpoint repository disappeared"))?;
     let repository = gix::open(root)?;
     let info = crate::content::conversion::read_info(&identity, check)?;
     let (pipeline, _) = repository.filter_pipeline(None)?;
@@ -436,7 +436,7 @@ fn checkout_attributes(
                 path.clone(),
                 state
                     .try_into()
-                    .map_err(|_| anyhow::anyhow!("checkpoint attribute selection changed shape"))?,
+                    .map_err(|_| crate::error::rejected!("checkpoint attribute selection changed shape"))?,
             );
         }
     }

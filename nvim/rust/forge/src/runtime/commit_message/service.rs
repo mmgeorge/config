@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
 use forge_harness::{

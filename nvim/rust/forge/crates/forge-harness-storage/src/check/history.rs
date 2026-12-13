@@ -1,4 +1,5 @@
-use anyhow::{Result, ensure};
+use crate::{Result};
+use crate::ensure;
 use forge_checkpoint::CheckpointRecord;
 use forge_exchange::checks::CheckRun;
 use serde::Deserialize;

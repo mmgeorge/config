@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 /// Keep the live writer's lease until the durable transaction acknowledges its change.
 pub trait FileChangeReservation: std::fmt::Debug + Send + Sync {
-    fn recorded(&self) -> anyhow::Result<()>;
+    fn recorded(&self) -> crate::error::Result<()>;
 }
 
 /// Attribute a committed host mutation to its original authenticated host callback.
@@ -24,7 +24,7 @@ pub struct HostFileChange {
 
 impl HostFileChange {
     /// Identify the same callback heading in live and saved transcripts.
-    pub fn heading_id(&self) -> anyhow::Result<String> {
+    pub fn heading_id(&self) -> crate::error::Result<String> {
         let call = serde_json::to_vec(&(&self.scope, &self.call_id))?;
         Ok(format!(
             "{}:host-file-changes:{}",
@@ -34,7 +34,7 @@ impl HostFileChange {
     }
 
     /// Acknowledge durable physical-change storage without depending on a surviving caller.
-    pub fn recorded(&self) -> anyhow::Result<()> {
+    pub fn recorded(&self) -> crate::error::Result<()> {
         if let Some(reservation) = &self.reservation {
             reservation.recorded()?;
         }

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -172,15 +172,15 @@ pub fn resolve_annotations(
     let annotation = annotation_input
         .into_iter()
         .map(|input| {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 input.start_line > 0 && input.end_line as usize <= source_rows,
                 "plan annotation range is outside the reviewed source"
             );
-            anyhow::ensure!(
+            crate::error::ensure!(
                 !input.body.trim().is_empty() || !input.attachments.is_empty(),
                 "plan annotation body cannot be empty"
             );
-            anyhow::ensure!(
+            crate::error::ensure!(
                 input.start_line <= input.end_line,
                 "plan annotation start line must not follow its end line"
             );

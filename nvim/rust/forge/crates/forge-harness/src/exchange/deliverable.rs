@@ -1,6 +1,6 @@
 use super::services::OwnerServices;
 use crate::input::{InputDraft, InputIntent, InputMessage, InputPurpose};
-use anyhow::Result;
+use crate::error::Result;
 use forge_provider_api::InvocationScope;
 
 /// Select an owed deliverable only for the exchange still resident in this owner.

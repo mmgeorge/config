@@ -17,7 +17,7 @@ pub(super) enum OperationFailure {
     #[error(transparent)]
     Transition(#[from] TransitionFailure),
     #[error("owner operation state could not be committed")]
-    Domain(#[source] anyhow::Error),
+    Domain(#[source] crate::error::HarnessError),
     #[error("the provider worker ended before it confirmed the dispatch")]
     DispatchLost,
     /// The turn carrying the input failed before its handoff began, so the provider never saw it.
@@ -26,7 +26,7 @@ pub(super) enum OperationFailure {
     #[error("the replacement did not confirm steering acceptance")]
     SteeringAcceptanceUnconfirmed,
     #[error("replacement failed before dispatch")]
-    SteeringUnsent(#[source] anyhow::Error),
+    SteeringUnsent(#[source] crate::error::HarnessError),
     #[error("owner operation cannot start another effect after storage certification failed")]
     StorageUncommitted,
     #[error("owner operation exceeded its observation deadline")]
@@ -34,7 +34,7 @@ pub(super) enum OperationFailure {
     #[error("owner operation worker observation was lost")]
     JobObservationLost(#[source] tokio::task::JoinError),
     #[error("owner operation was rejected before execution was changed")]
-    Validation(#[source] anyhow::Error),
+    Validation(#[source] crate::error::HarnessError),
     #[error("execution admission became unavailable after collection")]
     ExecutionUnavailable,
     #[error("provider settings reconciliation failed")]
@@ -55,11 +55,9 @@ pub(super) enum StoppedCommand {
 pub(super) struct OwnerStorageUnavailable;
 
 /// Report whether a failure says the provider may hold an effect the host did not commit.
-fn mutation_unconfirmed(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<crate::provider::ProviderError>(),
-        Some(crate::provider::ProviderError::MutationUnconfirmed)
-    )
+fn mutation_unconfirmed(error: &crate::error::HarnessError) -> bool {
+    matches!(error.kind(), crate::error::HarnessError::ProviderError(error)
+        if matches!(error.as_ref(), crate::provider::ProviderError::MutationUnconfirmed))
 }
 
 /// Report whether a domain error came from owner storage rather than from domain validation.
@@ -69,7 +67,7 @@ fn mutation_unconfirmed(error: &anyhow::Error) -> bool {
 /// running, leaves storage healthy, so classifying it as storage failure made one rejected
 /// command disable the whole session. Only SQLite, file I/O, and the owner's storage error types
 /// count as storage; everything else is a rejection of this command.
-pub(crate) fn storage_failure(error: &anyhow::Error) -> bool {
+pub(crate) fn storage_failure(error: &crate::error::HarnessError) -> bool {
     error.chain().any(|cause| {
         cause.is::<rusqlite::Error>()
             || cause.is::<std::io::Error>()
@@ -230,7 +228,7 @@ impl OperationFailure {
 mod tests {
     use super::*;
 
-    fn busy() -> anyhow::Error {
+    fn busy() -> crate::error::HarnessError {
         rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
             Some("database is locked".into()),
@@ -254,7 +252,7 @@ mod tests {
             OperationFailure::Domain(error).into_stopped_command("task"),
             StoppedCommand::Uncommitted
         ));
-        let corrupt: anyhow::Error = rusqlite::Error::SqliteFailure(
+        let corrupt: crate::error::HarnessError = rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
             None,
         )

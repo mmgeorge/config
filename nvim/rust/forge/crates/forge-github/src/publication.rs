@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use serde::Serialize;
 
 /// Publish complete JSON through a synced file while the caller retains writer ownership.

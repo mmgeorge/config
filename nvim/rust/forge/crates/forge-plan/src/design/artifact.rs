@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_syntax::syntax::DeclarationOverview;
 use pulldown_cmark::{Event, HeadingLevel, Parser, Tag};
 use serde_json::value::RawValue;
@@ -1042,9 +1042,9 @@ fn parse_check_invocations(
         let result = definitions
             .iter()
             .find(|definition| definition.name() == invocation.check)
-            .ok_or_else(|| anyhow::anyhow!("unknown check: {}", invocation.check))
+            .ok_or_else(|| crate::error::rejected!("unknown check: {}", invocation.check))
             .and_then(|definition| {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     invocation.operation != Operation::Fix,
                     "fix is not a verification operation"
                 );

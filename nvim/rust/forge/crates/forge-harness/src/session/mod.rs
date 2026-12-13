@@ -1,5 +1,5 @@
 mod auto_compaction;
-use anyhow::Result;
+use crate::error::Result;
 pub use auto_compaction::AutoCompaction;
 use serde::{Deserialize, Serialize};
 

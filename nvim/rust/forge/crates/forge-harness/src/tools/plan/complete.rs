@@ -32,7 +32,7 @@ pub(super) async fn execute(
         crate::plan::review_source::read_source(&path)
             .with_context(|| format!("Write the required report at {}", path.display()))?,
     )
-    .map_err(anyhow::Error::from)
+    .map_err(crate::error::HarnessError::from)
     .context("implementation.md must be UTF-8")?;
     crate::tools::error::ensure!(!markdown.trim().is_empty(), "implementation.md is empty");
     let input: forge_tools::plan::Complete =

@@ -1,5 +1,5 @@
 use super::{CheckInputValues, CheckOperation, CheckSelection};
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
 
@@ -103,7 +103,7 @@ pub fn resolve(
             Some(name) => {
                 let value = inputs
                     .get(name)
-                    .ok_or_else(|| anyhow::anyhow!("missing command input: {name}"))?;
+                    .ok_or_else(|| crate::error::rejected!("missing command input: {name}"))?;
                 if let Some(values) = value.as_array() {
                     for value in values {
                         args.push(super::inputs::argument(value)?);

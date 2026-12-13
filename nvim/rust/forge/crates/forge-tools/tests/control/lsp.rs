@@ -2,12 +2,15 @@ use forge_tools::lsp::{self, FILE, SYMBOL, request::Arguments};
 use serde::Deserialize;
 use serde::Serialize;
 
-fn admit(name: &str, input: impl Serialize) -> anyhow::Result<Arguments> {
+fn admit(name: &str, input: impl Serialize) -> Result<Arguments, forge_tools::LspDecodeError> {
     let call = super::tool_call(name, input);
     forge_tools::ToolRequest::from(call).decode_lsp()
 }
 
-fn rename(name: &str, input: impl Serialize) -> anyhow::Result<lsp::rename::Request> {
+fn rename(
+    name: &str,
+    input: impl Serialize,
+) -> Result<lsp::rename::Request, lsp::rename::RenameError> {
     let call = super::tool_call(name, input);
     Ok(forge_tools::ToolRequest::from(call).decode_rename()?)
 }

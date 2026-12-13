@@ -16,7 +16,7 @@ pub struct NarrativeSymbols {
 }
 
 impl NarrativeSymbols {
-    pub fn new(design: &DeclarationDesign, workspace: &Path) -> anyhow::Result<Self> {
+    pub fn new(design: &DeclarationDesign, workspace: &Path) -> crate::error::Result<Self> {
         Ok(Self {
             proposed: design
                 .parsed()?

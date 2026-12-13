@@ -3,7 +3,7 @@
 use crate::checks::CheckCategory;
 use crate::checks::model::CheckRunContext;
 use crate::checks::verification::ResolutionRequirements;
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_checks::DiscoveryInputs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -112,7 +112,7 @@ struct RawInputs {
 }
 
 impl TryFrom<RawInputs> for ResolutionInputs {
-    type Error = anyhow::Error;
+    type Error = crate::ExchangeError;
 
     /// Reject snapshots and reviewer overrides that cannot describe one admitted configuration.
     fn try_from(raw: RawInputs) -> Result<Self> {

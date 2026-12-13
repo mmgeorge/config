@@ -7,7 +7,7 @@ use super::{
         Discovery,
     },
 };
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_exchange::checks::planned::inputs::validate_context;
 use tokio::sync::watch;
 
@@ -70,12 +70,12 @@ pub(super) async fn discover(
         _ = async { let _ = cancelled.wait_for(|value| *value).await; } => {
             let _ = stop.send(true);
             let _ = operation.await;
-            anyhow::bail!("test discovery cancelled");
+            crate::error::bail!("test discovery cancelled");
         }
         _ = tokio::time::sleep_until(deadline) => {
             let _ = stop.send(true);
             let _ = operation.await;
-            anyhow::bail!("test discovery exceeded its tool timeout");
+            crate::error::bail!("test discovery exceeded its tool timeout");
         }
         () = processes.watchdog().expired() => {
             stop.send_replace(true);
@@ -112,12 +112,12 @@ async fn collect(
             match forge_check_adapters::build(options, CheckCategory::Test)? {
                 CategoryAdapter::Test(adapter) => adapter,
                 CategoryAdapter::Diagnostics(_) | CategoryAdapter::Format(_) => {
-                    anyhow::bail!("discovery requires a test adapter")
+                    crate::error::bail!("discovery requires a test adapter")
                 }
             }
         }
         CheckRunner::Command(_) => {
-            anyhow::bail!("discovery requires a test adapter, not a plain command")
+            crate::error::bail!("discovery requires a test adapter, not a plain command")
         }
     };
     let workspace = runner.workspace.canonicalize()?;

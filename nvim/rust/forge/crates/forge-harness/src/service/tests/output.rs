@@ -1,6 +1,6 @@
 //! Record outbound service frames while the fixture drives requests.
 
-use anyhow::Result;
+use crate::error::Result;
 use forge_protocol::message::{Message, SessionEvent};
 use forge_protocol::outbound::MessageReceiver;
 use serde::Deserialize;

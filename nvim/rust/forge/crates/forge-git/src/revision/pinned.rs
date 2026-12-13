@@ -1,6 +1,6 @@
 use std::{path::Path, process::Command, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 use crate::{
     RepositoryPath,

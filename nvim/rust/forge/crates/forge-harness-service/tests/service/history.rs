@@ -1,6 +1,6 @@
 //! Session ownership, empty fork boundaries, and rollback through the public service.
 use super::{Client, initialize, service, settled};
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::{
     exchange::{ExchangeState, HistoryDisposition},
     protocol::{

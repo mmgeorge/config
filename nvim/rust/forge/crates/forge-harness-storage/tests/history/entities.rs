@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use forge_harness_storage::{Context, Result};
 #[test]
 fn close_preserves_the_original_owner_and_committed_outcome() -> Result<()> {
     use forge_harness_storage::exchange::{
@@ -610,10 +610,10 @@ fn report_retry_reuses_notice_and_replacement_keeps_the_original_body() -> Resul
         persist()?;
         let notices = notice::current_for_exchanges(&transaction, &[1])?;
         let [saved] = notices.as_slice() else {
-            anyhow::bail!("missing report notice");
+            forge_harness_storage::bail!("missing report notice");
         };
         let NoticeKind::ImplementationReport(artifact_id) = saved.kind else {
-            anyhow::bail!("expected implementation report");
+            forge_harness_storage::bail!("expected implementation report");
         };
         artifacts.push(artifact_id);
         persist()?;

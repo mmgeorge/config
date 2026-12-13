@@ -4,12 +4,12 @@ use super::ProviderError;
 use forge_provider_api::error::{ProviderFailure, ProviderFailureKind, ProviderOperation};
 
 /// Render host context up to the first provider error, which displays its own causes.
-pub(crate) fn display(error: &anyhow::Error) -> String {
+pub(crate) fn display(error: &crate::error::HarnessError) -> String {
     provider_display(error).unwrap_or_else(|| format!("{error:#}"))
 }
 
 /// Get the diagnostic through the first cause that renders the complete provider error.
-pub(crate) fn provider_display(error: &anyhow::Error) -> Option<String> {
+pub(crate) fn provider_display(error: &crate::error::HarnessError) -> Option<String> {
     use crate::exchange::provider_lifecycle::ProviderLifecycleFailure;
 
     let end = error.chain().position(|cause| {
@@ -34,34 +34,25 @@ pub(crate) fn provider_display(error: &anyhow::Error) -> Option<String> {
 /// Preserve known recovery identities while discarding unclassified external details.
 ///
 /// This is the explicit compatibility boundary for existing host orchestration,
-/// not an engine error channel. Provider and engine contracts never store anyhow.
-pub(crate) fn classify(operation: ProviderOperation, error: anyhow::Error) -> ProviderError {
-    let error = match error.downcast::<ProviderError>() {
-        Ok(error) => return error,
-        Err(error) => error,
-    };
-    let error = match error.downcast::<forge_provider_api::retry::RetryableFailure>() {
-        Ok(error) => return ProviderError::Retryable(Box::new(error)),
-        Err(error) => error,
-    };
-    let error = match error.downcast::<forge_provider_api::error::TurnCancelled>() {
-        Ok(_) => return ProviderError::Cancelled,
-        Err(error) => error,
-    };
-    let error = match error.downcast::<forge_provider_api::version::RuntimeVersionError>() {
-        Ok(error) => return ProviderError::RuntimeVersion(error),
-        Err(error) => error,
-    };
-    let error = match error.downcast::<forge_provider_api::capability::UnsupportedCapability>() {
-        Ok(error) => return ProviderError::Unsupported(error),
-        Err(error) => error,
-    };
-    let error = match error.downcast::<forge_provider_api::events::EventDeliveryError>() {
-        Ok(error) => return ProviderError::Delivery(error),
-        Err(error) => error,
-    };
-    let classified = classify_source(operation, error.as_ref());
-    classified
+/// not an engine error channel. Provider and engine contracts never store unclassified errors.
+pub(crate) fn classify(operation: ProviderOperation, error: crate::error::HarnessError) -> ProviderError {
+    match error.into_kind() {
+        crate::error::HarnessError::ProviderError(error) => *error,
+        crate::error::HarnessError::RetryableFailure(error) => {
+            ProviderError::Retryable(error)
+        }
+        crate::error::HarnessError::TurnCancelled(_) => ProviderError::Cancelled,
+        crate::error::HarnessError::RuntimeVersionError(error) => {
+            ProviderError::RuntimeVersion(*error)
+        }
+        crate::error::HarnessError::UnsupportedCapability(error) => {
+            ProviderError::Unsupported(error)
+        }
+        crate::error::HarnessError::EventDeliveryError(error) => {
+            ProviderError::Delivery(error)
+        }
+        error => classify_source(operation, &error),
+    }
 }
 
 /// Preserve the normalized primary failure without flattening its operation, phase, or disposition.

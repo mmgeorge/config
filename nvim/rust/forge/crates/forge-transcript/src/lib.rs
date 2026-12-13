@@ -15,3 +15,6 @@ pub mod nodes;
 pub mod tool;
 pub mod tool_group;
 pub mod transcript;
+
+pub mod error;
+pub use error::TranscriptError;

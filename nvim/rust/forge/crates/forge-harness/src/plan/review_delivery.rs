@@ -9,7 +9,7 @@
 
 use super::review_annotation::{ReviewAnnotation, ReviewAnnotationStore};
 use super::{PlanFileStore, PlanRecord, RenderedPlan, digest};
-use anyhow::Result;
+use crate::error::Result;
 use forge_plan_review::review_annotation::AnnotationSession;
 use forge_provider_api::forge::PlanEdit;
 use serde::{Deserialize, Serialize};

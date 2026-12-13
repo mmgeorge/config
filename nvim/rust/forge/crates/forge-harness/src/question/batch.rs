@@ -1,6 +1,6 @@
 //! Validate an indivisible set of user decisions before owner admission.
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{QuestionAction, QuestionAnswer, QuestionCommand, QuestionId};
@@ -74,7 +74,7 @@ impl QuestionBatch {
 }
 
 impl TryFrom<AnswerBatch> for QuestionBatch {
-    type Error = anyhow::Error;
+    type Error = crate::error::HarnessError;
 
     /// Reject incomplete and ambiguous batches before entering the owner queue.
     fn try_from(request: AnswerBatch) -> Result<Self> {

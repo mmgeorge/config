@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_buffer::block::BufferBlock;
 use forge_buffer::identity::{BlockId, TargetId};
 use forge_buffer::node::{NodeKind, NodeLifecycle};

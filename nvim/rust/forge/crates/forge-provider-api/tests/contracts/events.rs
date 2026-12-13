@@ -5,6 +5,20 @@ use forge_provider_api::{AdapterActivity, TurnAddress, TurnEvent};
 use forge_provider_api::{BindingId, BoundProviderEvent, InvocationScope, ProviderEvent};
 use std::time::{Duration, Instant};
 
+#[derive(Debug, thiserror::Error)]
+enum TestError {
+    #[error(transparent)]
+    Delivery(#[from] EventDeliveryError),
+    #[error(transparent)]
+    Provider(#[from] forge_provider_api::ProviderError),
+    #[error(transparent)]
+    TurnResult(#[from] forge_provider_api::TurnResultError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("expected a collected terminal result")]
+    MissingCompletion,
+}
+
 /// Replaying partial compaction evidence fills nested counters without rewriting earlier observations.
 #[test]
 fn compaction_replay_preserves_confirmed_metrics() {
@@ -51,7 +65,7 @@ fn fixture() -> (ProviderEventSink, ProviderEventStream, TurnAddress) {
 
 /// Preserve each live explanation on its own event while keeping saved data facts-only.
 #[tokio::test]
-async fn provider_error_message_survives_only_live_delivery() -> anyhow::Result<()> {
+async fn provider_error_message_survives_only_live_delivery() -> Result<(), TestError> {
     let (sink, mut stream, address) = fixture();
     let publisher = sink.turn_publisher(address.clone())?;
     publisher.start_handle().observed(1).await?;
@@ -97,7 +111,7 @@ fn native_failure() -> forge_provider_api::ProviderFailure {
     )
 }
 
-fn failed_turn() -> anyhow::Result<forge_provider_api::TurnResult> {
+fn failed_turn() -> Result<forge_provider_api::TurnResult, TestError> {
     use forge_provider_api::turn::{RetryDecision, TurnOutcome};
     let error = native_failure();
     let result = forge_provider_api::TurnResult::new(
@@ -115,7 +129,7 @@ fn failed_turn() -> anyhow::Result<forge_provider_api::TurnResult> {
 }
 
 #[test]
-fn retry_display_prefers_the_native_message_over_the_fallback() -> anyhow::Result<()> {
+fn retry_display_prefers_the_native_message_over_the_fallback() -> Result<(), TestError> {
     use forge_provider_api::retry::{RetryCategory, RetryableFailure};
     let (_, _, address) = fixture();
     let result = failed_turn()?;
@@ -133,7 +147,7 @@ fn retry_display_prefers_the_native_message_over_the_fallback() -> anyhow::Resul
 }
 
 #[tokio::test]
-async fn saved_completion_retains_failure_category_without_live_detail() -> anyhow::Result<()> {
+async fn saved_completion_retains_failure_category_without_live_detail() -> Result<(), TestError> {
     let message = "  terminal Ω\nsecond line  ";
     let live = failed_turn()?.with_failure_message(Some(message.into()));
     let error = native_failure();
@@ -184,7 +198,7 @@ fn provider_error_message_requires_failed_outcome_and_nonblank_text() {
 
 async fn deliver_completion(
     result: forge_provider_api::TurnResult,
-) -> anyhow::Result<forge_provider_api::CompletedTurn> {
+) -> Result<forge_provider_api::CompletedTurn, TestError> {
     let (sink, mut stream, address) = fixture();
     let publisher = sink.turn_publisher(address)?;
     publisher.start_handle().observed(1).await?;
@@ -201,13 +215,13 @@ async fn deliver_completion(
         ..
     } = stream.recv().await?.unwrap().event
     else {
-        anyhow::bail!("expected a collected terminal result");
+        return Err(TestError::MissingCompletion);
     };
     Ok(completed)
 }
 
 #[tokio::test]
-async fn native_wait_intervals_survive_terminal_delivery() -> anyhow::Result<()> {
+async fn native_wait_intervals_survive_terminal_delivery() -> Result<(), TestError> {
     let finish = Instant::now();
     let waits = vec![(finish - Duration::from_millis(250), finish)];
     let result = forge_provider_api::TurnResult::new(

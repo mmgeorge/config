@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::{
     block::{BlockMetadata, BufferBlock, EditableRegion, TextPosition, TextRange},
     document::{BufferDocument, LocalEditPreparation, PreparedLocalEdit},
@@ -449,7 +449,7 @@ impl IssueDocument {
         })? {
             LocalEditPreparation::Prepared(prepared) => prepared,
             LocalEditPreparation::Rejected(failure) => {
-                anyhow::bail!("issue document rejected local edit: {failure:?}")
+                crate::error::bail!("issue document rejected local edit: {failure:?}")
             }
         };
         let region = edit.region.clone();

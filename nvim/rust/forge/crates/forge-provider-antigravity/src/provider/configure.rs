@@ -240,12 +240,19 @@ pub(super) async fn configure_model(
         .await
         .map_err(|error| {
             let operation = ProviderOperation::ThreadConfigure;
-            let message = match error.downcast::<crate::AcpConnectionError>() {
-                Ok(source) => match crate::error::acp(source, operation) {
+            let message = match error {
+                crate::conversation::ConfigureError::Connection(source) => {
+                    match crate::error::acp(source, operation) {
                     ProviderError::Failure { message, .. } => message,
                     other => other.message().map(str::to_owned),
-                },
-                Err(_) => None,
+                    }
+                }
+                crate::conversation::ConfigureError::Provider(source) => {
+                    source.message().map(str::to_owned)
+                }
+                crate::conversation::ConfigureError::Unsupported(_)
+                | crate::conversation::ConfigureError::InvalidSelection(_)
+                | crate::conversation::ConfigureError::Protocol(_) => None,
             };
             ProviderError::from_failure(
                 ProviderFailure::new(operation, ProviderFailureKind::Protocol)

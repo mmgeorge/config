@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use crate::error::{Context, Result, bail, ensure};
 use forge_git::command::{CommandLimits, read_command};
 use serde::{Deserialize, Serialize};
 
@@ -214,7 +214,7 @@ impl RepositoryNode {
             .and_then(|url| url.split('/').next())
             .context("creation repository URL is invalid")?;
         let repository =
-            GithubRepositoryId::new(hostname, owner, name).map_err(anyhow::Error::msg)?;
+            GithubRepositoryId::new(hostname, owner, name).map_err(GithubError::Invalid)?;
         if self.id.is_empty()
             || self.id.len() > 256
             || !self.id.bytes().all(|byte| byte.is_ascii_graphic())

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 use crate::identity::{GitStorageId, RepositoryIdentity, WorktreeId, discover_repository};
 use crate::read_pool::{BlockingReadPool, ReadCancellation, ReadShutdown};
@@ -152,10 +152,9 @@ impl RepositoryStore {
             })?
             .finish()
             .await?;
-        ensure!(
-            generation == repository.generation(),
-            "repository read was superseded by invalidation"
-        );
+        if generation != repository.generation() {
+            return Err(crate::GitError::RepositoryReadSupersededByInvalidation);
+        }
         Ok(RepositoryRead { generation, value })
     }
 

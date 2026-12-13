@@ -1,6 +1,6 @@
 //! Present saved questions in the picker and transcript.
 
-use anyhow::Result;
+use crate::error::Result;
 use forge_exchange::question::QuestionMessageKind;
 use forge_harness_storage::question::display::{
     Resolution, ResolutionSource, SavedQuestion, SavedQuestionDetails, SavedQuestionMessage,

@@ -40,7 +40,7 @@ impl DocumentReply {
     /// Take the requested transcript or status document.
     pub fn into_snapshot(self) -> Result<BufferSnapshot> {
         let Self::Presentation(PresentationReply::Snapshot { snapshot, .. }) = self else {
-            anyhow::bail!("expected a document snapshot")
+            crate::error::bail!("expected a document snapshot")
         };
         Ok(*snapshot)
     }
@@ -48,7 +48,7 @@ impl DocumentReply {
     /// Take the initial transcript and its status document.
     pub fn into_open(self) -> Result<PresentationOpen> {
         let Self::Presentation(PresentationReply::Open(open)) = self else {
-            anyhow::bail!("expected an opened presentation")
+            crate::error::bail!("expected an opened presentation")
         };
         Ok(*open)
     }
@@ -56,7 +56,7 @@ impl DocumentReply {
     /// Take the incremental transcript delivery.
     pub fn into_sync(self) -> Result<PresentationSync<BufferPatch>> {
         let Self::Presentation(PresentationReply::Sync(sync)) = self else {
-            anyhow::bail!("expected a synchronized presentation")
+            crate::error::bail!("expected a synchronized presentation")
         };
         Ok(*sync)
     }
@@ -64,7 +64,7 @@ impl DocumentReply {
     /// Take a plan review delivery, including open and patch responses.
     pub fn into_review(self) -> Result<ReviewDelivery> {
         let Self::Review(review) = self else {
-            anyhow::bail!("expected a plan review response")
+            crate::error::bail!("expected a plan review response")
         };
         Ok(review)
     }
@@ -106,7 +106,7 @@ impl SessionDocument<'_> {
         let action = controller
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .action(input)?;
         match action {
             crate::buffer::projection::TranscriptAction::Diff {
@@ -144,7 +144,7 @@ impl SessionDocument<'_> {
                 )
                 .await
             }
-            _ => anyhow::bail!("transcript target is not a saved diff"),
+            _ => crate::error::bail!("transcript target is not a saved diff"),
         }
     }
 
@@ -222,7 +222,7 @@ impl SessionDocument<'_> {
                 let job = controller
                     .presentation
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                     .capture_syntax(document)?;
                 if let Some(job) = job {
                     let workspace =
@@ -237,7 +237,7 @@ impl SessionDocument<'_> {
                     controller
                         .presentation
                         .lock()
-                        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                         .apply_syntax(document, &job, highlighted)?;
                 }
                 return Ok(DocumentReply::Empty {});
@@ -381,7 +381,7 @@ impl SessionDocument<'_> {
             let path = controller
                 .presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                 .export_tool(&document)?;
             return Ok(DocumentReply::Export { path });
         }
@@ -395,7 +395,7 @@ impl SessionDocument<'_> {
         let mut presentation = controller
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
         if matches!(
             &request,
             PresentationRequest::Open { .. } | PresentationRequest::Sync { .. }

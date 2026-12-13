@@ -5,7 +5,8 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-use anyhow::{Result, ensure};
+use crate::{Result};
+use crate::ensure;
 use forge_provider_api::forge::AgentMessage;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -125,7 +126,7 @@ impl PendingMessage {
         message: &InputMessage,
     ) -> Result<Self> {
         let InputPurpose::Clarification { target } = &message.purpose else {
-            anyhow::bail!("pending clarification requires a clarification target");
+            crate::bail!("pending clarification requires a clarification target");
         };
         let source = PendingSource::Clarification {
             target: target.clone(),
@@ -310,7 +311,7 @@ impl PendingPayload {
             authored_prompt_id,
         }) = self
         else {
-            anyhow::bail!("managed child message cannot dispatch as a root provider input");
+            crate::bail!("managed child message cannot dispatch as a root provider input");
         };
         let authored_prompt_id = authored_prompt_id.map(PromptId::new).transpose()?;
         Ok((input.with_authored_prompt_id(authored_prompt_id), source))
@@ -385,7 +386,7 @@ pub fn load_view_inputs(connection: &Connection, session_id: &str) -> Result<Vec
         let (PendingPayload::StatusChange(change) | PendingPayload::DiscussionInput(change)) =
             payload
         else {
-            anyhow::bail!("pending view input has a different payload kind");
+            crate::bail!("pending view input has a different payload kind");
         };
         let mut message = change.message;
         if let Some(prompt_id) = change.authored_prompt_id {

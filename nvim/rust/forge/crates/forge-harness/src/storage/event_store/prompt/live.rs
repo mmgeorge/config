@@ -1,6 +1,6 @@
 use std::{path::Path, sync::Arc};
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_provider_api::{DeliveryAttemptId, InvocationScope, SubmissionId};
 
 use crate::attachment::PromptDraft;

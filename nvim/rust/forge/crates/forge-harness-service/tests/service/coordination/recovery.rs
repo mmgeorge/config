@@ -30,7 +30,7 @@ fn interrupted_assignments_report_once_on_the_first_new_exchange() -> Result<()>
         let _child = arrivals.recv().await.context("no running child")?;
         test.client.wait(&test.session, "abandon").await?;
         assert_eq!(test.store.list_agent_task(&test.session)?.len(), 2);
-        Ok::<_, anyhow::Error>(test.session)
+        Ok::<_, forge_harness::HarnessError>(test.session)
     })?;
     runtime()?.block_on(async {
         let providers = crate::MockProvider::default();

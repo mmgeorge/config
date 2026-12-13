@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 use forge_harness_storage::transcript::{self, Role};
 use rusqlite::Connection;
 impl crate::storage::SqliteStore {

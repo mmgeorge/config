@@ -5,6 +5,21 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+/// Classify malformed LSP tool requests before dispatch.
+#[derive(Debug, thiserror::Error)]
+pub enum LspDecodeError {
+    #[error("unknown LSP tool")]
+    UnknownTool,
+    #[error("arguments must be an object")]
+    ArgumentsNotObject,
+    #[error("operation is selected by the tool name")]
+    OperationField,
+    #[error(transparent)]
+    Query(#[from] crate::lsp::request::QueryError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
 /// Distinguish missing catalog entries from malformed input and typed decoding errors.
 #[derive(Debug, thiserror::Error)]
 pub enum ArgumentError {
@@ -107,19 +122,17 @@ impl ToolRequest {
     }
 
     /// Select the operation from the registered callback name before validating its query.
-    pub fn decode_lsp(&self) -> anyhow::Result<crate::lsp::request::Arguments> {
+    pub fn decode_lsp(&self) -> Result<crate::lsp::request::Arguments, LspDecodeError> {
         let name = self.name();
         let arguments = self.arguments.as_ref();
         use crate::lsp::{self, request::Query};
-        let operation =
-            lsp::query_operation(name).ok_or_else(|| anyhow::anyhow!("unknown LSP tool"))?;
+        let operation = lsp::query_operation(name).ok_or(LspDecodeError::UnknownTool)?;
         let object = arguments
             .as_object()
-            .ok_or_else(|| anyhow::anyhow!("arguments must be an object"))?;
-        anyhow::ensure!(
-            !object.contains_key("operation"),
-            "operation is selected by the tool name"
-        );
+            .ok_or(LspDecodeError::ArgumentsNotObject)?;
+        if object.contains_key("operation") {
+            return Err(LspDecodeError::OperationField);
+        }
         Query::deserialize(arguments)?.select(operation)
     }
 

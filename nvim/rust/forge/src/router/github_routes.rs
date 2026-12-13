@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use super::reply;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_github::model::GithubRepositoryId;
 use forge_github::recovery::RecoveryResource;
 use forge_github::remote::{GithubRemote, PendingReviewExpected};

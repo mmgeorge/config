@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::failure::{Context, Result, ensure};
 use forge_provider_api::catalog::{InstructionScope, InstructionSource as CatalogSource};
 use github_copilot_sdk::rpc::{
     InstructionSource, InstructionSourceLocation, SessionUpdateOptionsParams,

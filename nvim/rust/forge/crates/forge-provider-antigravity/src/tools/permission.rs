@@ -1,12 +1,28 @@
 use crate::AcpKind as ProviderKind;
 use super::{command_arguments, decode_arguments, is_command_name};
 use crate::events as wire;
-use anyhow::Context;
 use forge_provider_api::access::DirectoryOperation;
 use forge_provider_api::permissions::{PermissionRequest, PermissionSubject, PermissionTarget};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
+
+/// Reject incomplete or contradictory permission evidence from an ACP tool.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PermissionError {
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    CommandArguments(#[from] super::CommandArgumentsError),
+    #[error("ACP tool metadata must be an object: {0}")]
+    ToolMetadata(#[source] crate::events::MalformedEvidence),
+    #[error("ACP tool locations must be an array: {0}")]
+    ToolLocations(#[source] crate::events::MalformedEvidence),
+    #[error("ACP tool content must be an array: {0}")]
+    ToolContent(#[source] crate::events::MalformedEvidence),
+}
 
 /// Name of the MCP server through which Harness exposes its own control tools.
 pub(crate) const HOST_TOOL_SERVER: &str = "forge-harness-control";
@@ -132,7 +148,7 @@ pub fn permission_request(
     tool: &wire::Tool,
     subject: PermissionSubject,
     server_names: &[String],
-) -> anyhow::Result<PermissionRequest> {
+) -> Result<PermissionRequest, PermissionError> {
     let input = decode_arguments(&tool.raw_input);
     let programmatic_name = tool.name.as_deref().filter(|name| !name.trim().is_empty());
     let name = programmatic_name.or_else(|| {
@@ -152,10 +168,11 @@ pub fn permission_request(
                 .into(),
         }]
     } else if let Some(operation) = file_operation(operation, programmatic_name)? {
-        anyhow::ensure!(
-            !name.is_some_and(is_command_name),
-            "ACP command name conflicts with file operation semantics"
-        );
+        if name.is_some_and(is_command_name) {
+            return Err(PermissionError::Invalid(
+                "ACP command name conflicts with file operation semantics",
+            ));
+        }
         file_targets(tool, &input, operation)?
     } else if let Some((command, shell)) = command_arguments(&input, name.unwrap_or_default())? {
         vec![PermissionTarget::Command {
@@ -163,12 +180,15 @@ pub fn permission_request(
             shell,
         }]
     } else if operation == Some("execute") || name.is_some_and(is_command_name) {
-        anyhow::bail!("ACP command permission omitted the command");
+        return Err(PermissionError::Invalid(
+            "ACP command permission omitted the command",
+        ));
     } else {
-        anyhow::ensure!(
-            file_paths(tool, &input)?.is_empty(),
-            "ACP file permission omitted known read/write operation semantics"
-        );
+        if !file_paths(tool, &input)?.is_empty() {
+            return Err(PermissionError::Invalid(
+                "ACP file permission omitted known read/write operation semantics",
+            ));
+        }
         native_tool_targets(name, &input, server_names)
     };
     Ok(PermissionRequest {
@@ -185,39 +205,37 @@ fn bundled_mcp_target(
     tool: &wire::Tool,
     input: &Value,
     server_names: &[String],
-) -> anyhow::Result<Option<PermissionTarget>> {
+) -> Result<Option<PermissionTarget>, PermissionError> {
     let metadata = tool
         .meta
         .as_ref()
         .map(wire::Reported::checked)
         .transpose()
-        .context("ACP tool metadata must be an object")?;
+        .map_err(PermissionError::ToolMetadata)?;
     let name = tool.name.as_deref();
-    anyhow::ensure!(
-        !name.is_some_and(|name| name.trim().is_empty()),
-        "ACP tool name is invalid"
-    );
+    if name.is_some_and(|name| name.trim().is_empty()) {
+        return Err(PermissionError::Invalid("ACP tool name is invalid"));
+    }
     let structured = metadata
         .and_then(|metadata| metadata.mcp.as_ref().and_then(Option::as_ref))
         .map(|identity| {
-            anyhow::ensure!(
-                !identity.server.trim().is_empty(),
-                "ACP MCP server is missing"
-            );
-            anyhow::ensure!(!identity.tool.trim().is_empty(), "ACP MCP tool is missing");
-            Ok::<_, anyhow::Error>((identity.server.as_str(), identity.tool.as_str()))
+            if identity.server.trim().is_empty() {
+                return Err(PermissionError::Invalid("ACP MCP server is missing"));
+            }
+            if identity.tool.trim().is_empty() {
+                return Err(PermissionError::Invalid("ACP MCP tool is missing"));
+            }
+            Ok((identity.server.as_str(), identity.tool.as_str()))
         })
         .transpose()?;
     let bundled = if name == Some("call_mcp_tool") {
         let wrapped = WrappedTool::deserialize(input)?;
-        anyhow::ensure!(
-            !wrapped.server_name.trim().is_empty(),
-            "ACP MCP server is missing"
-        );
-        anyhow::ensure!(
-            !wrapped.tool_name.trim().is_empty(),
-            "ACP MCP tool is missing"
-        );
+        if wrapped.server_name.trim().is_empty() {
+            return Err(PermissionError::Invalid("ACP MCP server is missing"));
+        }
+        if wrapped.tool_name.trim().is_empty() {
+            return Err(PermissionError::Invalid("ACP MCP tool is missing"));
+        }
         Some((wrapped.server_name, wrapped.tool_name))
     } else {
         name.and_then(|name| name.strip_prefix("mcp_"))
@@ -228,24 +246,26 @@ fn bundled_mcp_target(
                 });
                 match (matches.next(), matches.next()) {
                     (Some(identity), None) => Ok(identity),
-                    _ => anyhow::bail!("ACP MCP tool name does not resolve to one launched server"),
+                    _ => Err(PermissionError::Invalid(
+                        "ACP MCP tool name does not resolve to one launched server",
+                    )),
                 }
             })
             .transpose()?
     };
     if let (Some(structured), Some(_)) = (structured, name) {
-        anyhow::ensure!(
-            Some(structured) == bundled,
-            "ACP MCP name conflicts with its structured identity"
-        );
+        if Some(structured) != bundled {
+            return Err(PermissionError::Invalid(
+                "ACP MCP name conflicts with its structured identity",
+            ));
+        }
     }
     let Some((server, name)) = structured.or(bundled) else {
         return Ok(None);
     };
-    anyhow::ensure!(
-        server_names.iter().any(|launched| launched == server),
-        "ACP MCP server was not launched"
-    );
+    if !server_names.iter().any(|launched| launched == server) {
+        return Err(PermissionError::Invalid("ACP MCP server was not launched"));
+    }
     Ok(Some(if server == HOST_TOOL_SERVER {
         PermissionTarget::HostTool { name: name.into() }
     } else {
@@ -256,7 +276,7 @@ fn bundled_mcp_target(
 }
 
 /// Recognize file authority from the native kind or a known bundled operation name.
-fn file_operation(kind: Option<&str>, name: Option<&str>) -> anyhow::Result<Option<FileOperation>> {
+fn file_operation(kind: Option<&str>, name: Option<&str>) -> Result<Option<FileOperation>, PermissionError> {
     let named = match name {
         Some("read_file") => Some(FileOperation::Read),
         Some("edit_file" | "write_file" | "delete_file") => Some(FileOperation::Write),
@@ -270,10 +290,11 @@ fn file_operation(kind: Option<&str>, name: Option<&str>) -> anyhow::Result<Opti
         None | Some("other") => return Ok(named),
         _ => None,
     };
-    anyhow::ensure!(
-        named.is_none() || named == reported,
-        "ACP file name conflicts with its reported operation"
-    );
+    if !(named.is_none() || named == reported) {
+        return Err(PermissionError::Invalid(
+            "ACP file name conflicts with its reported operation",
+        ));
+    }
     Ok(reported)
 }
 
@@ -282,11 +303,12 @@ fn file_targets(
     tool: &wire::Tool,
     input: &Value,
     operation: FileOperation,
-) -> anyhow::Result<Vec<PermissionTarget>> {
-    anyhow::ensure!(
-        input.is_null() || input.is_object(),
-        "ACP file operation arguments must be an object"
-    );
+) -> Result<Vec<PermissionTarget>, PermissionError> {
+    if !(input.is_null() || input.is_object()) {
+        return Err(PermissionError::Invalid(
+            "ACP file operation arguments must be an object",
+        ));
+    }
     let arguments = Option::<FileArguments>::deserialize(input)?.unwrap_or_default();
     let mut paths = reported_paths(tool, &arguments)?;
     if matches!(operation, FileOperation::Move) {
@@ -302,12 +324,17 @@ fn file_targets(
             endpoints.native_destination_path,
         ])?;
         if source.is_empty() && destination.is_empty() {
-            anyhow::ensure!(paths.len() >= 2, "ACP move omitted one or both endpoints");
+            if paths.len() < 2 {
+                return Err(PermissionError::Invalid(
+                    "ACP move omitted one or both endpoints",
+                ));
+            }
         } else {
-            anyhow::ensure!(
-                !source.is_empty() && !destination.is_empty(),
-                "ACP move omitted one or both endpoints"
-            );
+            if source.is_empty() || destination.is_empty() {
+                return Err(PermissionError::Invalid(
+                    "ACP move omitted one or both endpoints",
+                ));
+            }
             paths.extend(source);
             paths.extend(destination);
         }
@@ -339,7 +366,7 @@ fn file_targets(
 fn file_paths<'tool>(
     tool: &'tool wire::Tool,
     input: &'tool Value,
-) -> anyhow::Result<BTreeSet<&'tool str>> {
+) -> Result<BTreeSet<&'tool str>, PermissionError> {
     let arguments = if input.is_object() {
         FileArguments::deserialize(input)?
     } else {
@@ -354,10 +381,10 @@ fn file_paths<'tool>(
 fn reported_paths<'tool>(
     tool: &'tool wire::Tool,
     input: &FileArguments<'tool>,
-) -> anyhow::Result<BTreeSet<&'tool str>> {
+) -> Result<BTreeSet<&'tool str>, PermissionError> {
     let mut paths = BTreeSet::new();
     for location in tool.locations.iter().map(wire::Reported::checked) {
-        for row in location.context("ACP tool locations must be an array")? {
+        for row in location.map_err(PermissionError::ToolLocations)? {
             paths.insert(nonempty_path(&row.checked()?.path)?);
         }
     }
@@ -365,7 +392,7 @@ fn reported_paths<'tool>(
         paths.insert(nonempty_path(location.path)?);
     }
     for content in tool.content.iter().map(wire::Reported::checked) {
-        for row in content.context("ACP tool content must be an array")? {
+        for row in content.map_err(PermissionError::ToolContent)? {
             if let wire::Block::Diff { path, .. } = row.checked()? {
                 paths.insert(nonempty_path(path)?);
             }
@@ -375,13 +402,15 @@ fn reported_paths<'tool>(
 }
 
 /// Reject whitespace paths without rewriting a valid path.
-fn nonempty_path(path: &str) -> anyhow::Result<&str> {
-    anyhow::ensure!(!path.trim().is_empty(), "ACP tool path is empty");
+fn nonempty_path(path: &str) -> Result<&str, PermissionError> {
+    if path.trim().is_empty() {
+        return Err(PermissionError::Invalid("ACP tool path is empty"));
+    }
     Ok(path)
 }
 
 /// Collect every supplied argument alias and reject malformed paths.
-fn argument_paths<'a>(fields: &FileArguments<'a>) -> anyhow::Result<BTreeSet<&'a str>> {
+fn argument_paths<'a>(fields: &FileArguments<'a>) -> Result<BTreeSet<&'a str>, PermissionError> {
     path_fields([
         fields.file_path,
         fields.camel_file_path,
@@ -392,7 +421,7 @@ fn argument_paths<'a>(fields: &FileArguments<'a>) -> anyhow::Result<BTreeSet<&'a
     ])
 }
 
-fn path_fields<const N: usize>(paths: [Option<&str>; N]) -> anyhow::Result<BTreeSet<&str>> {
+fn path_fields<const N: usize>(paths: [Option<&str>; N]) -> Result<BTreeSet<&str>, PermissionError> {
     paths.into_iter().flatten().map(nonempty_path).collect()
 }
 
@@ -505,7 +534,8 @@ mod tests {
     }
 
     #[test]
-    fn includes_every_location_and_diff_path_and_rejects_partial_targets() -> anyhow::Result<()> {
+    fn includes_every_location_and_diff_path_and_rejects_partial_targets(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mut tool = file_tool(Some("move"));
         tool.locations = Some(wire::Reported::Valid(vec![wire::Reported::Valid(
             wire::Location {

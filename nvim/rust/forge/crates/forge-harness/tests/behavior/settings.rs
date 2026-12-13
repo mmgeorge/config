@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::protocol::settings::{
     ApplyImport, ImportPreview, PreviewImport, ResourceSelection, SetMcpEnabled,
 };
@@ -154,12 +154,15 @@ async fn native_policy_and_launch_changes_cannot_silently_widen_an_import() -> R
     providers.session(with_models(native)?);
     let host = service_with(&providers);
     let mut client = Client::new(&host);
-    anyhow::ensure!(
-        host.initialize_services(1, initialize(&root)?)
-            .await?
-            .is_success(),
-        "services failed to start"
-    );
+    if !host
+        .initialize_services(1, initialize(&root)?)
+        .await?
+        .is_success()
+    {
+        return Err(forge_harness::HarnessError::Rejected(
+            "services failed to start".into(),
+        ));
+    }
     import_servers(&mut client, &source).await?;
 
     document
@@ -251,12 +254,15 @@ async fn unsupported_import_settings_are_blocked_without_disclosing_values() -> 
 
     let host = service_with(&MockProvider::default());
     let mut client = Client::new(&host);
-    anyhow::ensure!(
-        host.initialize_services(1, initialize(&root)?)
-            .await?
-            .is_success(),
-        "services failed to start"
-    );
+    if !host
+        .initialize_services(1, initialize(&root)?)
+        .await?
+        .is_success()
+    {
+        return Err(forge_harness::HarnessError::Rejected(
+            "services failed to start".into(),
+        ));
+    }
     let response = client
         .rpc_response(None, PreviewImport::mcp(&source))
         .await?;

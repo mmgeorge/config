@@ -1,5 +1,5 @@
 //! Intercept check commands before the supervisor can start a process.
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_checks::explicit::Definition;
 use forge_harness::checks::{
     CheckCommandExecutor,
@@ -42,7 +42,7 @@ pub struct Checks {
 
 impl Checks {
     pub async fn started(&mut self, name: &str) -> Result<Command> {
-        anyhow::ensure!(
+        forge_harness::ensure!(
             self.names.iter().any(|known| known == name),
             "undeclared check {name}"
         );
@@ -87,7 +87,7 @@ impl Command {
     pub fn exit(self, code: i32) -> Result<()> {
         self.finish
             .send(code)
-            .map_err(|_| anyhow::anyhow!("check {} ended before exit {code}", self.program))
+            .map_err(|_| forge_harness::HarnessError::Rejected(format!("check {} ended before exit {code}", self.program)))
     }
 }
 

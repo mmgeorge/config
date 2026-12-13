@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::rpc::{CacheStatus, HostInitialize, Initialized, ShutdownResult, VersionMismatch};
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_protocol::credit::{Consumption, ReceiveCredit};
 use forge_protocol::frame::JsonLineReader;
 use forge_protocol::message::{Message, Request, Response};
@@ -77,7 +77,7 @@ impl RoutedRequestEnvelope {
         forge_protocol::contract::method_policy(&self.request.method)
             .context("unknown Forge method")?
             .validate_session(self.session_id.as_deref())
-            .map_err(anyhow::Error::msg)
+            .map_err(crate::HostError::Rejected)
     }
 }
 
@@ -345,7 +345,7 @@ impl ConnectionHost {
         let mut writer = tokio::spawn(async move {
             tokio::select! {
                 result = write_messages(output, stream, writer_credit, handshake, handshake_request_id) => result,
-                _ = stopped => anyhow::bail!("Forge writer stopped before output drained"),
+                _ = stopped => crate::error::bail!("Forge writer stopped before output drained"),
             }
         });
         let mut input = ConnectionInput {
@@ -358,7 +358,7 @@ impl ConnectionHost {
             result = &mut writer => {
                 let ending = result.context("Forge writer task failed")
                     .and_then(|result| result)
-                    .and_then(|_| anyhow::bail!("Forge writer ended before connection shutdown"));
+                    .and_then(|_| crate::error::bail!("Forge writer ended before connection shutdown"));
                 (ending, None)
             }
             ending = self.read_requests(&mut input, &sink) => (ending, Some(writer)),
@@ -383,9 +383,7 @@ impl ConnectionHost {
             self.requests.abort_all();
             settled?;
             if let Err(error) = ending
-                && !error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+                && !matches!(error.kind(), crate::HostError::Io(e) if e.kind() == std::io::ErrorKind::BrokenPipe)
             {
                 return Err(error);
             }
@@ -746,7 +744,7 @@ pub(crate) struct NvimRunOutcome {
 }
 
 impl NvimRunOutcome {
-    fn pre_connection(error: anyhow::Error) -> Self {
+    fn pre_connection(error: crate::HostError) -> Self {
         Self {
             result: Err(error),
             shutdown_owned: false,
@@ -784,7 +782,7 @@ fn handshake_response(
     router: &HostRouter,
 ) -> Result<(Response, Option<HostInitialize>)> {
     let id = envelope.request.id;
-    let invalid = |error: anyhow::Error| {
+    let invalid = |error: crate::HostError| {
         (
             Response::failure(id, "invalid_request", format!("{error:#}")),
             None,
@@ -834,13 +832,16 @@ fn handshake_response(
     Ok((response, Some(options)))
 }
 
-fn request_failure_response(request_id: u64, error: &anyhow::Error) -> Response {
+fn request_failure_response(request_id: u64, error: &crate::HostError) -> Response {
+    let crate::HostError::Harness(error) = error.kind() else {
+        return Response::failure(request_id, "request_failed", error.to_string());
+    };
     if let Some(response) =
         forge_harness_service::session_lease_conflict_response(request_id, error)
     {
         return response;
     }
-    let code = if error.is::<forge_harness::buffer::TranscriptProjectionFailure>() {
+    let code = if matches!(error.kind(), forge_harness::HarnessError::TranscriptProjectionFailure(_)) {
         "invalid_state"
     } else {
         forge_harness::broker::request_failure_code(error)
@@ -859,12 +860,12 @@ enum RequestCompletion {
     /// The task ran to completion, but output rejected its response.
     DeliveryFailed {
         request_id: u64,
-        error: anyhow::Error,
+        error: crate::HostError,
     },
     /// The task panicked or was cancelled before it could answer `request_id`.
     Unanswered {
         request_id: u64,
-        error: anyhow::Error,
+        error: crate::HostError,
     },
 }
 
@@ -901,7 +902,7 @@ fn complete_request(
         },
         Err(error) => RequestCompletion::Unanswered {
             request_id,
-            error: anyhow::Error::new(error)
+            error: crate::HostError::from(error)
                 .context(format!("Forge request {request_id} task failed")),
         },
     })
@@ -1158,7 +1159,7 @@ mod tests {
                 }
             }
             assert_eq!(rejection_count, rejected);
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, crate::HostError>(())
         };
         // Outer guard against a hung connection; the scenario itself never waits on time.
         timeout(Duration::from_secs(4), scenario)

@@ -52,7 +52,7 @@ impl ArtifactPath {
             Self::Working { extension } | Self::Submitted { extension, .. } => extension,
             Self::Authoring { .. } => unreachable!("authoring paths were resolved above"),
         };
-        anyhow::ensure!(
+        crate::error::ensure!(
             ["json", "md", "index.json"].contains(&extension.as_str()),
             "invalid artifact journal file"
         );
@@ -80,7 +80,7 @@ impl PlanFileStore {
     ) -> Result<bool> {
         for identity in [session_id, plan_id] {
             let path = Path::new(identity);
-            anyhow::ensure!(
+            crate::error::ensure!(
                 !identity.contains(['/', '\\', ':'])
                     && !identity.ends_with(['.', ' '])
                     && matches!(
@@ -95,7 +95,7 @@ impl PlanFileStore {
         for component in ["plans", session_id, plan_id, "revisions"] {
             ancestor.push(component);
             match fs::symlink_metadata(&ancestor) {
-                Ok(metadata) => anyhow::ensure!(
+                Ok(metadata) => crate::error::ensure!(
                     metadata.is_dir() && !crate::storage::layout::is_link(&ancestor)?,
                     "submitted revision directory is not a plain directory: {}",
                     ancestor.display()
@@ -120,7 +120,7 @@ impl PlanFileStore {
             }
             .resolve(&directory)?;
             match fs::symlink_metadata(&path) {
-                Ok(metadata) => anyhow::ensure!(
+                Ok(metadata) => crate::error::ensure!(
                     metadata.is_file() && !crate::storage::layout::is_link(&path)?,
                     "submitted revision artifact is not a regular file: {}",
                     path.display()
@@ -143,11 +143,11 @@ impl PlanFileStore {
         expected: &PlanDocument,
         target: &PlanDocument,
     ) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             expected.plan_id == prior.id && target.plan_id == prior.id,
             "working document plan id mismatch"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             expected.version == prior.document_version,
             "working document metadata changed before mutation"
         );
@@ -155,9 +155,9 @@ impl PlanFileStore {
         let gate = self.working_document_gate(&prior.session_id, &prior.id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
         self.reconcile_artifact_locked(prior)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.read_working_document(&prior.session_id, &prior.id)? == *expected,
             WorkingDocumentChanged
         );
@@ -193,34 +193,34 @@ impl PlanFileStore {
         revision: u32,
         reviewed: &review_source::PlanReviewSource,
     ) -> Result<PlanDocument> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             prior.id == target.id && prior.session_id == target.session_id,
             "artifact restoration cannot change plan identity"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             artifact_proof(prior) != artifact_proof(target),
             "artifact restoration requires distinct database commit evidence"
         );
         let gate = self.working_document_gate(&prior.session_id, &prior.id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
         self.reconcile_artifact_locked(prior)?;
         let checksum = forge_plan::digest_serialized(&reviewed.document)?;
         let captured = self.capture_review_source(&prior.session_id, &prior.id, None, &checksum)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             captured.rendered == self.render_review(&captured.document)?
                 && captured.document == reviewed.document
                 && captured.saved_digest == reviewed.saved_digest,
             "working plan changed before artifact restoration"
         );
         let current = self.read_working_document(&prior.session_id, &prior.id)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             current.version == prior.document_version,
             "working plan changed before artifact restoration"
         );
         let document = self.read_submitted_document(&prior.session_id, &prior.id, revision)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             document.version == target.document_version,
             "accepted revision changed before artifact restoration"
         );
@@ -266,11 +266,11 @@ impl PlanFileStore {
         let gate = self.working_document_gate(&prior.session_id, &prior.id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
         self.reconcile_artifact_locked(prior)?;
         let checksum = forge_plan::digest_serialized(&reviewed.document)?;
         let current = self.capture_review_source(&prior.session_id, &prior.id, None, &checksum)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             current.rendered == self.render_review(&current.document)?
                 && current.document == reviewed.document
                 && current.saved_digest == reviewed.saved_digest,
@@ -328,7 +328,7 @@ impl PlanFileStore {
                     Err(error) => return Err(error.into()),
                 };
                 if matches!(&path, ArtifactPath::Submitted { .. }) {
-                    anyhow::ensure!(
+                    crate::error::ensure!(
                         prior.as_ref().is_none_or(|bytes| bytes == &target),
                         "submitted plan revision already has different contents"
                     );
@@ -366,7 +366,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(&target.session_id, &target.id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
         self.claim_plan_artifacts_locked(target)
     }
 
@@ -404,7 +404,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(&target.session_id, &target.id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
         self.seal_plan_artifacts_locked(target)
     }
 
@@ -416,16 +416,16 @@ impl PlanFileStore {
             return Ok(());
         }
         let mut journal: ArtifactJournal = serde_json::from_slice(&fs::read(&path)?)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             journal.prior.id == target.id && journal.prior.session_id == target.session_id,
             "artifact target identity changed"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             artifact_proof(&journal.prior) != artifact_proof(target),
             "artifact preparation requires distinct database commit evidence"
         );
         if let Some(recorded) = &journal.target {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 artifact_proof(recorded) == artifact_proof(target),
                 "artifact target changed after preparation"
             );
@@ -443,7 +443,7 @@ impl PlanFileStore {
                 })
                 .context("artifact journal has no target document")?;
             let document: PlanDocument = crate::plan::codec::from_slice(working)?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 document.plan_id == target.id && document.version == target.document_version,
                 "database target does not authorize the prepared document"
             );
@@ -463,7 +463,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(&committed.session_id, &committed.id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
         self.reconcile_artifact_locked(committed)
     }
 
@@ -473,7 +473,7 @@ impl PlanFileStore {
         session_id: &str,
         plan_id: &str,
     ) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             !self
                 .plan_dir(session_id, plan_id)
                 .join("artifact-recovery.json")
@@ -501,7 +501,7 @@ impl PlanFileStore {
         } else if committed == artifact_proof(&journal.prior) {
             false
         } else {
-            anyhow::bail!("plan artifact recovery requires its recorded database revision")
+            crate::error::bail!("plan artifact recovery requires its recorded database revision")
         };
         self.apply_artifact_images(&directory, &journal, target)?;
         self.review_cache.invalidate()?;
@@ -523,7 +523,7 @@ impl PlanFileStore {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error.into()),
             };
-            anyhow::ensure!(
+            crate::error::ensure!(
                 current == file.prior || current.as_deref() == Some(file.target.as_slice()),
                 "working plan has intervening edits; artifact recovery retained"
             );

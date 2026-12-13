@@ -31,7 +31,7 @@ pub(crate) enum InputOfferError {
     #[error("input readiness result was not observed")]
     ObservationLost,
     #[error("input admission could not read or commit queue state")]
-    Queue(#[source] anyhow::Error),
+    Queue(#[source] crate::error::HarnessError),
     #[error("input workflow authority is unavailable")]
     Authority(#[source] crate::input::InputAuthorityError),
 }
@@ -277,7 +277,7 @@ pub(crate) fn task_successor_pending(
     input: &InputSnapshot,
     questions: &QuestionController,
     gates: TurnOfferGates,
-    source_complete: impl FnOnce(&crate::task::TaskTurnId) -> anyhow::Result<bool>,
+    source_complete: impl FnOnce(&crate::task::TaskTurnId) -> crate::error::Result<bool>,
 ) -> Result<Option<TaskSuccessor>, InputOfferError> {
     use crate::task::{TaskInputDelivery, TaskNextAction, TaskStatus};
     let Some(task) = task.filter(|task| task.status() == TaskStatus::Running) else {

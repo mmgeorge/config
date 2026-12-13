@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_buffer::{
     identity::{DocumentId, InputSequence, ViewId},
     input::DocumentInput,

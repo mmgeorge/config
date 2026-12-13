@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 use forge_buffer::block::{BufferBlock, TextPosition, TextRange};
 use forge_buffer::identity::BlockId;
 use forge_buffer::width::WidthProfile;

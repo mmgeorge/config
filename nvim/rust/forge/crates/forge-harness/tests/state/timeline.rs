@@ -1,4 +1,4 @@
-use anyhow::Result;
+use forge_harness::error::Result;
 use forge_exchange::test_support::running_exchange;
 use forge_harness::{
     agent::{Agent, Delegation},

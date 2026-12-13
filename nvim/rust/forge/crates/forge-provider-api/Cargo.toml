@@ -19,5 +19,4 @@ semver = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-anyhow = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

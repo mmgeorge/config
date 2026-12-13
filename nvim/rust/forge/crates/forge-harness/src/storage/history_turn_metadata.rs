@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 
 use crate::exchange::Exchange;
 use crate::turn::TurnMetadataEdit;
@@ -88,7 +88,7 @@ impl SqliteStore {
 mod tests {
     use super::*;
     use crate::session::SessionStore;
-    use anyhow::Context;
+    use crate::error::Context;
     use forge_provider_api::{
         ModelId, ProviderEvent, ProviderFailure, ProviderFailureKind, ProviderOperation,
         ResolvedModel, turn::TurnCompletionReason,
@@ -130,7 +130,7 @@ mod tests {
             Vec::new(),
         )?
         else {
-            anyhow::bail!("accepted model");
+            crate::error::bail!("accepted model");
         };
         store
             .connection()
@@ -185,7 +185,7 @@ mod tests {
         let failed = store
             .save_settled_turn_metadata(&exchange.session_id, &address, &diagnostic, 21)
             .unwrap_err();
-        assert!(format!("{failed:#}").contains("turn notice rejected"));
+        assert!(crate::storage::distinct_cause_message(&failed).contains("turn notice rejected"));
         let saved_diagnostic_count = |store: &SqliteStore| -> Result<usize> {
             Ok(store.connection().query_row(
                 "SELECT json_array_length(diagnostics_json) FROM turn WHERE id = ?1",
@@ -201,7 +201,7 @@ mod tests {
         let SettledTurnMetadata::Committed { edit, .. } =
             store.save_settled_turn_metadata(&exchange.session_id, &address, &diagnostic, 21)?
         else {
-            anyhow::bail!("diagnostic did not reach its settled owner");
+            crate::error::bail!("diagnostic did not reach its settled owner");
         };
         assert!(exchange.project_turn_metadata(&edit));
         assert_eq!(saved_diagnostic_count(&store)?, 1);

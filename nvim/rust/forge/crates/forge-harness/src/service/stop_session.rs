@@ -109,7 +109,7 @@ async fn collect(
     controller
         .presentation
         .lock()
-        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
         .close_all()?;
     Ok(())
 }

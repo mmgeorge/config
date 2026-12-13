@@ -4,7 +4,6 @@ use super::session::AcpSessionState;
 use crate::events::{self as wire, Catalog, Choice, ConfigOption, Handshake};
 use super::{AcpConnection, AcpConnectionError, AcpLaunch};
 use agent_client_protocol::schema::v1 as acp;
-use anyhow::{Context, Result, ensure};
 use forge_provider_api::error::RuntimeLaunchFailure;
 use forge_provider_api::generation::ReasoningSelection;
 use forge_provider_api::version::RuntimeRequirement;
@@ -14,6 +13,39 @@ use forge_provider_api::{
 };
 use std::path::PathBuf;
 use std::sync::Arc;
+
+type Result<T, E = ProviderError> = std::result::Result<T, E>;
+
+#[derive(Debug, thiserror::Error)]
+enum OpenError {
+    #[error(transparent)]
+    Provider(#[from] ProviderError),
+    #[error(transparent)]
+    Connection(#[from] AcpConnectionError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("ACP session response has no conversation identity")]
+    MissingIdentity,
+    #[error("ACP loaded a different conversation identity")]
+    WrongIdentity,
+    #[error("Unsupported ACP MCP transport")]
+    UnsupportedMcpTransport,
+}
+
+/// Keep native configuration failures classifiable until the provider boundary reports them.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ConfigureError {
+    #[error(transparent)]
+    Connection(#[from] AcpConnectionError),
+    #[error(transparent)]
+    Provider(#[from] ProviderError),
+    #[error(transparent)]
+    Unsupported(#[from] forge_provider_api::capability::UnsupportedCapability),
+    #[error("{0}")]
+    InvalidSelection(&'static str),
+    #[error("{0}")]
+    Protocol(String),
+}
 
 /// Native session configuration prepared by the host's resource owner.
 pub struct ConversationOptions {
@@ -70,13 +102,13 @@ impl AcpConversation {
             .map_err(|source| {
                 launch_failure(&requirement, ProviderOperation::ThreadOpen, source)
             })?;
-        let result: Result<(
+        let result: std::result::Result<(
             String,
             Handshake,
             ModelSelection,
             InstructionDelivery,
             Option<String>,
-        )> = async {
+        ), OpenError> = async {
             let initialized =
                 initialize(&transport, &requirement, ProviderOperation::ThreadOpen).await?;
             let mut servers = Vec::new();
@@ -93,9 +125,9 @@ impl AcpConversation {
                 .map(|server| match server {
                     acp::McpServer::Http(server) => Ok(server.name.clone()),
                     acp::McpServer::Stdio(server) => Ok(server.name.clone()),
-                    _ => anyhow::bail!("Unsupported ACP MCP transport"),
+                    _ => Err(OpenError::UnsupportedMcpTransport),
                 })
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<std::result::Result<Vec<_>, OpenError>>()?;
             state.set_mcp_server_names(server_names)?;
             let append = initialized
                 .agent_capabilities
@@ -142,12 +174,11 @@ impl AcpConversation {
                 .filter(|id| !id.trim().is_empty())
                 .map(str::to_owned)
                 .or_else(|| options.session_id.clone())
-                .context("ACP session response has no conversation identity")?;
+                .ok_or(OpenError::MissingIdentity)?;
             if let Some(expected) = &options.session_id {
-                ensure!(
-                    &id == expected,
-                    "ACP loaded a different conversation identity"
-                );
+                if &id != expected {
+                    return Err(OpenError::WrongIdentity);
+                }
             }
             let initial_model = ModelSelection {
                 model: current_model_id(&response.catalog).map(str::to_owned),
@@ -180,17 +211,25 @@ impl AcpConversation {
                 instructions,
             }),
             Err(error) => {
-                let cause = match error.downcast::<ProviderError>() {
-                    Ok(cause) => cause,
-                    Err(error) => match error.downcast::<AcpConnectionError>() {
-                        Ok(source) => {
-                            crate::error::acp(source, ProviderOperation::ThreadOpen)
-                        }
-                        Err(_) => ProviderError::failure(
+                let diagnostic = error.to_string();
+                let cause = match error {
+                    OpenError::Provider(cause) => cause,
+                    OpenError::Connection(source) => {
+                        crate::error::acp(source, ProviderOperation::ThreadOpen)
+                    }
+                    OpenError::Json(_) => ProviderError::failure(
+                        ProviderOperation::ThreadOpen,
+                        ProviderFailureKind::Initialization,
+                    ),
+                    OpenError::MissingIdentity
+                    | OpenError::WrongIdentity
+                    | OpenError::UnsupportedMcpTransport => ProviderError::from_failure(
+                        ProviderFailure::new(
                             ProviderOperation::ThreadOpen,
                             ProviderFailureKind::Initialization,
                         ),
-                    },
+                        Some(diagnostic),
+                    ),
                 };
                 state.invalidate_binding(cause.clone()).await;
                 transport.retain_failure(cause.clone()).await;
@@ -329,7 +368,7 @@ impl AcpConversation {
         effort: Option<&str>,
         mode: ExecutionMode,
         cancellation: Option<&PromptCancellation>,
-    ) -> Result<ConfigurationOutcome> {
+    ) -> std::result::Result<ConfigurationOutcome, ConfigureError> {
         // Confirm the model before using the replacement effort control it advertises.
         let catalog = self.state.catalog().await;
         if let Some(model) = model {
@@ -338,10 +377,11 @@ impl AcpConversation {
                 else {
                     return Ok(ConfigurationOutcome::Cancelled);
                 };
-                ensure!(
-                    option_selection(&response, &option.id) == Some(model),
-                    "ACP model setter did not confirm the requested selection",
-                );
+                if option_selection(&response, &option.id) != Some(model) {
+                    return Err(ConfigureError::InvalidSelection(
+                        "ACP model setter did not confirm the requested selection",
+                    ));
+                }
                 self.state.update_options(response.config_options).await;
             } else if self
                 .transport
@@ -377,13 +417,14 @@ impl AcpConversation {
                         ConfigurationOutcome::Cancelled
                     });
                 };
-                ensure!(
-                    option_selection(&response, &option.id) == Some(effort)
+                if !(option_selection(&response, &option.id) == Some(effort)
                         && find_option(&catalog, "model").is_none_or(|model| {
                             option_selection(&response, &model.id) == model.current_value.as_deref()
-                        }),
-                    "ACP effort setter did not confirm the requested selection for the current model",
-                );
+                        })) {
+                    return Err(ConfigureError::InvalidSelection(
+                        "ACP effort setter did not confirm the requested selection for the current model",
+                    ));
+                }
                 self.state.update_options(response.config_options).await;
             }
         }
@@ -418,7 +459,7 @@ impl AcpConversation {
         option: &ConfigOption,
         selection: &str,
         cancellation: Option<&PromptCancellation>,
-    ) -> Result<Option<Catalog>> {
+    ) -> std::result::Result<Option<Catalog>, ConfigureError> {
         self.transport
             .request_config_option(
                 acp::SetSessionConfigOptionRequest::new(
@@ -429,6 +470,17 @@ impl AcpConversation {
                 cancellation,
             )
             .await
+            .map_err(|error| match error {
+                crate::transport::ConfigOptionError::Connection(source) => {
+                    ConfigureError::Connection(source)
+                }
+                crate::transport::ConfigOptionError::Json(source) => {
+                    ConfigureError::Protocol(source.to_string())
+                }
+                crate::transport::ConfigOptionError::InvalidOptions => ConfigureError::Protocol(
+                    "ACP setter returned invalid configuration options".into(),
+                ),
+            })
     }
 
     /// Send a title only to an agent that negotiated the ACP title setter.
@@ -637,18 +689,18 @@ pub(super) fn launch_failure(
 }
 
 /// Preserve the native read failure alongside the saved-conversation explanation.
-fn resume_failure(error: AcpConnectionError, id: &str) -> anyhow::Error {
+fn resume_failure(error: AcpConnectionError, id: &str) -> OpenError {
     let AcpConnectionError::Remote { source, .. } = &error else {
-        return error.into();
+        return OpenError::Connection(error);
     };
     let Some(native) = source.downcast_ref::<agent_client_protocol::Error>() else {
-        return error.into();
+        return OpenError::Connection(error);
     };
     if native.code != agent_client_protocol::ErrorCode::InternalError
         || native.message
             != format!("Failed to read session {id}; retry, or load it with session/load")
     {
-        return error.into();
+        return OpenError::Connection(error);
     }
     ProviderError::from_failure(
         ProviderFailure::new(

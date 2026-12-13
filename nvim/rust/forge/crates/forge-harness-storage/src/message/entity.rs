@@ -1,6 +1,7 @@
 //! Persist message identity and finished text under the owning provider turn.
 
-use anyhow::{Result, ensure};
+use crate::{Result};
+use crate::ensure;
 use forge_provider_api::{AgentMessageRole, ItemId, MessageClassification};
 use rusqlite::{Connection, params};
 

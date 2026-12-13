@@ -47,7 +47,7 @@ impl ControlToolExecutor {
     pub(crate) async fn execute(
         &self,
         invocation: ControlToolInvocation,
-    ) -> anyhow::Result<ControlToolOutcome<'_>> {
+    ) -> crate::error::Result<ControlToolOutcome<'_>> {
         self.execute_with_barrier(invocation, None).await
     }
 
@@ -56,7 +56,7 @@ impl ControlToolExecutor {
         &self,
         mut invocation: ControlToolInvocation,
         barrier: Option<tokio::sync::oneshot::Sender<()>>,
-    ) -> anyhow::Result<ControlToolOutcome<'_>> {
+    ) -> crate::error::Result<ControlToolOutcome<'_>> {
         let mut barrier = QuestionBarrier(barrier);
         if let Some(authority) = &self.authority {
             authority
@@ -168,7 +168,7 @@ impl ControlToolExecutor {
     /// control calls fail their scope check. A bare stale-task error tells the model nothing; the
     /// refusal says what changed and to end the turn. Other authority failures, such as a
     /// cleared task, keep their own error.
-    fn name_replacement(&self, error: anyhow::Error) -> anyhow::Error {
+    fn name_replacement(&self, error: crate::error::HarnessError) -> crate::error::HarnessError {
         if error.is::<crate::task::StaleTask>()
             && let (Some(controller), Some(permit)) = (&self.task_controller, &self.task_permit)
             && let Err(replaced) = super::invocation::TaskReplaced::check(controller, permit)
@@ -285,7 +285,7 @@ impl Drop for Execution<'_> {
 mod test {
     use super::*;
     use crate::provider::PromptMode;
-    use anyhow::Result;
+    use crate::error::Result;
 
     #[tokio::test]
     async fn task_replacement_invalidates_running_and_queued_goal_controls() -> Result<()> {

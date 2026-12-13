@@ -228,7 +228,7 @@ impl SubmitPrompt {
     }
 
     /// Retain a caller-supplied idempotency key across retries.
-    pub fn identified(id: &str, text: impl Into<String>) -> anyhow::Result<Self> {
+    pub fn identified(id: &str, text: impl Into<String>) -> crate::error::Result<Self> {
         Ok(Self {
             operation_id: Some(forge_exchange::input::CommandId::new(id.to_owned())?),
             ..Self::new(text)

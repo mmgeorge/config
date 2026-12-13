@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 pub use forge_checks::CheckShell;
 use std::path::PathBuf;
 
@@ -45,7 +45,7 @@ impl ShellCommand for CheckShell {
                 }
             }
         }
-        anyhow::bail!("selected shell {program} is unavailable. Change Shell in /config")
+        crate::error::bail!("selected shell {program} is unavailable. Change Shell in /config")
     }
 
     /// Construct a noninteractive invocation that propagates native command failures.

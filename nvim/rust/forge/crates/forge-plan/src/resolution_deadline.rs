@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 use std::future::Future;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -57,14 +57,14 @@ impl ResolutionDeadline {
     }
 
     /// Bound a read-only asynchronous stage and reject results that crossed the deadline.
-    pub async fn wait<T, E: From<anyhow::Error>>(
+    pub async fn wait<T, E: From<crate::PlanError>>(
         self,
         work: impl Future<Output = Result<T, E>>,
     ) -> Result<T, E> {
         self.remaining()?;
         let result = tokio::time::timeout_at(self.0, PROCESSING.scope(self, work)).await;
         self.remaining()?;
-        result.map_err(|_| anyhow::Error::from(ResolutionTimeout))?
+        result.map_err(|_| crate::PlanError::from(ResolutionTimeout))?
     }
 
     /// Run CPU-bound preparation off the async runtime. Only the caller can commit its output.

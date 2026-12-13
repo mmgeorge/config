@@ -6,7 +6,7 @@ use super::test_support::{
     admit_child_fixture, child_address, child_completed, child_event, completed_message,
     fixture_broker, repository,
 };
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use uuid::Uuid;
 
 /// Only the owner connection can reject redundant SQL updates. Replay the exact host
@@ -124,7 +124,7 @@ async fn child_approval_preserves_native_turn_and_deduplicates_delayed_cancellat
         },
     ) = &exact
     else {
-        anyhow::bail!("expected the original approval cancellation");
+        crate::error::bail!("expected the original approval cancellation");
     };
     let retained = broker
         .store
@@ -134,7 +134,7 @@ async fn child_approval_preserves_native_turn_and_deduplicates_delayed_cancellat
     let ([Cancelled(saved)], Cancelled(original)) =
         (retained.approval_resolution.as_slice(), terminal)
     else {
-        anyhow::bail!("expected exactly the committed child approval cancellation")
+        crate::error::bail!("expected exactly the committed child approval cancellation")
     };
     assert_eq!(saved, original);
     events.clear();
@@ -162,7 +162,7 @@ async fn child_approval_preserves_native_turn_and_deduplicates_delayed_cancellat
         .complete_managed_agent(
             owner,
             sibling.task.id,
-            Err(anyhow::anyhow!("provider failed")),
+            Err(crate::error::HarnessError::Rejected(format!("provider failed"))),
             Vec::new(),
             None,
             &mut events,
@@ -214,7 +214,7 @@ async fn replayed_child_messages_cannot_reach_a_sibling() -> Result<()> {
     assert!(other.turn[0].messages().is_empty());
     let mut foreign = update.remove(0);
     let ProviderEvent::Item { thread_id, .. } = &mut foreign else {
-        anyhow::bail!("expected a child item");
+        crate::error::bail!("expected a child item");
     };
     *thread_id = broker.managed_execution_owner(sibling.owner()).thread_id();
     assert!(
@@ -303,7 +303,7 @@ async fn late_child_failure_keeps_the_first_result_and_preserves_the_followup() 
         .complete_managed_agent(
             owner.clone(),
             first.task.id.clone(),
-            Err(anyhow::anyhow!("provider failed")),
+            Err(crate::error::HarnessError::Rejected(format!("provider failed"))),
             Vec::new(),
             None,
             &mut event,
@@ -371,7 +371,7 @@ async fn late_child_failure_keeps_the_first_result_and_preserves_the_followup() 
         .complete_managed_agent(
             owner,
             first.task.id.clone(),
-            Err(anyhow::anyhow!("duplicate failure")),
+            Err(crate::error::HarnessError::Rejected(format!("duplicate failure"))),
             Vec::new(),
             None,
             &mut event,
@@ -491,7 +491,7 @@ pub(super) fn admit_model_task(
         crate::agent::AgentOperation::Followup { target, message } => broker
             .agent_coordinator
             .reserve_followup(&request, target, message, &parent.id, 100)?,
-        _ => anyhow::bail!("fixture admits only spawns and follow-ups"),
+        _ => crate::error::bail!("fixture admits only spawns and follow-ups"),
     };
     let work = match broker.commit_agent_reservation(
         parent,
@@ -499,7 +499,7 @@ pub(super) fn admit_model_task(
         crate::storage::SqliteStore::admit_agent_with_history,
     )? {
         crate::agent::AgentCommit::Admitted(work) => work,
-        crate::agent::AgentCommit::Existing(_) => anyhow::bail!("fixture reused a child admission"),
+        crate::agent::AgentCommit::Existing(_) => crate::error::bail!("fixture reused a child admission"),
     };
     broker.agent_registry.insert(work.agent.clone());
     Ok(work)
@@ -663,7 +663,7 @@ async fn child_with_cleanup_obligation(
         .complete_managed_agent(
             owner,
             admission.task.id.clone(),
-            Err(anyhow::anyhow!("provider failed")),
+            Err(crate::error::HarnessError::Rejected(format!("provider failed"))),
             Vec::new(),
             Some("native process outlived its turn".into()),
             event,
@@ -878,7 +878,7 @@ async fn managed_child_cleanup_commits_addressed_settlement_and_file_effects() -
     let rejection = cleanup(&mut broker)
         .err()
         .context("managed outcome must roll back")?;
-    assert!(format!("{rejection:#}").contains("managed agent completion rejected"));
+    assert!(crate::broker::display_error_chain(&rejection).contains("managed agent completion rejected"));
     let reloaded = broker
         .store
         .load_exchange(&work.task.id)?
@@ -1077,7 +1077,7 @@ async fn cancelled_child_keeps_committed_output_and_drops_late_publications() ->
         .complete_managed_agent(
             owner,
             admission.task.id.clone(),
-            Err(anyhow::anyhow!("interrupted")),
+            Err(crate::error::HarnessError::Rejected(format!("interrupted"))),
             Vec::new(),
             None,
             &mut event,

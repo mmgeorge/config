@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::provider::ProviderInput;
@@ -36,7 +36,7 @@ pub(super) fn pending_replies<'row>(
             TurnKind::QuestionBatch { responses } => responses
                 .split_first()
                 .context("pending question batch has no replies")?,
-            _ => anyhow::bail!("pending question reply has a different input kind"),
+            _ => crate::error::bail!("pending question reply has a different input kind"),
         };
         let prefix = pending_key(&row.recipient_session_id, "");
         let id = row

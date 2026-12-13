@@ -1,6 +1,6 @@
 use super::{InputSnapshot, InputUpdate, SteeringTransfer};
 use crate::storage::{pending_messages::PendingMessage, writer::WriteScope};
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 
 /// Persist active input separately from immutable idempotency receipts.
 pub(super) struct InputJournal {

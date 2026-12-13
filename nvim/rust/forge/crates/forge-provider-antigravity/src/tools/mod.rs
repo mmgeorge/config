@@ -3,7 +3,6 @@
 pub(crate) mod permission;
 
 use crate::events as wire;
-use anyhow::ensure;
 use forge_provider_api::tool::ToolSemantics;
 use forge_provider_api::{InspectableArguments, ToolDescriptor};
 use forge_provider_runtime::tool_display::ReadArguments;
@@ -11,6 +10,15 @@ use forge_shell::shell::CommandShell;
 use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
+
+/// Reject malformed command and shell aliases in an ACP tool snapshot.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CommandArgumentsError {
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
 
 /// Classify native ACP descriptor evidence before the immutable ItemStart is admitted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,7 +88,7 @@ fn supplied_string<'de, D: serde::Deserializer<'de>>(
 pub(super) fn command_arguments<'input>(
     arguments: &'input Value,
     name: &str,
-) -> anyhow::Result<Option<(&'input str, Option<CommandShell>)>> {
+) -> Result<Option<(&'input str, Option<CommandShell>)>, CommandArgumentsError> {
     if !arguments.is_object() {
         return Ok(None);
     }
@@ -95,14 +103,16 @@ pub(super) fn command_arguments<'input>(
     .into_iter()
     .flatten()
     {
-        ensure!(
-            !text.trim().is_empty(),
-            "ACP command argument must be a nonempty string"
-        );
-        ensure!(
-            command.is_none_or(|previous| text == previous),
-            "ACP command argument aliases disagree"
-        );
+        if text.trim().is_empty() {
+            return Err(CommandArgumentsError::Invalid(
+                "ACP command argument must be a nonempty string",
+            ));
+        }
+        if !command.is_none_or(|previous| text == previous) {
+            return Err(CommandArgumentsError::Invalid(
+                "ACP command argument aliases disagree",
+            ));
+        }
         command = Some(text);
     }
     let Some(command) = command else {
@@ -116,17 +126,19 @@ pub(super) fn command_arguments<'input>(
     let explicit_shell = Shell::deserialize(arguments)?
         .shell
         .map(|shell| {
-            ensure!(
-                !shell.trim().is_empty(),
-                "ACP shell argument must be a nonempty string"
-            );
-            Ok::<_, anyhow::Error>(CommandShell::from_executable(shell))
+            if shell.trim().is_empty() {
+                return Err(CommandArgumentsError::Invalid(
+                    "ACP shell argument must be a nonempty string",
+                ));
+            }
+            Ok(CommandShell::from_executable(shell))
         })
         .transpose()?;
-    ensure!(
-        explicit_shell.is_none() || named_shell.is_none() || explicit_shell == named_shell,
-        "ACP command name and shell argument disagree"
-    );
+    if !(explicit_shell.is_none() || named_shell.is_none() || explicit_shell == named_shell) {
+        return Err(CommandArgumentsError::Invalid(
+            "ACP command name and shell argument disagree",
+        ));
+    }
     Ok(Some((command, explicit_shell.or(named_shell))))
 }
 

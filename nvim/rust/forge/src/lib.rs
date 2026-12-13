@@ -1,6 +1,8 @@
 // Match Harness's trait recursion budget when proving its session futures are Send.
 #![recursion_limit = "256"]
 
+mod error;
+pub use error::HostError;
 mod host;
 mod plan_flow_image;
 mod protocol_version;
@@ -12,7 +14,7 @@ mod shutdown;
 
 pub use protocol_version::WIRE_VERSION;
 
-use anyhow::Result;
+use crate::error::Result;
 use clap::Subcommand;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -62,7 +64,7 @@ pub fn run(command: Command, diagnostic_skip_line_stats: bool) -> Result<()> {
                 Some(plan_flow_image::InlineGrid::new(width, height, columns)?)
             }
             (None, None, None) => None,
-            _ => anyhow::bail!("An inline diagram requires cell width, cell height, and columns"),
+            _ => crate::error::bail!("An inline diagram requires cell width, cell height, and columns"),
         };
         return plan_flow_image::write(std::io::stdin().lock(), std::io::stdout().lock(), grid);
     }
@@ -74,11 +76,11 @@ pub fn run(command: Command, diagnostic_skip_line_stats: bool) -> Result<()> {
                 let report = forge_harness::storage::state::clear(&data_root)?;
                 println!("{}", serde_json::to_string(&report)?);
                 if !report.retained.is_empty() {
-                    anyhow::bail!("Some Forge state versions could not be cleared");
+                    crate::error::bail!("Some Forge state versions could not be cleared");
                 }
                 Ok(())
             }
-            Command::Mcp => forge_harness::tools::run_stdio().await,
+            Command::Mcp => Ok(forge_harness::tools::run_stdio().await?),
             Command::Nvim => {
                 let host = Arc::new(runtime::ForgeRuntime::new()?);
                 host.repositories.diagnostic_skip_line_stats.store(
@@ -92,7 +94,7 @@ pub fn run(command: Command, diagnostic_skip_line_stats: bool) -> Result<()> {
                 } else {
                     tokio::time::timeout(runtime::SHUTDOWN_DEADLINE, host.shutdown())
                         .await
-                        .map_err(|_| anyhow::anyhow!("Forge runtime shutdown deadline expired"))
+                        .map_err(|_| crate::HostError::Rejected(format!("Forge runtime shutdown deadline expired")))
                         .and_then(|result| result)
                 };
                 match (result, shutdown) {

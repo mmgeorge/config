@@ -1,5 +1,5 @@
 use super::{Client, initialize, service};
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::protocol::configuration::{
     ConfigurationState, ConfigureSession, PermissionChange, PermissionCommand,
 };
@@ -53,7 +53,7 @@ async fn provider_features_are_validated_and_frozen_until_restart() -> Result<()
             ..GetSettings::default()
         };
         let SettingsReply::Features(settings) = client.rpc(None, query).await? else {
-            anyhow::bail!("missing features")
+            forge_harness::bail!("missing features")
         };
         assert_eq!(settings.revision, 1);
         let feature = settings

@@ -192,7 +192,7 @@ mod tests {
     /// Retained execution intent must neither select a newer plan nor widen absent/replaced task authority.
     #[test]
     fn captured_execution_rejects_changed_targets_and_revalidates_recovered_intent()
-    -> anyhow::Result<()> {
+    -> crate::error::Result<()> {
         let plan = PlanRecord {
             id: "selected".into(),
             session_id: "session".into(),

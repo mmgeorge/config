@@ -577,10 +577,10 @@ struct RawCheckRunContext {
 }
 
 impl TryFrom<RawCheckRunContext> for CheckRunContext {
-    type Error = anyhow::Error;
+    type Error = crate::ExchangeError;
 
     /// Preserve effective scopes without adding task preferences to authored check definitions.
-    fn try_from(raw: RawCheckRunContext) -> anyhow::Result<Self> {
+    fn try_from(raw: RawCheckRunContext) -> crate::error::Result<Self> {
         let RawCheckRunContext {
             automatic,
             trigger,
@@ -596,8 +596,8 @@ impl TryFrom<RawCheckRunContext> for CheckRunContext {
                 .definitions
                 .iter_mut()
                 .find(|definition| &definition.id == id)
-                .ok_or_else(|| anyhow::anyhow!("task scope names an unknown check: {id}"))?;
-            anyhow::ensure!(
+                .ok_or_else(|| crate::error::rejected!("task scope names an unknown check: {id}"))?;
+            crate::error::ensure!(
                 scope.supports(definition.category),
                 "task scope is incompatible with check {id}"
             );
@@ -662,8 +662,8 @@ impl CommandCheck {
     /// Visit source snapshots referenced by this command's structured evidence.
     pub fn visit_retained_checkpoints(
         &self,
-        mut visit: impl FnMut(&forge_checkpoint::CheckpointRecord) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
+        mut visit: impl FnMut(&forge_checkpoint::CheckpointRecord) -> crate::error::Result<()>,
+    ) -> crate::error::Result<()> {
         if let Some(evidence) = &self.evidence {
             visit(&evidence.checkpoint)?;
         }
@@ -697,8 +697,8 @@ impl CheckRun {
     /// Visit the checkpoint records embedded in retained check evidence.
     pub fn visit_retained_checkpoints(
         &self,
-        mut visit: impl FnMut(&forge_checkpoint::CheckpointRecord) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
+        mut visit: impl FnMut(&forge_checkpoint::CheckpointRecord) -> crate::error::Result<()>,
+    ) -> crate::error::Result<()> {
         if let Some(checkpoint) = &self.cancelled_inputs {
             visit(checkpoint)?;
         }
@@ -820,22 +820,22 @@ impl PreparedCheckRun {
 }
 
 impl TryFrom<CheckRun> for PreparedCheckRun {
-    type Error = anyhow::Error;
-    fn try_from(mut run: CheckRun) -> anyhow::Result<Self> {
+    type Error = crate::ExchangeError;
+    fn try_from(mut run: CheckRun) -> crate::error::Result<Self> {
         let context = run
             .context
             .take()
-            .ok_or_else(|| anyhow::anyhow!("legacy check run has no execution context"))?;
+            .ok_or_else(|| crate::error::rejected!("legacy check run has no execution context"))?;
         let commands = std::mem::take(&mut run.commands)
             .into_iter()
             .map(|mut command| {
                 let context = command
                     .context
                     .take()
-                    .ok_or_else(|| anyhow::anyhow!("legacy command has no execution context"))?;
+                    .ok_or_else(|| crate::error::rejected!("legacy command has no execution context"))?;
                 Ok(command.map_context(|_| context))
             })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+            .collect::<crate::error::Result<Vec<_>>>()?;
         Ok(CheckRun {
             id: run.id,
             owner: run.owner,

@@ -4,7 +4,7 @@ use crate::provider::{Provider, ProviderCatalogRequest, mcp};
 use crate::session::{ContextRead, ContextUsage};
 use crate::settings::SessionResources;
 use crate::storage::HistoryReader;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_protocol::message::{Request, Response};
 use forge_protocol::outbound::MessageSender;
 use forge_provider_api::BindingId;
@@ -114,7 +114,7 @@ pub(super) async fn respond(
     controller: &SessionController,
     request: Request,
     message_sink: &MessageSender,
-) -> anyhow::Result<()> {
+) -> crate::error::Result<()> {
     let response = match request.decode_params()? {
         ContextRequest::Snapshot => Response::success(request.id, inspect(controller).await?)?,
         ContextRequest::McpServer { target, name } => Response::success(
@@ -127,7 +127,7 @@ pub(super) async fn respond(
 }
 
 /// Read the current binding's accounting and retained transcript evidence.
-pub(super) async fn inspect(controller: &SessionController) -> anyhow::Result<ContextSnapshot> {
+pub(super) async fn inspect(controller: &SessionController) -> crate::error::Result<ContextSnapshot> {
     let provider = controller.provider_handle();
     let request = controller.catalog_request.read().await.clone();
     let last_usage = controller.observer.context_usage()?;
@@ -203,7 +203,7 @@ pub(super) async fn inspect_mcp_server(
     controller: &SessionController,
     catalog: ContextCatalogTarget,
     name: String,
-) -> anyhow::Result<ContextMcpServer> {
+) -> crate::error::Result<ContextMcpServer> {
     let provider = controller.provider_handle();
     let request = controller.catalog_request.read().await.clone();
     verify_current_target(controller, &provider, &request, &catalog).await?;

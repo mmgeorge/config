@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_provider_api::InvocationScope;
 use rusqlite::TransactionBehavior;
 

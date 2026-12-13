@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::{
     admission::{DocumentAdmission, DocumentAdmissionStore},
     block::{BlockMetadata, BufferBlock},
@@ -21,7 +21,7 @@ use forge_buffer::{
 use forge_diff_view::projection::{append_syntax_row, optional_syntax};
 use forge_git::{
     RepositoryPath,
-    content::{ContentSource, SourceUnavailable, acquire_source},
+    content::{ContentSource, acquire_source},
     store::RepositoryStore,
 };
 use forge_syntax::{
@@ -139,7 +139,7 @@ impl SourceDocumentService {
         );
         let admission = self.admitted.admit(id.clone())?;
         let source = SourceVersion::new(text, forge_syntax::source::Representation::Raw)
-            .map_err(|error| anyhow::anyhow!("invalid literal source: {error:?}"))?;
+            .map_err(|error| crate::error::rejected!("invalid literal source: {error:?}"))?;
         self.adopt_version(
             id,
             title,
@@ -348,7 +348,7 @@ impl SourceDocumentService {
                 document.deliver()?;
             }
             Err(error) => {
-                document.state = if error.downcast_ref::<SourceUnavailable>().is_some() {
+                document.state = if matches!(error.kind(), forge_git::GitError::SourceUnavailable(_)) {
                     BodyState::Unavailable(format!("{error:#}"))
                 } else {
                     BodyState::Failed(format!("{error:#}"))
@@ -503,7 +503,7 @@ impl SourceDocument {
             .as_mut()
             .context("plain sources have no diff controls")?
             .request(action)
-            .map_err(|error| anyhow::anyhow!("source diff control failed: {error:?}"))?;
+            .map_err(|error| crate::error::rejected!("source diff control failed: {error:?}"))?;
         let patch = (|| -> Result<_> {
             let fallback = BlockId("source:diff:fallback".into());
             let previous = usize::from(self.buffer.block_index(&fallback).is_some());

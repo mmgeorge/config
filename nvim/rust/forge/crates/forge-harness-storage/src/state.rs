@@ -4,7 +4,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 
 /// Disposable-state contract shared by databases, journals, plans, and captured files.
 pub use forge_exchange::state::VERSION;
@@ -56,7 +57,7 @@ fn wait_for_lock(
                 std::thread::sleep(LOCK_POLL_INTERVAL);
             }
             Err(std::fs::TryLockError::WouldBlock) => {
-                anyhow::bail!("lock remained busy after 5 seconds")
+                crate::bail!("lock remained busy after 5 seconds")
             }
             Err(error) => return Err(error.into()),
         }
@@ -322,7 +323,7 @@ pub fn clear<Guard>(
             Ok(()) => report.removed.push(path),
             Err(error) => report.retained.push(ClearFailure {
                 path,
-                message: format!("{error:#}"),
+                message: error.chain_display(),
             }),
         }
     }

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_harness_storage::exchange::lifecycle::retract_rows;
 use forge_provider_api::turn::TurnOutcome;
 use rusqlite::Connection;
@@ -227,7 +227,7 @@ pub(super) fn settle_failed_execution(
 ) -> Result<()> {
     settle_unfinished_execution(connection, exchange, now_ms, None, |turn| {
         let TurnState::Finished { outcome } = turn.state() else {
-            anyhow::bail!("foreground failure still owns a running turn");
+            crate::error::bail!("foreground failure still owns a running turn");
         };
         let completed_at = turn
             .completed_at_ms()

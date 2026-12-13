@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::Result;
+use crate::error::Result;
 use forge_protocol::outbound::MessageSender;
 use futures_util::{FutureExt, StreamExt};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -237,9 +237,9 @@ impl ExchangeDriver {
             })
             .await
             .unwrap_or_else(|error| {
-                Err(super::ReconnectError::Snapshot(anyhow::anyhow!(
+                Err(super::ReconnectError::Snapshot(crate::error::HarnessError::Rejected(format!(
                     "reconnect capture worker failed: {error}"
-                )))
+                ))))
             });
             if matches!(
                 &result,
@@ -306,7 +306,7 @@ impl ExchangeDriver {
             }
             Ok(None) => {}
             Err(error) => {
-                let error = anyhow::Error::new(error);
+                let error = crate::error::HarnessError::from(error);
                 self.startup_fail(services, "Restore task input", &error);
             }
         }
@@ -759,7 +759,7 @@ pub(crate) enum ProviderObservationError {
     ObservationLost,
     /// An existing broker reducer could not commit the accepted observation prefix.
     #[error("provider observations could not be committed")]
-    Commit(#[source] anyhow::Error),
+    Commit(#[source] crate::error::HarnessError),
 }
 
 impl ProviderObservationError {
@@ -1034,7 +1034,7 @@ async fn publish_session_snapshot(env: &DriverEnv) -> Result<()> {
         let patch = services
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .publish_resident_tasks(
                 &services.observer.admission,
                 snapshot.status.clone(),
@@ -1196,7 +1196,7 @@ fn flush_visual_batch(services: &OwnerServices, session: &str, step: u64) {
     let result = services
         .presentation
         .lock()
-        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))
+        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))
         .and_then(|mut presentation| {
             services
                 .publications
@@ -1233,7 +1233,7 @@ fn publish_control<'a>(
 
 struct FailedForeground {
     runtime: Option<ActiveTurn>,
-    original: anyhow::Error,
+    original: crate::error::HarnessError,
     cleanup: Result<(), crate::provider::ProviderError>,
     catalog: Option<Box<crate::provider::ProviderCatalogRequest>>,
     unpublished: Vec<crate::broker::publication::SessionUpdate>,
@@ -1316,7 +1316,7 @@ async fn publish_updates(
                 messages,
             )?;
             // A document wake has no sequence and no retained row to report.
-            Ok::<(), anyhow::Error>(())
+            Ok::<(), crate::error::HarnessError>(())
         })();
         if publication.is_err() {
             commands.retention_failed(session, step);
@@ -1400,7 +1400,7 @@ enum ForegroundRetirement {
 /// Collect external work without mutating lifecycle state or notifying its waiter.
 async fn collect_failed_foreground(
     mut runtime: Option<ActiveTurn>,
-    original: anyhow::Error,
+    original: crate::error::HarnessError,
     retirement: ForegroundRetirement,
     permissions: Arc<crate::provider::approval::PermissionCoordinator>,
     session: String,
@@ -2000,16 +2000,16 @@ impl ActiveTurn {
             result = self.publication_job.join_next(), if !self.publication_job.is_empty() => {
                 let signal = match result {
                     Some(Ok(result)) => result.unwrap_or_else(ForegroundSignal::EffectFailed),
-                    Some(Err(error)) => ForegroundSignal::EffectFailed(anyhow::anyhow!("foreground publication task failed: {error}")),
-                    None => ForegroundSignal::EffectFailed(anyhow::anyhow!("foreground publication task disappeared")),
+                    Some(Err(error)) => ForegroundSignal::EffectFailed(crate::error::HarnessError::Rejected(format!("foreground publication task failed: {error}"))),
+                    None => ForegroundSignal::EffectFailed(crate::error::HarnessError::Rejected(format!("foreground publication task disappeared"))),
                 };
                 ForegroundInput::Signal(Box::new(signal), true)
             }
             result = self.jobs.join_next(), if !self.jobs.is_empty() => {
                 match result {
                     Some(Ok(result)) => ForegroundInput::Signal(Box::new(result.unwrap_or_else(ForegroundSignal::EffectFailed)), false),
-                    Some(Err(error)) => ForegroundInput::Signal(Box::new(ForegroundSignal::EffectFailed(anyhow::anyhow!("foreground effect task failed: {error}"))), false),
-                    None => ForegroundInput::Signal(Box::new(ForegroundSignal::EffectFailed(anyhow::anyhow!("foreground effect task disappeared"))), false),
+                    Some(Err(error)) => ForegroundInput::Signal(Box::new(ForegroundSignal::EffectFailed(crate::error::HarnessError::Rejected(format!("foreground effect task failed: {error}")))), false),
+                    None => ForegroundInput::Signal(Box::new(ForegroundSignal::EffectFailed(crate::error::HarnessError::Rejected(format!("foreground effect task disappeared")))), false),
                 }
             }
         }
@@ -2089,7 +2089,7 @@ impl ActiveTurn {
                 }
                 signal => self.uncommitted_signals.push(signal),
             }
-            anyhow::bail!("foreground effects are unavailable after owner storage failure");
+            crate::error::bail!("foreground effects are unavailable after owner storage failure");
         }
         if needs_forward(&signal) {
             if completed_publication {
@@ -2120,7 +2120,7 @@ impl ActiveTurn {
                 (transaction, action)
             })
             .await
-            .map_err(|error| anyhow::anyhow!("foreground step worker failed: {error}"))?;
+            .map_err(|error| crate::error::HarnessError::Rejected(format!("foreground step worker failed: {error}")))?;
             self.transaction = transaction;
             action?
         };
@@ -2157,7 +2157,7 @@ impl ActiveTurn {
                 return Ok(ForegroundProgress::Finished);
             }
             ForegroundAction::FinishFailure(error) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     self.jobs.is_empty()
                         && self.publication_job.is_empty()
                         && self.publications.is_empty()
@@ -2349,7 +2349,7 @@ fn queued_turns_reject(
         notify(
             queued.completion,
             queued.id,
-            Err(anyhow::anyhow!(reason)),
+            Err(crate::error::HarnessError::Rejected((reason).to_string())),
             context.session,
             context.step,
         );

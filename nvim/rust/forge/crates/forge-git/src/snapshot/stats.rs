@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use anyhow::Result;
+use crate::error::Result;
 use forge_diff::cache::{AnalysisKey, AnalysisStore};
 use forge_diff::engine::reservation_bytes;
 use forge_diff::raw::{compute_counts, compute_hunks};
@@ -192,7 +192,7 @@ pub(crate) fn collect(
                             diff,
                         )
                         .map_err(|error| {
-                            anyhow::anyhow!("statistics cache publication failed: {error:?}")
+                            crate::error::rejected!("statistics cache publication failed: {error:?}")
                         })?;
                     timing.cache_retained += 1;
                     (counts, true)

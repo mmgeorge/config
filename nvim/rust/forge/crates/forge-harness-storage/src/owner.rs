@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use crate::Result;
 use rusqlite::Connection;
 
 use crate::writer::WriterRegistry;

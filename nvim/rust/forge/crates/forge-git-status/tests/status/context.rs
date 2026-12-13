@@ -1,6 +1,6 @@
 use forge_git::test_support::{add_detached_worktree, commit_index, init_repository, set_identity};
 
-use anyhow::Result;
+use forge_git_status::error::Result;
 use forge_buffer::identity::TargetId;
 use forge_git::store::RepositoryStore;
 use forge_git_status::context::{ContextAction, MergeContext, StatusContextService};

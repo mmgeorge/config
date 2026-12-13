@@ -122,8 +122,13 @@ async fn submit(
         let validated = match validation {
             Ok(validated) => validated,
             Err(error) => {
-                let stale = error.downcast::<crate::plan::CapturedSourceChanged>()?;
-                return refresh_baselines(runtime, authoring, document, stale.paths, deadline)
+                let crate::HarnessError::PlanError(plan) = error.kind() else {
+                    return Err(error.into());
+                };
+                let forge_plan::PlanError::CapturedSourceChanged(stale) = plan.kind() else {
+                    return Err(error.into());
+                };
+                return refresh_baselines(runtime, authoring, document, stale.paths.clone(), deadline)
                     .await;
             }
         };
@@ -253,7 +258,7 @@ async fn refresh_baselines(
                 path: authoring.source_path(path)?.to_string_lossy().into_owned(),
             })
         })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+        .collect::<crate::error::Result<Vec<_>>>()?;
     let remaining = deadline.remaining()?;
     super::capture::authorize(
         runtime,
@@ -268,7 +273,7 @@ async fn refresh_baselines(
             let design = document
                 .design
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("missing declaration design"))?;
+                .ok_or_else(|| crate::error::HarnessError::Rejected(format!("missing declaration design")))?;
             let changes = scope.baseline_changes(design, &paths)?;
             Ok((document, changes))
         })

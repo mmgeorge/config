@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::{
     block::{TargetRange, TextPosition},
     identity::{DocumentId, DocumentRevision, TargetId},
@@ -628,7 +628,7 @@ impl SelectionVersion {
                     }
                 }
             }
-            _ => anyhow::bail!("selected status row has no changes"),
+            _ => crate::error::bail!("selected status row has no changes"),
         }
         Ok(())
     }
@@ -803,7 +803,7 @@ impl StatusService {
             let side = match (stash, &document.stash) {
                 (Some(target), Some((source, side))) if target == source => Some(*side),
                 (None, None) if document.comparison.is_none() => None,
-                _ => anyhow::bail!("stash selection belongs to another source"),
+                _ => crate::error::bail!("stash selection belongs to another source"),
             };
             ensure!(
                 input.revision == document.revision,
@@ -858,7 +858,7 @@ impl StatusService {
                     StatusSection::Staged => StashSide::Staged,
                     StatusSection::Unstaged => StashSide::Unstaged,
                     StatusSection::Untracked => StashSide::Untracked,
-                    _ => anyhow::bail!("selected change cannot be stashed"),
+                    _ => crate::error::bail!("selected change cannot be stashed"),
                 }
             };
             let origin = if selected.whole {
@@ -1626,7 +1626,7 @@ impl StatusService {
                                 })
                                 .await
                                 .map_err(|error| {
-                                    anyhow::anyhow!("projected line counts unavailable: {error:?}")
+                                    crate::error::rejected!("projected line counts unavailable: {error:?}")
                                 })?;
                             let counts = analysis.line_counts();
                             let statistics = LineStats::Exact {
@@ -1756,7 +1756,7 @@ impl StatusService {
                         WorkPriority::Foreground,
                     )
                     .await
-                    .map_err(|error| anyhow::anyhow!("optimistic diff unavailable: {error:?}"))?;
+                    .map_err(|error| crate::error::rejected!("optimistic diff unavailable: {error:?}"))?;
                 let (id, mut file) = entry.remove_entry();
                 let result = async {
                     let previous_view = file.source_view.take();
@@ -1961,7 +1961,7 @@ impl StatusService {
                             WorkPriority::Visible,
                         )
                         .await
-                        .map_err(|error| anyhow::anyhow!("context diff unavailable: {error:?}"))?;
+                        .map_err(|error| crate::error::rejected!("context diff unavailable: {error:?}"))?;
                     service
                         .adopt_context(
                             &document,
@@ -2364,11 +2364,11 @@ impl StatusService {
                         .map(|target| target.observed.change.path.clone()),
                 );
                 let result = if outcome.settled.is_none() {
-                    Err(anyhow::anyhow!(
+                    Err(crate::error::rejected!(
                         "repository state is unverified, refresh status before further writes"
                     ))
                 } else if head_changed {
-                    Err(anyhow::anyhow!("HEAD changed after selection"))
+                    Err(crate::error::rejected!("HEAD changed after selection"))
                 } else {
                     replay_pending(&mut state, &mut next)
                 };
@@ -2961,7 +2961,7 @@ fn rebase(
             }
         }
     }
-    anyhow::bail!("selected edit conflicts with a newer source version")
+    crate::error::bail!("selected edit conflicts with a newer source version")
 }
 
 fn write_action(target: &[MutationTarget]) -> Result<GitWriteAction> {

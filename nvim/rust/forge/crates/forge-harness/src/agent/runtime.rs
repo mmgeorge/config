@@ -1,7 +1,7 @@
 use crate::provider::ScopeOwner;
 use std::{future::Future, sync::Arc};
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use tokio::sync::watch;
 
 use super::{AgentCommand, AgentCommandSender};
@@ -63,7 +63,7 @@ impl AgentRuntime {
     /// reports only a failure to deliver that completion, or a request with no child owner.
     pub async fn run(mut self) -> Result<()> {
         let owner = self.request.owner()?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             !self.assignment_owner.is_root()
                 && (owner == self.assignment_owner
                     || owner == ThreadOwner::root(self.assignment_owner.agent_id().as_str())),
@@ -86,7 +86,7 @@ impl AgentRuntime {
             Err(error) => {
                 drop(self.lsp_lease.take());
                 let output = if *self.cancellation.borrow() {
-                    Err(anyhow::Error::new(crate::broker::TurnCancelled)
+                    Err(crate::error::HarnessError::from(crate::broker::TurnCancelled)
                         .context("child assignment cancelled before repository admission"))
                 } else {
                     Err(error.context("child repository admission failed"))
@@ -186,7 +186,7 @@ impl AgentRuntime {
             let prompt = crate::provider::retry::execute_cancellable(engine.as_ref(), request.clone(), event_sink.clone(), &self.trace, &self.submission_store, retry_admission.clone());
             tokio::pin!(prompt);
             loop {
-                if cancelled {break Err(anyhow::anyhow!("child assignment interrupted before dispatch"));}
+                if cancelled {break Err(crate::error::HarnessError::Rejected(format!("child assignment interrupted before dispatch")));}
                 tokio::select! {
                     biased;
                     expired = watchdog.expired() => {
@@ -208,7 +208,7 @@ impl AgentRuntime {
                             tokio::time::timeout(std::time::Duration::from_secs(30), collected)).await;
                         let mut failure = Err(expired.into());
                         if let Err(error) = settled.context("timed-out child did not settle within 30 seconds").and_then(|result| result)
-                            && !error.is::<crate::broker::TurnCancelled>() {
+                            && !matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)) {
                             preserve_child_failure(&mut failure, error);
                         }
                         if let Some(error) = observation_error { preserve_child_failure(&mut failure, error); }
@@ -251,13 +251,13 @@ impl AgentRuntime {
                         }
                     }
                     output = &mut prompt, if !cancelled => break output,
-                    else => break Err(anyhow::anyhow!("child assignment interrupted before dispatch")),
+                    else => break Err(crate::error::HarnessError::Rejected(format!("child assignment interrupted before dispatch"))),
                 }
             }
           }.await;
                 cancelled |= result
                     .as_ref()
-                    .is_err_and(|error| error.is::<crate::broker::TurnCancelled>());
+                    .is_err_and(|error| matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)));
                 if cancelled || result.is_err() {
                     let mut result = result;
                     if let Some(submission) = &request.submission
@@ -340,7 +340,7 @@ impl AgentRuntime {
                 if let Some(first) = first
                     && output.is_ok()
                 {
-                    output = Err(anyhow::Error::msg(first));
+                    output = Err(crate::error::HarnessError::Rejected(first));
                 }
                 Ok(retained.map(|_| "Child shutdown is still unconfirmed after retry.".to_owned()))
             }
@@ -412,11 +412,11 @@ impl AgentRuntime {
             OwnerObservation::Event(HarnessEvent::Native { .. })
                 | OwnerObservation::HostFileChange { .. }
         ) && event_scope.owner().session_id() == owner.session_id();
-        anyhow::ensure!(
+        crate::error::ensure!(
             event_scope.owner() == *owner || native_child,
             "provider event crosses child execution ownership"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             event
                 .scope()
                 .invocation()
@@ -449,10 +449,10 @@ where
 }
 
 /// Keep the original child failure while retaining later observation failures as context.
-fn preserve_child_failure(output: &mut Result<ProviderCompletion>, additional: anyhow::Error) {
+fn preserve_child_failure(output: &mut Result<ProviderCompletion>, additional: crate::error::HarnessError) {
     let prior = std::mem::replace(
         output,
-        Err(anyhow::anyhow!("child failure is being recorded")),
+        Err(crate::error::HarnessError::Rejected(format!("child failure is being recorded"))),
     );
     *output = Err(match prior {
         Ok(_) => additional,
@@ -531,7 +531,7 @@ impl ChildObservation {
         runtime: &AgentRuntime,
         owner: &ThreadOwner,
         operation: Operation,
-    ) -> (Operation::Output, Option<anyhow::Error>) {
+    ) -> (Operation::Output, Option<crate::error::HarnessError>) {
         tokio::pin!(operation);
         let mut failure = None;
         loop {
@@ -584,7 +584,7 @@ impl ChildObservation {
 }
 
 /// Preserve observation failures as provider errors across the child event boundary.
-fn child_delivery_error(error: crate::provider::events::EventDeliveryError) -> anyhow::Error {
+fn child_delivery_error(error: crate::provider::events::EventDeliveryError) -> crate::error::HarnessError {
     match error {
         crate::provider::events::EventDeliveryError::Observation(failure) => {
             crate::provider::ProviderError::Observation(failure).into()

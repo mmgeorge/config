@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use rusqlite::Connection;
 
 use crate::plan::{PlanDocument, PlanFileStore, PlanLifecycleRecord, PlanRecord};

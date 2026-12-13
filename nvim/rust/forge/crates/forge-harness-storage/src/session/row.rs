@@ -1,5 +1,6 @@
 //! Store session metadata and fork preparation in the caller’s transaction.
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -154,7 +155,7 @@ pub fn create_with_settings_source<Task: Serialize, Settings: SessionConfigurati
                 }
                 ForkRecord::Ready { source_turn_id }
             }
-            _ => anyhow::bail!("invalid initial fork boundary"),
+            _ => crate::bail!("invalid initial fork boundary"),
         })
     } else {
         ensure!(
@@ -457,7 +458,7 @@ pub fn settle_native_fork(
             point,
             ..
         } if point == expected => *source_turn_id,
-        _ => anyhow::bail!("session {id} has no matching native fork preparation"),
+        _ => crate::bail!("session {id} has no matching native fork preparation"),
     };
     let (provider_thread_id, next) = match outcome {
         NativeForkOutcome::Ready { provider_thread_id } => {

@@ -1,6 +1,6 @@
 //! Observe document revisions at deterministic provider boundaries.
 mod transcript;
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_buffer::block::BufferBlock;
 use forge_buffer::{
     identity::{DocumentId, InputSequence, ViewId},

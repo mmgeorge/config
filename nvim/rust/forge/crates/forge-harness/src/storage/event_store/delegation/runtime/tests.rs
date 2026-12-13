@@ -27,9 +27,7 @@ fn managed_result_and_pending_report_commit_together_and_replay_once() -> Result
     )?);
     let mut parent = Exchange::agent_admission(&root.id, 1, "Start worker".into(), 1);
     store.save_allocated_exchange_opening(&mut parent, None, None)?;
-    use forge_harness_storage::exchange::rollback::{
-        DescendantUnsettled, require_saved_descendants,
-    };
+    use forge_harness_storage::exchange::rollback::require_saved_descendants;
     let pending = assignment(&agent, &parent);
     store.connection.execute_batch(
         "CREATE TEMP TRIGGER refuse_admission BEFORE INSERT ON exchange
@@ -71,13 +69,10 @@ fn managed_result_and_pending_report_commit_together_and_replay_once() -> Result
         .context("assignment missing")?;
     let parent_id = parent.id.parse()?;
     let blocked = require_saved_descendants(&store.connection, &root.id, parent_id).unwrap_err();
-    assert_eq!(
-        blocked
-            .downcast_ref::<DescendantUnsettled>()
-            .unwrap()
-            .exchange_id,
-        task.id
-    );
+    let forge_harness_storage::StorageError::DescendantUnsettled(blocked) = blocked else {
+        panic!("saved descendant failure lost its typed classification");
+    };
+    assert_eq!(blocked.exchange_id, task.id);
     assert_eq!(restored.state, ExchangeState::Running);
     assert!(restored.error.is_none());
     assert!(load_for_recipient(&store.connection, &root.id)?.is_empty());

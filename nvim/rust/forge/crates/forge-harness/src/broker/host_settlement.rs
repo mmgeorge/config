@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use anyhow::Result;
+use crate::error::Result;
 
 use super::HarnessBroker;
 use crate::provider::{InvocationScope, TurnId};
@@ -42,7 +42,7 @@ impl HarnessBroker {
         Ok(self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .resident_exchange(exchange_id)
             .cloned())
     }
@@ -62,7 +62,7 @@ impl HarnessBroker {
         let Some(mut current) = self.retained_settlement_exchange(&interaction.id)? else {
             return Ok(false);
         };
-        anyhow::ensure!(
+        crate::error::ensure!(
             current
                 .turn
                 .last()

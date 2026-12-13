@@ -63,11 +63,11 @@ impl SqliteStore {
         let pending = self
             .event_session_pending_configuration(&intent.session)?
             .context("configuration intent disappeared before completion")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             pending.id == intent.id,
             "configuration intent changed before completion"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.recover_owned_event_configuration(&intent.session)?,
             "configuration intent disappeared before completion"
         );

@@ -36,7 +36,7 @@ impl HarnessBroker {
         let observation = match observation {
             OwnerObservation::HostFileChange { scope, change, .. } => {
                 if scope.owner() == execution_owner {
-                    anyhow::ensure!(
+                    crate::error::ensure!(
                         scope == change.scope && scope.exchange_id.as_str() == task_id,
                         "managed host file effect crosses original assignment"
                     );
@@ -56,7 +56,7 @@ impl HarnessBroker {
                     change.recorded()?;
                     return Ok(AppliedProviderEvent::None);
                 }
-                anyhow::bail!("native child file effect has no managed assignment");
+                crate::error::bail!("native child file effect has no managed assignment");
             }
             OwnerObservation::Event(event) => event,
             OwnerObservation::InputAcceptance {
@@ -64,7 +64,7 @@ impl HarnessBroker {
                 receipt,
                 presentation,
             } => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     scope.owner() == execution_owner && scope.exchange_id.as_str() == task_id,
                     "child receipt crosses original task"
                 );
@@ -80,7 +80,7 @@ impl HarnessBroker {
                 if runtime.exchange.id != task_id {
                     self.child_exchange_runtime_by_agent
                         .insert(owner.agent_id().to_string(), runtime);
-                    anyhow::bail!("child receipt cannot mutate a newer task");
+                    crate::error::bail!("child receipt cannot mutate a newer task");
                 }
                 let applied = Self::apply_durable_input_acceptance(
                     &mut self.store,
@@ -98,7 +98,7 @@ impl HarnessBroker {
             }
         };
 
-        anyhow::ensure!(
+        crate::error::ensure!(
             *owner.session_id() == crate::provider::SessionId::from(self.session.id.as_str())
                 && !owner.is_root(),
             "child event crosses execution ownership"
@@ -115,7 +115,7 @@ impl HarnessBroker {
                 ProviderEvent::Thread { thread_id, .. }
                 | ProviderEvent::Turn { thread_id, .. }
                 | ProviderEvent::Item { thread_id, .. } => {
-                    anyhow::ensure!(
+                    crate::error::ensure!(
                         thread_id == &execution_owner.thread_id(),
                         "child native thread crosses original owner"
                     );
@@ -149,7 +149,7 @@ impl HarnessBroker {
                 .agent_coordinator
                 .task(task_id)
                 .context("child identity has no admitted task")?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 task.agent_id == owner.agent_id().as_str()
                     && scope
                         .invocation()
@@ -207,7 +207,7 @@ impl HarnessBroker {
         let invocation = scope
             .invocation()
             .context("child event requires original invocation")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             invocation.exchange_id == forge_provider_api::ExchangeId::from(task_id),
             "child event crosses original task"
         );
@@ -215,7 +215,7 @@ impl HarnessBroker {
             .agent_coordinator
             .task(task_id)
             .context("child event has no admitted task")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             task.agent_id == owner.agent_id().as_str(),
             "child task has another owner"
         );
@@ -252,7 +252,7 @@ impl HarnessBroker {
             .context("child observation has no resident exchange")?;
         // The owner must regain the record even when a write or coordinator update fails.
         let result = (|| -> Result<_> {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 runtime.exchange.id == task_id,
                 "late child event cannot update a newer task"
             );
@@ -414,12 +414,12 @@ impl HarnessBroker {
                     if let Some((address, previous)) = &retry_update {
                         self.presentation
                             .lock()
-                            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                             .update_provider_retry(exchange, address, previous.as_ref(), None)?
                     } else if let Some((event, previous)) = &approval_update {
                         self.presentation
                             .lock()
-                            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                             .update_approval_observation(exchange, event, previous, None)?
                     } else {
                         publication::project_change(

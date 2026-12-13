@@ -1,6 +1,6 @@
 //! Bind saved exchange reads to the owner's current history snapshot.
 use crate::storage::SqliteStore;
-use anyhow::Result;
+use crate::error::Result;
 use forge_exchange::Exchange;
 use forge_harness_storage::exchange::hydrate;
 pub(in crate::storage) use forge_harness_storage::exchange::hydrate::load;

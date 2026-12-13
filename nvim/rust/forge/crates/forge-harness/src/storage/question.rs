@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use rusqlite::{Connection, TransactionBehavior};
 
 use super::SqliteStore;
@@ -87,7 +87,7 @@ impl SqliteStore {
                 now,
             )?;
         } else {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 super::event_questions::interaction::consume(
                     &transaction,
                     &exchange.session_id,
@@ -119,21 +119,21 @@ impl SqliteStore {
         use crate::task::{Task, TaskStatus};
         use forge_provider_api::{QuestionReplyResponse, forge::TurnKind};
 
-        anyhow::ensure!(
+        crate::error::ensure!(
             !connection.is_autocommit(),
             "required answer validation requires an admission transaction"
         );
         let current = super::event_questions::record(connection, session_id, &expected.id)?
             .context("required answer is missing from its originating session")?;
         let QuestionResolution::Answered { message_id, .. } = &current.resolution else {
-            anyhow::bail!("required answer is no longer resolved");
+            crate::error::bail!("required answer is no longer resolved");
         };
         let QuestionResolution::Answered {
             message_id: expected_message,
             ..
         } = &expected.resolution
         else {
-            anyhow::bail!("required answer was unresolved when admitted");
+            crate::error::bail!("required answer was unresolved when admitted");
         };
         let reply = match submission.request.input.turn().kind() {
             TurnKind::QuestionResponse { response } => Some(response),
@@ -148,7 +148,7 @@ impl SqliteStore {
                 message.id == *message_id && message.kind == QuestionMessageKind::Answer
             })
             .context("required answer lost its retained message")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             current.exchange_id == exchange_id
                 && current.exchange_id == expected.exchange_id
                 && current.task_id == expected.task_id
@@ -165,12 +165,12 @@ impl SqliteStore {
         );
         let cancelled =
             forge_harness_storage::question::exchange_stopped(connection, session_id, exchange_id)?;
-        anyhow::ensure!(!cancelled, "required answer's exchange was cancelled");
+        crate::error::ensure!(!cancelled, "required answer's exchange was cancelled");
         let task: Option<Task> = Self::event_task_payload(connection, session_id)?
             .as_deref()
             .map(crate::codec::from_str)
             .transpose()?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             task.as_ref().map(|task| task.id.as_str()) == current.task_id.as_deref()
                 && task.as_ref().is_none_or(|task| task.entry_accepted()
                     && matches!(task.status(), TaskStatus::Running | TaskStatus::Waiting)),
@@ -372,8 +372,8 @@ mod tests {
             .err()
             .context("receipt trigger did not fire")?;
         assert!(
-            format!("{failure:#}").contains("receipt failed"),
-            "{failure:#}"
+            crate::storage::distinct_cause_message(&failure).contains("receipt failed"),
+            "{failure}"
         );
         assert!(
             store
@@ -415,7 +415,7 @@ mod tests {
         assert_eq!(latest.answer[0].response, newer.response);
         {
             let failure = store.save_interaction_question(&exchange, 33).unwrap_err();
-            assert!(format!("{failure:#}").contains("interaction question revision changed"));
+            assert!(crate::storage::distinct_cause_message(&failure).contains("interaction question revision changed"));
         }
         let retained = store
             .load_exchange("1")?

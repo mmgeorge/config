@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_provider_api::registry::ProviderCatalog;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -664,7 +664,7 @@ impl AgentProfileStore {
                     preferences::host_remove(&self.data_root, &key)?;
                 }
             }
-            _ => anyhow::bail!("save exactly one subagent setting"),
+            _ => crate::error::bail!("save exactly one subagent setting"),
         }
         self.snapshot()
     }

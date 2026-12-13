@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -108,7 +108,7 @@ impl AgentToolScope {
         *self
             .task
             .write()
-            .map_err(|_| anyhow::anyhow!("agent authority lock poisoned"))? = authority;
+            .map_err(|_| crate::error::HarnessError::Rejected("agent authority lock poisoned".into()))? = authority;
         Ok(())
     }
 
@@ -124,7 +124,7 @@ impl AgentToolScope {
         if let Some(authority) = self
             .task
             .read()
-            .map_err(|_| anyhow::anyhow!("agent authority lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected("agent authority lock poisoned".into()))?
             .as_ref()
         {
             authority.validate_scope()?;
@@ -190,7 +190,7 @@ impl AgentToolScope {
                     limit,
                 }
             }
-            _ => anyhow::bail!("unknown agent tool: {name}"),
+            _ => crate::error::bail!("unknown agent tool: {name}"),
         };
         let response = self.request(operation).await?;
         Ok(crate::codec::to_string(&response)?)
@@ -200,7 +200,7 @@ impl AgentToolScope {
         let task = self
             .task
             .read()
-            .map_err(|_| anyhow::anyhow!("agent authority lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected("agent authority lock poisoned".into()))?
             .clone();
         if let Some(authority) = &task {
             authority.validate_scope()?;
@@ -214,7 +214,7 @@ impl AgentToolScope {
         let sender = self.coordinator.sender();
         tokio::select! {
             biased;
-            _ = expired.changed() => anyhow::bail!("agent tool context expired"),
+            _ = expired.changed() => crate::error::bail!("agent tool context expired"),
             response = sender.request_authenticated(AgentRequest {operation_id,source:AgentSource::Model,operation,selection:None},
                 super::coordinator::AgentRequestAuthority {owner:self.owner.clone(),parent_exchange_id:self.parent_exchange_id.clone(),expired:self.expired.subscribe(),task}) => response,
         }

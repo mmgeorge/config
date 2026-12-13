@@ -15,3 +15,6 @@ pub mod streaming;
 mod tool_export;
 
 pub use failure::TranscriptProjectionFailure;
+
+pub mod error;
+pub use error::SessionViewError;

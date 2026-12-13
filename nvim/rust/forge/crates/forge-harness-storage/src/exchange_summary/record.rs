@@ -1,6 +1,7 @@
 //! Scalar display facts published with a settled exchange.
 
-use anyhow::{Result, ensure};
+use crate::{Result};
+use crate::ensure;
 use rusqlite::{Connection, Row, named_params};
 use serde::{Deserialize, Serialize};
 

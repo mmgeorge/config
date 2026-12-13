@@ -301,7 +301,7 @@ impl CopilotProvider {
         let session = match acquired {
             Ok(session) => session,
             Err(error) => {
-                let cause = error.downcast::<ProviderError>().unwrap_or_else(|error| {
+                let cause = error.into_provider().unwrap_or_else(|error| {
                     crate::error::contextual_failure(
                         ProviderOperation::ThreadConfigure,
                         ProviderFailureKind::Runtime,

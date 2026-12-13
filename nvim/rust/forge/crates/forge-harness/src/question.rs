@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
@@ -65,7 +65,7 @@ impl QuestionCommand {
                     },
             } if !text.trim().is_empty() => text,
             _ if self.attachments.is_empty() => return Ok(()),
-            _ => anyhow::bail!("only freeform question replies accept attachments"),
+            _ => crate::error::bail!("only freeform question replies accept attachments"),
         };
         if matches!(
             crate::provider::parse_user_input(text),
@@ -488,7 +488,7 @@ pub(crate) enum QuestionCreationReplayError {
     Incomplete,
     /// The question journal could not be read or encoded.
     #[error("question creation receipt is unavailable")]
-    State(#[source] anyhow::Error),
+    State(#[source] crate::error::HarnessError),
 }
 
 /// Serialize question changes in their own transaction, without an execution lock.
@@ -1029,7 +1029,7 @@ impl QuestionController {
         let result = self.wait_result(&ids)?;
         self.waiting
             .lock()
-            .map_err(|_| anyhow::anyhow!("question wait registry poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("question wait registry poisoned")))?
             .extend(ids.iter().cloned());
         Ok(LocalQuestionWait {
             observation: Some(QuestionWaitObservation {
@@ -1200,7 +1200,7 @@ impl QuestionController {
         let result = self.wait_result(&ids)?;
         self.waiting
             .lock()
-            .map_err(|_| anyhow::anyhow!("question wait registry poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("question wait registry poisoned")))?
             .extend(ids.iter().cloned());
         let wait = LocalQuestionWait {
             observation: Some(QuestionWaitObservation {
@@ -1595,7 +1595,7 @@ impl QuestionController {
                     }
                 }
                 QuestionMessageKind::Reply => {
-                    anyhow::bail!("a discussion reply cannot be submitted as a question response")
+                    crate::error::bail!("a discussion reply cannot be submitted as a question response")
                 }
             };
             let reply = forge_provider_api::QuestionReply {
@@ -1958,7 +1958,7 @@ pub(crate) enum QuestionWaitError {
     #[error("question wait state is unavailable")]
     StateUnavailable,
     #[error("question wait state could not be loaded")]
-    State(#[source] anyhow::Error),
+    State(#[source] crate::error::HarnessError),
     #[error("question wait retirement could not be committed")]
     Storage(#[from] rusqlite::Error),
     #[error("question wait state could not be encoded")]

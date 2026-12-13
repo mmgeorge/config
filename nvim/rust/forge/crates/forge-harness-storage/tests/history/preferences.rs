@@ -1,4 +1,4 @@
-use anyhow::Result;
+use forge_harness_storage::Result;
 use forge_harness_storage::{
     model_jumplist::{Entry, ModelJumplist, Replacement},
     preferences::{WorkspaceExclusion, host_set},

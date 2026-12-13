@@ -1,5 +1,5 @@
 use super::host_event::{ApprovalScope, PermissionApprovalRequest};
-use anyhow::Result;
+use crate::error::Result;
 
 /// Retain the expired requests separately from the instructions sent to their execution owner.
 #[derive(Default)]

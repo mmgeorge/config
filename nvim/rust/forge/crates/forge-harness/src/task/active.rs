@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::goal::GoalState;
@@ -63,7 +63,7 @@ struct StoredTask {
 }
 
 impl TryFrom<StoredTask> for Task {
-    type Error = anyhow::Error;
+    type Error = crate::error::HarnessError;
 
     fn try_from(stored: StoredTask) -> Result<Self> {
         let StoredTask {
@@ -72,7 +72,7 @@ impl TryFrom<StoredTask> for Task {
             status,
         } = stored;
         let task = Self::try_from(draft)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             task.phase() == phase && task.status() == status,
             "persisted task phase or lifecycle contradicts its workflow payload"
         );
@@ -218,20 +218,20 @@ impl std::ops::Deref for Task {
 }
 
 impl TryFrom<TaskSnapshot> for Task {
-    type Error = anyhow::Error;
+    type Error = crate::error::HarnessError;
 
     fn try_from(draft: TaskSnapshot) -> Result<Self> {
         super::state::validate_snapshot(&draft)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             !draft.id.as_str().trim().is_empty(),
             "task identity is required"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             !draft.revision.as_str().trim().is_empty(),
             "task revision is required"
         );
         if let Some(entry) = &draft.entry {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 !entry.instruction.label().trim().is_empty(),
                 "provider entry instruction is required"
             );
@@ -241,7 +241,7 @@ impl TryFrom<TaskSnapshot> for Task {
             .as_ref()
             .and_then(|turn| turn.continuation.as_ref())
         {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 input
                     .work
                     .instruction()
@@ -571,7 +571,7 @@ impl TaskSnapshot {
         instruction: forge_provider_api::forge::TurnInput,
         now_ms: i64,
     ) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             !instruction.label().trim().is_empty(),
             "task entry instruction is required"
         );

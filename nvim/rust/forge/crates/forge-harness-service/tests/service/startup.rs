@@ -1,6 +1,6 @@
 //! Verify startup errors and shutdown at the native operation boundary.
 use super::{Client, initialize, service, settled};
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::session::SessionStore;
 use forge_provider_api::{
     ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,

@@ -1,5 +1,5 @@
 use crate::{BodyState, StatusSection, protocol::*};
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_buffer::{
     admission::DocumentAdmission,
     block::{BlockMetadata, BufferBlock, Decoration, TargetRange, TextPosition, TextRange},

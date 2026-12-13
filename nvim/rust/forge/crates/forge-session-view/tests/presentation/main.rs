@@ -1,6 +1,6 @@
 mod messages;
 
-use anyhow::{Context, Result};
+use forge_session_view::error::{Context, Result};
 use forge_buffer::{
     block::{
         BlockAnchor, BlockMetadata, BufferBlock, ContentLayout, Decoration, FoldRange, Gutter,
@@ -94,9 +94,7 @@ fn only_successful_input_advances_the_addressed_view() -> Result<()> {
     input.view = ViewId("second".into());
     view.register(input.view.clone());
     assert!(
-        view.status_action::<()>(&input.view, input.sequence, || anyhow::bail!(
-            "missing target"
-        ))
+        view.status_action::<()>(&input.view, input.sequence, || Err(forge_session_view::SessionViewError::Rejected("missing target".into())))
         .is_err()
     );
     view.validate_input(&input, activation)?;

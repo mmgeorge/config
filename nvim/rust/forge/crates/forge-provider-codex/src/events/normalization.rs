@@ -1,6 +1,6 @@
 use crate::events::decode::*;
 use crate::events::retry::Failure;
-use anyhow::Result;
+use crate::events::decode::CodexDecodeError;
 use forge_provider_api::compaction::CompactionResult;
 use forge_provider_runtime::error::now_ms;
 
@@ -8,6 +8,8 @@ use crate::transport::protocol::NativeMessage;
 use forge_provider_api::*;
 use serde::Deserialize;
 use std::collections::{HashMap, hash_map::Entry};
+
+type Result<T> = std::result::Result<T, CodexDecodeError>;
 
 /// Classify terminal status once for transcript and retained native execution.
 pub(crate) fn terminal_outcome(
@@ -1633,6 +1635,8 @@ fn finish_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type TestResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     #[derive(serde::Serialize)]
     struct Event<'a, P> {
         method: &'a str,
@@ -1828,7 +1832,7 @@ mod tests {
 
     /// Resolve in-turn compaction through its native turn even when the thread has older turns.
     #[test]
-    fn compaction_keeps_the_native_turn_owner() -> Result<()> {
+    fn compaction_keeps_the_native_turn_owner() -> TestResult<()> {
         let thread = forge_provider_api::testing::root_thread("session");
         let mut normalization = CodexNormalization::default();
         normalization.admit_turn(
@@ -1868,7 +1872,7 @@ mod tests {
         Ok(())
     }
 
-    fn admitted_turn() -> Result<(CodexNormalization, TurnAddress)> {
+    fn admitted_turn() -> TestResult<(CodexNormalization, TurnAddress)> {
         let scope =
             InvocationScope::new(forge_provider_api::testing::root_thread("session"), "one");
         let mut normalization = CodexNormalization::default();
@@ -1878,7 +1882,7 @@ mod tests {
 
     /// Refine an admitted message in place and reject conflicting terminal replays.
     #[test]
-    fn retained_message_refines_once_and_checks_terminal_replay() -> Result<()> {
+    fn retained_message_refines_once_and_checks_terminal_replay() -> TestResult<()> {
         let (mut normalization, _) = admitted_turn()?;
         let notification = |method: &str, phase: Option<&str>, text: Option<&str>| {
             item_event_frame(
@@ -1942,7 +1946,7 @@ mod tests {
 
     /// Sparse output keeps the original descriptor and final output replaces all earlier text.
     #[test]
-    fn tool_output_delta_retains_descriptor_and_terminal_output_is_authoritative() -> Result<()> {
+    fn tool_output_delta_retains_descriptor_and_terminal_output_is_authoritative() -> TestResult<()> {
         let (mut normalization, _) = admitted_turn()?;
         let start = normalization.activities(
             &item_event_frame(
@@ -2022,7 +2026,7 @@ mod tests {
     /// records it, so the steer's native user message ends that draft as interrupted at once,
     /// and a late fragment of the abandoned draft is ignored rather than rejected.
     #[tokio::test]
-    async fn a_delivered_steer_interrupts_the_streaming_draft() -> Result<()> {
+    async fn a_delivered_steer_interrupts_the_streaming_draft() -> TestResult<()> {
         let (mut normalization, _) = admitted_turn()?;
         let mut output = CodexOutput::default();
         for notification in [
@@ -2070,7 +2074,7 @@ mod tests {
     /// Codex reports a sampling request it is about to retry with `willRetry`, and that error
     /// does not interrupt the turn; only an error Codex will not retry belongs to the turn.
     #[test]
-    fn only_an_error_codex_will_not_retry_is_attributed_to_the_turn() -> Result<()> {
+    fn only_an_error_codex_will_not_retry_is_attributed_to_the_turn() -> TestResult<()> {
         let (mut normalization, address) = admitted_turn()?;
         let retried = normalization.activities(&stream_error(true), "")?;
         assert!(retried.is_empty(), "{retried:#?}");
@@ -2110,7 +2114,7 @@ mod tests {
 
     /// Only successful reported command reads produce instruction activity at their admitted turn.
     #[tokio::test]
-    async fn instruction_reads_follow_reported_commands_and_original_owners() -> Result<()> {
+    async fn instruction_reads_follow_reported_commands_and_original_owners() -> TestResult<()> {
         let (mut normalization, address) = admitted_turn()?;
         let workspace = tempfile::tempdir()?;
         let workspace = workspace.path().to_string_lossy().into_owned();
@@ -2164,7 +2168,7 @@ mod tests {
 
     /// Trust only generated header lifetime evidence for the exact original unified-exec call and process.
     #[test]
-    fn raw_yield_evidence_checks_owner_process_and_ignores_stdout_spoofing() -> Result<()> {
+    fn raw_yield_evidence_checks_owner_process_and_ignores_stdout_spoofing() -> TestResult<()> {
         for (reported_process, stdout_spoof, expected) in [
             ("42", false, true),
             ("99", false, false),

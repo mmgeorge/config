@@ -1,6 +1,6 @@
 use super::*;
 use crate::provider::submission::SubmissionStore;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 /// Create a steering message in the order it entered the editor queue.
 fn queued_operation(id: &str) -> InputOperation {

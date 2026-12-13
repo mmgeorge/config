@@ -49,7 +49,7 @@ async fn fork(
         {
             ProviderForkState::Ready => return Ok(child),
             ProviderForkState::Preparing { .. } => tokio::task::yield_now().await,
-            state => anyhow::bail!("failed to copy checkpoint: {state:?}"),
+            state => forge_harness::bail!("failed to copy checkpoint: {state:?}"),
         }
     }
 }
@@ -413,7 +413,7 @@ async fn failed_discussion_fork_reports_an_unavailable_native_checkpoint() -> Re
         .load_session(id)?
         .context("failed fork was not saved")?;
     let ProviderForkState::Failed { message, .. } = saved.provider_fork_state else {
-        anyhow::bail!("native failure was not stored: {failure:#}");
+        forge_harness::bail!("native failure was not stored: {failure:#}");
     };
     assert!(format!("{failure:#}").contains(&message), "{failure:#}");
     assert!(saved.provider_session_id.is_none());
@@ -503,7 +503,7 @@ async fn aside_can_steer_and_queue_messages_for_its_active_origin() -> Result<()
             .input_nodes()
             .filter(|input| input.saved_steer_id.is_some())
             .count();
-        anyhow::ensure!(accepted <= 2, "duplicate steering receipt");
+        forge_harness::ensure!(accepted <= 2, "duplicate steering receipt");
         if accepted == 2 {
             break;
         }

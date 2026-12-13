@@ -123,7 +123,7 @@ pub(crate) struct CallResult<T = ()> {
 
 impl<T: Serialize> CallResult<T> {
     /// Encode a structured result once as the text content required by MCP clients.
-    pub(crate) fn structured(payload: T) -> anyhow::Result<Self> {
+    pub(crate) fn structured(payload: T) -> crate::error::Result<Self> {
         let text = crate::codec::to_string(&payload)?;
         Ok(Self {
             content: [Content::Text { text }],

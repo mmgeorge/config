@@ -1,6 +1,6 @@
 //! Capture the request at the adapter boundary while the real owner holds the turn.
 use super::super::{Client, descriptor, initialize, service, settled};
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::configuration::{
     ConfigureSession, PermissionChange, PermissionCommand,
@@ -509,7 +509,7 @@ async fn isolated_generation_submits_only_on_demand_and_returns_before_collectio
     let (shutdown, spare) = tokio::join!(host.sessions.shutdown(Duration::from_secs(5)), async {
         let spare = closes.recv().await.context("spare session not collected")?;
         release.notify_one();
-        Ok::<_, anyhow::Error>(spare)
+        Ok::<_, forge_harness::HarnessError>(spare)
     });
     shutdown?;
     assert_ne!(first, spare?);
@@ -736,7 +736,7 @@ async fn restricted_commands_report_the_policy_that_denied_them() -> Result<()> 
             reason: Some(reason),
         } = response
         else {
-            anyhow::bail!("expected a command refusal for {command}, got {response:?}");
+            forge_harness::bail!("expected a command refusal for {command}, got {response:?}");
         };
         assert!(reason.contains(expected), "{command}: {reason}");
     }

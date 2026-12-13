@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_buffer::identity::DocumentId;
 use forge_diff_view::view::DiffViewOptions;
 use forge_git::{
@@ -92,7 +92,7 @@ impl StatusService {
         let request = document
             .diff_view
             .request_options(options)
-            .map_err(|error| anyhow::anyhow!("stash diff options rejected: {error:?}"))?;
+            .map_err(|error| crate::error::rejected!("stash diff options rejected: {error:?}"))?;
         ensure!(
             document.diff_view.commit(request),
             "stash diff options superseded"
@@ -127,7 +127,7 @@ impl StatusService {
                 let destination = match (target, message) {
                     (Some(target), None) => StashDestination::Saved(target),
                     (None, Some(message)) => StashDestination::New { message },
-                    _ => anyhow::bail!("select one stash destination"),
+                    _ => crate::error::bail!("select one stash destination"),
                 };
                 StashWrite::Save {
                     destination,

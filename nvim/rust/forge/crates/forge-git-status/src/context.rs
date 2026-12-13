@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::identity::TargetId;
 use forge_git::read_pool::ReadCancellation;
 use forge_git::store::RepositoryStore;
@@ -43,7 +43,7 @@ impl RepositoryConfig {
         }
         match serde_json::from_slice(bytes).context(diagnostic)? {
             Document::Repository(config) => Ok(config),
-            Document::Other(_) => anyhow::bail!(".forge.json must contain an object"),
+            Document::Other(_) => crate::error::bail!(".forge.json must contain an object"),
         }
     }
 }

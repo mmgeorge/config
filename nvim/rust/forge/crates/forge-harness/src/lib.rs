@@ -9,6 +9,8 @@ extern crate self as forge_harness;
 
 mod embedded;
 pub use embedded::{Harness, HarnessBuilder, ResourceSession};
+pub mod error;
+pub use error::HarnessError;
 
 pub mod admission;
 pub mod agent;

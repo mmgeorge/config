@@ -2,8 +2,16 @@ use forge_provider_bridge::cleanup::{CleanupLedger, CleanupWorkKind};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
+#[derive(Debug, thiserror::Error)]
+enum TestError {
+    #[error(transparent)]
+    Provider(#[from] forge_provider_api::ProviderError),
+    #[error("retained work was dropped")]
+    Release,
+}
+
 #[tokio::test]
-async fn abandoned_waiter_keeps_work_until_collection() -> anyhow::Result<()> {
+async fn abandoned_waiter_keeps_work_until_collection() -> Result<(), TestError> {
     let ledger = Arc::new(CleanupLedger::<forge_provider_api::ProviderError>::default());
     let (release, wait) = oneshot::channel::<()>();
     let receiver = ledger.start(CleanupWorkKind::OwnerFence, async move {
@@ -21,7 +29,7 @@ async fn abandoned_waiter_keeps_work_until_collection() -> anyhow::Result<()> {
     let _ = collector.await;
     release
         .send(())
-        .map_err(|_| anyhow::anyhow!("retained work was dropped"))?;
+        .map_err(|_| TestError::Release)?;
     ledger.collect().await?;
     Ok(())
 }

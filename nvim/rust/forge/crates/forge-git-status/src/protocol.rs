@@ -1,9 +1,20 @@
-use anyhow::{Result, ensure};
 use forge_buffer::{
     block::TextPosition,
     identity::{BlockId, DocumentId, DocumentRevision, InputSequence, TargetId, ViewId},
 };
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Reject invalid status inputs while preserving buffer identity validation failures.
+#[derive(Debug, Error)]
+pub enum StatusInputError {
+    /// A buffer identity or counter violates its shared contract.
+    #[error(transparent)]
+    Contract(#[from] forge_buffer::ContractError),
+    /// The action name is empty.
+    #[error("invalid status action")]
+    InvalidAction,
+}
 
 use crate::{StatusSection, context::StatusContext};
 
@@ -164,12 +175,14 @@ pub enum StatusLocation {
 }
 
 impl StatusInput {
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> std::result::Result<(), StatusInputError> {
         self.document.validate()?;
         self.revision.validate()?;
         self.view.validate()?;
         self.sequence.validate()?;
-        ensure!(!self.action.is_empty(), "invalid status action");
+        if self.action.is_empty() {
+            return Err(StatusInputError::InvalidAction);
+        }
         Ok(())
     }
 

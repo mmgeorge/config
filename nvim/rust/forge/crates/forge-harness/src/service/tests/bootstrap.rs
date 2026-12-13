@@ -8,7 +8,7 @@ use forge_syntax::syntax::SourceAnalysis;
 use std::sync::Arc;
 
 use super::super::{InitializationMode, InitializeRequest, SessionQuestion, SessionRuntime};
-use anyhow::Result;
+use crate::error::Result;
 use forge_protocol::{
     message::{Request, Response},
     outbound::MessageSender,

@@ -6,7 +6,7 @@ use super::execution::SemanticProgress;
 use super::implementation_report::ImplementationFile;
 use crate::checkpoint::CheckpointRecord;
 use crate::storage::objects::ObjectStore;
-use anyhow::Result;
+use crate::error::Result;
 use forge_syntax::syntax::{ConfigurationFormat, DeclarationOverview};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -351,7 +351,7 @@ fn stamp(workspace: &Path, path: &str) -> Result<Option<crate::storage::objects:
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
         Ok(metadata) => {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 metadata.is_file()
                     && target
                         .canonicalize()?

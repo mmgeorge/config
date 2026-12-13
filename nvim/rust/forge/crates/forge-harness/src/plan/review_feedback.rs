@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use similar::{ChangeTag, TextDiff};
 
 use super::{PlanAnnotation, PlanDocument, PlanReviewTarget};

@@ -1,5 +1,5 @@
 use super::catalog::{ResourceCatalog, ServerResource, SkillResource};
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -364,7 +364,7 @@ impl<T> NativeField<T> {
         match self {
             Self::Present(value) => Ok(Some(value)),
             Self::Missing => Ok(None),
-            Self::Invalid(_) => anyhow::bail!(diagnostic),
+            Self::Invalid(_) => crate::error::bail!(diagnostic),
         }
     }
 
@@ -566,7 +566,7 @@ fn sanitize_server(
                 ImportedTransport::Http { native_url }
             }
         }
-        _ => anyhow::bail!("MCP transport is not portable"),
+        _ => crate::error::bail!("MCP transport is not portable"),
     };
     let mut native_env = None;
     let mut native_headers = None;
@@ -646,14 +646,14 @@ fn document(source: &Path, content: &[u8]) -> Result<NativeDocument> {
         .is_some_and(|extension| extension == "toml")
     {
         toml::from_str::<NativeDocument>(std::str::from_utf8(content)?).map_err(|error| {
-            anyhow::anyhow!(
+            crate::error::HarnessError::Rejected(format!(
                 "native MCP TOML is invalid at byte range {:?}",
                 error.span()
-            )
+            ))
         })
     } else {
         serde_json::from_slice(content)
-            .map_err(|_| anyhow::anyhow!("native MCP source must be JSON or TOML"))
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("native MCP source must be JSON or TOML")))
     }
 }
 

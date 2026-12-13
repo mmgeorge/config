@@ -1,7 +1,7 @@
 //! Exercise review admission and persisted progress through the production service router.
 
 use super::settled;
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::plan::{ExecuteSelection, PlanReviewRequest};
 use forge_harness::{

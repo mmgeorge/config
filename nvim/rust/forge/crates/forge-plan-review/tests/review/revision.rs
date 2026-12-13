@@ -1,4 +1,4 @@
-use anyhow::Result;
+use forge_plan_review::error::Result;
 use forge_plan::{DeclarationDesign, FunctionBody, PlanDocument};
 use forge_plan::{DeclarationFile, FunctionBehavior};
 use forge_plan_review::revision::DeclarationDelta;

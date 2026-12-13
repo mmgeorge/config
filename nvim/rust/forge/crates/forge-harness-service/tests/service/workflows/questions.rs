@@ -220,7 +220,7 @@ async fn waiting_question_shows_the_answer_before_native_completion() -> Result<
         ..
     } = &answered.questions[0].resolution
     else {
-        anyhow::bail!("missing freeform answer");
+        forge_harness::bail!("missing freeform answer");
     };
     assert_eq!(text.matches("answer &amp; source.txt").count(), 1, "{text}");
     test.client.wait(&test.session, "after-answer").await?;

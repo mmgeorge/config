@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -341,7 +341,7 @@ impl CheckConfig {
                         "{}: invalid adapter: {error}; see check_definition_list",
                         definition.id
                     );
-                    anyhow::Error::new(error).context(message)
+                    crate::CheckError::from(error).context(message)
                 })?;
             }
         }
@@ -412,7 +412,7 @@ impl CheckConfig {
                     )
                 });
             let Some((index, definition)) = next else {
-                anyhow::bail!("checks has missing or cyclic prerequisites");
+                crate::error::bail!("checks has missing or cyclic prerequisites");
             };
             completed.insert(definition.id.as_str());
             ordered.push(index);
@@ -559,7 +559,7 @@ impl SavedChecks {
             Self::List(entries) => Ok(entries),
             Self::Missing => Ok(&[]),
             Self::Obsolete => Err(super::explicit::OutdatedChecksFormat.into()),
-            Self::Invalid(diagnostic) => anyhow::bail!("{diagnostic}"),
+            Self::Invalid(diagnostic) => crate::error::bail!("{diagnostic}"),
         }
     }
 

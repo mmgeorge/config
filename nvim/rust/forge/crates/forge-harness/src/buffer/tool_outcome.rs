@@ -11,7 +11,7 @@ pub(crate) const APPROVAL_TIMEOUT_HEADING: &str = "◇ An approval timed out";
 pub(crate) fn approval_timeout_body(
     exchange: &Exchange,
     call: &ThoughtCall<'_>,
-) -> anyhow::Result<String> {
+) -> crate::error::Result<String> {
     let action = execution(exchange, call)
         .map(crate::provider::approval_timeout::execution_display)
         .transpose()?

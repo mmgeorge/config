@@ -659,7 +659,7 @@ impl NativeCommandRun {
                         return self.steering_preparation_failed(
                             services,
                             &replacement.drafts,
-                            anyhow::anyhow!(cause),
+                            crate::error::HarnessError::Rejected((cause).to_string()),
                         );
                     }
                     return Err(OperationFailure::SteeringAcceptanceUnconfirmed);
@@ -772,9 +772,9 @@ impl NativeCommandRun {
                                 return self.steering_preparation_failed(
                                     services,
                                     &drafts,
-                                    anyhow::anyhow!(
+                                    crate::error::HarnessError::Rejected(format!(
                                         "the selected exchange could not start its replacement"
-                                    ),
+                                    )),
                                 );
                             }
                             Ok(None) => {
@@ -892,7 +892,7 @@ impl NativeCommandRun {
         &self,
         services: &OwnerServices,
         unsent: &[crate::input::InputMessage],
-        error: anyhow::Error,
+        error: crate::error::HarnessError,
     ) -> Result<NativeCommandProgress, OperationFailure> {
         if !super::failure::storage_failure(&error) {
             services
@@ -909,7 +909,7 @@ impl NativeCommandRun {
         &mut self,
         broker: &HarnessBroker,
         services: &OwnerServices,
-        error: anyhow::Error,
+        error: crate::error::HarnessError,
     ) -> Result<NativeCommandProgress, OperationFailure> {
         if !self.settings_committed_before_replacement() {
             return Err(OperationFailure::Domain(error));
@@ -1119,7 +1119,7 @@ pub(super) enum NativeCommandEvent {
     Control(Result<tokio::sync::OwnedSemaphorePermit, CommandFailure>),
     Observation(Result<ProviderGenerationPermit, CommandFailure>),
     Settings(SettingsEvent),
-    WriteScopeDrained(anyhow::Result<()>),
+    WriteScopeDrained(crate::error::Result<()>),
     /// The root turn ended while a settled change waited for its children's parent.
     RootIdle,
     ReplayAccepted,

@@ -1,7 +1,7 @@
 //! Load a partial exchange at its committed opening and response boundaries.
 use super::exchange::VISIBLE_OPENINGS;
 use crate::state_code::StateCode;
-use anyhow::Result;
+use crate::Result;
 use forge_exchange::ExchangeState;
 use rusqlite::{Connection, OptionalExtension, params};
 

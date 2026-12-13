@@ -54,7 +54,7 @@ fn broker_fixture() -> (tempfile::TempDir, HarnessBroker) {
 }
 
 #[tokio::test]
-async fn opens_validates_and_atomically_replaces_the_permission_document() -> anyhow::Result<()> {
+async fn opens_validates_and_atomically_replaces_the_permission_document() -> forge_harness::error::Result<()> {
     let (temporary, mut broker) = broker_fixture();
     assert_eq!(
         broker.snapshot().unwrap().session.approval_mode,

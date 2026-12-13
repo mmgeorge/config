@@ -6,7 +6,7 @@ use super::matcher::{
 use crate::session::WriteScope;
 use crate::session::{AccessPolicy, DirectoryScope};
 use crate::settings::{SettingScope, SettingsStore};
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 pub(crate) use forge_permissions::directory::resolve_path;
 use std::path::{Path, PathBuf};
 

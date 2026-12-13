@@ -1,6 +1,7 @@
 use super::{ToolFinish, ToolOwner, descriptor_shell};
 use crate::{exchange::ExchangeOwner, identity::row_id, turn::TurnOwner};
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use forge_exchange::{
     ToolClock,
     turn::{ToolAddress, ToolCall, ToolExecution, ToolInstant, ToolOutputText},

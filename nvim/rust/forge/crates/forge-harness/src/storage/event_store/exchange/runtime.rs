@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{
@@ -238,7 +238,7 @@ impl SqliteStore {
                     ExchangeState::Failed | ExchangeState::Cancelled => {
                         Self::write_event_exchange_close(transaction, exchange)
                     }
-                    _ => anyhow::bail!("foreground failure must be finalizing or settled"),
+                    _ => crate::error::bail!("foreground failure must be finalizing or settled"),
                 }
             },
         )
@@ -322,7 +322,7 @@ fn opening_facts(exchange: &Exchange, prompt_id: Option<String>) -> Result<Openi
             ExchangeOpening::TaskContinuation { reason } => OpeningInput::TaskContinuation {
                 reason: reason.clone(),
             },
-            ExchangeOpening::NativeAgent => anyhow::bail!("native child cannot open an exchange"),
+            ExchangeOpening::NativeAgent => crate::error::bail!("native child cannot open an exchange"),
         },
     })
 }

@@ -1,6 +1,7 @@
 //! Store execution workflow evidence under the plan that owns the run.
 
-use anyhow::{Result, ensure};
+use crate::{Result};
+use crate::ensure;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::MAX_COUNTER;
 use forge_buffer::editable::EditAcknowledgement;
 use forge_buffer::identity::{DocumentId, RegionId, RegionRevision};

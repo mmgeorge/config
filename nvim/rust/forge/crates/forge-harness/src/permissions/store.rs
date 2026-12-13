@@ -3,7 +3,7 @@ use super::document::{
     serialize_permission_document, set_permission_rule,
 };
 use super::matcher::CompiledPermissionDocument;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use rusqlite::{Connection, types::FromSql};
 
 use super::super::{artifact::record::ArtifactId, fork_lineage, pending_messages};

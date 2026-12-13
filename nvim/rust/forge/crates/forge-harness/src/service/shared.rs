@@ -257,7 +257,7 @@ pub(super) async fn dispatch(
                     "session to {operation} does not exist or is not a conversation"
                 );
                 preference.set(&root, &session_id, included)?;
-                Ok::<_, anyhow::Error>(response)
+                Ok::<_, crate::error::HarnessError>(response)
             })
             .await
             .context("session picker preference task failed")??;
@@ -267,7 +267,7 @@ pub(super) async fn dispatch(
         RuntimeMethod::SessionNew => {
             create_session(registry, session_id, request, message_sink).await
         }
-        _ => anyhow::bail!("request is not owned by shared services"),
+        _ => crate::error::bail!("request is not owned by shared services"),
     }
 }
 
@@ -574,7 +574,7 @@ async fn settings(
                 Edit::Resource(resource),
             )
         }
-        _ => anyhow::bail!("unsupported settings method"),
+        _ => crate::error::bail!("unsupported settings method"),
     };
     let operation_id = operation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let receipt = crate::settings::SettingsRequest::capture(method, &request)?;
@@ -650,7 +650,7 @@ async fn settings(
                         })
                         .collect();
                     let [(id, _)] = matching.as_slice() else {
-                        anyhow::bail!(
+                        crate::error::bail!(
                             "Resource selection requires one canonical source. Import native configuration explicitly or select a resource ID"
                         );
                     };
@@ -915,14 +915,14 @@ async fn permissions(
                 .runtime
                 .permission_store
                 .write()
-                .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("permission store lock poisoned")))?
                 .save(source)?;
         }
         let (path, source) = registry
             .runtime
             .permission_store
             .read()
-            .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("permission store lock poisoned")))?
             .open();
         crate::protocol::settings::PermissionDocument {
             path: path.into(),
@@ -1000,9 +1000,9 @@ async fn require_idle_source(
         return Ok(None);
     };
     let permit = controller.coordinator.execution.try_acquire().map_err(|_| {
-        anyhow::anyhow!(
+        crate::error::HarnessError::Rejected(format!(
             "cannot fork to another provider while the chat is working; wait for it to finish or stop it"
-        )
+        ))
     })?;
     ensure!(
         !controller.coordinator.submissions.has_pending()?.1,
@@ -1054,7 +1054,7 @@ pub(super) async fn create_session(
     let forking = params.fork;
     if forking {
         let (Some(source), Some(selected)) = (&source, selected) else {
-            anyhow::bail!("forking a chat to another provider requires its source and a provider");
+            crate::error::bail!("forking a chat to another provider requires its source and a provider");
         };
         ensure!(
             selected != source.provider,

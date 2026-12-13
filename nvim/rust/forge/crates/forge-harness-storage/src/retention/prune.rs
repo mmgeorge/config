@@ -1,6 +1,7 @@
 //! Delete unreachable history in the same transaction as tombstone cleanup.
 use super::graph::RetainedHistory;
-use anyhow::{Result, ensure};
+use crate::{Result};
+use crate::ensure;
 use rusqlite::{
     Connection, params,
     types::{FromSql, ToSql},
@@ -138,7 +139,7 @@ fn prune_unowned_references(connection: &Connection, retained: &RetainedHistory)
             "check" => retained.checks.contains(&id),
             "plan" => retained.plans.contains(&id),
             "checkpoint" => retained.checkpoints.contains(&id),
-            _ => anyhow::bail!("unknown history artifact owner kind {kind}"),
+            _ => crate::bail!("unknown history artifact owner kind {kind}"),
         };
         if !survives {
             delete.execute(params![kind, id])?;

@@ -1,7 +1,7 @@
 use std::fs::{self, File, TryLockError};
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use crate::error::{Context, Result, ensure};
 
 /// A repository lease shared by cooperating Forge processes.
 ///
@@ -93,7 +93,7 @@ impl RepositoryLease {
         match outcome {
             Ok(()) => Ok(Self { _file: file }),
             Err(TryLockError::WouldBlock) => {
-                Err(anyhow!("Busy: repository issue storage is in use"))
+                Err(GithubError::Invalid(format!("Busy: repository issue storage is in use")))
             }
             Err(TryLockError::Error(failure)) => {
                 Err(failure).context("acquire repository operation lease")

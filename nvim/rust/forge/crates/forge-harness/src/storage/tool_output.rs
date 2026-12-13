@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 use super::SqliteStore;
 use crate::exchange::{CommittedBackgroundTool, Exchange, ToolEdit};
@@ -368,7 +368,7 @@ mod tests {
             .zip([("first", 43), ("second", 44)])
         {
             let PermissionApprovalEvent::Resolved(resolution) = event else {
-                anyhow::bail!("saved approval was not resolved")
+                crate::error::bail!("saved approval was not resolved")
             };
             assert_eq!(resolution.request_id.as_str(), id);
             assert_eq!(resolution.resolved_at_ms, at);

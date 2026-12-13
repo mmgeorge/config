@@ -1,6 +1,7 @@
 //! Commit exact tool facts under the admitted turn and native item.
 
-use anyhow::{Result, ensure};
+use crate::{Result};
+use crate::ensure;
 use rusqlite::{Connection, params};
 
 use super::super::{activity::ToolOutcome, state_code::StateCode, turn::InterruptionCause};

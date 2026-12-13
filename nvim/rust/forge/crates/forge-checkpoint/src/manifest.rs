@@ -1,5 +1,5 @@
 use crate::objects::ObjectStore;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_git::checkpoint::{BaseFile, CheckoutRule};
 use serde::{Deserialize, Serialize};
 use std::{

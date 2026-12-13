@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 use rusqlite::Connection;
 
 use crate::checkpoint::CheckpointRecord;
@@ -114,7 +114,7 @@ mod tests {
                 store.save_event_final_checkpoint(&after, staged, Some(&before.id), None)
             })
             .expect_err("summary failure must abort close");
-        assert!(format!("{error:#}").contains("summary refused"));
+        assert!(crate::storage::distinct_cause_message(&error).contains("summary refused"));
         assert_eq!(exchange.state(), ExchangeState::Finalizing);
         assert!(store.load_checkpoint(&after_id)?.is_none());
         assert!(!store.has_exchange_summary(&exchange.session_id, &exchange.id)?);

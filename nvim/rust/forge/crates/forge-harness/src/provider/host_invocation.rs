@@ -50,8 +50,8 @@ pub(crate) struct HostInvocation {
 /// A cancelled turn stays a cancellation. Any other admission failure, such as a task that
 /// changed or stopped during the call, returns its reason to the model as a failed call, so the
 /// provider and the timeline show why instead of a bare failure or a success.
-fn refused_before_execution(name: &str, error: anyhow::Error) -> Result<ToolReply, ProviderError> {
-    if error.is::<crate::broker::TurnCancelled>() {
+fn refused_before_execution(name: &str, error: crate::error::HarnessError) -> Result<ToolReply, ProviderError> {
+    if matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)) {
         return Err(ProviderError::Cancelled);
     }
     Ok(ToolReply::failed(crate::tools::control_tool_failure_text(

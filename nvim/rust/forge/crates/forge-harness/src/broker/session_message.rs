@@ -5,7 +5,7 @@
 //! session delivers through it. A host without a bound route, such as a standalone broker, rejects
 //! delivery instead of dropping the message.
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use async_trait::async_trait;
 use std::sync::{Arc, RwLock};
 

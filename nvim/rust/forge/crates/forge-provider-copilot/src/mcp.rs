@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use crate::failure::{Context, Result};
 use forge_provider_api::session::McpLaunch;
 use forge_provider_api::{SanitizedMessage, catalog::McpStatus};
 use futures_util::{FutureExt, StreamExt, stream};
@@ -151,7 +151,7 @@ pub async fn exclude_unselected<'a>(
         )
             .await
             .context("verify excluded Copilot MCP servers")?;
-        anyhow::ensure!(
+        crate::failure::ensure!(
             verified.servers.iter().all(|server| !server.enabled
                 || selected.clone().any(|name| name == server.name.as_str())),
             "Copilot retained an unselected enabled MCP server"
@@ -160,7 +160,7 @@ pub async fn exclude_unselected<'a>(
         for server in verified.servers {
             statuses.seed(server.name, server.live.status, server.live.error);
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, crate::CopilotError>(())
     })
     .await
     .context("Copilot MCP selection verification timed out")

@@ -1,6 +1,6 @@
 //! Check that reclamation never discards live history, check evidence or recoverable drafts.
 use super::session;
-use anyhow::Result;
+use forge_harness::error::Result;
 use forge_harness::{
     checkpoint::{CheckpointFile, CheckpointRecord},
     checks::{CheckRun, CheckState},
@@ -88,7 +88,6 @@ fn deletion_preserves_live_goal_and_plan_checkpoints() -> Result<()> {
 #[test]
 fn resumes_after_interruption_between_unlinks() -> Result<()> {
     let root = tempfile::tempdir()?;
-    use anyhow::ensure;
     use forge_harness_storage::retention::objects::{WorkflowObjects, reclaim_idle_objects};
     struct NoWorkflows;
     impl WorkflowObjects for NoWorkflows {
@@ -126,7 +125,7 @@ fn resumes_after_interruption_between_unlinks() -> Result<()> {
         Ok(())
     })
     .unwrap_err();
-    assert!(format!("{error:#}").contains("maintenance lost its time budget"));
+    assert!(forge_harness::storage::distinct_cause_message(&error).contains("maintenance lost its time budget"));
     assert_ne!(first.try_exists()?, second.try_exists()?);
     assert!(retained_path.is_file());
 
@@ -221,7 +220,7 @@ fn keeps_manifest_dependencies_and_leaves_selected_source_files_in_place() -> Re
     drop(store);
     drop(objects);
     let error = reclaim(root.path()).unwrap_err();
-    assert!(format!("{error:#}").contains("object digest mismatch"));
+    assert!(forge_harness::storage::distinct_cause_message(&error).contains("object digest mismatch"));
     assert!(orphan.is_file());
     fs::write(&manifest_path, original)?;
 

@@ -1,5 +1,5 @@
 use super::{CheckCategory, CheckConfig, CheckScope, CheckSelection};
-use anyhow::Result;
+use crate::error::Result;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
@@ -44,7 +44,7 @@ pub fn explicit(
             let definition = definitions
                 .iter()
                 .find(|definition| definition.name() == invocation.check)
-                .ok_or_else(|| anyhow::anyhow!("unknown planned check: {}", invocation.check))?;
+                .ok_or_else(|| crate::error::rejected!("unknown planned check: {}", invocation.check))?;
             Ok(CheckPreview {
                 id: invocation.check.clone(),
                 category: definition.category(),

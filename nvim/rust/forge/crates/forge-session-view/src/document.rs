@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::block::{BlockAnchor, BufferBlock, TextPosition};
 use forge_buffer::document::BufferDocument;
 use forge_buffer::identity::{BlockId, DocumentId};
@@ -814,7 +814,7 @@ impl TranscriptDocument {
                 if let Some(applied) = self.apply_change(change)? {
                     patch.push(applied);
                 }
-                Ok::<_, anyhow::Error>(patch)
+                Ok::<_, crate::SessionViewError>(patch)
             });
         match result {
             Ok(patch) => {

@@ -7,14 +7,14 @@ pub(crate) trait ExchangeObservation {
         &mut self,
         event: &crate::provider::HarnessEvent,
         now_ms: i64,
-    ) -> anyhow::Result<bool>;
+    ) -> crate::error::Result<bool>;
     /// Keep host policy transitions separate from native turn lifecycle evidence.
     fn observe_host_event(
         &mut self,
         scope: &crate::provider::EventScope,
         event: &crate::provider::HostEvent,
         now_ms: i64,
-    ) -> anyhow::Result<bool>;
+    ) -> crate::error::Result<bool>;
 }
 
 impl ExchangeObservation for Exchange {
@@ -23,7 +23,7 @@ impl ExchangeObservation for Exchange {
         &mut self,
         event: &crate::provider::HarnessEvent,
         now_ms: i64,
-    ) -> anyhow::Result<bool> {
+    ) -> crate::error::Result<bool> {
         match event {
             crate::provider::HarnessEvent::Native { scope, event, .. } => {
                 let event = event.as_ref();
@@ -40,7 +40,7 @@ impl ExchangeObservation for Exchange {
         scope: &crate::provider::EventScope,
         event: &crate::provider::HostEvent,
         now_ms: i64,
-    ) -> anyhow::Result<bool> {
+    ) -> crate::error::Result<bool> {
         use crate::provider::{HostEvent, PermissionApprovalEvent, RetryEvent};
         if !self.owns_scope(scope) {
             return Ok(false);

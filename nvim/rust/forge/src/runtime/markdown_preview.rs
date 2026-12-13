@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_buffer::block::BufferBlock;
 use forge_buffer::identity::BlockId;
 use forge_buffer::width::WidthProfile;

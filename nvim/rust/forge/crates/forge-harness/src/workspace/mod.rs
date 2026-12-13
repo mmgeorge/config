@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 use std::path::{Path, PathBuf};
 
 /// Represents whether a workspace can provide tracked interaction checkpoints.

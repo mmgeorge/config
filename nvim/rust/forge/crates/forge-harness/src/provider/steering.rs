@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
@@ -197,7 +197,7 @@ impl SteeringLane {
     pub fn activate(&self, event_sink: Option<HarnessEventSink>) -> Result<ActiveSteering> {
         let (sender, receiver) = mpsc::channel(MAX_STEERING_REQUESTS + 1);
         let mut state = self.state.lock().expect("steering lane lock poisoned");
-        anyhow::ensure!(
+        crate::error::ensure!(
             state.sender.is_none(),
             "provider already has an active turn"
         );
@@ -256,7 +256,7 @@ impl SteeringLane {
         response
             .await
             .context("active turn completed before steering input was acknowledged")?
-            .map_err(anyhow::Error::from)
+            .map_err(crate::error::HarnessError::from)
     }
 }
 
@@ -327,7 +327,7 @@ impl SteerCommand {
         {
             return Ok(Some(self));
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             matches!(
                 record.delivery,
                 super::submission::SendAttemptState::Prepared
@@ -426,20 +426,22 @@ impl SteerCommand {
                 Ok(None)
             }
             Err(error) => {
-                let not_consumed = error.downcast_ref::<ProviderError>().is_some_and(|error| {
+                let not_consumed = if let crate::error::HarnessError::ProviderError(error) = error.kind() {
                     matches!(
                         error,
                         ProviderError::NotConsumed | ProviderError::PreparationFailed(_)
                     )
-                });
+                } else { false };
                 // A refusal ends only the notice. Observation and persistence failures
                 // still reach foreground recovery, even for an optional notification.
                 if matches!(self.input, SteeringInput::TaskNotice { .. })
                     && (not_consumed
                         || matches!(
-                            error.downcast_ref::<ProviderError>(),
-                            Some(ProviderError::Failure { failure, .. })
+                            error.kind(),
+                            crate::error::HarnessError::ProviderError(error)
+                                if matches!(error.as_ref(), ProviderError::Failure { failure, .. }
                                 if failure.kind() == forge_provider_api::ProviderFailureKind::Rejected
+                                )
                         ))
                 {
                     self.complete(Err(error)).await;
@@ -523,7 +525,7 @@ impl SteerCommand {
                 event_sink
                     .send_acceptance(scope.clone(), receipt, presentation)
                     .await?;
-                Ok::<(), anyhow::Error>(())
+                Ok::<(), crate::error::HarnessError>(())
             }
             .await;
             if let Err(error) = publication {

@@ -1,5 +1,5 @@
 use super::{PlanDocument, PlanReviewTarget};
-use anyhow::Result;
+use crate::error::Result;
 use forge_plan::{
     declaration::DeclarationResolver,
     references::{PlanReferenceIndex, ReferenceSite},

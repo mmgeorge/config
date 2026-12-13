@@ -1,6 +1,7 @@
 //! Maintain the scalar turn row alongside the observations that establish its facts.
 
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use forge_provider_api::{CheckpointId, CompletedTurn, TurnId, turn::TurnOutcome};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -315,13 +316,13 @@ pub fn retained_finish(
             TurnOutcome::Failed { error, retry }
         }
         Lifecycle::Interrupted => TurnOutcome::Interrupted,
-        Lifecycle::Requested | Lifecycle::Running => anyhow::bail!("open turn has a terminal time"),
+        Lifecycle::Requested | Lifecycle::Running => crate::bail!("open turn has a terminal time"),
     };
     let cause = match cause.as_deref() {
         None => None,
         Some("owner_lost") => Some(InterruptionCause::OwnerLost),
         Some("stopped") => Some(InterruptionCause::Stopped),
-        Some(cause) => anyhow::bail!("unknown turn interruption cause {cause}"),
+        Some(cause) => crate::bail!("unknown turn interruption cause {cause}"),
     };
     Ok(Some((
         timestamp,

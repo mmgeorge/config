@@ -3,7 +3,6 @@ use crate::tools::permission::permission_reply;
 use crate::tools::{ToolKind, normalize_descriptor};
 use crate::events as wire;
 use super::{AcpConnectionError, AcpHandler};
-use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use forge_provider_api::permissions::{PermissionResponse, ScopedPermissions};
 use forge_provider_api::*;
@@ -16,6 +15,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use tokio::sync::{Mutex, RwLock};
+
+type Result<T, E = ProviderError> = std::result::Result<T, E>;
 
 /// Distinguish ACP's native reasoning stream from progressively classified assistant prose.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -585,7 +586,12 @@ impl AcpSessionState {
         Ok(self
             .publication_sink()
             .await
-            .context("ACP update has no observation owner")?
+            .ok_or_else(|| {
+                ProviderError::failure(
+                    ProviderOperation::TurnStart,
+                    ProviderFailureKind::LifecycleUnavailable,
+                )
+            })?
             .scope()
             .clone())
     }
@@ -1030,7 +1036,12 @@ impl AcpSessionState {
             let active = self.active.read().await;
             let active = active
                 .as_ref()
-                .context("ACP permission request has no active root turn")?;
+                .ok_or_else(|| {
+                    ProviderError::failure(
+                        ProviderOperation::TurnStart,
+                        ProviderFailureKind::LifecycleUnavailable,
+                    )
+                })?;
             (
                 active.sink.invocation_scope()?.clone(),
                 active.permissions.clone(),
@@ -1052,13 +1063,20 @@ impl AcpSessionState {
                 None => self
                     .address(session_id)
                     .await
-                    .context("ACP permission request has no active session owner")?,
+                    .ok_or_else(|| {
+                        ProviderError::failure(
+                            ProviderOperation::TurnStart,
+                            ProviderFailureKind::LifecycleUnavailable,
+                        )
+                    })?,
             };
             self.observe_native_start(now_ms()).await?;
-            ensure!(
-                parent_scope == address.scope,
-                "ACP permission request changed its original root owner"
-            );
+            if parent_scope != address.scope {
+                return Err(ProviderError::failure(
+                    ProviderOperation::TurnStart,
+                    ProviderFailureKind::Protocol,
+                ));
+            }
             if let Some(permissions) = &permissions {
                 permissions.before_tool(&address.scope).await?;
             }
@@ -1321,7 +1339,12 @@ impl AcpSessionState {
             kind: ProviderWarningKind::NativeNotice {
                 category: forge_provider_api::ProviderFailureKind::Unknown,
             },
-            message: SanitizedMessage::new(text).context("ACP notice message is empty")?,
+            message: SanitizedMessage::new(text).map_err(|_| {
+                ProviderError::failure(
+                    ProviderOperation::TurnStart,
+                    ProviderFailureKind::Protocol,
+                )
+            })?,
         }))
         .await?;
         Ok(())
@@ -1349,7 +1372,12 @@ impl AcpSessionState {
             message: SanitizedMessage::new(format!(
                 "ACP agent reported session update `{update_kind}`, which Forge does not apply"
             ))
-            .context("unsupported ACP update message is empty")?,
+            .map_err(|_| {
+                ProviderError::failure(
+                    ProviderOperation::TurnStart,
+                    ProviderFailureKind::Protocol,
+                )
+            })?,
         }))
         .await?;
         Ok(())
@@ -1771,7 +1799,10 @@ impl AcpHandler for AcpSessionState {
             wire::ClientRequest::Permission(request) => self.authorize(*request).await,
             wire::ClientRequest::MalformedPermission => Ok(permission_reply(None)),
             wire::ClientRequest::Unsupported => {
-                Err(anyhow::anyhow!("unsupported ACP client request"))
+                Err(ProviderError::failure(
+                    ProviderOperation::TurnStart,
+                    ProviderFailureKind::Protocol,
+                ))
             }
         };
         match response {
@@ -1881,7 +1912,12 @@ impl AcpSessionState {
     pub(super) fn set_mcp_server_names(&self, names: Vec<String>) -> Result<()> {
         self.mcp_server_names
             .set(names)
-            .map_err(|_| anyhow::anyhow!("ACP MCP launch names were already installed"))
+            .map_err(|_| {
+                ProviderError::failure(
+                    ProviderOperation::ThreadOpen,
+                    ProviderFailureKind::Initialization,
+                )
+            })
     }
 
     /// Get the current model and mode configuration.

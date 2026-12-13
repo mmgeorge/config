@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 #[cfg(not(windows))]
 use process_wrap::tokio::{CommandWrap, KillOnDrop};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -223,7 +223,7 @@ where
         Ok(runtime) if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| runtime.block_on(work()))
         }
-        Ok(_) => anyhow::bail!(
+        Ok(_) => crate::error::bail!(
             "synchronous native commands require a blocking worker on a current-thread runtime"
         ),
         Err(_) => command_runtime()?.block_on(work()),
@@ -249,7 +249,7 @@ fn command_runtime() -> Result<tokio::runtime::Handle> {
                 .map_err(|error| error.to_string())
         })
         .as_ref()
-        .map_err(|error| anyhow::anyhow!("start native command runtime: {error}"))?
+        .map_err(|error| crate::error::rejected!("start native command runtime: {error}"))?
         .handle()
         .clone())
 }
@@ -330,7 +330,7 @@ async fn collect_async(
             break Some(error);
         }
         if deadline_expired(started.elapsed()) {
-            break Some(anyhow::anyhow!(
+            break Some(crate::error::rejected!(
                 "command exceeded {:?} deadline",
                 limits.timeout
             ));

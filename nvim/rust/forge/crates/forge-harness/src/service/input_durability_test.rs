@@ -110,18 +110,18 @@ async fn detached_recovery_delivers_completed_check_on_next_exchange() -> Result
     let (sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move {
         while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), crate::error::HarnessError>(())
     });
     controller.attach_input(&sink).await?;
     queued_offer_input(&controller, "fresh", "A new request")?;
     let crate::provider::mock_response::MockReply::Held { id: hold } = held else {
-        anyhow::bail!("mock hold identity")
+        crate::error::bail!("mock hold identity")
     };
     let delivered = mock
         .dispatch(&session, MockResponseCommand::Wait { id: hold.clone() })
         .await?;
     let crate::provider::mock_response::MockReply::Pending { prompt, .. } = delivered else {
-        anyhow::bail!("delivered prompt missing")
+        crate::error::bail!("delivered prompt missing")
     };
     assert_eq!(
         prompt
@@ -299,7 +299,7 @@ async fn steering_owner_retains_dropped_offer_and_settles_receipt_after_handoff(
                             && message.delivery() == crate::input::InputDelivery::Accepted
                     })
                 {
-                    return Ok::<(), anyhow::Error>(());
+                    return Ok::<(), crate::error::HarnessError>(());
                 }
                 changed.await;
             }
@@ -323,7 +323,7 @@ async fn steering_owner_retains_dropped_offer_and_settles_receipt_after_handoff(
                     "accepted receipt completion failed its input"
                 );
                 if snapshot.messages.is_empty() {
-                    return Ok::<(), anyhow::Error>(());
+                    return Ok::<(), crate::error::HarnessError>(());
                 }
                 changed.await;
             }
@@ -383,7 +383,7 @@ async fn steering_owner_retains_dropped_offer_and_settles_receipt_after_handoff(
                         .all(|message| message.delivery() != crate::input::InputDelivery::Failed)
                 );
                 if snapshot.messages.is_empty() {
-                    return Ok::<(), anyhow::Error>(());
+                    return Ok::<(), crate::error::HarnessError>(());
                 }
                 changed.await;
             }
@@ -456,7 +456,7 @@ impl SteeringReceiptFixture {
             controller
                 .presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                 .update_live_with_questions(Some(exchange), status, false, None)?;
             let (sender, stream) = crate::provider::events::channel(scope.clone());
             (Some(sender), Some((scope, stream)))
@@ -545,7 +545,7 @@ impl SteeringReceiptFixture {
         let mut presentation = controller
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
         presentation.update_live(
             Some(exchange.clone()),
             crate::session::state_machine::SessionPhase::Idle,
@@ -595,7 +595,7 @@ async fn owner_loss_after_live_acceptance_keeps_one_interrupted_turn() -> Result
     let (sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move {
         while output.recv().await?.is_some() {}
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), crate::error::HarnessError>(())
     });
     controller.attach_input(&sink).await?;
     queued_offer_input(&controller, "recover", "Owned receipt")?;
@@ -677,7 +677,7 @@ async fn owner_loss_after_live_acceptance_keeps_one_interrupted_turn() -> Result
     );
     let exchanges = SqliteStore::read_only(&reopened.data_root)?.list_exchange(&session)?;
     let [recovered] = exchanges.as_slice() else {
-        anyhow::bail!("acceptance recovery changed the exchange count");
+        crate::error::bail!("acceptance recovery changed the exchange count");
     };
     assert_eq!(recovered.id, exchange.to_string());
     assert_eq!(recovered.prompt, "Owned receipt");
@@ -750,7 +750,7 @@ async fn owner_loss_keeps_a_steer_whose_acceptance_did_not_commit() -> Result<()
         );
         assert_eq!(history[0].id, exchange.id);
         let [turn] = history[0].turn.as_slice() else {
-            anyhow::bail!("owner recovery must keep the one original turn");
+            crate::error::bail!("owner recovery must keep the one original turn");
         };
         assert_eq!(turn.provider().scope, scope);
         assert_eq!(
@@ -947,7 +947,7 @@ impl DelegatingSession {
         let (sink, mut output) = forge_protocol::outbound::channel();
         let reader = tokio::spawn(async move {
             while output.recv().await?.is_some() {}
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, crate::error::HarnessError>(())
         });
         controller.attach_input(&sink).await?;
         Ok(Self {
@@ -992,7 +992,7 @@ impl DelegatingSession {
             })
             .await?;
         let crate::provider::mock_response::MockReply::Held { id } = held else {
-            anyhow::bail!("missing provider hold")
+            crate::error::bail!("missing provider hold")
         };
         Ok(id)
     }
@@ -1256,9 +1256,9 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
             .current()?
             .context("missing goal task")?;
         let WorkflowSnapshot::Goal { goal } = &task.workflow else {
-            anyhow::bail!("task is not a goal");
+            crate::error::bail!("task is not a goal");
         };
-        Ok::<_, anyhow::Error>((goal.continuation.turn_count, task.turn.clone()))
+        Ok::<_, crate::error::HarnessError>((goal.continuation.turn_count, task.turn.clone()))
     };
     let initial = fixture.hold().await?;
     let request = forge_protocol::message::Request::new(
@@ -1545,7 +1545,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     fixture.release(follow_up).await?;
     let exchanges = fixture.settled_exchanges(2).await?;
     let [checked, next] = exchanges.as_slice() else {
-        anyhow::bail!("expected exactly the check exchange and its successor");
+        crate::error::bail!("expected exactly the check exchange and its successor");
     };
     assert_eq!(checked.id, original.id);
     assert_eq!(checked.state(), ExchangeState::Complete);

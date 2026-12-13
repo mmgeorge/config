@@ -1,7 +1,7 @@
 use super::ExchangeOwner;
 use crate::exchange::ExchangeNode;
 use crate::plan::implementation_report::{ImplementationReport, ReportStore};
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 pub(in crate::storage) use forge_harness_storage::exchange::report::{read_saved, record, visible};
 
 impl crate::storage::SqliteStore {
@@ -20,7 +20,7 @@ impl crate::storage::SqliteStore {
         )?
         .context("execution report is unavailable in this session")?;
         let ExchangeNode::ImplementationReport { reference, .. } = node else {
-            anyhow::bail!("wrong report notice");
+            crate::error::bail!("wrong report notice");
         };
         ImplementationReport::load(&self.objects, &reference)
     }

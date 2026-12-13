@@ -2,7 +2,7 @@
 
 use super::{Turn, TurnOutcome};
 use crate::Exchange;
-use anyhow::Result;
+use crate::error::Result;
 use forge_provider_api::{
     AgentMessageRole, AgentMessageStart, EventScope, InvocationScope, ItemCompletion, ItemEvent,
     ItemId, ItemStart, MessageClassification, ProviderEvent, ToolCompletion, ToolItemEvent,

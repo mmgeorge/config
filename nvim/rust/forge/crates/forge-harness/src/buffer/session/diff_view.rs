@@ -224,17 +224,17 @@ pub(crate) async fn update(
     let (document, transition, operation) = {
         let mut presentation = presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
         match request {
             PresentationRequest::DiffInput { input } => {
                 let open = presentation.validate_input(input)?;
                 let action = match input.action.as_str() {
                     "toggle_visibility" => DiffViewAction::ToggleVisibility,
                     "toggle_presentation" => DiffViewAction::TogglePresentation,
-                    _ => anyhow::bail!("unsupported timeline diff control"),
+                    _ => crate::error::bail!("unsupported timeline diff control"),
                 };
                 let request = open.diff.view.request(action).map_err(|failure| {
-                    anyhow::anyhow!("timeline diff control failed: {failure:?}")
+                    crate::error::HarnessError::Rejected(format!("timeline diff control failed: {failure:?}"))
                 })?;
                 (
                     input.document.clone(),
@@ -340,7 +340,7 @@ pub(crate) async fn update(
             let (options, source) = {
                 let mut presentation = presentation
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
                 let session_id = presentation.session_id.clone();
                 let open = OpenSession::document_mut(&mut presentation.open, &document)?;
                 let options = match &transition {
@@ -431,7 +431,7 @@ pub(crate) async fn update(
             }
             let mut presentation = presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
             let open = OpenSession::document_mut(&mut presentation.open, &document)?;
             if let Transition::Control(request) = &transition
                 && open.diff.view.requested() != *request
@@ -645,7 +645,7 @@ async fn prepare_diff(
                         })
                     },
                 )
-                .map_err(anyhow::Error::msg)?;
+                .map_err(crate::error::HarnessError::Rejected)?;
                 model.collapse_files();
                 if let Some(previous) = previous_model {
                     model.inherit_expansion(&previous);
@@ -741,7 +741,7 @@ async fn prepare_diff(
         if let Some(prepared) = model
             .analyze_file(key, diff, syntax, WorkPriority::Visible)
             .await
-            .map_err(|failure| anyhow::anyhow!("timeline source analysis failed: {failure:?}"))?
+            .map_err(|failure| crate::error::HarnessError::Rejected(format!("timeline source analysis failed: {failure:?}")))?
         {
             analysis.push(prepared);
         }
@@ -916,7 +916,7 @@ async fn worker<Value: Send + 'static>(
 ) -> Result<Value> {
     let permit = pool
         .reserve(WorkPriority::Visible, WorkBudget::new(bytes, None))
-        .map_err(|failure| anyhow::anyhow!("timeline projection admission failed: {failure:?}"))?;
+        .map_err(|failure| crate::error::HarnessError::Rejected(format!("timeline projection admission failed: {failure:?}")))?;
     let ticket = permit.ticket();
     let (sender, receiver) = tokio::sync::oneshot::channel();
     permit.submit(move |_| {

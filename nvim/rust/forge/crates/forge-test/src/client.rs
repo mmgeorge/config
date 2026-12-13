@@ -1,6 +1,6 @@
 //! Drive the service through its public protocol while retaining unrelated frames.
 use crate::initialize;
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::{
     broker::InitializeRequest, buffer::session::PresentationRequest, storage::SqliteStore,
 };
@@ -221,7 +221,7 @@ impl Client {
         request.operation.control_revision = queue.control_revision;
         let receipt = self.rpc(Some(session), request).await?;
         if let Some(error) = receipt.error {
-            anyhow::bail!("submission failed: {error}")
+            forge_harness::bail!("submission failed: {error}")
         }
         Ok(())
     }
@@ -245,7 +245,7 @@ impl Client {
             )
             .await?;
         if let Some(error) = result.error {
-            anyhow::bail!("{error}")
+            forge_harness::bail!("{error}")
         }
         result.snapshot.context("missing queued input")
     }
@@ -275,7 +275,7 @@ impl Client {
             )
             .await?
         else {
-            anyhow::bail!("expected a hold")
+            forge_harness::bail!("expected a hold")
         };
         Ok(id)
     }
@@ -286,7 +286,7 @@ impl Client {
             .mock(session, MockResponseCommand::Wait { id: id.into() })
             .await?
         else {
-            anyhow::bail!("expected a pending provider prompt")
+            forge_harness::bail!("expected a pending provider prompt")
         };
         Ok(prompt)
     }

@@ -27,3 +27,6 @@ extern crate self as forge_git;
 /// their dev-dependencies instead of launching `git` to prepare repositories.
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod test_support;
+
+pub mod error;
+pub use error::GitError;

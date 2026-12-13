@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
 use forge_github::{remote::GithubClient, service::GithubService};
@@ -184,12 +184,12 @@ impl ForgeRuntime {
                             file.write_all(b"\n")
                         });
                     if let Err(error) = written {
-                        reported = Err(anyhow::anyhow!("record detached Status result: {error}"));
+                        reported = Err(crate::HostError::Rejected(format!("record detached Status result: {error}")));
                     } else if !success && reported.is_ok() {
-                        reported = Err(anyhow::anyhow!(
+                        reported = Err(crate::HostError::Rejected(format!(
                             "detached Status operation {} did not complete successfully",
                             id.value()
-                        ));
+                        )));
                     }
                 }
                 reported

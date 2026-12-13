@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 
 use crate::exchange::Exchange;
 use crate::provider::{Compaction, TurnAddress};
@@ -104,7 +104,7 @@ mod tests {
     use crate::exchange::TerminalCompactionPolicy;
     use crate::provider::CompactionState;
     use crate::session::SessionStore;
-    use anyhow::Context;
+    use crate::error::Context;
     use forge_exchange::CompactionPredecessor;
 
     fn indexed_compaction_turn(
@@ -220,7 +220,7 @@ mod tests {
         let error = store
             .admit_late_exchange_compaction(session, &address, &late, 50)
             .expect_err("the refused event must abort admission");
-        assert!(format!("{error:#}").contains("late compaction append refused"));
+        assert!(crate::storage::distinct_cause_message(&error).contains("late compaction append refused"));
         let restored = store
             .load_exchange(&original.id)?
             .context("missing original exchange")?;
@@ -319,7 +319,7 @@ mod tests {
         let error = store
             .recover_event_work(session, 120)
             .expect_err("compaction write failure must abort recovery");
-        assert!(format!("{error:#}").contains("compaction recovery append refused"));
+        assert!(crate::storage::distinct_cause_message(&error).contains("compaction recovery append refused"));
         let previous = store
             .load_exchange(&exchange.id)?
             .context("missing unsettled exchange")?;

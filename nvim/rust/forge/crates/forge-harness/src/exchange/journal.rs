@@ -724,7 +724,7 @@ mod tests {
     };
 
     /// Create a real accepted-input journal sharing the command database.
-    fn input_queue(root: &Path) -> anyhow::Result<SessionInputQueue> {
+    fn input_queue(root: &Path) -> crate::error::Result<SessionInputQueue> {
         super::super::core_log::persist_test_session(root, "session")?;
         let submissions = crate::provider::submission::SubmissionStore::open(root)?;
         SessionInputQueue::open(root, "session", &submissions, root)
@@ -751,7 +751,7 @@ mod tests {
 
     /// Commit acceptance and completion together; duplicate identity cannot change the request.
     #[test]
-    fn input_acceptance_and_command_completion_share_one_commit() -> anyhow::Result<()> {
+    fn input_acceptance_and_command_completion_share_one_commit() -> crate::error::Result<()> {
         let root = tempfile::tempdir()?;
         let input = input_queue(root.path())?;
         let mut journal = CommandJournal::open(root.path(), "session")?;

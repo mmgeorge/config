@@ -665,7 +665,7 @@ async fn run(
         .await;
     if let Err(error) = sending {
         let acceptance_error = error
-            .downcast_ref::<ProviderError>()
+            .provider()
             .cloned()
             .unwrap_or_else(|| {
                 native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
@@ -916,13 +916,13 @@ async fn user_text(
 }
 
 fn normalize_internal<T>(
-    result: anyhow::Result<T>,
+    result: crate::failure::Result<T>,
     operation: ProviderOperation,
     kind: ProviderFailureKind,
 ) -> Result<T, ProviderError> {
     result.map_err(|error| {
         let cause = error
-            .downcast_ref::<ProviderError>()
+            .provider()
             .cloned()
             .unwrap_or_else(|| native_failure(operation, kind));
         // Every caller validates a live native turn or terminal observed after input handoff.
@@ -943,7 +943,7 @@ mod tests {
     use std::time::Instant;
 
     #[test]
-    fn native_tool_wait_requires_a_complete_gap() -> anyhow::Result<()> {
+    fn native_tool_wait_requires_a_complete_gap() -> crate::failure::Result<()> {
         let start = Instant::now();
         let at = |seconds| start + std::time::Duration::from_secs(seconds);
         let mut waits = NativeToolWaits::default();

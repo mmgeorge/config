@@ -7,7 +7,6 @@ license.workspace = true
 
 [dependencies]
 forge-provider-codex-definition = { workspace = true }
-anyhow = { workspace = true }
 async-trait = { workspace = true }
 forge-process = { workspace = true }
 forge-protocol = { workspace = true }

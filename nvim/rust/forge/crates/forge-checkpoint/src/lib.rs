@@ -47,3 +47,6 @@ pub fn same_workspace(left: &str, right: &str) -> bool {
         _ => false,
     }
 }
+
+pub mod error;
+pub use error::CheckpointError;

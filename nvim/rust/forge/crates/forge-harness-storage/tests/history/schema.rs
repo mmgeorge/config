@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use forge_harness_storage::{Context, Result};
 use forge_harness_storage::{database::HistoryConnection, schema::REVISION};
 use forge_harness_storage::{preferences, state};
 use rusqlite::Connection;

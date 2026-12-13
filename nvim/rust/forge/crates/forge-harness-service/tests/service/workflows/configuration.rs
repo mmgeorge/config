@@ -148,7 +148,7 @@ async fn deferred_change(replay: bool, stop: bool) -> Result<()> {
         let change = settings.rpc(owner, ConfigureSession::default().effort(effort)?);
         tokio::pin!(change);
         tokio::select! {
-            result = &mut change => anyhow::bail!("configuration completed before native start: {result:?}"),
+            result = &mut change => forge_harness::bail!("configuration completed before native start: {result:?}"),
             () = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
         assert!(!replay_interrupted_before_start.load(Ordering::Acquire));

@@ -39,7 +39,7 @@ impl FinalCheckpointJob {
         let before = match self.before.as_deref() {
             Some(before) => before,
             None => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     self.outcome != crate::exchange::ExchangeOutcome::Complete,
                     "completed interaction has no initial checkpoint"
                 );
@@ -153,11 +153,11 @@ impl HarnessBroker {
         interaction: &Exchange,
         outcome: crate::exchange::ExchangeOutcome,
     ) -> Result<FinalCheckpointJob> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             interaction.session_id == self.session.id,
             "checkpoint capture crosses session ownership"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             interaction.finalization_outcome() == Some(outcome)
                 || (interaction.cancellation_requested && interaction.state() == outcome.state()),
             "checkpoint capture requires the admitted finalization outcome"
@@ -170,14 +170,14 @@ impl HarnessBroker {
             .map(|turn| turn.provider().scope.clone())
         {
             Some(scope) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     scope.owner().session_id().as_str() == self.session.id
                         && scope.owner().agent_id().as_str() == interaction.agent_id
                         && scope.exchange_id
                             == forge_provider_api::ExchangeId::from(interaction.id.as_str()),
                     "checkpoint capture crosses invocation ownership"
                 );
-                anyhow::ensure!(
+                crate::error::ensure!(
                     interaction.turn.last().is_some_and(|turn| matches!(
                         turn.state(),
                         crate::turn::TurnState::Finished { .. }
@@ -235,7 +235,7 @@ impl HarnessBroker {
         interaction: &Exchange,
         mut captured: FinalCheckpointResult,
     ) -> Result<Option<FinalCheckpointResult>> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             captured.session_id == self.session.id
                 && captured.exchange_id == interaction.id
                 && interaction.session_id == self.session.id
@@ -449,7 +449,7 @@ impl HarnessBroker {
             Some(Ok(capture)) => match self.commit_final_checkpoint(&mut exchange, capture) {
                 Ok(FinalCheckpointCommit::Committed(_)) => Ok(()),
                 Ok(FinalCheckpointCommit::Stale) => {
-                    Err(anyhow::anyhow!("stopped checkpoint became stale"))
+                    Err(crate::error::HarnessError::Rejected(format!("stopped checkpoint became stale")))
                 }
                 Err(error) => Err(error),
             },
@@ -457,7 +457,7 @@ impl HarnessBroker {
             None => Ok(()),
         };
         if let Err(error) = close {
-            exchange.finalization_error = Some(format!("{error:#}"));
+            exchange.finalization_error = Some(crate::broker::display_error_chain(&error));
         }
         if exchange.checkpoint_after.is_none() {
             let result = self

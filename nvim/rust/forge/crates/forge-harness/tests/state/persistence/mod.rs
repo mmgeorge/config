@@ -6,7 +6,7 @@
 
 mod retention;
 
-use anyhow::Result;
+use forge_harness::error::Result;
 use forge_harness::{
     plan::PlanRecord,
     session::{HarnessSession, SessionStore},
@@ -382,7 +382,7 @@ fn incompatible_settings_report_their_cause_without_reset() -> Result<()> {
         [obsolete],
     )?;
     let error = store.get("workspace", "session", "mock").unwrap_err();
-    assert!(error.to_string().contains("unsupported"), "{error:#}");
+    assert!(error.to_string().contains("unsupported"), "{error}");
     let saved: String = connection.query_row(
         "SELECT payload FROM persistent_setting_layer WHERE scope='global'",
         [],

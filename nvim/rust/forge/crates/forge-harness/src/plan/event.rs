@@ -38,7 +38,7 @@ pub(crate) fn replacement_exchange(
     current: &Exchange,
     mut replacement: Exchange,
     questions: Option<crate::question::QuestionRows>,
-) -> anyhow::Result<Exchange> {
+) -> crate::error::Result<Exchange> {
     let mut seen = HashSet::new();
     let events = current
         .node_list

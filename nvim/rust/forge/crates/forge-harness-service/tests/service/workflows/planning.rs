@@ -403,7 +403,7 @@ async fn delegated_implementation_reuses_the_worker_and_accepted_snapshot() -> R
         .join("submitted-0001.json");
     for input in inputs {
         let forge_provider_api::forge::TurnKind::AgentTask { task } = input.turn.kind() else {
-            anyhow::bail!("implementor received a non-agent turn");
+            forge_harness::bail!("implementor received a non-agent turn");
         };
         let prompt = task
             .builtin_prompt

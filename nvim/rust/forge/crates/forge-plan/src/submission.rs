@@ -1,7 +1,7 @@
 //! Retain advisory discovery observations separately from execution evidence.
 
 use crate::{DeclarationDesign, PlanTestChange};
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_checks::DiscoveryInputs;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -52,7 +52,7 @@ struct RawSubmissionWarnings {
 }
 
 impl TryFrom<RawSubmissionWarnings> for SubmissionWarnings {
-    type Error = anyhow::Error;
+    type Error = crate::PlanError;
 
     /// Reject records with missing revision, snapshot, or authored warning identity.
     fn try_from(raw: RawSubmissionWarnings) -> Result<Self> {

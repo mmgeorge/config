@@ -71,7 +71,7 @@ use crate::exchange::Exchange;
 use crate::plan::{PlanExecutionRecord, PlanLifecycleRecord, PlanRecord};
 use crate::session::{HarnessPreference, HarnessSession, SessionStore};
 use crate::timeline::SessionEventRecord;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -92,7 +92,7 @@ pub fn reclaim_pending_objects(root: &Path) -> Result<Option<u64>> {
     match pending.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("read pending object reclamation marker"),
-        Ok(metadata) => anyhow::ensure!(
+        Ok(metadata) => crate::error::ensure!(
             metadata.is_file() && !layout::is_link(&pending)?,
             "object reclamation marker is not a plain file"
         ),
@@ -109,30 +109,45 @@ pub fn reclaim_pending_objects(root: &Path) -> Result<Option<u64>> {
 }
 
 /// Keeps storage failures explicit at the host boundary, including the configured contention wait.
-pub fn error_message(error: &anyhow::Error) -> String {
+pub fn error_message(error: &crate::HarnessError) -> String {
     if let Some(message) = crate::provider::lifecycle_error::provider_display(error) {
         return message;
     }
-    let sqlite = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<rusqlite::Error>());
+    let sqlite = match error.kind() {
+        crate::HarnessError::Sqlite(error) => Some(error),
+        crate::HarnessError::StorageError(error) => storage_sqlite_error(error),
+        _ => None,
+    };
     if let Some(rusqlite::Error::SqliteFailure(code, _)) = sqlite {
         if matches!(
             code.code,
             rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
         ) {
             return format!(
-                "SQLite contention prevented this operation (configured lock wait: 5 seconds). The operation failed; it was not silently retried. {error:#}"
+                "SQLite contention prevented this operation (configured lock wait: 5 seconds). The operation failed; it was not silently retried. {}",
+                distinct_cause_message(error)
             );
         }
-        return format!("SQLite storage failure: {error:#}");
+        return format!("SQLite storage failure: {}", distinct_cause_message(error));
     }
     distinct_cause_message(error)
 }
 
+fn storage_sqlite_error(
+    error: &forge_harness_storage::StorageError,
+) -> Option<&rusqlite::Error> {
+    match error {
+        forge_harness_storage::StorageError::Sqlite(error) => Some(error),
+        forge_harness_storage::StorageError::Context { source, .. } => {
+            storage_sqlite_error(source)
+        }
+        _ => None,
+    }
+}
+
 /// Render an error chain without repeating a cause that an outer layer already displays.
 /// Several typed wrappers both print and expose their cause, so `{:#}` alone renders it twice.
-pub fn distinct_cause_message(error: &anyhow::Error) -> String {
+pub fn distinct_cause_message(error: &crate::HarnessError) -> String {
     let mut message = String::new();
     for cause in error.chain() {
         let text = cause.to_string();
@@ -212,7 +227,7 @@ impl SqliteStore {
         client_id: &str,
     ) -> Result<Option<SessionRuntimeOwner>> {
         if let Some(owner) = self.session_lock.get(session_id) {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 owner.client_id == client_id,
                 "Harness session lease ownership changed"
             );
@@ -260,13 +275,13 @@ impl SqliteStore {
         {
             Ok(probe) => probe,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(anyhow::anyhow!("open session runtime lock: {error}")),
+            Err(error) => return Err(crate::HarnessError::Rejected(format!("open session runtime lock: {error}"))),
         };
         match probe.try_lock() {
             Ok(()) => Ok(false),
             Err(fs::TryLockError::WouldBlock) => Ok(true),
             Err(fs::TryLockError::Error(error)) => {
-                Err(anyhow::anyhow!("probe session runtime ownership: {error}"))
+                Err(crate::HarnessError::Rejected(format!("probe session runtime ownership: {error}")))
             }
         }
     }
@@ -292,9 +307,9 @@ impl SqliteStore {
                 .into());
             }
             Err(error) => {
-                return Err(anyhow::anyhow!(
+                return Err(crate::HarnessError::Rejected(format!(
                     "acquire session runtime ownership: {error}"
-                ));
+                )));
             }
         }
         Ok(owner)
@@ -386,7 +401,7 @@ impl SqliteStore {
         if let Some(failure) = self.history_write_failure(&exchange.session_id) {
             return Err(failure.into());
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             exchange.agent_id == forge_thread_identity::primary_agent_id(&exchange.session_id),
             "native completion has no committed exchange owner"
         );
@@ -409,7 +424,7 @@ impl SqliteStore {
         exchange: &Exchange,
         transfer: crate::input::SteeringTransfer<'_>,
     ) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             exchange.is_waiting(),
             "steering transfer lost its parked exchange"
         );
@@ -444,15 +459,15 @@ impl SqliteStore {
         task: &crate::agent::AgentTask,
         parent: &Exchange,
     ) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             agent.session_id == task.session_id && parent.session_id == task.session_id,
             "agent admission crosses session ownership"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             agent.id == task.agent_id && parent.id == task.parent_exchange_id,
             "agent admission has inconsistent causal ownership"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             !agent.is_primary()
                 && parent.agent_id == forge_thread_identity::primary_agent_id(&parent.session_id),
             "only the root can delegate child work"
@@ -498,14 +513,14 @@ impl SqliteStore {
                 exchange.session_id == agent.id
                     && exchange.agent_id == forge_thread_identity::primary_agent_id(&agent.id)
             };
-            anyhow::ensure!(
+            crate::error::ensure!(
                 agent.session_id == task.session_id
                     && agent.id == task.agent_id
                     && owns_exchange
                     && exchange.id == task.id,
                 "child completion crosses execution ownership"
             );
-            anyhow::ensure!(
+            crate::error::ensure!(
                 task.completed_at_ms.is_some() && exchange.state() == task.state,
                 "child completion has inconsistent task and exchange outcomes"
             );
@@ -619,7 +634,7 @@ impl SqliteStore {
 
     /// Persist a timeline event without changing its admitted owner.
     pub fn save_session_event(&mut self, event: &SessionEventRecord) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             event.owner.session_id() == event.session_id,
             "timeline event crosses session ownership"
         );
@@ -639,7 +654,7 @@ impl SqliteStore {
             transaction.commit()?;
             return self.publish_task_notice(event.clone());
         }
-        anyhow::bail!("timeline event kind has no indexed write path")
+        crate::error::bail!("timeline event kind has no indexed write path")
     }
 
     pub(crate) fn load_session_event(
@@ -747,7 +762,7 @@ impl SqliteStore {
         exchange: &Exchange,
         check_owner: &str,
     ) -> Result<String> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             checkpoint.session_id == exchange.session_id && !exchange.is_finished(),
             "initial checkpoint has no open exchange owner"
         );
@@ -1128,7 +1143,7 @@ pub(crate) mod test {
         let error = store
             .save_initial_checkpoint(&checkpoint, &exchange, "check-owner")
             .expect_err("checkpoint insert must fail");
-        assert!(format!("{error:#}").contains("initial checkpoint rejected"));
+        assert!(crate::storage::distinct_cause_message(&error).contains("initial checkpoint rejected"));
         assert!(store.load_checkpoint(&checkpoint_id)?.is_none());
         let loaded = store
             .load_exchange(&exchange.id)?
@@ -1161,7 +1176,7 @@ pub(crate) mod test {
             .save_initial_checkpoint(&checkpoint, &exchange, "stale-owner")
             .expect_err("stale baseline must fail");
         let expected = "initial checkpoint conflicts with the committed owner or baseline";
-        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        assert!(crate::storage::distinct_cause_message(&error).contains(expected), "{error}");
         assert!(store.load_checkpoint(&stale_id)?.is_none());
         Ok(())
     }

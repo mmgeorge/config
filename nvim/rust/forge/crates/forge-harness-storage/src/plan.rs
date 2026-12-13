@@ -1,5 +1,6 @@
 //! Store indexed plan metadata, revision identities and execution evidence.
-use anyhow::{Result, ensure};
+use crate::{Result};
+use crate::ensure;
 use forge_plan::PlanState;
 use rusqlite::{Connection, OptionalExtension, params};
 pub mod execution_record;
@@ -153,7 +154,7 @@ pub fn append_amendment(
         "plan amendment has a different execution owner"
     );
     let PlanExecutionLifecycleEvent::Review { revision, .. } = &amendment.lifecycle.event else {
-        anyhow::bail!("plan amendment has no review event");
+        crate::bail!("plan amendment has no review event");
     };
     ensure!(
         row.submitted_revision == Some(*revision)

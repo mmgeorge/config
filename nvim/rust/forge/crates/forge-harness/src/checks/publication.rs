@@ -1,5 +1,5 @@
 use crate::broker::publication::{SessionUpdate, SessionUpdateSink};
-use anyhow::Result;
+use crate::error::Result;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 

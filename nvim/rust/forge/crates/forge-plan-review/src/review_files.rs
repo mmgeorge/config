@@ -1,5 +1,5 @@
 use super::{DeclarationDesign, PlanReviewTarget, RenderedPlan};
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
@@ -55,7 +55,7 @@ impl ReviewFiles {
                 .find(|(_, to)| *to == path)
                 .map_or(path, |(from, _)| from);
             let id = format!("plan:design:file:{}", super::digest(before.as_bytes()));
-            anyhow::ensure!(
+            crate::error::ensure!(
                 (1..=line_count).contains(&(anchor.line as usize)),
                 "file heading is outside the saved plan"
             );

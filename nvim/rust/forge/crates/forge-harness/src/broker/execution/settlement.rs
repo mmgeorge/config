@@ -105,7 +105,7 @@ impl ForegroundFinalization {
         outcome: Result<ProviderCompletion, ProviderError>,
         question_override: Option<ProviderCompletion>,
     ) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             matches!(
                 self.phase,
                 FinalizationPhase::ClarificationPublication
@@ -156,7 +156,7 @@ impl ForegroundFinalization {
 
     /// Wait until the service has drained every publication and outstanding effect job.
     pub(crate) fn effects_applied(&mut self) -> Result<ForegroundAction> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.phase == FinalizationPhase::EffectsRequested,
             "host effects are not pending"
         );
@@ -232,7 +232,7 @@ impl ForegroundFinalization {
         outcome: crate::exchange::ExchangeOutcome,
         delivered_question_replies: &[forge_provider_api::QuestionReply],
     ) -> Result<ForegroundAction> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.phase == FinalizationPhase::AwaitingPublication,
             "host publication is not pending"
         );
@@ -290,7 +290,7 @@ impl ForegroundFinalization {
             self.phase = FinalizationPhase::Checks;
             return Ok(ForegroundAction::Wait);
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             runtime.exchange_id == exchange.id,
             "checkpoint runtime crosses exchange ownership"
         );
@@ -414,7 +414,7 @@ impl ForegroundFinalization {
         exchange: &mut Exchange,
         result: Result<checkpoint_settlement::FinalCheckpointResult>,
     ) -> Result<ForegroundAction> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.phase == FinalizationPhase::SettlementCheckpoint,
             "unexpected final checkpoint"
         );
@@ -423,7 +423,7 @@ impl ForegroundFinalization {
             Ok(None) => {
                 exchange.finalization_error = Some("closing checkpoint became stale".into());
             }
-            Err(error) => exchange.finalization_error = Some(format!("{error:#}")),
+            Err(error) => exchange.finalization_error = Some(crate::broker::display_error_chain(&error)),
         }
         self.phase = FinalizationPhase::FinalDrain;
         Ok(ForegroundAction::Wait)
@@ -431,7 +431,7 @@ impl ForegroundFinalization {
 
     /// Advance after the automatic-check transaction and its publication finish.
     pub(crate) fn checks_delivered(&mut self) -> Result<ForegroundAction> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.phase == FinalizationPhase::FinalDrain,
             "final publication has not drained"
         );
@@ -439,7 +439,7 @@ impl ForegroundFinalization {
     }
     fn commit(&mut self) -> Result<ForegroundAction> {
         self.settlement.validate_effects_settled()?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.prepared_response.is_some(),
             "foreground response was not prepared before settlement"
         );
@@ -458,7 +458,7 @@ impl ForegroundFinalization {
         result: Result<(), crate::provider::session_execution::SettlementError>,
     ) -> Result<ForegroundAction> {
         use crate::provider::session_execution::SettlementError;
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.phase == FinalizationPhase::Commit,
             "unexpected settlement acknowledgment"
         );
@@ -490,7 +490,7 @@ impl ForegroundFinalization {
         mut checkout: crate::provider::session_execution::SettlementCheckout,
         ready: Result<crate::provider::session_execution::NativeReady, ProviderError>,
     ) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.phase == FinalizationPhase::RefreshSettlement,
             "unexpected settlement readiness"
         );
@@ -585,7 +585,7 @@ impl HarnessBroker {
         dispatch: &mut TurnTransaction,
     ) -> Result<ForegroundAction> {
         let TurnTransaction::Finalizing { transaction, .. } = dispatch else {
-            anyhow::bail!("stale continuation question has no finalizing owner");
+            crate::error::bail!("stale continuation question has no finalizing owner");
         };
         if self
             .questions
@@ -621,9 +621,9 @@ impl HarnessBroker {
             admission,
         } = dispatch
         else {
-            anyhow::bail!("stale continuation has no running owner");
+            crate::error::bail!("stale continuation has no running owner");
         };
-        anyhow::ensure!(
+        crate::error::ensure!(
             transaction
                 .finalization
                 .as_ref()
@@ -692,7 +692,7 @@ impl HarnessBroker {
             admission,
         } = dispatch
         else {
-            anyhow::bail!("foreground dispatch is not finalizing");
+            crate::error::bail!("foreground dispatch is not finalizing");
         };
         let finalization = transaction
             .finalization
@@ -834,7 +834,7 @@ impl HarnessBroker {
                 self.finish_plan_terminal_effects(finalization)
             }
             ForegroundSignal::PlanTerminalPublished(result) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     finalization.plan_submission_publication_pending,
                     "plan submission publication was not pending"
                 );
@@ -875,7 +875,7 @@ impl HarnessBroker {
                 self.complete_foreground_publication(transaction, admission)
             }
             ForegroundSignal::ClarificationPublished(result) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     finalization.phase == FinalizationPhase::ClarificationPublication,
                     "clarification publication was not pending"
                 );
@@ -968,7 +968,7 @@ impl HarnessBroker {
                         .pending_stale_continuation
                         .take()
                         .context("stale continuation input is missing")?;
-                    anyhow::ensure!(
+                    crate::error::ensure!(
                         transaction.state.interaction.record().state() != ExchangeState::Complete,
                         "stale continuation cannot reopen a completed exchange"
                     );
@@ -1027,7 +1027,7 @@ impl HarnessBroker {
                         change_owner,
                     } => {
                         let interaction = transaction.state.interaction.record();
-                        anyhow::ensure!(
+                        crate::error::ensure!(
                             interaction.state() == ExchangeState::Finalizing
                                 && interaction.check_owner.as_deref()
                                     == Some(change_owner.as_str()),
@@ -1058,11 +1058,11 @@ impl HarnessBroker {
                             ForegroundJob::CheckRepairPublication(delivery),
                         ))
                     }
-                    _ => anyhow::bail!("unexpected automatic check continuation"),
+                    _ => crate::error::bail!("unexpected automatic check continuation"),
                 }
             }
             ForegroundSignal::CheckRepairPublished(result) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     finalization.phase == FinalizationPhase::CheckRepairPublication,
                     "automatic repair publication was not pending"
                 );
@@ -1161,7 +1161,7 @@ impl HarnessBroker {
                         finalization.phase = FinalizationPhase::FinalDrain;
                         Ok(ForegroundAction::WaitForPublicationDrain)
                     }
-                    _ => anyhow::bail!("unexpected final response publication"),
+                    _ => crate::error::bail!("unexpected final response publication"),
                 }
             }
             ForegroundSignal::AutoCompactionPublished(result) => {
@@ -1191,16 +1191,16 @@ impl HarnessBroker {
                             .context("automatic compaction result is missing")?;
                         self.prepare_final_response(finalization, admission.request.id, result)
                     }
-                    _ => anyhow::bail!("unexpected automatic compaction publication"),
+                    _ => crate::error::bail!("unexpected automatic compaction publication"),
                 }
             }
             ForegroundSignal::CompactionCompleted(result) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     finalization.phase == FinalizationPhase::AutoCompactionRunning,
                     "automatic compaction is not running"
                 );
                 let (delivery, error, provenance) = self.commit_owned_compaction(*result)?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     matches!(
                         provenance,
                         compaction::CompactionProvenance::Automatic { .. }
@@ -1215,7 +1215,7 @@ impl HarnessBroker {
                     events.push(self.event(
                         forge_protocol::contract::SessionEventName::BackgroundError,
                         FailureTrace {
-                            error: format!("Automatic compaction failed: {error:#}"),
+                            error: format!("Automatic compaction failed: {}", crate::broker::display_error_chain(&error)),
                         },
                     )?);
                 }
@@ -1347,7 +1347,7 @@ impl HarnessBroker {
                                 );
                             }
                             Err(error) if interaction.record().is_finished() => return Err(error),
-                            Err(error) => interaction.set_finalization_error(format!("{error:#}")),
+                            Err(error) => interaction.set_finalization_error(crate::broker::display_error_chain(&error)),
                         }
                     }
                     if !interaction.record().is_finished() {
@@ -1389,11 +1389,11 @@ impl HarnessBroker {
                         receipt.session = self.resident_session_view()?;
                     }
                 }
-                anyhow::ensure!(
+                crate::error::ensure!(
                     finalization.prepared_response.is_some(),
                     "settled response is missing"
                 );
-                anyhow::ensure!(
+                crate::error::ensure!(
                     self.exchange_runtime.is_none(),
                     "another foreground runtime is already installed"
                 );
@@ -1452,7 +1452,7 @@ impl HarnessBroker {
                 self.collect_foreground_observations(transaction)?;
                 Ok(ForegroundAction::Wait)
             }
-            _ => anyhow::bail!("unexpected finalization signal"),
+            _ => crate::error::bail!("unexpected finalization signal"),
         }
     }
 
@@ -1471,11 +1471,11 @@ impl HarnessBroker {
             let latest = self
                 .owner_current_exchange()?
                 .context("settlement exchange disappeared")?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 latest.id == transaction.state.interaction.record().id,
                 "settlement exchange was superseded"
             );
-            anyhow::ensure!(
+            crate::error::ensure!(
                 transaction.state.interaction.record().state() != ExchangeState::Complete,
                 "settlement cannot reopen a completed exchange"
             );
@@ -1505,9 +1505,9 @@ impl HarnessBroker {
                 output
             }
             Err(error) => {
-                return Err(anyhow::anyhow!(
+                return Err(crate::error::HarnessError::Rejected(format!(
                     "native completion failed before host application: {error}"
-                ));
+                )));
             }
         };
         if output.goal_control.is_some()
@@ -1589,7 +1589,7 @@ impl HarnessBroker {
                 && staged.output.goal_control.is_none();
         if planning_without_controls {
             if let Some(requested) = staged.output.plan_read.take() {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     self.current_plan_id()?.as_deref() == Some(requested.as_str()),
                     "requested plan is not active"
                 );
@@ -1627,7 +1627,7 @@ impl HarnessBroker {
             .as_mut()
             .context("finalization envelope is missing")?;
         // Finish admission bookkeeping before constructing automatic check ownership.
-        anyhow::ensure!(
+        crate::error::ensure!(
             finalization.phase == FinalizationPhase::ChecksRequested,
             "automatic checks were not requested"
         );
@@ -1751,7 +1751,7 @@ impl HarnessBroker {
                         transaction
                             .state
                             .interaction
-                            .set_finalization_error(format!("{error:#}"));
+                            .set_finalization_error(crate::broker::display_error_chain(&error));
                     }
                 }
             }
@@ -1950,7 +1950,7 @@ impl HarnessBroker {
                 Err(error) => result.1.push(self.event(
                     forge_protocol::contract::SessionEventName::BackgroundError,
                     FailureTrace {
-                        error: format!("Automatic compaction failed: {error:#}"),
+                        error: format!("Automatic compaction failed: {}", crate::broker::display_error_chain(&error)),
                     },
                 )?),
             }
@@ -2060,7 +2060,7 @@ impl HarnessBroker {
             progressed || draft_changed,
             self.clock.now_ms(),
         ) {
-            Err(error) if error.is::<crate::task::StaleTask>() => Ok(()),
+            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => Ok(()),
             result => result,
         }
     }
@@ -2249,7 +2249,7 @@ impl HarnessBroker {
             .as_mut()
             .context("host completion is missing")?;
         if let Some(read_plan_id) = staged.output.plan_read.take() {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 self.current_plan_id()?.as_deref() == Some(read_plan_id.as_str()),
                 "requested plan is not active"
             );
@@ -2480,8 +2480,8 @@ impl HarnessBroker {
             Some(progress) => match self.commit_plan_progress(progress) {
                 Ok(changed) => changed,
                 Err(error) => {
-                    if error.is::<crate::task::StaleTask>()
-                        || error.is::<crate::plan::WorkingDocumentChanged>()
+                    if matches!(error.kind(), crate::error::HarnessError::StaleTask(_))
+                        || matches!(error.kind(), crate::error::HarnessError::WorkingDocumentChanged(_))
                     {
                         guard.cancel_definite()?;
                     }
@@ -2511,7 +2511,7 @@ impl HarnessBroker {
             None,
             &mut events,
         ) {
-            if !has_progress && error.is::<crate::task::StaleTask>() {
+            if !has_progress && matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) {
                 guard.cancel_definite()?;
                 return self.finish_goal_effects(finalization);
             }
@@ -2550,13 +2550,13 @@ impl HarnessBroker {
             admission,
         } = dispatch
         else {
-            anyhow::bail!("goal evidence has no finalizing owner");
+            crate::error::bail!("goal evidence has no finalizing owner");
         };
         let finalization = transaction
             .finalization
             .as_mut()
             .context("finalization envelope is missing")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             finalization.goal_waiting_questions,
             "goal evidence is not waiting for questions"
         );
@@ -2624,7 +2624,7 @@ impl HarnessBroker {
             Some((&workspace, previous_id)),
             &mut events,
         ) {
-            if error.is::<crate::task::StaleTask>() {
+            if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) {
                 guard.cancel_definite()?;
                 return self.finish_goal_effects(finalization);
             }
@@ -2682,7 +2682,7 @@ impl HarnessBroker {
             .as_ref()
             .context("plan submission owner is missing")?;
         if let Some(read_plan_id) = staged.output.plan_read.take() {
-            anyhow::ensure!(read_plan_id == plan.id, "requested plan is not active");
+            crate::error::ensure!(read_plan_id == plan.id, "requested plan is not active");
         }
         if staged.output.plan_question.is_some()
             || staged.output.question_answer.is_some()
@@ -2695,7 +2695,7 @@ impl HarnessBroker {
             .task_controller
             .current()?
             .context("planning task disappeared")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             task.kind() == crate::task::TaskKind::Plan,
             "plan submission task changed"
         );
@@ -2761,7 +2761,7 @@ mod cancellation_tests {
             publication,
         )?
         else {
-            anyhow::bail!("fixture did not admit a prompt");
+            crate::error::bail!("fixture did not admit a prompt");
         };
         let mut staged = broker.stage_foreground_interaction(
             "finish",
@@ -2799,7 +2799,7 @@ mod cancellation_tests {
             .context("no native submission")?
             .await?;
         let ProviderAttempt::Ready(outcome) = attempt else {
-            anyhow::bail!("mock attempt was stale");
+            crate::error::bail!("mock attempt was stale");
         };
         let outcome = (*outcome)?;
         broker.collect_foreground_observations(&mut transaction)?;
@@ -2875,7 +2875,7 @@ mod cancellation_tests {
         };
         let ForegroundAction::Effect(ForegroundJob::FinalResponsePublication(publication)) = action
         else {
-            anyhow::bail!("check interruption did not prepare final publication");
+            crate::error::bail!("check interruption did not prepare final publication");
         };
         let events = publication.deliver().await?;
         broker.step_foreground(
@@ -2885,7 +2885,7 @@ mod cancellation_tests {
         let ForegroundAction::Effect(commit @ ForegroundJob::SettlementCommit { .. }) =
             broker.step_foreground(&mut dispatch, ForegroundSignal::PublicationDrained)?
         else {
-            anyhow::bail!("final publication did not request native settlement");
+            crate::error::bail!("final publication did not request native settlement");
         };
         assert_eq!(
             reopened
@@ -2951,7 +2951,7 @@ mod cancellation_tests {
             publication,
         )?
         else {
-            anyhow::bail!("fixture did not admit a prompt")
+            crate::error::bail!("fixture did not admit a prompt")
         };
         let mut staged = broker.stage_foreground_interaction(
             "finish",
@@ -3072,7 +3072,7 @@ mod cancellation_tests {
             ForegroundAction::Wait
         ));
         let TurnTransaction::Finalizing { transaction, .. } = dispatch else {
-            anyhow::bail!("cancelled continuation restarted native execution");
+            crate::error::bail!("cancelled continuation restarted native execution");
         };
         let finalization = transaction.finalization.as_ref().unwrap();
         assert!(finalization.phase == FinalizationPhase::Effects);

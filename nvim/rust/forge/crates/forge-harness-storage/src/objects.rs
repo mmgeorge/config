@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use crate::Result;
 pub use forge_checkpoint::ObjectStore;
 pub use forge_checkpoint::{FileStamp, handle_stamp, source_stamp};
 pub use forge_checkpoint::{read_immutable_file, verify_immutable_file};

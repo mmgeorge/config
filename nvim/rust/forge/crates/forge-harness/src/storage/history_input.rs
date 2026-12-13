@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 use crate::exchange::{
     AcceptedInputSourceEdit, Exchange, ExchangeInput, ExchangeResumePredecessor, MessageUpdate,
@@ -229,7 +229,7 @@ impl SqliteStore {
             "accepted task start crosses original ownership"
         );
         let SessionEventKind::TaskStarted { .. } = &event.detail else {
-            anyhow::bail!("accepted task start has different event content");
+            crate::error::bail!("accepted task start has different event content");
         };
         self.save_event_task_start_acceptance(exchange, scope, event, review_only)
     }

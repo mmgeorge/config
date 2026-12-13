@@ -117,12 +117,9 @@ impl SettingsRun {
                 Err(OperationFailure::Validation(source.into()))
             }
             Err(OperationFailure::Domain(source))
-                if source
-                    .downcast_ref::<super::command::ConfigurationRejection>()
-                    .is_some()
-                    || source
-                        .downcast_ref::<crate::provider::ProviderError>()
-                        .is_some_and(ConfigurationReconcileJob::unchanged_failure) =>
+                if matches!(source.kind(), crate::error::HarnessError::ConfigurationRejection(_))
+                    || matches!(source.kind(), crate::error::HarnessError::ProviderError(error)
+                        if ConfigurationReconcileJob::unchanged_failure(error)) =>
             {
                 Err(OperationFailure::Validation(source))
             }

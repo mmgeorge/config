@@ -1,4 +1,4 @@
-use anyhow::{Result, bail, ensure};
+use crate::error::{Result, bail, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

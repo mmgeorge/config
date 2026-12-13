@@ -1,6 +1,6 @@
 //! Exercise queue admission, authored history, and delivery through one service client.
 
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::{
     attachment::PromptDraft,
     protocol::{
@@ -42,13 +42,13 @@ async fn removed_prompt_id_cannot_requeue_in_the_same_owner() -> Result<()> {
     let replay = client.rpc(owner, submit("first-send")).await?;
     let original = queued_drafts(&initial);
     let [draft] = original.as_slice() else {
-        anyhow::bail!("expected one queued draft: {initial:?}");
+        forge_harness::bail!("expected one queued draft: {initial:?}");
     };
     assert_eq!(draft.id, "original-prompt");
     let repeated = replay.snapshot.context("missing replay snapshot")?;
     let repeated = queued_drafts(&repeated);
     let [replayed] = repeated.as_slice() else {
-        anyhow::bail!("replaying the submission changed the number of queued drafts");
+        forge_harness::bail!("replaying the submission changed the number of queued drafts");
     };
     assert_eq!(replayed.id, draft.id);
     assert_eq!(replayed.revision, draft.revision);

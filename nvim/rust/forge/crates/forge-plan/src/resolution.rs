@@ -1,7 +1,7 @@
 use super::audit::PlanAudit;
 use super::deviation::{PlanDeviation, PlanDeviationDisposition};
 use super::scheduler::{PlanScheduler, PlanTaskState};
-use anyhow::Result;
+use crate::error::Result;
 use serde::{Deserialize, Serialize};
 
 /// Defines one durable terminal outcome for an accepted plan execution.
@@ -70,11 +70,11 @@ pub fn build_plan_resolution(
         audit,
     } = evidence;
     if kind == PlanResolutionKind::Completed {
-        anyhow::ensure!(
+        crate::error::ensure!(
             scheduler.is_complete(),
             "completed resolution requires every task"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             !deviation_list
                 .iter()
                 .any(|deviation| deviation.disposition == PlanDeviationDisposition::Pending),

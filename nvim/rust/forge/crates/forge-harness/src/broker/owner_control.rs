@@ -132,7 +132,7 @@ impl HarnessBroker {
             let mut presentation = self
                 .presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
             presentation.set_heading_display(
                 forge_transcript::heading::HeadingDisplay::from_settings(
                     snapshot.show_token_usage,
@@ -178,7 +178,7 @@ impl HarnessBroker {
         let mut input = if let Some((_, input)) = retained {
             input.clone()
         } else if last_turn.is_some() {
-            anyhow::bail!("selected turn has no collected input under the current owner");
+            crate::error::bail!("selected turn has no collected input under the current owner");
         } else {
             let input = ProviderInput::from_user_text(format!(
                 "{continuation}\n\nOriginal request: {}",
@@ -411,7 +411,7 @@ impl HarnessBroker {
         let source_start = parked.source_node_count();
         let update = queue.transfer_restart_steering(operation.as_str(), parked, inputs)?;
         if let Some(error) = &update.error {
-            anyhow::bail!("{error}");
+            crate::error::bail!("{error}");
         }
         let parked = self
             .exchange_runtime
@@ -422,7 +422,7 @@ impl HarnessBroker {
         let projected = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .publish_parked_steering(
                 scope,
                 parked,
@@ -579,7 +579,7 @@ impl HarnessBroker {
         let patch = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .retract_owned_exchange(
                 exchange,
                 status,
@@ -729,7 +729,7 @@ impl HarnessBroker {
         let presentation = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
         let exchange = presentation
             .resident_exchange(target.as_str())
             .context("cancelled exchange left the owner projection")?;
@@ -738,7 +738,7 @@ impl HarnessBroker {
                 exchange: target.clone(),
             });
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             exchange.is_finished(),
             "cancellation has not settled its selected exchange"
         );
@@ -799,7 +799,7 @@ impl HarnessBroker {
         let patch = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .pause_exchange_clock(&exchange, exchange.clock, &status, status_thoughts)?;
         match patch {
             Some(patch) => Ok(patch),
@@ -908,13 +908,13 @@ impl HarnessBroker {
         let Some(selected) = self.owner_live_exchange(target.as_str())? else {
             return Ok(false);
         };
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.owner_current_exchange()?
                 .is_some_and(|current| current.id == selected.id)
                 && self
                     .presentation
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                     .permits_parked_resume(&selected.id),
             "parked exchange changed before reconfiguration dispatch"
         );
@@ -964,7 +964,7 @@ impl HarnessBroker {
         Ok(self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .unfinished_exchange()
             .cloned())
     }
@@ -982,7 +982,7 @@ impl HarnessBroker {
         Ok(self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .unfinished_exchange()
             .and_then(Exchange::background_interrupt_scope)
             .cloned())
@@ -1001,7 +1001,7 @@ impl HarnessBroker {
         Ok(self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .finalizing_exchange()
             .cloned())
     }
@@ -1020,7 +1020,7 @@ impl HarnessBroker {
         Ok(self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .live_exchange(id)
             .filter(|exchange| exchange.session_id == self.session.id)
             .cloned())

@@ -1,7 +1,7 @@
 //! A prepared steer can outlive the turn it captured while the failed owner awaits replacement.
 
 use super::bootstrap::{drain_output, initialize, service_with};
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use std::time::Duration;
 
 #[tokio::test(start_paused = true)]

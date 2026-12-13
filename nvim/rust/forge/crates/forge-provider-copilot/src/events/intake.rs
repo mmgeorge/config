@@ -143,7 +143,7 @@ impl SessionIntake {
                             None => return Ok(()),
                         },
                         event = stream.recv() => {
-                            let event = event.map_err(|error| error.downcast::<ProviderError>().unwrap_or_else(|_| native_failure(ProviderOperation::ThreadClose, ProviderFailureKind::Transport)))?;
+                            let event = event.map_err(|error| error.into_provider().unwrap_or_else(|_| native_failure(ProviderOperation::ThreadClose, ProviderFailureKind::Transport)))?;
                             if event.agent_id.is_some() || event.event_type.starts_with("subagent.") {
                                 continue;
                             }
@@ -478,7 +478,7 @@ mod tests {
         )
     }
 
-    async fn decode(context: &mut TurnContext, event: SessionEvent) -> anyhow::Result<()> {
+    async fn decode(context: &mut TurnContext, event: SessionEvent) -> crate::failure::Result<()> {
         context
             .decoder
             .decode(&event, &mut context.output, &context.sink)
@@ -488,7 +488,7 @@ mod tests {
 
     /// Report each idle diagnostic once, without assigning it to a turn.
     #[tokio::test]
-    async fn provider_error_message_idle_session_keeps_binding_scope() -> anyhow::Result<()> {
+    async fn provider_error_message_idle_session_keeps_binding_scope() -> crate::failure::Result<()> {
         let thread_id = forge_provider_api::testing::root_thread("session");
         let (sink, mut stream) = forge_provider_api::events::channel(
             BindingId::new("intake").unwrap(),
@@ -534,7 +534,7 @@ mod tests {
 
     /// Publish root occupancy on the Harness thread, not Copilot's native session ID.
     #[tokio::test]
-    async fn root_context_usage_reaches_harness() -> anyhow::Result<()> {
+    async fn root_context_usage_reaches_harness() -> crate::failure::Result<()> {
         let (mut context, mut stream) = context("occupancy").await;
         decode(
             &mut context,
@@ -570,12 +570,12 @@ mod tests {
                 return Ok(());
             }
         }
-        anyhow::bail!("missing root context usage event")
+        crate::failure::bail!("missing root context usage event")
     }
 
     /// Runtime discovery requires a successful original tool and deduplicates repeated load reports.
     #[tokio::test]
-    async fn instruction_discovery_requires_native_provenance_and_success() -> anyhow::Result<()> {
+    async fn instruction_discovery_requires_native_provenance_and_success() -> crate::failure::Result<()> {
         let (mut context, mut stream) = context("instructions").await;
         let instruction = "\n<system_reminder>\nCustom instructions from nested/AGENTS.md. Apply these to any code you write here:\n\nRules\n</system_reminder>";
         decode(
@@ -650,7 +650,7 @@ mod tests {
 
     /// The retraction request owns its truncation result, so the echoed notification is silent.
     #[tokio::test]
-    async fn history_truncation_echo_is_not_reported_as_unsupported() -> anyhow::Result<()> {
+    async fn history_truncation_echo_is_not_reported_as_unsupported() -> crate::failure::Result<()> {
         let (mut context, mut stream) = context("rewind").await;
         decode(
             &mut context,
@@ -690,7 +690,7 @@ mod tests {
         let (write, _write_peer) = tokio::io::duplex(4096);
         let client = Client::from_streams(read, write, std::env::temp_dir()).unwrap();
         let (sender, receiver) = mpsc::channel(32);
-        let producer = tokio::spawn(std::future::pending::<anyhow::Result<()>>());
+        let producer = tokio::spawn(std::future::pending::<crate::failure::Result<()>>());
         (
             SessionIntake::new(
                 SessionEventStream::fixture(receiver, producer),
@@ -702,7 +702,7 @@ mod tests {
 
     /// Preserve event order across an attachment without filling the SDK channel.
     #[tokio::test]
-    async fn queued_events_precede_live_events_after_attachment() -> anyhow::Result<()> {
+    async fn queued_events_precede_live_events_after_attachment() -> crate::failure::Result<()> {
         let (intake, sender) = fixture().await;
         let (context, _events) = context("burst").await;
         for id in ["first", "second"] {
@@ -731,7 +731,7 @@ mod tests {
 
     /// Preserve concise reasoning as status-eligible summaries for streaming and snapshot delivery.
     #[tokio::test]
-    async fn concise_reasoning_reaches_status_as_summary() -> anyhow::Result<()> {
+    async fn concise_reasoning_reaches_status_as_summary() -> crate::failure::Result<()> {
         use forge_provider_api::{
             ItemCompletion, ItemEvent, ItemStart, ProviderEvent, ReasoningKind,
         };

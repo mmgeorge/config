@@ -142,7 +142,7 @@ impl SessionController {
             .context("provider startup worker ended before reporting an outcome")?
             .clone()
             .expect("startup outcome was published")
-            .map_err(anyhow::Error::msg)
+            .map_err(crate::error::HarnessError::Rejected)
     }
 
     async fn provider_startup_outcome(

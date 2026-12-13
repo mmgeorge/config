@@ -159,7 +159,7 @@ async fn model_change_waits_for_dispatch_without_sending_the_prompt_twice() -> R
             ConfigureSession::default().model("fixture-model-next")?,
         ));
         tokio::select! {
-            result = &mut change => anyhow::bail!("configuration overtook dispatch: {result:?}"),
+            result = &mut change => forge_harness::bail!("configuration overtook dispatch: {result:?}"),
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
         dispatch.release.send(Ok(())).unwrap();
@@ -184,7 +184,7 @@ async fn shutdown_collects_an_in_flight_send() -> Result<()> {
         .shutdown(Duration::from_secs(5));
     tokio::pin!(shutdown);
     tokio::select! {
-        result = &mut shutdown => anyhow::bail!("shutdown returned with a pending send: {result:?}"),
+        result = &mut shutdown => forge_harness::bail!("shutdown returned with a pending send: {result:?}"),
         id = super::pending_cancellation(&test) => { id?; }
     }
     dispatch

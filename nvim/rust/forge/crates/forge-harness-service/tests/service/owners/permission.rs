@@ -254,7 +254,7 @@ async fn write_scope_replay_waits_for_admitted_tools() -> Result<()> {
     let mut editor = test.client.observer();
     let mut change = Box::pin(editor.rpc(Some(&test.session), toggle_write()));
     tokio::select! {
-        result = &mut change => anyhow::bail!("policy changed before admitted tool settled: {result:?}"),
+        result = &mut change => forge_harness::bail!("policy changed before admitted tool settled: {result:?}"),
         _ = tokio::time::sleep(Duration::from_secs(1)) => {}
     }
     test.client

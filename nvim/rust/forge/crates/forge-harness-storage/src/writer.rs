@@ -20,7 +20,7 @@ use std::{
     thread::{JoinHandle, ThreadId},
 };
 
-use anyhow::{Context, Result};
+use crate::{Context, Result};
 use rusqlite::Connection;
 
 use super::pending_messages::{self, PendingInbox, PendingInboxes, PendingMessage};
@@ -314,7 +314,7 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
         let mut registry = Owner::registry()
             .writers
             .lock()
-            .map_err(|_| anyhow::anyhow!("history writer registry lock poisoned"))?;
+            .map_err(|_| crate::storage_error!("history writer registry lock poisoned"))?;
         registry.retain(|_, entry| entry.strong_count() > 0);
         if let Some(thread) = registry.get(&key).and_then(Weak::upgrade)
             && !thread.shared.lock().closing
@@ -471,9 +471,12 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
                     if !connection.is_autocommit()
                         && let Err(rollback) = connection.execute_batch("ROLLBACK")
                     {
-                        let error = error.context(SavepointRollbackFailure(rollback));
+                        let error = crate::StorageError::RollbackFailure {
+                            rollback,
+                            source: Box::new(error),
+                        };
                         if let Some(scope) = scope {
-                            self.fence_scope(scope, format!("{error:#}"));
+                            self.fence_scope(scope, error.chain_display());
                         }
                         return Err(error);
                     }
@@ -485,9 +488,12 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
                 .context("commit history write")
             {
                 if let Err(rollback) = connection.execute_batch("ROLLBACK") {
-                    let error = error.context(SavepointRollbackFailure(rollback));
+                    let error = crate::StorageError::RollbackFailure {
+                        rollback,
+                        source: Box::new(error),
+                    };
                     if let Some(scope) = scope {
-                        self.fence_scope(scope, format!("{error:#}"));
+                        self.fence_scope(scope, error.chain_display());
                     }
                     return Err(error);
                 }
@@ -534,11 +540,11 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
 
     /// Borrow the store after every command queued before this call has settled.
     pub fn lease(&self) -> Result<WriterLease<Owner>> {
-        anyhow::ensure!(
+        crate::ensure!(
             std::thread::current().id() != self.thread.thread_id,
             "the history writer thread cannot lease its own store"
         );
-        anyhow::ensure!(
+        crate::ensure!(
             !LEASE_HELD.with(std::cell::Cell::get),
             "this thread already holds a history writer lease"
         );
@@ -552,7 +558,7 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
             match &*state {
                 LendState::Lent(_) => break,
                 LendState::Abandoned => {
-                    anyhow::bail!("the history writer stopped before lending its store")
+                    crate::bail!("the history writer stopped before lending its store")
                 }
                 LendState::Waiting | LendState::Held | LendState::Returned(_) => {
                     state = slot
@@ -603,7 +609,7 @@ impl<Owner: HistoryOwner> HistoryWriter<Owner> {
     fn push(&self, command: QueuedCommand<Owner>) -> Result<()> {
         let shared = self.shared();
         let mut queue = shared.lock();
-        anyhow::ensure!(
+        crate::ensure!(
             !queue.closing && !queue.stopped,
             "the history writer is closed"
         );
@@ -714,12 +720,15 @@ fn run_batch<Owner: HistoryOwner>(
 ) {
     let connection: &Connection = Owner::connection(store);
     if let Err(error) = connection.execute_batch("BEGIN IMMEDIATE") {
-        let reason = anyhow::Error::from(error).context("begin history batch");
+        let reason = crate::StorageError::Context {
+            message: "begin history batch".into(),
+            source: Box::new(crate::StorageError::from(error)),
+        };
         for command in batch {
             let QueuedCommand::Awaited { settle, .. } = command else {
                 unreachable!("a batch holds no lease");
             };
-            settle(Err(anyhow::anyhow!("{reason:#}")));
+            settle(Err(crate::storage_error!("{}", reason.chain_display())));
         }
         return;
     }
@@ -737,13 +746,13 @@ fn run_batch<Owner: HistoryOwner>(
             unreachable!("a batch holds no lease");
         };
         if unconfirmed_rollback.is_some() {
-            settle(Err(anyhow::anyhow!("history batch lost its transaction")));
+            settle(Err(crate::storage_error!("history batch lost its transaction")));
             continue;
         }
         if let Some(scope) = &scope
             && fenced.contains(scope)
         {
-            settle(Err(anyhow::anyhow!(
+            settle(Err(crate::storage_error!(
                 "{scope} has an unresolved history write"
             )));
             continue;
@@ -754,7 +763,7 @@ fn run_batch<Owner: HistoryOwner>(
                 changed |= connection.total_changes() != before;
                 awaiting.push((scope, settle));
             }
-            Err(error) if error.downcast_ref::<SavepointRollbackFailure>().is_some() => {
+            Err(error @ crate::StorageError::RollbackFailure { .. }) => {
                 unconfirmed_rollback = Some((scope, error, settle));
             }
             Err(error) => settle(Err(error)),
@@ -763,7 +772,7 @@ fn run_batch<Owner: HistoryOwner>(
 
     // Resolve the durability of the batch before publishing or fencing its scopes.
     let commit = if unconfirmed_rollback.is_some() {
-        Err(anyhow::anyhow!("history batch lost its transaction"))
+        Err(crate::storage_error!("history batch lost its transaction"))
     } else {
         connection
             .execute_batch("COMMIT")
@@ -772,14 +781,14 @@ fn run_batch<Owner: HistoryOwner>(
     if let Err(error) = commit {
         let rolled_back = connection.execute_batch("ROLLBACK").is_ok()
             || (unconfirmed_rollback.is_some() && connection.is_autocommit());
-        let reason = format!("{error:#}");
+        let reason = error.chain_display();
         if !rolled_back {
             let mut failures: Vec<_> = awaiting
                 .iter()
                 .filter_map(|(scope, _)| scope.clone().map(|scope| (scope, reason.clone())))
                 .collect();
             if let Some((Some(scope), error, _)) = &unconfirmed_rollback {
-                failures.push((scope.clone(), format!("{error:#}")));
+                failures.push((scope.clone(), error.chain_display()));
             }
             fence_scopes(shared, failures);
         }
@@ -787,7 +796,7 @@ fn run_batch<Owner: HistoryOwner>(
             settle(Err(error));
         }
         for (_, settle) in awaiting {
-            settle(Err(anyhow::anyhow!("{reason}")));
+            settle(Err(crate::storage_error!("{reason}")));
         }
         return;
     }
@@ -842,16 +851,15 @@ fn in_savepoint(connection: &Connection, command: impl FnOnce() -> Result<()>) -
             if let Err(rollback) =
                 connection.execute_batch("ROLLBACK TO history_command; RELEASE history_command")
             {
-                return Err(error.context(SavepointRollbackFailure(rollback)));
+                return Err(crate::StorageError::RollbackFailure {
+                    rollback,
+                    source: Box::new(error),
+                });
             }
             Err(error)
         }
     }
 }
-
-#[derive(Debug, thiserror::Error)]
-#[error("could not roll back history command: {0}")]
-struct SavepointRollbackFailure(rusqlite::Error);
 
 /// Block later writes for scopes whose last result cannot be established.
 fn fence_scopes<Owner: HistoryOwner>(
@@ -1015,7 +1023,7 @@ mod tests {
         });
         let refused = queue_commit(&writer, "session", 2, |transaction| {
             insert_notice(transaction, "session", "discarded")?;
-            anyhow::bail!("refused");
+            crate::bail!("refused");
         });
         let retried = queue_commit(&writer, "session", 3, |transaction| {
             insert_notice(transaction, "session", "retried")

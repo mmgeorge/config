@@ -2,7 +2,8 @@ pub mod current;
 pub mod hydrate;
 pub mod read;
 pub mod report;
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -127,7 +128,7 @@ pub fn read_opening(connection: &Connection, id: &str) -> Result<Option<Retained
             String::from_utf8(bytes)?
         }
         (None, None) | (Some(_), Some(0)) => String::new(),
-        _ => anyhow::bail!("exchange opening has incomplete text bounds"),
+        _ => crate::bail!("exchange opening has incomplete text bounds"),
     };
     let input = match kind {
         OpeningKind::User => match generated {

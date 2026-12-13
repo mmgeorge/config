@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 
 use forge_buffer::block::BufferBlock;
 use forge_buffer::identity::FoldId;

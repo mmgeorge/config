@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Component, Path};
 
-use anyhow::{Result, anyhow};
+use crate::error::Result;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -1084,7 +1084,7 @@ impl<'a> PlanValidator<'a> {
         if self.violation.is_empty() {
             Ok(())
         } else {
-            Err(anyhow!(PlanValidationError {
+            Err(crate::PlanError::from(PlanValidationError {
                 phase: self.phase,
                 violation: self.violation,
             }))

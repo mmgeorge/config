@@ -11,8 +11,8 @@ use rusqlite::{Connection, OpenFlags};
 pub enum DatabaseError {
     #[error("Forge history SQLite operation failed")]
     Sqlite(#[from] rusqlite::Error),
-    #[error("Forge history initialization failed: {0:#}")]
-    Initialization(#[source] anyhow::Error),
+    #[error("Forge history initialization failed: {}", .0.chain_display())]
+    Initialization(#[source] crate::StorageError),
 }
 
 /// Create independent history for a single owner without a state directory.
@@ -62,7 +62,7 @@ impl HistoryConnection {
     /// Validate or initialize current history before attaching preferences.
     pub(crate) fn open_attaching(
         root: &Path,
-        attach: fn(&Connection, &Path) -> anyhow::Result<()>,
+        attach: fn(&Connection, &Path) -> crate::Result<()>,
     ) -> Result<Self, DatabaseError> {
         let path = super::state::database(root);
         let lease = super::state::StateLease::open(root).map_err(DatabaseError::Initialization)?;
@@ -114,7 +114,7 @@ impl DerefMut for HistoryConnection {
 ///
 /// SQLite reports `SQLITE_BUSY` or `SQLITE_LOCKED` before a write transaction holds its lock or
 /// when its commit could not take it, and in both cases the transaction rolled back.
-pub fn storage_busy(error: &anyhow::Error) -> bool {
+pub fn storage_busy(error: &crate::StorageError) -> bool {
     error.chain().any(|cause| {
         cause
             .downcast_ref::<rusqlite::Error>()
@@ -132,7 +132,7 @@ pub fn storage_busy(error: &anyhow::Error) -> bool {
 ///
 /// Trace records keep only allowlisted metadata, because error text can quote user content;
 /// this stable code still tells a reader why a commit failed.
-pub fn storage_cause(error: &anyhow::Error) -> Option<&'static str> {
+pub fn storage_cause(error: &crate::StorageError) -> Option<&'static str> {
     error.chain().find_map(|cause| {
         if let Some(error) = cause.downcast_ref::<rusqlite::Error>() {
             return Some(match error.sqlite_error_code() {
@@ -158,8 +158,8 @@ pub fn storage_cause(error: &anyhow::Error) -> Option<&'static str> {
 /// snapshot at once, so the loop needs no pause of its own.
 pub fn retry_while_busy<Value>(
     deadline: Option<std::time::Instant>,
-    mut attempt: impl FnMut() -> anyhow::Result<Value>,
-) -> anyhow::Result<Value> {
+    mut attempt: impl FnMut() -> crate::Result<Value>,
+) -> crate::Result<Value> {
     loop {
         match attempt() {
             Err(error)

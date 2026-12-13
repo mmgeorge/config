@@ -1,5 +1,5 @@
 use super::workspace_config::CopilotConfig;
-use anyhow::{Context, Result};
+use crate::failure::{Context, Result};
 use forge_provider_api::control::{ControlToolDefinition, ProviderTools};
 use forge_provider_api::permissions::ProviderPermissions;
 use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
@@ -178,7 +178,7 @@ pub async fn open(
                     .map_err(|error| match error.kind() {
                         github_copilot_sdk::ErrorKind::Session(
                             github_copilot_sdk::SessionErrorKind::NotFound(_),
-                        ) => anyhow::Error::new(super::error::sdk_failure(
+                        ) => crate::CopilotError::from(super::error::sdk_failure(
                             ProviderOperation::ThreadOpen,
                             ProviderFailureKind::SessionMissing,
                             &error,
@@ -263,7 +263,7 @@ pub async fn open(
                 .map_err(|error| match error.kind() {
                     github_copilot_sdk::ErrorKind::Session(
                         github_copilot_sdk::SessionErrorKind::NotFound(_),
-                    ) => anyhow::Error::new(super::error::sdk_failure(
+                    ) => crate::CopilotError::from(super::error::sdk_failure(
                         ProviderOperation::ThreadOpen,
                         ProviderFailureKind::SessionMissing,
                         &error,
@@ -280,7 +280,7 @@ pub async fn open(
         let session = match started {
             Ok(session) => session,
             Err(error) => {
-                let cause = error.downcast::<ProviderError>().unwrap_or_else(|error| {
+                let cause = error.into_provider().unwrap_or_else(|error| {
                     generation
                         .failure()
                         .map(ProviderError::Observation)
@@ -336,13 +336,13 @@ pub async fn open(
     .await;
     result.map_err(|error| {
         error
-            .downcast::<ProviderError>()
+            .into_provider()
             .unwrap_or_else(|error| startup_failure(&error))
     })
 }
 
 /// Keep only SDK-provided message text from a failed native open.
-fn startup_failure(error: &anyhow::Error) -> ProviderError {
+fn startup_failure(error: &crate::CopilotError) -> ProviderError {
     super::error::contextual_failure(
         ProviderOperation::ThreadOpen,
         ProviderFailureKind::Initialization,
@@ -351,12 +351,12 @@ fn startup_failure(error: &anyhow::Error) -> ProviderError {
 }
 
 /// Report a workspace config failure without forwarding a native response body.
-pub(super) fn workspace_config_failure(error: anyhow::Error) -> ProviderError {
-    let error = match error.downcast::<ProviderError>() {
+pub(super) fn workspace_config_failure(error: crate::CopilotError) -> ProviderError {
+    let error = match error.into_provider() {
         Ok(error) => return error,
         Err(error) => error,
     };
-    if error.is::<github_copilot_sdk::Error>() {
+    if matches!(error.kind(), crate::CopilotError::Sdk(_)) {
         return startup_failure(&error);
     }
     ProviderError::from_failure(

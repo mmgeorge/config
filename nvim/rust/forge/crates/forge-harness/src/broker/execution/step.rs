@@ -218,7 +218,7 @@ impl HarnessBroker {
                 ProviderAttempt::Ready(ready),
             )) => {
                 let TurnTransaction::Running { transaction, .. } = dispatch else {
-                    anyhow::bail!("native completion has no running foreground owner");
+                    crate::error::bail!("native completion has no running foreground owner");
                 };
                 if let Err(error) = self.collect_foreground_observations(transaction) {
                     return self.fail_foreground(transaction, error);
@@ -261,7 +261,7 @@ impl HarnessBroker {
             }
             ForegroundSignal::QuestionStopped(result) => {
                 let TurnTransaction::Running { transaction, .. } = dispatch else {
-                    anyhow::bail!("question cleanup has no running foreground owner");
+                    crate::error::bail!("question cleanup has no running foreground owner");
                 };
                 transaction.question_stop_pending = false;
                 let completion = match *result {
@@ -286,7 +286,7 @@ impl HarnessBroker {
                 transaction,
                 admission,
             } => (transaction, admission),
-            _ => anyhow::bail!("foreground signal arrived without a running owner"),
+            _ => crate::error::bail!("foreground signal arrived without a running owner"),
         };
         let action = match signal {
             ForegroundSignal::TodosRead => {
@@ -298,7 +298,7 @@ impl HarnessBroker {
                 let revision = self
                     .presentation
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                     .revision();
                 let update = SessionUpdate::DocumentChanged {
                     patch: TimelinePatch {
@@ -508,10 +508,12 @@ impl HarnessBroker {
             }
             ForegroundSignal::EffectFailed(error)
                 if transaction.collection.is_some()
-                    && (error.is::<TurnCancelled>()
-                        || error
-                            .downcast_ref::<ProviderError>()
-                            .is_some_and(ProviderError::is_clean_cancellation)) =>
+                    && (matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_))
+                        || matches!(
+                            error.kind(),
+                            crate::error::HarnessError::ProviderError(provider_error)
+                                if provider_error.is_clean_cancellation()
+                        )) =>
             {
                 if already_finalizing {
                     return self.fail_foreground(transaction, error);
@@ -547,40 +549,40 @@ impl HarnessBroker {
                 }
             }
             ForegroundSignal::CommandEventsNeedForward { .. } => {
-                anyhow::bail!("command events must be forwarded before acknowledgment")
+                crate::error::bail!("command events must be forwarded before acknowledgment")
             }
             ForegroundSignal::CommandNeedsForward { .. } => {
-                anyhow::bail!("command events must be forwarded before acknowledgment")
+                crate::error::bail!("command events must be forwarded before acknowledgment")
             }
             ForegroundSignal::PermissionNeedsForward { .. } => {
-                anyhow::bail!("permission events must be forwarded before acknowledgment")
+                crate::error::bail!("permission events must be forwarded before acknowledgment")
             }
             ForegroundSignal::AdmissionEventsNeedForward { .. } => {
-                anyhow::bail!("admission events must be forwarded before acknowledgment")
+                crate::error::bail!("admission events must be forwarded before acknowledgment")
             }
             ForegroundSignal::FailureAdmissionEventsNeedForward { .. } => {
-                anyhow::bail!("admission events must be forwarded before acknowledgment")
+                crate::error::bail!("admission events must be forwarded before acknowledgment")
             }
             ForegroundSignal::AutoCompactionNeedsForward { .. } => {
-                anyhow::bail!("compaction events must be forwarded before acknowledgment")
+                crate::error::bail!("compaction events must be forwarded before acknowledgment")
             }
             ForegroundSignal::CheckRepairNeedsForward { .. } => {
-                anyhow::bail!("check repair events must be forwarded before acknowledgment")
+                crate::error::bail!("check repair events must be forwarded before acknowledgment")
             }
             ForegroundSignal::ClarificationNeedsForward { .. } => {
-                anyhow::bail!("clarification events must be forwarded before acknowledgment")
+                crate::error::bail!("clarification events must be forwarded before acknowledgment")
             }
             ForegroundSignal::FailurePublicationNeedsForward { .. } => {
-                anyhow::bail!("failure events must be forwarded before acknowledgment")
+                crate::error::bail!("failure events must be forwarded before acknowledgment")
             }
             ForegroundSignal::PlanTerminalNeedsForward { .. } => {
-                anyhow::bail!("plan submission events must be forwarded before acknowledgment")
+                crate::error::bail!("plan submission events must be forwarded before acknowledgment")
             }
             ForegroundSignal::ObservationPublicationNeedsForward { .. } => {
-                anyhow::bail!("observation events must be forwarded before acknowledgment")
+                crate::error::bail!("observation events must be forwarded before acknowledgment")
             }
             ForegroundSignal::FinalResponseNeedsForward { .. } => {
-                anyhow::bail!("final events must be forwarded before acknowledgment")
+                crate::error::bail!("final events must be forwarded before acknowledgment")
             }
             ForegroundSignal::AdmissionRequested
             | ForegroundSignal::AdmissionPrepared
@@ -625,7 +627,7 @@ impl HarnessBroker {
             | ForegroundSignal::AutomaticCheckCompleted(_)
             | ForegroundSignal::SettlementReady { .. }
             | ForegroundSignal::SettlementCommitted(_) => {
-                anyhow::bail!("foreground signal arrived in the wrong phase")
+                crate::error::bail!("foreground signal arrived in the wrong phase")
             }
         }?;
         let failure_drained = transaction.failure.is_some()
@@ -734,7 +736,7 @@ impl HarnessBroker {
             let mut events = Vec::new();
             let applied = match &observation {
                 crate::provider::session_execution::OwnerObservation::HostFileChange { .. } => {
-                    anyhow::bail!("native child file effect has no managed assignment");
+                    crate::error::bail!("native child file effect has no managed assignment");
                 }
                 crate::provider::session_execution::OwnerObservation::Event(
                     event @ crate::provider::HarnessEvent::Native {
@@ -887,7 +889,7 @@ impl HarnessBroker {
                 Ok(None) => break,
                 Err(error) => {
                     transaction.native.stream_open = false;
-                    failure = Some(anyhow::Error::new(error));
+                    failure = Some(crate::error::HarnessError::from(error));
                     break;
                 }
             }
@@ -916,7 +918,7 @@ impl HarnessBroker {
                         Some(native) => {
                             native.context(format!("session observation drain failed: {error}"))
                         }
-                        None => anyhow::Error::new(error),
+                        None => crate::error::HarnessError::from(error),
                     });
                 }
             }

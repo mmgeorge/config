@@ -1,6 +1,7 @@
 //! Read display rows and pinned text ranges in the caller's history snapshot.
 use crate::{activity::DisplayOrder, content, fork_lineage};
-use anyhow::{Result, ensure};
+use crate::{Result};
+use crate::ensure;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::HashMap, sync::Arc};
 

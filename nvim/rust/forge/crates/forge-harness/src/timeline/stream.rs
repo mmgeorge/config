@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use serde::Serialize;
 
 use std::collections::{BTreeSet, HashMap};
@@ -3683,7 +3683,7 @@ impl TimelineStream {
                         operation.push(TimelineOperation::Replace { index, entry });
                     }
                 } else if !settled_owner && !self.removed_exchange.contains(owner) {
-                    anyhow::bail!("check event owner is absent from the timeline: {}", run.id);
+                    crate::error::bail!("check event owner is absent from the timeline: {}", run.id);
                 }
             } else {
                 let entry = TimelineEntry::Checks {
@@ -3965,7 +3965,7 @@ mod test {
 
     #[test]
     fn historical_compaction_replaces_one_retained_row_and_preserves_foreground_status()
-    -> anyhow::Result<()> {
+    -> crate::error::Result<()> {
         use crate::exchange::{
             CompactionPredecessor, ExchangeNode, ExchangeOutcome, ExchangeState,
         };
@@ -4084,7 +4084,7 @@ mod test {
 
     #[test]
     fn managed_child_settlement_preserves_retained_owners_and_rejects_stale_clocks()
-    -> anyhow::Result<()> {
+    -> crate::error::Result<()> {
         use crate::agent::AgentState;
         use crate::exchange::ExchangeOutcome;
         use crate::session::state_machine::SessionPhase;

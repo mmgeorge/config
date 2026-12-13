@@ -125,13 +125,13 @@ impl CopilotProvider {
                     session
                         .steer(&request, &workspace, authority)
                         .await
-                        .map_err(anyhow::Error::new)
+                        .map_err(crate::CopilotError::from)
                 },
             )
             .await
             .map_err(|error| {
                 error
-                    .downcast_ref::<ProviderError>()
+                    .provider()
                     .cloned()
                     .unwrap_or_else(|| {
                         failure(ProviderOperation::TurnSteer, ProviderFailureKind::Protocol)

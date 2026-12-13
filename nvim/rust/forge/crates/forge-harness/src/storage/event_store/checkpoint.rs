@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use {
     super::exchange::{ExchangeFixture as _, ExchangeOwner},
-    anyhow::{Context, Result},
+    crate::error::{Context, Result},
     forge_exchange::Exchange,
     rusqlite::{OptionalExtension, params},
 };
@@ -98,13 +98,13 @@ mod tests {
         let charged = |store: &SqliteStore| {
             let task = store.load_active_task(&session.id)?.context("goal task")?;
             let WorkflowSnapshot::Goal { goal } = &task.workflow else {
-                anyhow::bail!("active task is not a goal");
+                crate::error::bail!("active task is not a goal");
             };
             let continuation = task
                 .turn
                 .as_ref()
                 .and_then(|turn| turn.continuation.clone());
-            Ok::<_, anyhow::Error>((goal.continuation.turn_count, continuation))
+            Ok::<_, crate::HarnessError>((goal.continuation.turn_count, continuation))
         };
         let finish_turn = |store: &mut SqliteStore, turn_id, now_ms| -> Result<_> {
             let turn = TurnOwner {
@@ -172,7 +172,7 @@ mod tests {
         let failure = store
             .exchange_close_commit(&first, None, None, None)
             .unwrap_err();
-        assert!(format!("{failure:#}").contains("task close rejected"));
+        assert!(crate::storage::distinct_cause_message(&failure).contains("task close rejected"));
         assert_eq!(charged(&store)?.0, 0);
         assert_eq!(
             owner.finalization_outcome(&store.connection)?,

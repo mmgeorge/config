@@ -54,32 +54,34 @@ pub(crate) enum ContextCompactionFailure {
 
 impl ContextCompactionFailure {
     /// Preserve a returned provider error separately from the provider's compaction evidence.
-    pub(crate) fn from_error(error: &anyhow::Error) -> Self {
+    pub(crate) fn from_error(error: &crate::error::HarnessError) -> Self {
         use crate::broker::CompactionEvidenceError;
 
-        match error.downcast_ref::<CompactionEvidenceError>() {
-            Some(
+        match error.kind() {
+            crate::error::HarnessError::CompactionEvidenceError(
                 CompactionEvidenceError::AuthorityChanged
                 | CompactionEvidenceError::ConversationChanged,
             ) => Self::AuthorityChanged,
-            Some(CompactionEvidenceError::Unconfirmed) => Self::Unconfirmed,
-            Some(CompactionEvidenceError::Declined { explanation }) => Self::Declined {
+            crate::error::HarnessError::CompactionEvidenceError(CompactionEvidenceError::Unconfirmed) => Self::Unconfirmed,
+            crate::error::HarnessError::CompactionEvidenceError(CompactionEvidenceError::Declined { explanation }) => Self::Declined {
                 explanation: explanation.clone(),
             },
-            Some(CompactionEvidenceError::Failed { kind }) => Self::Provider {
+            crate::error::HarnessError::CompactionEvidenceError(CompactionEvidenceError::Failed { kind }) => Self::Provider {
                 kind: *kind,
                 message: None,
             },
-            None => Self::Provider {
+            error => Self::Provider {
                 kind: crate::provider::lifecycle_error::diagnostic(
                     forge_provider_api::ProviderOperation::ThreadCompact,
-                    error.as_ref(),
+                    error,
                 )
                 .kind(),
-                message: error
-                    .downcast_ref::<crate::provider::ProviderError>()
-                    .and_then(|error| error.message())
-                    .map(str::to_owned),
+                message: match error.kind() {
+                    crate::error::HarnessError::ProviderError(error) => {
+                        error.message().map(str::to_owned)
+                    }
+                    _ => None,
+                },
             },
         }
     }

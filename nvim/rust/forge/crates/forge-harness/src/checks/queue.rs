@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
@@ -42,7 +42,7 @@ impl CompletionQueue {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("completion queue lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("completion queue lock poisoned")))?;
         if timing == CheckTiming::AfterQueue && pending {
             let owner = match &*state {
                 CompletionObligation::None => owner.to_owned(),
@@ -91,7 +91,7 @@ impl CompletionQueue {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("completion queue lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("completion queue lock poisoned")))?;
         *state = CompletionObligation::None;
         Ok(())
     }

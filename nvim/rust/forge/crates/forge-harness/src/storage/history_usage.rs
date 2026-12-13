@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 
 use crate::provider::ScopeOwner;
 use forge_provider_api::{TurnAddress, TurnUsageReport};
@@ -31,7 +31,7 @@ mod tests {
     use super::*;
     use crate::exchange::Exchange;
     use crate::session::SessionStore;
-    use anyhow::Context;
+    use crate::error::Context;
     use forge_provider_api::usage::TokenUsage;
     use forge_provider_api::{ProviderEvent, TurnEvent, UsageReportId};
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -143,7 +143,7 @@ mod tests {
             ..
         } = store.save_settled_usage(&exchange.session_id, &first, &prior)?
         else {
-            anyhow::bail!("prior usage was not committed");
+            crate::error::bail!("prior usage was not committed");
         };
         assert!(exchange.project_usage(*mutation, elapsed_ms));
         let late = TurnUsageReport::timing(UsageReportId::new("late")?, 51, 2);
@@ -168,7 +168,7 @@ mod tests {
             ..
         } = store.save_settled_usage(&exchange.session_id, &target, &late)?
         else {
-            anyhow::bail!("late usage did not commit after the earlier turn correction");
+            crate::error::bail!("late usage did not commit after the earlier turn correction");
         };
         assert!(!exchange.project_usage(*mutation, elapsed_ms));
         let mut exchange = store.load_exchange(&exchange.id)?.context("usage owner")?;
@@ -184,7 +184,7 @@ mod tests {
             ..
         } = store.save_settled_usage(&exchange.session_id, &target, &next)?
         else {
-            anyhow::bail!("addressed correction was not committed");
+            crate::error::bail!("addressed correction was not committed");
         };
         assert!(exchange.project_usage(*mutation, elapsed_ms));
         let stored: String = store.connection().query_row(

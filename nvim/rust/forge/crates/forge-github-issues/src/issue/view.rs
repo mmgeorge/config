@@ -1,5 +1,5 @@
 use super::{ISSUE_FIELD, IssueDocument, field_block};
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::{
     block::TextRange,
     identity::{InputSequence, ViewId},

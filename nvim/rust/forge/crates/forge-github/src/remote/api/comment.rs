@@ -56,7 +56,7 @@ impl GithubCommentRemote for GithubClient {
         &self,
         target: CommentTarget,
     ) -> Pin<
-        Box<dyn Future<Output = anyhow::Result<Option<CommentState>, RemoteFailure>> + Send + '_>,
+        Box<dyn Future<Output = crate::error::Result<Option<CommentState>, RemoteFailure>> + Send + '_>,
     > {
         Box::pin(self.read_comment_at(target))
     }
@@ -269,7 +269,7 @@ fn invalid(failure: impl std::fmt::Display) -> RemoteFailure {
 }
 
 fn mutation_result(
-    result: anyhow::Result<Result<Option<CommentState>, RemoteFailure>>,
+    result: crate::error::Result<Result<Option<CommentState>, RemoteFailure>>,
 ) -> CommentMutationOutcome {
     let rejected = result.as_ref().err().is_some_and(request_not_sent);
     match remote_result(result) {

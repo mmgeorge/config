@@ -1,5 +1,6 @@
 //! Persist command receipts in the transaction that owns each terminal effect.
-use anyhow::{Result, ensure};
+use crate::{Result};
+use crate::ensure;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 /// Persist whether recorded terminal intent still waits or reached a definite disposition.
@@ -147,7 +148,7 @@ pub fn disposition<T: serde::de::DeserializeOwned>(
                 result: serde_json::from_str(&result)?,
             }),
             ("rejected", None, Some(reason)) => Ok(TerminalDisposition::Rejected { reason }),
-            _ => anyhow::bail!("invalid stored terminal disposition {state}"),
+            _ => crate::bail!("invalid stored terminal disposition {state}"),
         },
     )
     .transpose()

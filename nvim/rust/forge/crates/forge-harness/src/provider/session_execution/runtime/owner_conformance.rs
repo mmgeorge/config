@@ -5,7 +5,7 @@ use crate::provider::test_support::{EventFixtureProvider, ProviderTestSession};
 use crate::provider::{PromptMode, ProviderInput, SteeringInput};
 use crate::session::SessionStore;
 use crate::storage::{self, SqliteStore};
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
 use forge_provider_api::{
     CoveredInput, NativeTurnStart, PromptRequest, ProviderFailure, ProviderFailureKind,
@@ -48,7 +48,7 @@ impl NativeCall {
             .take()
             .context("native result was already supplied")?
             .send(Ok(result))
-            .map_err(|_| anyhow::anyhow!("native worker no longer owns the result"))
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("native worker no longer owns the result")))
     }
 }
 
@@ -61,7 +61,7 @@ impl SteeringCall {
     fn acknowledge(self, result: Result<(), ProviderError>) -> Result<()> {
         self.reply
             .send(result)
-            .map_err(|_| anyhow::anyhow!("steering waiter was collected"))
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("steering waiter was collected")))
     }
 }
 
@@ -360,7 +360,7 @@ async fn native_request<Call, Output>(
         call = pending.recv() => call.context(format!("{boundary}: native adapter closed")),
         result = running => {
             result?.with_context(|| boundary.to_owned())?;
-            anyhow::bail!("{boundary}: runner completed before native dispatch");
+            crate::error::bail!("{boundary}: runner completed before native dispatch");
         }
     }
 }

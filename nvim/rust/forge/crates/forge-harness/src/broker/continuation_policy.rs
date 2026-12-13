@@ -1,6 +1,6 @@
 //! Decide continuation from work retained by the current exchange owner.
 
-use anyhow::Result;
+use crate::error::Result;
 
 use super::HarnessBroker;
 use crate::exchange::Exchange;

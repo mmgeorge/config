@@ -93,3 +93,6 @@ pub fn digest_serialized_bytes<T: serde::Serialize + ?Sized>(
     codec::to_writer(&mut digest, value)?;
     Ok(digest.finalize().into())
 }
+
+pub mod error;
+pub use error::PlanError;

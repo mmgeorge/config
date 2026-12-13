@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use rusqlite::TransactionBehavior;
 
 use crate::task::{Task, TaskRevision, WorkflowSnapshot};
@@ -615,7 +615,7 @@ impl SqliteStore {
                                 && previous.kind() == crate::task::TaskKind::Implement
                         });
                     let super::TerminalResult::PlanAcceptance(acceptance) = receipt.result else {
-                        anyhow::bail!("expected a plan acceptance receipt");
+                        crate::error::bail!("expected a plan acceptance receipt");
                     };
                     receipt.result = super::TerminalResult::ApprovedExecution {
                         approved: acceptance.approved,
@@ -831,10 +831,10 @@ mod tests {
         );
         let stale = owner
             .commit_task_change::<()>(&session.id, Some(&goal.revision), 2, |_| {
-                anyhow::bail!("stale task passed the authority fence")
+                crate::error::bail!("stale task passed the authority fence")
             })
             .unwrap_err();
-        assert!(stale.is::<crate::task::StaleTask>());
+        assert!(matches!(stale.kind(), crate::HarnessError::StaleTask(_)));
         owner.commit_task_effects(&session.id, Some(&recovered.revision), 3, |active| {
             *active = None;
             Ok((

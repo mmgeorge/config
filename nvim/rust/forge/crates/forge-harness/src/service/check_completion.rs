@@ -15,7 +15,7 @@ pub(super) async fn drive(
     let result = async {
         let outcome = sender?.complete().await?;
         sink.flush().await?;
-        Ok::<_, anyhow::Error>(crate::broker::DispatchResult {
+        Ok::<_, crate::error::HarnessError>(crate::broker::DispatchResult {
             response: Response::success(request.id, outcome.value)?,
             event: outcome.events,
         })

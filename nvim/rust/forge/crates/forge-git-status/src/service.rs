@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use forge_buffer::{
     admission::DocumentAdmissionStore,
@@ -508,7 +508,7 @@ impl StatusService {
         let mut raw = Vec::new();
         for component in relative.components() {
             let std::path::Component::Normal(component) = component else {
-                anyhow::bail!("local file path is not normalized")
+                crate::error::bail!("local file path is not normalized")
             };
             if !raw.is_empty() {
                 raw.push(b'/');
@@ -568,7 +568,7 @@ impl StatusService {
         let prepared = document
             .diff_view
             .request_options(view)
-            .map_err(|error| anyhow::anyhow!("initial comparison controls failed: {error:?}"))?;
+            .map_err(|error| crate::error::rejected!("initial comparison controls failed: {error:?}"))?;
         ensure!(
             document.diff_view.commit(prepared),
             "initial comparison controls were superseded"
@@ -928,13 +928,11 @@ impl StatusService {
                     file.context_requested = true;
                     syntax_diagnostic = diagnostic;
                 }
-                Err(error) if forge_git::repository::transient_observation_failure(&error) => {
+                Err(error) if matches!(error.kind(), crate::StatusError::Git(source) if forge_git::repository::transient_observation_failure(source)) => {
                     file.projection = crate::document::SourceProjection::Deferred;
                 }
                 Err(error) => {
-                    file.projection = if error
-                        .downcast_ref::<forge_git::content::SourceUnavailable>()
-                        .is_some()
+                    file.projection = if error.source_unavailable()
                     {
                         crate::document::SourceProjection::Unavailable(format!("{error:#}"))
                     } else {
@@ -977,7 +975,7 @@ impl StatusService {
             StatusAction::Write(ticket) => Ok(crate::StatusOperationTicket::Write(ticket)),
             StatusAction::Accepted(_, ticket) => Ok(ticket),
             StatusAction::Projection(_) => {
-                anyhow::bail!("status input completed without a Git operation")
+                crate::error::bail!("status input completed without a Git operation")
             }
         }
     }
@@ -991,7 +989,7 @@ impl StatusService {
             StatusAction::Write(ticket) => Ok(crate::StatusOperationTicket::Write(ticket)),
             StatusAction::Accepted(_, ticket) => Ok(ticket),
             StatusAction::Projection(_) => {
-                anyhow::bail!("status selection completed without a Git operation")
+                crate::error::bail!("status selection completed without a Git operation")
             }
         }
     }
@@ -1109,7 +1107,7 @@ impl StatusService {
                         priority: WorkPriority::Visible,
                     })
                     .await
-                    .map_err(|error| anyhow::anyhow!("discard analysis unavailable: {error:?}"))?;
+                    .map_err(|error| crate::error::rejected!("discard analysis unavailable: {error:?}"))?;
                 captured.insert(id.clone(), analysis);
             }
             document = owner.lock().await;
@@ -1424,7 +1422,7 @@ impl StatusService {
                         index
                     }
                 }
-                _ => anyhow::bail!("source target has no captured Git blob"),
+                _ => crate::error::bail!("source target has no captured Git blob"),
             };
             ensure!(
                 object.mode != 0 && !object.object.is_null(),
@@ -1649,7 +1647,7 @@ impl StatusService {
                 WorkPriority::Visible,
             )
             .await
-            .map_err(|error| anyhow::anyhow!("diff unavailable: {error:?}"))?;
+            .map_err(|error| crate::error::rejected!("diff unavailable: {error:?}"))?;
         ensure!(
             projected.is_some() || generation == repository.generation(),
             "status body source generation changed"
@@ -1801,7 +1799,7 @@ fn validate_action(section: StatusSection, action: &str) -> Result<()> {
         "stage" => ensure!(section != StatusSection::Staged, "target is already staged"),
         "unstage" => ensure!(section == StatusSection::Staged, "target is not staged"),
         "discard" => {}
-        _ => anyhow::bail!("unknown status action"),
+        _ => crate::error::bail!("unknown status action"),
     }
     Ok(())
 }
@@ -1914,7 +1912,7 @@ fn combine_discard(action: Vec<GitWriteAction>) -> Result<Vec<GitWriteAction>> {
         let path = match &next {
             GitWriteAction::Discard { path, .. } => &path[0],
             GitWriteAction::Patch { target, .. } => &target.path,
-            _ => anyhow::bail!("invalid discard action"),
+            _ => crate::error::bail!("invalid discard action"),
         };
         let existing = result
             .last()
@@ -1962,7 +1960,7 @@ fn combine_discard(action: Vec<GitWriteAction>) -> Result<Vec<GitWriteAction>> {
                     target: staged,
                 },
             ) => GitWriteAction::DiscardCombined { staged, unstaged },
-            _ => anyhow::bail!("incompatible discard selections for one path"),
+            _ => crate::error::bail!("incompatible discard selections for one path"),
         };
         result.insert(index, combined);
     }

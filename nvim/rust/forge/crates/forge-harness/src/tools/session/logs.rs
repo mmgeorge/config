@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_trace::InspectionRecord;
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;

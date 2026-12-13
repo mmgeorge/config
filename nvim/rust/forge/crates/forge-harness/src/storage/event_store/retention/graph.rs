@@ -1,6 +1,6 @@
 //! Resolve task-owned checkpoint references during retention.
 use crate::task::{Task, WorkflowSnapshot};
-use anyhow::Result;
+use crate::error::Result;
 #[cfg(test)]
 use forge_harness_storage::retention::graph::RetainedHistory;
 #[cfg(test)]

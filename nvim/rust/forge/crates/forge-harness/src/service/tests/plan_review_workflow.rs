@@ -7,7 +7,7 @@ use super::super::{SessionController, SessionFixture};
 use super::bootstrap::{initialize, service};
 use super::output::Output;
 use crate::storage::SqliteStore;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_protocol::message::{Message, Request, Response};
 use forge_tools::plan::{Complete, Explanation};
 use serde::Deserialize;
@@ -30,7 +30,7 @@ impl ReviewFixture {
     fn write_report(&self, text: &str) -> Result<()> {
         let task = self.task()?;
         let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow else {
-            anyhow::bail!("expected implementation task");
+            crate::error::bail!("expected implementation task");
         };
         let files = crate::plan::PlanFileStore::new(&self.controller.data_root, self.root.path())?;
         let directory = files.report_directory(&self.session_id, &execution.record.id);
@@ -203,7 +203,7 @@ impl ReviewFixture {
                 )
                 .await?;
             let crate::service::DocumentReply::Walkthrough(walk) = jumped else {
-                anyhow::bail!("missing walkthrough response")
+                crate::error::bail!("missing walkthrough response")
             };
             assert_eq!(
                 walk.jump().context("missing walkthrough jump")?.block.0,
@@ -234,7 +234,7 @@ impl ReviewFixture {
             .filter_map(provider_error)
             .find(|error| error.code.as_deref() == Some("plan_completion_refused"))
         {
-            anyhow::bail!("implementation completion was refused: {error:?}");
+            crate::error::bail!("implementation completion was refused: {error:?}");
         }
         Ok(self.controller.task_controller.current()?.is_none())
     }
@@ -336,7 +336,7 @@ impl ReviewFixture {
                 if self.controller.coordinator.execution.available_permits() == 1
                     && condition(self)?
                 {
-                    break Ok::<(), anyhow::Error>(());
+                    break Ok::<(), crate::error::HarnessError>(());
                 }
                 tokio::task::yield_now().await;
             }
@@ -634,7 +634,7 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
     .await??;
     let task = fixture.task()?;
     let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow else {
-        anyhow::bail!("expected Implement after review");
+        crate::error::bail!("expected Implement after review");
     };
     assert!(
         execution
@@ -790,7 +790,7 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
         review: forge_provider_api::forge::PlanReview::Accepted { edits, .. },
     } = turns[1].kind()
     else {
-        anyhow::bail!("expected an accepted plan review: {turns:#?}")
+        crate::error::bail!("expected an accepted plan review: {turns:#?}")
     };
     assert!(
         edits.iter().any(|edit| matches!(edit,

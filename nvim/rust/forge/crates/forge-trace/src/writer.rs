@@ -67,30 +67,40 @@ pub enum TraceAdmission {
 }
 
 /// Preserve diagnostic writer failures independently of execution outcomes.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum TraceError {
     /// The disposable trace directory could not retain its state lease.
-    State(anyhow::Error),
+    #[error("acquire Harness trace state: {0}")]
+    State(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// An owned trace file or writer thread could not be accessed.
+    #[error("{operation} {}: {source}", path.display())]
     Io {
         operation: &'static str,
         path: PathBuf,
+        #[source]
         source: io::Error,
     },
     /// A retained diagnostic record could not be encoded or decoded.
+    #[error("encode Harness trace: {0}")]
     Encoding(serde_json::Error),
     /// Persistent logging settings could not be decoded without losing the saved preference.
+    #[error("read Harness logging configuration {}: {source}", path.display())]
     Configuration {
         path: PathBuf,
+        #[source]
         source: serde_json::Error,
     },
     /// The writer was closed before the requested control completed.
+    #[error("Harness trace writer is closed")]
     Closed,
     /// An owned writer synchronization primitive was poisoned.
+    #[error("Harness trace writer ownership lock is poisoned")]
     Poisoned,
     /// The owned writer thread panicked before collection.
+    #[error("Harness trace writer panicked")]
     Panicked,
     /// A preceding write failed; the original typed cause remains available.
+    #[error("Harness trace writer failed: {0}")]
     WriterFailed(Arc<TraceError>),
 }
 
@@ -103,48 +113,6 @@ impl TraceError {
             }
             Self::WriterFailed(source) => source.is_diagnostic(),
             Self::Closed | Self::Poisoned | Self::Panicked => false,
-        }
-    }
-}
-
-impl std::fmt::Display for TraceError {
-    /// Render diagnostic failures at the caller's reporting boundary.
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::State(source) => write!(formatter, "acquire Harness trace state: {source:#}"),
-            Self::Io {
-                operation,
-                path,
-                source,
-            } => write!(formatter, "{operation} {}: {source}", path.display()),
-            Self::Encoding(source) => write!(formatter, "encode Harness trace: {source}"),
-            Self::Configuration { path, source } => write!(
-                formatter,
-                "read Harness logging configuration {}: {source}",
-                path.display()
-            ),
-            Self::Closed => formatter.write_str("Harness trace writer is closed"),
-            Self::Poisoned => {
-                formatter.write_str("Harness trace writer ownership lock is poisoned")
-            }
-            Self::Panicked => formatter.write_str("Harness trace writer panicked"),
-            Self::WriterFailed(source) => {
-                write!(formatter, "Harness trace writer failed: {source}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for TraceError {
-    /// Retain the typed filesystem, encoding, or prior writer cause.
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::State(source) => Some(source.as_ref()),
-            Self::Io { source, .. } => Some(source),
-            Self::Encoding(source) => Some(source),
-            Self::Configuration { source, .. } => Some(source),
-            Self::WriterFailed(source) => Some(source.as_ref()),
-            Self::Closed | Self::Poisoned | Self::Panicked => None,
         }
     }
 }

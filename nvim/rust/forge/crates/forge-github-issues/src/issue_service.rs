@@ -1,5 +1,5 @@
 use crate::issue::{IssueDocument, IssueEditResult, IssueFieldState};
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::{
     admission::{DocumentAdmission, DocumentAdmissionStore},
     edit::{EditBudget, RegionEdit, SaveOutcome},
@@ -236,7 +236,7 @@ impl IssueDocumentService {
                     owner.admission.check()?;
                     state.document.insert(id.clone(), owner);
                 }
-                Ok::<_, anyhow::Error>(result)
+                Ok::<_, IssueDocumentError>(result)
             }
             .await;
             if sender.send(result).is_err() {
@@ -282,7 +282,7 @@ impl IssueDocumentService {
                     .github
                     .review_draft_write(owner.resource.clone(), prepared.take_draft())
                     .await?;
-                Ok::<_, anyhow::Error>(prepared.commit())
+                Ok::<_, IssueDocumentError>(prepared.commit())
             }
             .await;
             let _ = sender.send(result);
@@ -661,18 +661,18 @@ impl IssueDocumentService {
                         admission.check()?;
                         budget
                             .check()
-                            .map_err(|stop| anyhow::anyhow!("issue analysis stopped: {stop:?}"))?;
+                            .map_err(|stop| IssueDocumentError::Invalid(format!("issue analysis stopped: {stop:?}")))?;
                         let result = work()?;
                         admission.check()?;
                         budget
                             .check()
-                            .map_err(|stop| anyhow::anyhow!("issue analysis stopped: {stop:?}"))?;
+                            .map_err(|stop| IssueDocumentError::Invalid(format!("issue analysis stopped: {stop:?}")))?;
                         Ok(result)
                     })();
                     let _ = sender.send(result);
                 },
             )
-            .map_err(|failure| anyhow::anyhow!("issue analysis admission failed: {failure:?}"))?;
+            .map_err(|failure| IssueDocumentError::Invalid(format!("issue analysis admission failed: {failure:?}")))?;
         let result = receiver
             .await
             .context("issue analysis ended without collection")?;

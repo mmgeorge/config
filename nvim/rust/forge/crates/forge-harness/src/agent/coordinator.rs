@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -247,7 +247,7 @@ impl AgentCommandSender {
                 let state = self
                     .state
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("agent state poisoned"))?;
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("agent state poisoned")))?;
                 let execution = state
                     .execution_by_agent
                     .get(owner.agent_id().as_str())
@@ -269,7 +269,7 @@ impl AgentCommandSender {
                     let mut state = self
                         .state
                         .lock()
-                        .map_err(|_| anyhow::anyhow!("agent state poisoned"))?;
+                        .map_err(|_| crate::error::HarnessError::Rejected(format!("agent state poisoned")))?;
                     let execution = state
                         .execution_by_agent
                         .get_mut(owner.agent_id().as_str())
@@ -287,7 +287,7 @@ impl AgentCommandSender {
                 }
                 Err(crate::workspace_lock::RepositoryAccessError::Busy(_)) => {
                     tokio::select! {
-                        _ = cancelled.wait_for(|cancelled| *cancelled) => anyhow::bail!("child assignment cancelled while waiting for repository ownership"),
+                        _ = cancelled.wait_for(|cancelled| *cancelled) => crate::error::bail!("child assignment cancelled while waiting for repository ownership"),
                         _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
                     }
                 }
@@ -310,7 +310,7 @@ impl AgentCommandSender {
             if self
                 .state
                 .lock()
-                .map_err(|_| anyhow::anyhow!("agent state poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("agent state poisoned")))?
                 .admission_by_operation
                 .contains_key(operation)
             {
@@ -318,7 +318,7 @@ impl AgentCommandSender {
             }
             tokio::select! {
                 permit = &mut acquire => return Ok(Some(permit.context("child task admission is closed")?)),
-                _ = self.sender.closed() => anyhow::bail!("agent coordinator is closed"),
+                _ = self.sender.closed() => crate::error::bail!("agent coordinator is closed"),
                 changed = revision.changed() => { changed.context("agent coordinator is closed")?; }
             }
         }
@@ -348,7 +348,7 @@ impl AgentCommandSender {
             let retained = self
                 .state
                 .lock()
-                .map_err(|_| anyhow::anyhow!("agent state poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("agent state poisoned")))?
                 .admission_by_operation
                 .contains_key(&request.operation_id);
             if creates_task && !retained && task_admission.is_none() {
@@ -357,13 +357,13 @@ impl AgentCommandSender {
                     .map(|authority| authority.expired.clone());
                 let permit = tokio::select! {
                     permit = self.acquire_task_admission(&request.operation_id) => permit?,
-                    _ = response.closed() => anyhow::bail!("child task caller is closed"),
+                    _ = response.closed() => crate::error::bail!("child task caller is closed"),
                     _ = async {
                         match &mut expired {
                             Some(expired) => { let _ = expired.wait_for(|expired| *expired).await; }
                             None => std::future::pending().await,
                         }
-                    } => anyhow::bail!("child task authority expired before admission"),
+                    } => crate::error::bail!("child task authority expired before admission"),
                 };
                 *task_admission = permit;
             }
@@ -531,7 +531,7 @@ impl AgentAdmission {
         let mut state = self
             .owner
             .lock()
-            .map_err(|_| anyhow::anyhow!("agent state poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("agent state poisoned")))?;
         let admission = &self.work;
         ensure!(
             task.session_id == admission.task.session_id
@@ -609,7 +609,7 @@ impl AgentAdmission {
         let mut state = self
             .owner
             .lock()
-            .map_err(|_| anyhow::anyhow!("agent state poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("agent state poisoned")))?;
         if matches!(mode, AdmissionRelease::LastHandle) && Arc::strong_count(&self.work) != 2 {
             return Ok(());
         }
@@ -1338,7 +1338,7 @@ impl AgentCoordinator {
         Ok(self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("agent state poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("agent state poisoned")))?
             .builtin_assignment_by_task
             .remove(task_id))
     }
@@ -1683,7 +1683,7 @@ impl AgentCoordinator {
                 if let Some(execution) = state.execution_by_agent.get_mut(agent_id) {
                     execution.pending = pending;
                 }
-                anyhow::bail!("stopped child still has an unsettled queued follow-up");
+                crate::error::bail!("stopped child still has an unsettled queued follow-up");
             }
             state.execution_by_agent.remove(agent_id);
             for id in &pending {
@@ -1793,7 +1793,7 @@ impl AgentCoordinator {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("agent state poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("agent state poisoned")))?;
         if state.quiescence_count > 0 || state.launch_hold_count > 0 || !state.has_capacity(0) {
             return Ok(None);
         }

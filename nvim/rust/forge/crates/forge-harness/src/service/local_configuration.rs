@@ -109,7 +109,7 @@ pub(super) async fn apply(
                 let Command::ConfigureSession(ConfigurationChange::CheckPreferences(patch)) =
                     previous.request.command
                 else {
-                    anyhow::bail!("command identity was reused for a different configuration");
+                    crate::error::bail!("command identity was reused for a different configuration");
                 };
                 ensure!(
                     patch

@@ -1,6 +1,6 @@
 //! Preserve session and exchange boundaries for timeline observations.
 pub mod order;
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -99,7 +99,7 @@ impl TimelineOwner {
             node_count,
         } = self
         else {
-            anyhow::bail!("a session event cannot be attached to an exchange");
+            crate::error::bail!("a session event cannot be attached to an exchange");
         };
         ensure!(
             session_id == &exchange.session_id && exchange_id == &exchange.id,

@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 
 use crate::runtime::SHUTDOWN_DEADLINE;
 

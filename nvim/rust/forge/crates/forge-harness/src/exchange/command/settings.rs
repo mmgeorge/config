@@ -20,13 +20,13 @@ pub struct ConfigureSession {
 
 impl ConfigureSession {
     /// Select a model by its provider catalog identity.
-    pub fn model(mut self, model: &str) -> anyhow::Result<Self> {
+    pub fn model(mut self, model: &str) -> crate::error::Result<Self> {
         self.fields.model = Some(ModelSelection::try_from(model.to_owned())?);
         Ok(self)
     }
 
     /// Select a reasoning level by its provider catalog identity.
-    pub fn effort(mut self, effort: &str) -> anyhow::Result<Self> {
+    pub fn effort(mut self, effort: &str) -> crate::error::Result<Self> {
         self.fields.effort = Some(EffortSelection::try_from(effort.to_owned())?);
         Ok(self)
     }
@@ -73,7 +73,7 @@ impl ConfigureSession {
     }
 
     /// Select a positive limit on concurrent managed children.
-    pub fn subagent_limit(mut self, limit: usize) -> anyhow::Result<Self> {
+    pub fn subagent_limit(mut self, limit: usize) -> crate::error::Result<Self> {
         self.fields.subagent_limit = Some(std::num::NonZeroUsize::try_from(limit)?.into());
         Ok(self)
     }
@@ -91,7 +91,7 @@ impl ConfigureSession {
     }
 
     /// Validate the complete patch before allowing it to enter the owner's queue.
-    pub(crate) fn into_patch(self) -> anyhow::Result<(Option<String>, SessionConfigurationPatch)> {
+    pub(crate) fn into_patch(self) -> crate::error::Result<(Option<String>, SessionConfigurationPatch)> {
         Ok((self.operation_id, self.fields.try_into()?))
     }
 }

@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::Result;
 use forge_exchange::approval::PermissionApprovalEvent;
 
 /// Read structured terminal approval decisions for the addressed saved exchange.

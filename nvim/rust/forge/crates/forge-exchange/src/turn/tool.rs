@@ -691,7 +691,7 @@ impl TryFrom<ToolExecutionWire> for ToolExecution {
 
 impl ToolStore {
     /// Reconstruct one saved tool group from its committed projection and execution facts.
-    pub fn from_saved(tool: ToolCall, execution: ToolExecution) -> anyhow::Result<Self> {
+    pub fn from_saved(tool: ToolCall, execution: ToolExecution) -> crate::error::Result<Self> {
         let item_id = execution.item_id.clone();
         Ok(Self::try_from(ToolStoreWire {
             order: vec![item_id.clone()],
@@ -1095,8 +1095,8 @@ impl ToolExecution {
     }
 
     /// Attach the exact row identity acknowledged by the admission transaction.
-    pub fn retain_saved_tool_id(&self, id: i64) -> anyhow::Result<()> {
-        anyhow::ensure!(
+    pub fn retain_saved_tool_id(&self, id: i64) -> crate::error::Result<()> {
+        crate::error::ensure!(
             *self.saved_tool_id.get_or_init(|| id) == id,
             "tool admission changed its committed row ID"
         );
@@ -1148,8 +1148,8 @@ impl ToolExecution {
         call: &super::ToolAddress,
         event: &ItemEvent,
         now: ToolInstant,
-    ) -> anyhow::Result<bool> {
-        anyhow::ensure!(
+    ) -> crate::error::Result<bool> {
+        crate::error::ensure!(
             self.address == call.turn
                 && self.item_id == call.item_id
                 && tool.id == call.item_id.as_str(),
@@ -1157,7 +1157,7 @@ impl ToolExecution {
         );
         let completing = matches!(event, ItemEvent::Completed(_));
         let metadata = matches!(event, ItemEvent::Tool { event } if !matches!(event, ToolItemEvent::Output(_)));
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.lifetime == ToolExecutionLifetime::Background
                 && self.kind == ToolKind::CommandExecution
                 && tool.started_at_ms.is_some()
@@ -1172,7 +1172,7 @@ impl ToolExecution {
             if previous.output_digest.is_none() {
                 evidence.output_digest = None;
             }
-            anyhow::ensure!(
+            crate::error::ensure!(
                 kind == self.kind && previous.as_ref() == &evidence,
                 "completed tool received conflicting completion metadata"
             );

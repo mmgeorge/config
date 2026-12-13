@@ -140,7 +140,7 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     .context("answer committed despite rejecting its final retained fact")?;
     database.execute_batch("DROP TRIGGER fail_plan_answer_publication")?;
     assert_eq!(error.code(), "question_answer_state_unavailable");
-    let error = anyhow::Error::new(error);
+    let error = crate::error::HarnessError::from(error);
     assert!(
         format!("{error:#}").contains("answer receipt rejected"),
         "{error:#}"
@@ -151,7 +151,7 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     assert!(plan.elicitation.unwrap().answer.is_empty());
     let current = controller.task_controller.current()?.unwrap();
     let crate::task::WorkflowSnapshot::Plan { plan } = &current.workflow else {
-        anyhow::bail!("planning task was displaced")
+        crate::error::bail!("planning task was displaced")
     };
     assert!(
         plan.artifact

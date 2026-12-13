@@ -12,4 +12,4 @@ tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
-anyhow = { workspace = true }
+thiserror = { workspace = true }

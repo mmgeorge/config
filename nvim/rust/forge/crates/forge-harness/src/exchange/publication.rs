@@ -428,7 +428,7 @@ impl SessionPublications {
         &self,
         presentation: &mut crate::buffer::session::SessionPresentation,
         force: bool,
-    ) -> anyhow::Result<()> {
+    ) -> crate::error::Result<()> {
         let mut wakes = self
             .document_wake
             .lock()

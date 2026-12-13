@@ -2,7 +2,7 @@
 use super::{
     Client, Context, Duration, EventFixtureProvider, Result, descriptor, normal_completion, settled,
 };
-use anyhow::ensure;
+use forge_harness::error::ensure;
 use forge_harness::exchange::{Exchange, ExchangeState};
 use forge_harness::protocol::configuration::{PermissionChange, PermissionCommand};
 use forge_harness::provider::{
@@ -190,7 +190,7 @@ async fn wait_for_approval(client: &mut Client) -> Result<()> {
 fn resolution(exchange: &Exchange) -> Result<&PermissionApprovalResolution> {
     let [PermissionApprovalEvent::Resolved(decision)] = exchange.approval_resolution.as_slice()
     else {
-        anyhow::bail!("expected one decision: {:?}", exchange.approval_resolution);
+        forge_harness::bail!("expected one decision: {:?}", exchange.approval_resolution);
     };
     Ok(decision)
 }
@@ -226,7 +226,7 @@ async fn approval_expiring_inside_a_completed_turn_starts_no_continuation() -> R
     let (exchanges, kinds, rows) = run_expiring_approval(normal_completion()).await?;
     assert!(kinds.is_empty(), "unexpected continuations: {kinds:?}");
     let [exchange] = exchanges.as_slice() else {
-        anyhow::bail!("expected one exchange, got {}", exchanges.len());
+        forge_harness::bail!("expected one exchange, got {}", exchanges.len());
     };
     assert_eq!(exchange.state(), ExchangeState::Complete);
     let decision = resolution(exchange)?;
@@ -259,7 +259,7 @@ async fn approval_expiring_inside_a_completed_turn_starts_no_continuation() -> R
 async fn interrupted_turn_continues_with_guidance_that_forbids_other_routes() -> Result<()> {
     let (_, kinds, _) = run_expiring_approval(TurnOutcome::Interrupted).await?;
     let [TurnKind::PermissionTimeout { feedback }] = kinds.as_slice() else {
-        anyhow::bail!("expected a single timeout continuation: {kinds:?}");
+        forge_harness::bail!("expected a single timeout continuation: {kinds:?}");
     };
     for statement in [
         "fixture-approval",
@@ -294,7 +294,7 @@ async fn steering_preserves_pending_approval_until_the_selected_mode_decides_it(
         reason: Some(reason),
     } = &response
     else {
-        anyhow::bail!("expected a denial with a reason: {response:?}");
+        forge_harness::bail!("expected a denial with a reason: {response:?}");
     };
     assert!(reason.contains("current approval mode denies"), "{reason}");
     assert!(
@@ -307,7 +307,7 @@ async fn steering_preserves_pending_approval_until_the_selected_mode_decides_it(
         ApprovalDecisionSource::ApprovalMode
     ));
     let PermissionDecision::Deny { reason, .. } = &recorded.decision else {
-        anyhow::bail!("expected a saved denial: {recorded:?}");
+        forge_harness::bail!("expected a saved denial: {recorded:?}");
     };
     assert!(
         reason

@@ -5,7 +5,7 @@ use forge_provider_api::ItemId;
 use std::time::Instant;
 
 #[test]
-fn streaming_output_discards_only_waits_for_tools_still_running() -> anyhow::Result<()> {
+fn streaming_output_discards_only_waits_for_tools_still_running() -> forge_exchange::error::Result<()> {
     let start = Instant::now();
     let at = |seconds| start + Duration::from_secs(seconds);
     let mut turn = ModelActivity::new(start);
@@ -33,7 +33,7 @@ fn streaming_output_discards_only_waits_for_tools_still_running() -> anyhow::Res
 }
 
 #[test]
-fn background_tools_leave_only_the_wait_for_their_foreground_poll() -> anyhow::Result<()> {
+fn background_tools_leave_only_the_wait_for_their_foreground_poll() -> forge_exchange::error::Result<()> {
     let start = Instant::now();
     let at = |seconds| start + Duration::from_secs(seconds);
     let mut turn = ModelActivity::new(start);

@@ -4,7 +4,8 @@ use crate::{
     identity::{read_id, row_id},
     turn::{TurnOwner, addressed_owner, presentation_id},
 };
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use forge_exchange::{Exchange, ExchangeNode, ReadEvidence, SkillRead};
 use forge_provider_api::{InstructionRead, TurnAddress};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -232,7 +233,7 @@ fn append(
                 params![exchange_id, turn_id, timestamp, tool_call_id, read.resource_id, read.name, read.path],
             )?
         }
-        _ => anyhow::bail!("read append contains another source kind"),
+        _ => crate::bail!("read append contains another source kind"),
     };
     Ok(changed == 1)
 }
@@ -367,7 +368,7 @@ mod tests {
         assert!(context_reads(&connection, "fork")?.is_empty());
         let reads = context_reads(&connection, "source")?;
         let [instruction, skill] = reads.as_slice() else {
-            anyhow::bail!("expected one visible instruction and one visible skill");
+            crate::bail!("expected one visible instruction and one visible skill");
         };
         assert_eq!(instruction.kind, ContextReadKind::Instruction);
         assert_eq!(instruction.label, "Instructions");

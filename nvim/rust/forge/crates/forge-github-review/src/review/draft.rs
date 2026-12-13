@@ -2,7 +2,7 @@
 //! submission. Each change is written to `review.json` under the draft-file lock after the stored
 //! revision is checked, and only then reflected in memory.
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::identity::RegionId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

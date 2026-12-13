@@ -1,10 +1,23 @@
 use crate::transport::protocol::NativeMessage;
-use anyhow::Result;
 use forge_provider_api::context::ContextUsage;
 use forge_provider_api::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{borrow::Cow, path::Path, time::Duration};
+
+type Result<T, E = CodexDecodeError> = std::result::Result<T, E>;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CodexDecodeError {
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("invalid Codex collaboration item: {0}")]
+    CollaborationItem(serde_json::Error),
+    #[error(transparent)]
+    Provider(#[from] forge_provider_api::ProviderError),
+    #[error(transparent)]
+    Delivery(#[from] forge_provider_api::events::EventDeliveryError),
+}
 
 #[derive(serde::Deserialize)]
 pub(crate) struct DynamicToolCall {
@@ -265,7 +278,7 @@ pub(crate) fn agent_lifecycle_list(
         return Ok(Vec::new());
     }
     let event = CollaborationParams::deserialize(&message.params)
-        .map_err(|error| anyhow::anyhow!("invalid Codex collaboration item: {error}"))?;
+        .map_err(CodexDecodeError::CollaborationItem)?;
     match event.item {
         CollaborationItem::SubAgentActivity {
             kind,

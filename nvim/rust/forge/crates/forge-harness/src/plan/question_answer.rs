@@ -58,10 +58,10 @@ pub(crate) enum PlanQuestionAnswerError {
     ReceiptMismatch,
     /// The response is not valid for its identified question or dependent task state.
     #[error("question answer cannot be applied")]
-    InvalidAnswer(#[source] anyhow::Error),
+    InvalidAnswer(#[source] crate::error::HarnessError),
     /// Existing persistence/publication infrastructure could not certify the answer state.
     #[error("question answer state could not be read or committed")]
-    State(#[source] anyhow::Error),
+    State(#[source] crate::error::HarnessError),
 }
 
 impl PlanQuestionAnswerError {
@@ -236,9 +236,9 @@ impl PlanQuestionAnswerRequest {
                 ..
             } if !text.trim().is_empty() => text,
             _ => {
-                return Err(PlanQuestionAnswerError::InvalidAnswer(anyhow::anyhow!(
+                return Err(PlanQuestionAnswerError::InvalidAnswer(crate::error::HarnessError::Rejected(format!(
                     "only freeform question replies accept attachments"
-                )));
+                ))));
             }
         };
         *text = crate::skill::expand_text_prompt(

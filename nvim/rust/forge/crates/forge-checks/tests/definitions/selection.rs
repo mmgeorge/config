@@ -1,5 +1,5 @@
 use super::configuration::script_checks;
-use anyhow::Result;
+use forge_checks::error::Result;
 use forge_checks::invocation::{resolve, validate};
 use forge_checks::{
     CheckCategory, CheckInput, CheckInputSource, CheckInputType, CheckNames, CheckOperation,

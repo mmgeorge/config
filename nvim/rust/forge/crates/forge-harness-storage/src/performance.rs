@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::Result;
+use crate::Result;
 use rusqlite::params;
 use serde::Serialize;
 
@@ -222,7 +222,7 @@ mod tests {
         let (connection, now) = timing_history()?;
         let report = model_performance(&connection, "current", now)?;
         let [group] = report.as_slice() else {
-            anyhow::bail!("only the tier recorded in this session should be compared");
+            crate::bail!("only the tier recorded in this session should be compared");
         };
         assert_eq!(group.group.service_tier.as_deref(), Some("fast"));
         assert_eq!(group.group.thinking.as_deref(), Some("medium"));
@@ -251,7 +251,7 @@ mod tests {
         )?;
         let report = model_performance(&connection, "current", now)?;
         let [group] = report.as_slice() else {
-            anyhow::bail!("expected the selected Claude group");
+            crate::bail!("expected the selected Claude group");
         };
         assert!(group.native_timing_supported);
         assert_eq!(group.session.native_tps, Some(100.0));

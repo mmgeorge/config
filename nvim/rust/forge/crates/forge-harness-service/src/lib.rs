@@ -2,7 +2,7 @@
 
 #![recursion_limit = "256"]
 
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
 use forge_harness::{
@@ -12,7 +12,6 @@ use forge_harness::{
     protocol::RuntimeMethod,
     provider::TextGeneration,
     service::{self, InitializationMode, SessionHandle, SessionQuestion, SessionRuntime},
-    session::SessionLeaseConflict,
 };
 use forge_protocol::{
     message::{Request, Response},
@@ -435,7 +434,7 @@ fn command_response(
     CommandResponse { completion, undo }
 }
 
-fn initialize_failure(request_id: u64, error: &anyhow::Error) -> Response {
+fn initialize_failure(request_id: u64, error: &forge_harness::HarnessError) -> Response {
     eprintln!("Forge initialization failed: {error:#}");
     session_lease_conflict_response(request_id, error).unwrap_or_else(|| {
         Response::failure(
@@ -447,8 +446,10 @@ fn initialize_failure(request_id: u64, error: &anyhow::Error) -> Response {
 }
 
 /// Encode a lease failure with the exact requested or selected session identity.
-pub fn session_lease_conflict_response(request_id: u64, error: &anyhow::Error) -> Option<Response> {
-    let conflict = error.downcast_ref::<SessionLeaseConflict>()?;
+pub fn session_lease_conflict_response(request_id: u64, error: &forge_harness::HarnessError) -> Option<Response> {
+    let forge_harness::HarnessError::SessionLeaseConflict(conflict) = error.kind() else {
+        return None;
+    };
     Some(
         Response::failure_with_details(
             request_id,

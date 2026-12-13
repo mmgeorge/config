@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 /// Identify one question without confusing it with an exchange or task.
@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 pub struct QuestionId(String);
 
 impl TryFrom<String> for QuestionId {
-    type Error = anyhow::Error;
+    type Error = crate::ExchangeError;
 
     fn try_from(value: String) -> Result<Self> {
         ensure!(!value.trim().is_empty(), "question identity is empty");

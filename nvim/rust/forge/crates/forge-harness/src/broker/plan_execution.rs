@@ -7,7 +7,7 @@ use crate::plan::execution::SemanticProgress;
 use crate::plan::implementation_report::ReportStore;
 use crate::plan::{PlanExecutionRecord, PlanExecutionState, PlanState};
 use crate::timeline::stream::TimelinePatch;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_plan::verification::ExecutionStatus;
 use serde::Serialize;
 
@@ -489,7 +489,7 @@ fn verify_sources(
     if let Some(report) = report {
         for (path, digest) in &report.digests {
             if let Some(previous) = expected.insert(path, digest) {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     previous == digest,
                     "{path}: implementation report differs from verification source; retry phase completion"
                 );
@@ -639,7 +639,7 @@ impl HarnessBroker {
             .current()?
             .context("execution task is missing")?;
         let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow else {
-            anyhow::bail!("execution admission requires Execute");
+            crate::error::bail!("execution admission requires Execute");
         };
         if execution.record.baseline_checkpoint.is_some() {
             return Ok(());
@@ -666,7 +666,7 @@ impl HarnessBroker {
         let crate::task::WorkflowSnapshot::Implement { execution } = task.workflow.clone() else {
             return Ok(None);
         };
-        anyhow::ensure!(
+        crate::error::ensure!(
             execution.record.session_id == self.session.id,
             "execution belongs to another session"
         );
@@ -752,9 +752,9 @@ impl HarnessBroker {
         }
         let current = current.context("execution scan has no task")?;
         let crate::task::WorkflowSnapshot::Implement { execution } = &current.workflow else {
-            anyhow::bail!("execution scan requires an execution task");
+            crate::error::bail!("execution scan requires an execution task");
         };
-        anyhow::ensure!(
+        crate::error::ensure!(
             execution.record.id == execution_id,
             "scan does not belong to current execution"
         );
@@ -770,7 +770,7 @@ impl HarnessBroker {
             crate::task::TaskEvent::ExecutionUpdated(Box::new(execution.clone())),
             self.clock.now_ms(),
         ) {
-            if !error.is::<crate::task::StaleTask>() {
+            if !matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) {
                 return Err(error);
             }
             return Ok(None);
@@ -794,26 +794,26 @@ impl HarnessBroker {
     ) -> Result<ExecutionControlJob> {
         use crate::plan::execution::ExecutionOperation;
         let (execution, plan) = self.execution_control_authority(execution_id, task_permit)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             execution.generation == generation && execution.state == PlanExecutionState::Active,
             "execution state changed: {}",
             serde_json::to_string(&execution.status_response())?
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.active_goal()?.state == GoalState::Active,
             "execution goal is no longer active"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.current_execution()?
                 .is_some_and(|current| current.id == execution_id),
             "control belongs to another execution"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             !self.turn_cancellation.is_requested(),
             "execution interrupted"
         );
         let evidence = if matches!(&operation, ExecutionOperation::Complete { .. }) {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 execution.pending_revision_reason.is_none()
                     && plan.state != PlanState::AwaitingReview,
                 "review_pending: decide the submitted amendment before requesting completion"
@@ -823,7 +823,7 @@ impl HarnessBroker {
                 &plan.id,
                 execution.revision,
             )?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 plan.accepted_revision == Some(execution.revision)
                     && plan.accepted_digest.as_deref()
                         == Some(forge_plan::digest_serialized(&document)?.as_str()),
@@ -948,13 +948,13 @@ impl HarnessBroker {
         } = job;
         let task_permit = &permit;
         let execution_id = execution_id.as_str();
-        anyhow::ensure!(
+        crate::error::ensure!(
             exchange.still_current(current_interaction),
             "exchange changed during execution control"
         );
         let (mut execution, current_plan) =
             self.execution_control_authority(execution_id, task_permit)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             control_fence_digest(&execution)? == execution_digest
                 && forge_plan::digest_serialized(current_plan.as_ref())? == plan_digest,
             "execution or accepted plan changed during control validation"
@@ -964,18 +964,18 @@ impl HarnessBroker {
         let loaded_progress = execution.progress.clone();
         let goal = self.active_goal()?;
         let mut plan = (*current_plan).clone();
-        anyhow::ensure!(
+        crate::error::ensure!(
             execution.generation == generation
                 && execution.state == crate::plan::PlanExecutionState::Active
                 && goal.state == GoalState::Active,
             "execution state changed: {}",
             serde_json::to_string(&execution.status_response())?
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             !self.turn_cancellation.is_requested(),
             "execution interrupted"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.current_execution()?
                 .is_some_and(|current| current.id == execution_id),
             "control belongs to another execution"
@@ -993,11 +993,11 @@ impl HarnessBroker {
                 reason,
                 resolution_remaining,
             } => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     !reason.trim().is_empty(),
                     "execution revision requires a reason"
                 );
-                anyhow::ensure!(
+                crate::error::ensure!(
                     matches!(plan.state, PlanState::Accepted | PlanState::Revising)
                         && execution.pending_revision_reason.is_none(),
                     "revision submission is stale"
@@ -1007,7 +1007,7 @@ impl HarnessBroker {
                     &plan.id,
                     execution.revision,
                 )?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     *baseline == previous,
                     "amendment base differs from the accepted revision. Preserve the draft and reconcile it before submitting"
                 );
@@ -1066,7 +1066,7 @@ impl HarnessBroker {
                 markdown,
                 explanations,
             } => {
-                anyhow::ensure!(!markdown.trim().is_empty(), "implementation.md is empty");
+                crate::error::ensure!(!markdown.trim().is_empty(), "implementation.md is empty");
                 let verified = comparison.context("missing completion evidence")?;
                 let progress = verified.comparison.progress.clone();
                 files = verified.files.clone();
@@ -1080,7 +1080,7 @@ impl HarnessBroker {
                         crate::task::TaskEvent::ExecutionUpdated(Box::new(execution)),
                         now_ms,
                     )?;
-                    anyhow::bail!("Comparison unavailable. {detail}");
+                    crate::error::bail!("Comparison unavailable. {detail}");
                 }
                 let mut job = ImplementationReportJob {
                     verified: verified.clone(),
@@ -1155,12 +1155,12 @@ impl HarnessBroker {
             .context("missing execution report")?;
         let progress = &proposal.execution.progress;
         for (path, digest) in &progress.source_digest {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 report.digests.get(path) == Some(digest),
                 "{path}: source changed while comparing the report. Retry plan_complete"
             );
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             progress.conforms() || !review.deviations.is_empty(),
             "Comparison unavailable. {}",
             progress.findings().join("\n")
@@ -1293,7 +1293,7 @@ impl HarnessBroker {
             }
             return Err(error);
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             crate::task::latest_turn_completed_normally(interaction)
                 && !self.requires_explicit_continuation(interaction)?,
             "phase request cannot advance a stopped or non-normal turn"
@@ -1371,7 +1371,7 @@ impl HarnessBroker {
             now_ms,
         } = proposal;
         let (current, current_plan) = self.execution_control_authority(&execution_id, &permit)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             exchange.still_current(current_interaction)
                 && control_fence_digest(&current)? == execution_digest
                 && forge_plan::digest_serialized(current_plan.as_ref())? == plan_digest,
@@ -1382,11 +1382,11 @@ impl HarnessBroker {
         if !phase_completion && execution.progress == loaded_progress {
             execution.progress = current.progress.clone();
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             !self.turn_cancellation.is_requested(),
             "execution interrupted during validation"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.active_goal()?.state == GoalState::Active
                 && self
                     .current_execution()?
@@ -1395,7 +1395,7 @@ impl HarnessBroker {
         );
         if phase_completion {
             reservation.context("phase completion requires reserved workspace access")?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 self.agent_coordinator.active_count() == 0,
                 "child execution must settle before completing a plan phase"
             );
@@ -1404,7 +1404,7 @@ impl HarnessBroker {
                 &current_plan.id,
                 current.revision,
             )?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 current_plan.accepted_revision == Some(current.revision)
                     && current_plan.accepted_digest.as_deref()
                         == Some(forge_plan::digest_serialized(&document)?.as_str()),
@@ -1455,7 +1455,7 @@ impl HarnessBroker {
                     let Some(ExchangeNode::ArtifactChange { change }) =
                         exchange.source_node(source_start)
                     else {
-                        anyhow::bail!("amendment settlement has no staged artifact");
+                        crate::error::bail!("amendment settlement has no staged artifact");
                     };
                     crate::task::ExecutionSettlementKind::RevisionSubmitted {
                         scope: proposal_scope,
@@ -1542,9 +1542,9 @@ impl HarnessBroker {
             .as_ref()
             .context("execution has no active task")?;
         let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow else {
-            anyhow::bail!("the active task does not own an execution");
+            crate::error::bail!("the active task does not own an execution");
         };
-        anyhow::ensure!(
+        crate::error::ensure!(
             execution.record.id == execution_id,
             "control belongs to another execution"
         );
@@ -1569,7 +1569,7 @@ impl HarnessBroker {
             .load(std::sync::atomic::Ordering::Relaxed);
         self.presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .publish_execution_review(
                 exchange,
                 projection.source_start,
@@ -1588,7 +1588,7 @@ impl HarnessBroker {
         captured: ImplementationReportResult,
     ) -> Result<ExchangeNode> {
         let mut report = captured.report;
-        anyhow::ensure!(
+        crate::error::ensure!(
             execution.state != PlanExecutionState::Complete
                 || !self.turn_cancellation.is_requested(),
             "execution interrupted while capturing implementation report"

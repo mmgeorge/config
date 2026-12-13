@@ -3,7 +3,7 @@ use support::{commit_index, git, init_repository, move_tracked, stage};
 
 use forge_git::snapshot::{ChangeKind, PathState, parse_porcelain_v2};
 
-fn parse(input: &[u8]) -> anyhow::Result<Vec<forge_git::snapshot::PathRecord>> {
+fn parse(input: &[u8]) -> forge_git::error::Result<Vec<forge_git::snapshot::PathRecord>> {
     parse_porcelain_v2(input, gix::hash::Kind::Sha1)
 }
 

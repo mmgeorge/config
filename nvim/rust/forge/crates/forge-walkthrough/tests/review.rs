@@ -1,6 +1,6 @@
 use std::{fs, sync::Arc};
 
-use anyhow::{Context, Result};
+use forge_walkthrough::error::{Context, Result};
 use forge_buffer::{
     identity::{DocumentId, InputSequence, ViewId},
     input::DocumentInput,
@@ -118,5 +118,5 @@ fn open_target(
             }
         }
     }
-    anyhow::bail!("missing target in {:?}", snapshot.document)
+    Err(forge_walkthrough::WalkthroughError::Rejected(format!("missing target in {:?}", snapshot.document)))
 }

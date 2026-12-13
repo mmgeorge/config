@@ -1,6 +1,6 @@
 use super::turn::addressed_owner;
 use crate::storage::SqliteStore;
-use anyhow::Result;
+use crate::error::Result;
 use forge_exchange::ThreadUsageBaseline;
 pub(in crate::storage) use forge_harness_storage::usage::{
     SessionTokenSpend, SettledUsage, UsageTurn, commit_completion, commit_resident_usage,

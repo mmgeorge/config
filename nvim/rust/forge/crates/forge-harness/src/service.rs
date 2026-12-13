@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
 use forge_protocol::message::{Request, Response, SessionEvent};
@@ -511,7 +511,7 @@ impl SessionRuntime {
                     let job = {
                         let mut state = presentation
                             .lock()
-                            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+                            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
                         if !state.owns_syntax(&token) || owner.strong_count() == 0 {
                             return Ok(());
                         }
@@ -528,7 +528,7 @@ impl SessionRuntime {
                     {
                         let mut state = presentation
                             .lock()
-                            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+                            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
                         if !state.owns_syntax(&token) || owner.strong_count() == 0 {
                             return Ok(());
                         }
@@ -764,7 +764,10 @@ impl SessionRuntime {
         )
         .await;
         if let Err(error) = &result {
-            let code = if error.is::<crate::broker::RequestNotAdmitted>() {
+            let code = if matches!(
+                error.kind(),
+                crate::error::HarnessError::RequestNotAdmitted(_)
+            ) {
                 "not_admitted"
             } else {
                 "outcome_unknown"
@@ -1064,7 +1067,7 @@ impl SessionRuntime {
                     controller
                         .presentation
                         .lock()
-                        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                         .close_all()?;
                     controller.broker.lock().await.release_lease()?;
                 }
@@ -1207,8 +1210,11 @@ impl SessionRuntime {
                 }
                 Err(error) => {
                     // The default selection can pick a session this registry already owns.
-                    let owned = match (&existing, error.downcast_ref::<SessionLeaseConflict>()) {
-                        (Some(registry), Some(conflict)) => registry
+                    let owned = match (&existing, error.kind()) {
+                        (
+                            Some(registry),
+                            crate::error::HarnessError::SessionLeaseConflict(conflict),
+                        ) => registry
                             .controller_by_id
                             .read()
                             .await
@@ -1241,7 +1247,7 @@ impl SessionRuntime {
                 registry
                     .initial_session_id
                     .set(snapshot.session.id.clone())
-                    .map_err(|_| anyhow::anyhow!("Harness is already initialized"))?;
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("Harness is already initialized")))?;
             }
             None => {
                 *harness = Some(SessionControllerRegistry::new(
@@ -1436,7 +1442,7 @@ impl SessionController {
         broker
             .presentation()
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .enable_document_batching();
         let controller = Arc::new(Self {
             publications,
@@ -1581,7 +1587,7 @@ impl SessionController {
         }
         self.presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .close_all()?;
         let _ = self.broker.lock().await.release_lease();
         self.coordinator.execution.close();
@@ -1876,7 +1882,7 @@ impl ProviderForkGate {
         loop {
             let notified = self.notify.notified();
             if let Some(outcome) = self.outcome.lock().await.clone() {
-                return outcome.map_err(anyhow::Error::msg);
+                return outcome.map_err(crate::error::HarnessError::Rejected);
             }
             notified.await;
         }
@@ -1999,17 +2005,17 @@ impl SessionControllerRegistry {
         match (admitted, receipt) {
             (_, Some(receipt)) => match receipt.error {
                 Some(rejection) => {
-                    anyhow::bail!(
+                    crate::error::bail!(
                         "target session {target_session_id} rejected the message: {rejection}"
                     )
                 }
                 None => Ok(()),
             },
-            (Err(error), None) => Err(anyhow::Error::new(error).context(format!(
+            (Err(error), None) => Err(crate::error::HarnessError::from(error).context(format!(
                 "target session {target_session_id} did not accept the message"
             ))),
             (Ok(_), None) => {
-                anyhow::bail!(
+                crate::error::bail!(
                     "target session {target_session_id} recorded no receipt for the message"
                 )
             }
@@ -2084,7 +2090,7 @@ impl SessionControllerRegistry {
         })
         .await
         .context("Harness session resume worker failed")??;
-        anyhow::ensure!(
+        crate::error::ensure!(
             broker.observer().session_id() == session_id,
             "resolved Harness controller does not own requested session {session_id}"
         );
@@ -2100,7 +2106,7 @@ impl SessionControllerRegistry {
         let session = crate::storage::HistoryReader::current(data_root)?
             .load_session(session_id)?
             .context("source session not found")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             !session.background,
             "source session is a Background conversation"
         );
@@ -2108,7 +2114,7 @@ impl SessionControllerRegistry {
             crate::workspace::WorkspaceKind::Git(path)
             | crate::workspace::WorkspaceKind::Untracked(path) => path,
         };
-        anyhow::ensure!(
+        crate::error::ensure!(
             crate::workspace::same(&session.workspace, &workspace.to_string_lossy()),
             "session uses a different workspace"
         );
@@ -2214,7 +2220,7 @@ impl SessionControllerRegistry {
         match provider_fork_state {
             ProviderForkState::Ready => return Ok(()),
             ProviderForkState::Failed { .. } => {}
-            ProviderForkState::BoundaryUnavailable { message, .. } => anyhow::bail!("{message}"),
+            ProviderForkState::BoundaryUnavailable { message, .. } => crate::error::bail!("{message}"),
             ProviderForkState::WaitingForTurn { turn_id, .. } => {
                 let gate = fork_boundary::resume_waiting(self, controller, message_sink).await?;
                 if let Some(gate) = gate {
@@ -2223,10 +2229,10 @@ impl SessionControllerRegistry {
                 match controller.broker.lock().await.provider_fork_state() {
                     ProviderForkState::Ready => return Ok(()),
                     ProviderForkState::BoundaryUnavailable { message, .. } => {
-                        anyhow::bail!("{message}")
+                        crate::error::bail!("{message}")
                     }
                     ProviderForkState::WaitingForTurn { .. } => {
-                        anyhow::bail!("fork is waiting for source turn {turn_id}")
+                        crate::error::bail!("fork is waiting for source turn {turn_id}")
                     }
                     ProviderForkState::Preparing { .. } | ProviderForkState::Failed { .. } => {}
                 }
@@ -2579,7 +2585,7 @@ async fn analyze_plan_source(
                     deadline: Some(Instant::now() + Duration::from_secs(10)),
                 })
                 .await
-                .map_err(|error| anyhow::anyhow!("PlanReview syntax analysis failed: {error:?}"))?,
+                .map_err(|error| crate::error::HarnessError::Rejected(format!("PlanReview syntax analysis failed: {error:?}")))?,
         );
     }
     Ok(())
@@ -2623,7 +2629,7 @@ async fn dispatch_session(
             let position = match (params.source_offset, params.source_total) {
                 (None, None) => None,
                 (Some(offset), Some(total)) => Some((offset, total)),
-                _ => anyhow::bail!("source transfer requires offset and total"),
+                _ => crate::error::bail!("source transfer requires offset and total"),
             };
             let result = lsp
                 .analyze_part(
@@ -2842,7 +2848,7 @@ async fn dispatch_attached(
             crate::provider::mock_response::MockResponseCommand::ExpireApproval => {
                 let owner = crate::provider::ThreadOwner::root(&session_id);
                 let expired_count = controller.permission.expire_pending_for_owner(&owner)?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     expired_count > 0,
                     "no timed approval is pending for {session_id}"
                 );
@@ -3138,13 +3144,13 @@ async fn dispatch_attached(
                 .publish_request_event(event, &message_sink_for_event)
                 .await?;
         }
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), crate::error::HarnessError>(())
     });
     let shutdown = method == RuntimeMethod::HostShutdown;
     let Some((mut broker, _admission)) = broker else {
         let result = request
             .decode_params()
-            .map_err(anyhow::Error::from)
+            .map_err(crate::error::HarnessError::from)
             .and_then(|params| controller.checks.set_definition_ignore(params));
         drop(event_sink);
         event_forwarder.await??;
@@ -3591,11 +3597,11 @@ fn require_idle_deletion(controller: &SessionController) -> Result<()> {
     // A closed semaphore means a failed collection fenced the session, not that work is running.
     let blocked = |error: tokio::sync::TryAcquireError, work: &str| match error {
         tokio::sync::TryAcquireError::NoPermits => {
-            anyhow::anyhow!("cannot delete a session with active {work}")
+            crate::error::HarnessError::Rejected(format!("cannot delete a session with active {work}"))
         }
-        tokio::sync::TryAcquireError::Closed => anyhow::anyhow!(
+        tokio::sync::TryAcquireError::Closed => crate::error::HarnessError::Rejected(format!(
             "cannot delete this session because its last execution could not be confirmed stopped; restart Harness and delete it again"
-        ),
+        )),
     };
     let _control = controller
         .coordinator
@@ -3702,7 +3708,7 @@ async fn route_control_request(
             Err(error) => Response::failure(
                 request.id,
                 error.code(),
-                format!("{:#}", anyhow::Error::new(error)),
+                format!("{:#}", crate::error::HarnessError::from(error)),
             ),
         };
         message_sink.send_control_response(response).await?;
@@ -3813,7 +3819,7 @@ async fn route_control_request(
                 .expect("provider startup state poisoned")
                 .clone()
             {
-                anyhow::bail!(error);
+                crate::error::bail!(error);
             }
             let params: crate::protocol::settings::ListMcp = request.take_params()?;
             let provider = controller.provider_handle();

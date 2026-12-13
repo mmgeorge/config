@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 /// Borrows the exact UTF-8 source against which an edit set is prepared.
 pub struct SourceRevision<'source>(&'source str);

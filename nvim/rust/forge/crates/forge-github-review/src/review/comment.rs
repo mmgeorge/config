@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::identity::{DocumentId, EditSequence, RegionId, RegionRevision};
 use forge_github::comment::{
     CommentKind, CommentOperation, CommentResult, CommentState, CommentTarget,
@@ -126,7 +126,7 @@ impl ReviewDocument {
                 CommentResult::Rejected { .. } => {
                     self.comments.close_unknown(&mut self.edits, save)?
                 }
-                _ => anyhow::bail!("recovery has no terminal comment outcome"),
+                _ => crate::error::bail!("recovery has no terminal comment outcome"),
             }
             self.pending_comment = None;
         } else if let CommentResult::Confirmed { state } = result {
@@ -201,7 +201,7 @@ impl ReviewDocument {
             }
             CommentResult::Rejected { .. } => {}
             CommentResult::OutcomeUnknown { .. } => {
-                anyhow::bail!("unknown comment outcome cannot acknowledge a draft")
+                crate::error::bail!("unknown comment outcome cannot acknowledge a draft")
             }
         }
         draft.into_patch(super::DraftOwner::Published)
@@ -499,7 +499,7 @@ impl ReviewDocument {
         match settlement {
             CommentSettlement::Load { target, anchor } => {
                 let Some(CommentResult::Reconciled { state: Some(state) }) = result else {
-                    anyhow::bail!("comment load omitted remote body");
+                    crate::error::bail!("comment load omitted remote body");
                 };
                 state.validate(&target)?;
                 let (comment, _) = self
@@ -514,7 +514,7 @@ impl ReviewDocument {
             }
             CommentSettlement::Reconcile { target, comment } => {
                 let Some(CommentResult::Reconciled { state }) = result else {
-                    anyhow::bail!("comment reconciliation omitted observation");
+                    crate::error::bail!("comment reconciliation omitted observation");
                 };
                 if let Some(state) = state {
                     state.validate(&target)?;

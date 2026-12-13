@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_provider_api::{CompletedTurn, TurnAddress, TurnEvent, TurnUsageReport};
 
 use super::{
@@ -56,7 +56,7 @@ pub(super) fn apply_read(
             record.restore_message_entry_settlement(entry);
             record.metrics.observed_elapsed_ms = previous_elapsed;
             rejected?;
-            anyhow::bail!("read rows lost their addressed owner")
+            crate::error::bail!("read rows lost their addressed owner")
         }
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -221,17 +221,17 @@ pub fn apply_plan_edit(
     document: &PlanDocument,
     request: PlanEditRequest,
 ) -> Result<PlanEditResult> {
-    anyhow::ensure!(
+    crate::error::ensure!(
         request.plan_id == document.plan_id,
         "plan id does not match active document"
     );
-    anyhow::ensure!(
+    crate::error::ensure!(
         request.expected_version == document.version,
         "plan version conflict: expected {}, current {}",
         request.expected_version,
         document.version
     );
-    anyhow::ensure!(
+    crate::error::ensure!(
         !request.mutation.is_empty(),
         "plan edit requires a mutation"
     );
@@ -267,7 +267,7 @@ pub fn rename_added_entity(
         .iter()
         .find(|entity| entity.name == entity_name)
         .with_context(|| format!("program entity `{entity_name}` does not exist"))?;
-    anyhow::ensure!(
+    crate::error::ensure!(
         entity.action == EntityChangeAction::Add,
         "only newly added plan entities can be renamed"
     );
@@ -625,7 +625,7 @@ fn plan_mutation_error(
     message: String,
     expected_shape: MutationExpectation,
     hint: impl Into<String>,
-) -> anyhow::Error {
+) -> crate::PlanError {
     PlanMutationError {
         path,
         code: code.to_owned(),

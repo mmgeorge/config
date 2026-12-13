@@ -8,7 +8,7 @@ pub enum RenameError {
     #[error("invalid rename payload: {0}")]
     Json(#[from] serde_json::Error),
     #[error("invalid target: {0}")]
-    Target(#[source] anyhow::Error),
+    Target(#[from] super::request::TargetError),
 }
 
 /// Carry only the fields required by each editor preparation operation.
@@ -62,7 +62,7 @@ impl TryFrom<SymbolInput> for Request {
         }
         Ok(Request::Symbol {
             workspace,
-            target: target.try_into().map_err(RenameError::Target)?,
+            target: target.try_into()?,
             new_name,
         })
     }

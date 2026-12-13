@@ -6,7 +6,7 @@
 
 use std::fs::{self, OpenOptions};
 
-use anyhow::Result;
+use forge_harness::error::Result;
 use forge_harness::{
     session::{HarnessSession, SessionStore},
     storage::{SqliteStore, objects, reclaim_pending_objects, state},
@@ -30,7 +30,7 @@ fn unsupported_history_preserves_the_original_revision_and_session() -> Result<(
             SqliteStore::read_only(root.path()),
         ] {
             let error = result.err().expect("accepted incompatible history");
-            let message = format!("{error:#}");
+            let message = forge_harness::storage::distinct_cause_message(&error);
             assert!(
                 message.contains(&format!("schema version {version} is incompatible")),
                 "{message}"

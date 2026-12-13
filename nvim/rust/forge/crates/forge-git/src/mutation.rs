@@ -4,8 +4,8 @@ use crate::identity::{GitStorageId, WorktreeId};
 pub struct OperationId(pub(crate) u64);
 
 impl OperationId {
-    pub fn from_value(value: u64) -> anyhow::Result<Self> {
-        anyhow::ensure!(
+    pub fn from_value(value: u64) -> crate::error::Result<Self> {
+        crate::error::ensure!(
             value <= 9_007_199_254_740_991,
             "invalid operation identifier"
         );

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::declaration::DeclarationDiagnosticKind;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_syntax::syntax::{
     AlgorithmReference, DeclarationCalls, DeclarationOverview, DeclarationPosition,
     DeclarationPresentation, LanguageSpec, SyntaxError, SyntaxLanguage, algorithm_diff_reference,
@@ -199,7 +199,7 @@ impl CallPresentation {
             return Ok(folding);
         }
         let folding = forge_syntax::syntax::DeclarationFolding::analyze(path, &self.plain)
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            .map_err(|error| crate::error::rejected!("{error:?}"))?;
         Ok(self.folding.get_or_init(|| folding))
     }
 }
@@ -346,7 +346,7 @@ pub fn algorithm_reference(
             algorithm_diff_reference(change, offset as usize, column)
         }
     };
-    let Some(reference) = reference.map_err(|error| anyhow::anyhow!("{error:?}"))? else {
+    let Some(reference) = reference.map_err(|error| crate::error::rejected!("{error:?}"))? else {
         return Ok(None);
     };
     let functions = crate::analysis::callables(path, declarations)?;
@@ -468,7 +468,7 @@ pub fn present(path: &str, text: &str, calls: &[FunctionBody]) -> Result<Arc<Cal
 
 fn build_presentation(path: &str, text: &str, calls: &[FunctionBody]) -> Result<CallPresentation> {
     let presentation =
-        DeclarationOverview::present(path, text).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        DeclarationOverview::present(path, text).map_err(|error| crate::error::rejected!("{error:?}"))?;
     let mut result = insert(path, &presentation.text, calls, true)?;
     for position in result.declaration.source.iter_mut().flatten() {
         *position = presentation
@@ -657,7 +657,7 @@ pub fn visibility<'source>(
     }
     let modes =
         forge_syntax::syntax::DeclarationVisibility::analyze_modes(path, &presentation.plain)
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            .map_err(|error| crate::error::rejected!("{error:?}"))?;
     let modes = modes.map(|visibility| forge_syntax::syntax::DeclarationVisibility {
         rows: presentation
             .plain_row
@@ -739,7 +739,7 @@ pub(crate) fn validate_behaviors(
                         );
                     }
                 }
-                Err(error) => anyhow::bail!("{path}: {}: {error}", function.owner),
+                Err(error) => crate::error::bail!("{path}: {}: {error}", function.owner),
             }
         }
     }
@@ -792,7 +792,7 @@ impl std::fmt::Display for DeclarationStructureError {
 impl std::error::Error for DeclarationStructureError {}
 
 /// Build a structure error for the zero-based row `index`.
-fn structure_error(index: usize, message: impl Into<String>) -> anyhow::Error {
+fn structure_error(index: usize, message: impl Into<String>) -> crate::PlanError {
     DeclarationStructureError {
         line: index + 1,
         message: message.into(),
@@ -848,7 +848,7 @@ fn protected_declaration_lines(
     lines: &[&str],
 ) -> Result<std::collections::BTreeSet<usize>> {
     let regions = DeclarationCalls::protected_regions(path, text)
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        .map_err(|error| crate::error::rejected!("{error:?}"))?;
     if !lines
         .iter()
         .any(|line| matches!(line.trim(), "Algorithm" | "Change"))
@@ -895,7 +895,7 @@ fn protected_declaration_lines(
         declarations.push('\n');
     }
     Ok(DeclarationCalls::protected_regions(path, &declarations)
-        .map_err(|error| anyhow::anyhow!("{error:?}"))?
+        .map_err(|error| crate::error::rejected!("{error:?}"))?
         .into_iter()
         .flatten()
         .collect())

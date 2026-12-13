@@ -23,7 +23,7 @@ pub enum CheckOwnerFailure {
     Unavailable,
     StaleScope,
     ConflictingRequest,
-    Worker(anyhow::Error),
+    Worker(crate::ExchangeError),
 }
 
 impl std::fmt::Display for CheckOwnerFailure {

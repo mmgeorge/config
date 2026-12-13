@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_syntax::syntax::{DeclarationContract, DeclarationOverview};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};

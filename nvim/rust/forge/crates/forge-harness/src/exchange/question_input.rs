@@ -132,7 +132,7 @@ impl QuestionInputs {
     }
 }
 
-fn directed_delivery_settled(services: &OwnerServices, id: &str) -> anyhow::Result<bool> {
+fn directed_delivery_settled(services: &OwnerServices, id: &str) -> crate::error::Result<bool> {
     use crate::provider::submission::SendAttemptState;
     Ok(services
         .submissions
@@ -149,7 +149,7 @@ pub(super) fn pending_reply(
     services: &OwnerServices,
     active: Option<&crate::provider::InvocationScope>,
     in_flight: impl Fn(&str) -> bool,
-) -> anyhow::Result<Option<InputMessage>> {
+) -> crate::error::Result<Option<InputMessage>> {
     use forge_provider_api::forge::TurnKind;
 
     for message in services.pending.snapshot() {
@@ -178,8 +178,8 @@ pub(super) fn pending_reply(
             TurnKind::QuestionResponse { response } => (response, &[][..]),
             TurnKind::QuestionBatch { responses } => responses
                 .split_first()
-                .ok_or_else(|| anyhow::anyhow!("pending question reply batch is empty"))?,
-            _ => anyhow::bail!("pending question reply has a different provider input kind"),
+                .ok_or_else(|| crate::error::HarnessError::Rejected(format!("pending question reply batch is empty")))?,
+            _ => crate::error::bail!("pending question reply has a different provider input kind"),
         };
         let task = services.tasks.current()?;
         let disposition = services.questions.reply_disposition(
@@ -222,7 +222,7 @@ pub(super) fn delivery_is_current(
     services: &OwnerServices,
     message: &InputMessage,
     direct: bool,
-) -> anyhow::Result<bool> {
+) -> crate::error::Result<bool> {
     if direct && services.pending.contains(&message.id) {
         if let InputPurpose::Question {
             task_id,
@@ -275,7 +275,7 @@ pub(super) fn delivery_is_current(
 /// A plan or exchange clarification uses its existing discussion model and exact target.
 pub(super) fn pending_clarification(
     services: &OwnerServices,
-) -> anyhow::Result<Option<InputMessage>> {
+) -> crate::error::Result<Option<InputMessage>> {
     for pending in services.pending.snapshot() {
         let payload = pending.decode()?;
         if matches!(&payload, PendingPayload::ManagedMessage(_)) {
@@ -308,7 +308,7 @@ pub(super) fn pending_delivery_ready(
     services: &OwnerServices,
     id: &str,
     active: Option<&crate::provider::InvocationScope>,
-) -> anyhow::Result<bool> {
+) -> crate::error::Result<bool> {
     services
         .submissions
         .pending_delivery_ready(services.observer.session_id(), id, active)
@@ -317,7 +317,7 @@ pub(super) fn pending_delivery_ready(
 /// Build the reserved question continuation only while its original source still owns it.
 pub(super) fn pending_explicit_continuation(
     services: &OwnerServices,
-) -> anyhow::Result<Option<InputMessage>> {
+) -> crate::error::Result<Option<InputMessage>> {
     let Some(input) = services.questions.explicit_continuation()? else {
         return Ok(None);
     };
@@ -343,7 +343,7 @@ pub(super) fn pending_explicit_continuation(
     ))
 }
 
-fn directed_delivery_ready(services: &OwnerServices, id: &str) -> anyhow::Result<bool> {
+fn directed_delivery_ready(services: &OwnerServices, id: &str) -> crate::error::Result<bool> {
     use crate::provider::submission::SendAttemptState;
     Ok(services
         .submissions
@@ -358,7 +358,7 @@ fn directed_delivery_ready(services: &OwnerServices, id: &str) -> anyhow::Result
 pub(super) fn pending_continuation(
     services: &OwnerServices,
     input: &crate::input::InputSnapshot,
-) -> anyhow::Result<Option<InputMessage>> {
+) -> crate::error::Result<Option<InputMessage>> {
     if services.tasks.current()?.is_some()
         || crate::input::questions_block_task_work(input, &services.questions)?
     {
@@ -379,7 +379,7 @@ pub(super) fn pending_continuation(
     let resident = services
         .presentation
         .lock()
-        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
         .resident_exchange(&exchange)
         .filter(|source| source.session_id == session_id)
         .map(|source| source.prompt.clone());
@@ -416,12 +416,12 @@ pub(super) fn pending_continuation(
 /// that would redraw the exchange, so the owner redraws it after each committed question change
 /// and before acknowledging the change. The redraw keeps the retained session status and takes
 /// no broker lock, because a caller may hold the broker while it waits for the acknowledgement.
-pub(super) fn present_question_change(services: &OwnerServices) -> anyhow::Result<()> {
+pub(super) fn present_question_change(services: &OwnerServices) -> crate::error::Result<()> {
     let exchange_id = {
         let presentation = services
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
         let Some(presented) = presentation.unfinished_exchange() else {
             return Ok(());
         };
@@ -431,7 +431,7 @@ pub(super) fn present_question_change(services: &OwnerServices) -> anyhow::Resul
     let mut presentation = services
         .presentation
         .lock()
-        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
     let Some(presented) = presentation
         .unfinished_exchange()
         .filter(|exchange| exchange.id == exchange_id)
@@ -457,11 +457,11 @@ pub(crate) enum QuestionInputError {
     #[cfg(test)]
     ObservationLost,
     #[error("question state is unavailable")]
-    QuestionState(#[source] anyhow::Error),
+    QuestionState(#[source] crate::error::HarnessError),
     #[error("question input journal is unavailable")]
-    InputState(#[source] anyhow::Error),
+    InputState(#[source] crate::error::HarnessError),
     #[error("question continuation source is unavailable")]
-    SourceState(#[source] anyhow::Error),
+    SourceState(#[source] crate::error::HarnessError),
     #[error("question continuation lost its original request")]
     SourceMissing,
     #[error("question notification could not be encoded")]

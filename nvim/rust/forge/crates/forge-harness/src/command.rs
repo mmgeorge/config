@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_protocol::message::{Request, Response};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
@@ -206,7 +206,7 @@ impl SessionCoordinator {
         let mut record = self
             .record
             .lock()
-            .map_err(|_| anyhow::anyhow!("command receipt lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("command receipt lock poisoned")))?;
         if let Some(existing) = record.get(&identity.id) {
             ensure!(
                 existing.request.method == request.method
@@ -251,7 +251,7 @@ impl SessionCoordinator {
         let mut record = self
             .record
             .lock()
-            .map_err(|_| anyhow::anyhow!("command receipt lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("command receipt lock poisoned")))?;
         let entry = record.get_mut(id).context("command receipt is missing")?;
         if entry.attempt != attempt {
             return Ok(());
@@ -267,7 +267,7 @@ impl SessionCoordinator {
         let record = self
             .record
             .lock()
-            .map_err(|_| anyhow::anyhow!("command receipt lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("command receipt lock poisoned")))?;
         let Some(entry) = record.get(id) else {
             return Ok(Response::success(
                 request_id,

@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_buffer::block::{
     BufferBlock, Decoration, StatusHint, StatusPresentation, TargetRange, TextPosition, TextRange,
 };
@@ -255,7 +255,7 @@ impl StatusDocument {
         let (current, action) = self
             .action
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("status is not actionable"))?;
+            .ok_or_else(|| crate::error::HarnessError::Rejected(format!("status is not actionable")))?;
         ensure!(current == target, "status action changed");
         Ok(action.clone())
     }

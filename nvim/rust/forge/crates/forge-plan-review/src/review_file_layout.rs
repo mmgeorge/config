@@ -54,7 +54,7 @@ struct Edge {
 pub(super) fn order(
     design: &DeclarationDesign,
     included: &HashSet<String>,
-) -> anyhow::Result<Vec<ReviewFile>> {
+) -> crate::error::Result<Vec<ReviewFile>> {
     let mut source = design
         .parsed()?
         .proposed

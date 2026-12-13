@@ -209,7 +209,7 @@ pub(super) fn capture_steering_interrupt(
         let presentation = controller
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
         crate::input::interrupt_candidates(
             Some(exchange_id),
             presentation.live_exchange(exchange_id.as_str()),

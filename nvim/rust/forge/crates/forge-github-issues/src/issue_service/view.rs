@@ -1,6 +1,6 @@
 use super::IssueDocumentService;
 use crate::issue::IssueEffect;
-use anyhow::Result;
+use crate::error::Result;
 use forge_buffer::{
     identity::{DocumentId, ViewId},
     input::DocumentInput,

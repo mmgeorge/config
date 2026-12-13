@@ -264,7 +264,8 @@ mod tests {
     };
 
     #[test]
-    fn exact_cases_preserve_distinct_tasks_and_reject_module_ids() -> anyhow::Result<()> {
+    fn exact_cases_preserve_distinct_tasks_and_reject_module_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
         let selection = forge_checks::adapter::vitest_cases(&[
             "case:2_0".into(),
             "case:1_0".into(),
@@ -285,17 +286,18 @@ mod tests {
 
     /// Observe progress before EOF and isolate two simultaneous reporter streams.
     #[tokio::test]
-    async fn vitest_streams_cases_before_exit_and_isolates_runs() -> anyhow::Result<()> {
+    async fn vitest_streams_cases_before_exit_and_isolates_runs()
+    -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::timeout(Duration::from_secs(3), async {
             tokio::try_join!(reporter_run("first"), reporter_run("second"))?;
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, Box<dyn std::error::Error>>(())
         })
         .await??;
         Ok(())
     }
 
     /// Exercise the IPC reader against a peer that waits for live progress before finishing.
-    async fn reporter_run(id: &str) -> anyhow::Result<()> {
+    async fn reporter_run(id: &str) -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::Builder::new().prefix("fv").tempdir()?;
         let (endpoint, listener) = endpoint_bind(directory.path())?;
         let token = Uuid::new_v4();
@@ -331,11 +333,11 @@ mod tests {
                  {{\"event\":\"complete\"}}\n"
             );
             socket.write_all(final_records.as_bytes()).await?;
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, Box<dyn std::error::Error>>(())
         };
         let read = async {
             events_read(listener, &context, token, &mut events).await?;
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, Box<dyn std::error::Error>>(())
         };
         tokio::try_join!(read, report)?;
         assert_eq!(events.progress().total, Some(1));

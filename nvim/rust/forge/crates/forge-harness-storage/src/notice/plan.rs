@@ -3,7 +3,7 @@ use std::path::Path;
 
 use crate::artifact::record::{ArtifactId, artifact_get, artifact_put};
 use crate::objects::ObjectStore;
-use anyhow::{Context, Result};
+use crate::{Context, Result};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 /// Save the exact review discussion associated with a displayed plan revision.

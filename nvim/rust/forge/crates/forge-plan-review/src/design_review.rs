@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_buffer::block::{
     BlockAnchor, BlockMetadata, BufferBlock, Decoration, TargetRange, TextChunk, TextPosition,
     TextRange,
@@ -578,7 +578,7 @@ fn attach_walkthrough_documentation(
         }
         projected.push(block);
     }
-    anyhow::ensure!(
+    crate::error::ensure!(
         detached.is_empty(),
         "walkthrough documentation destination is missing"
     );
@@ -1385,7 +1385,7 @@ fn rows(
             }
         }
         if inspection {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 locations.steps.is_empty(),
                 "walkthrough declaration rows are unavailable in {path}"
             );
@@ -2886,8 +2886,8 @@ fn pointer(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn spacing_cleanup_keeps_blank_walkthrough_anchors() -> anyhow::Result<()> {
-        let row = |id: &str, text: &str| -> anyhow::Result<_> {
+    fn spacing_cleanup_keeps_blank_walkthrough_anchors() -> crate::error::Result<()> {
+        let row = |id: &str, text: &str| -> crate::error::Result<_> {
             Ok(super::BufferBlock {
                 id: super::BlockId(id.into()),
                 text: super::BufferText::from_rows([text])?,
@@ -2931,7 +2931,7 @@ mod tests {
     use forge_plan::test_selection::PlanTestCase;
 
     #[test]
-    fn walkthrough_reunites_a_signature_with_its_detached_doc_comment() -> anyhow::Result<()> {
+    fn walkthrough_reunites_a_signature_with_its_detached_doc_comment() -> crate::error::Result<()> {
         use forge_diff::display::{DisplayHunk, DisplayRow, DisplaySource};
         use forge_syntax::source::{SourceCoordinate, SourceSide};
 
@@ -3010,8 +3010,8 @@ mod tests {
 
     #[test]
     fn detached_documentation_moves_above_the_signature_and_hides_its_empty_hunk()
-    -> anyhow::Result<()> {
-        let block = |id: &str, text: &str| -> anyhow::Result<_> {
+    -> crate::error::Result<()> {
+        let block = |id: &str, text: &str| -> crate::error::Result<_> {
             Ok(super::BufferBlock {
                 id: super::BlockId(id.into()),
                 text: super::BufferText::from_rows([text])?,
@@ -3066,7 +3066,7 @@ mod tests {
     }
 
     #[test]
-    fn file_headings_show_only_declaration_deltas_and_read_legacy_summaries() -> anyhow::Result<()>
+    fn file_headings_show_only_declaration_deltas_and_read_legacy_summaries() -> crate::error::Result<()>
     {
         use forge_plan::DeclarationDesign;
         use forge_plan::design::{DeclarationDelta, PlanFileSummary};
@@ -3118,7 +3118,7 @@ mod tests {
     }
 
     #[test]
-    fn file_heading_omits_each_zero_count() -> anyhow::Result<()> {
+    fn file_heading_omits_each_zero_count() -> crate::error::Result<()> {
         use forge_plan::design::DeclarationDelta;
         let presenter = forge_diff_view::presentation::DiffPresenter::new(Default::default());
         for ([added, modified, removed], expected) in [

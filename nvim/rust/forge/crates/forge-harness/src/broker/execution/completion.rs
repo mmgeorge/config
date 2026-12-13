@@ -80,7 +80,7 @@ impl HarnessBroker {
             }
             execution::admission::ClarificationContext::Plan { plan_id } => {
                 let mut plan = self.resident_foreground_plan()?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     plan.id == *plan_id,
                     "active plan changed after clarification"
                 );
@@ -303,7 +303,7 @@ impl HarnessBroker {
             admission,
         } = dispatch
         else {
-            anyhow::bail!("native completion has no running owner");
+            crate::error::bail!("native completion has no running owner");
         };
         if let Some(timeout) = transaction.native.watchdog.timeout()? {
             if transaction.collection.is_none() {
@@ -512,7 +512,7 @@ impl HarnessBroker {
         // Close parent admission before checkpoint work can make this exchange terminal.
         // Retain queued, undispatched inputs for the final settlement to return safely.
         transaction.steering.active.retire();
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.host_settlement()
                 .as_ref()
                 .is_some_and(|cell| Arc::ptr_eq(cell, &transaction.settlement)),

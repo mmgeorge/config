@@ -26,8 +26,8 @@ impl<'de> serde::Deserialize<'de> for RootTarget {
     }
 }
 
-pub(crate) fn validate_root_control(value: Option<&RootTarget>) -> anyhow::Result<()> {
-    anyhow::ensure!(
+pub(crate) fn validate_root_control(value: Option<&RootTarget>) -> crate::error::Result<()> {
+    crate::error::ensure!(
         value.is_none(),
         "Root turn controls cannot address provider child threads. Use agent.message or agent.interrupt with a Harness child identity"
     );

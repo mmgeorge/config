@@ -25,6 +25,5 @@ tree-sitter-rust = { workspace = true }
 uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]
-anyhow = { workspace = true }
 futures-util = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

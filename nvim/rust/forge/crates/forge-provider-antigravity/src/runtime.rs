@@ -1,7 +1,17 @@
 use super::AcpKind as ProviderKind;
-use anyhow::{Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::path::Path;
+
+/// Explain why the configured Antigravity launcher cannot be resolved.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RuntimeError {
+    #[error("The standalone ACP server is retired. Remove the Antigravity command override to use agy acp.")]
+    RetiredStandaloneServer,
+    #[error("Antigravity CLI is unavailable. Install agy and make it available on PATH.")]
+    CliUnavailable,
+    #[error("Antigravity command override is unavailable. Correct the executable path or remove the override to use agy acp.")]
+    OverrideUnavailable,
+}
 
 /// Reports the resolved adapter launch independently of provider session state.
 pub struct RuntimeStatus {
@@ -50,24 +60,21 @@ impl AcpRuntime {
     }
 
     /// Resolve a launch command without implicitly downloading software.
-    pub fn resolve(&self) -> Result<RuntimeStatus> {
-        ensure!(
-            !self.command.first().is_some_and(|program| {
+    pub fn resolve(&self) -> Result<RuntimeStatus, RuntimeError> {
+        if self.command.first().is_some_and(|program| {
                 Path::new(program)
                     .file_stem()
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name.eq_ignore_ascii_case("agy_acp_server"))
-            }),
-            "The standalone ACP server is retired. Remove the Antigravity command override to use agy acp."
-        );
+            }) {
+            return Err(RuntimeError::RetiredStandaloneServer);
+        }
         let status = self.status();
         if !status.available {
             if self.command.first().is_some_and(|program| program == "agy") {
-                bail!("Antigravity CLI is unavailable. Install agy and make it available on PATH.");
+                return Err(RuntimeError::CliUnavailable);
             }
-            bail!(
-                "Antigravity command override is unavailable. Correct the executable path or remove the override to use agy acp."
-            );
+            return Err(RuntimeError::OverrideUnavailable);
         }
         Ok(status)
     }

@@ -10,7 +10,7 @@ use crate::{
     },
     turn::{ToolAddress, ToolKind},
 };
-use anyhow::{Context, Result, bail, ensure};
+use crate::error::{Context, Result, bail, ensure};
 use forge_harness_storage::tool::runtime::{
     Snapshot, find_snapshot, late_clock, persist_snapshot, retain_final_details, retain_input,
     retain_late_outcome, save_snapshot, settled,

@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use gix::bstr::ByteSlice;
 use gix::{
     attrs::{State, StateRef},
@@ -113,14 +113,12 @@ impl ConversionSession {
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         let mut verified = Self::new(local, repository, check)?;
-        ensure!(
-            self.configuration == verified.configuration,
-            "configuration changed during canonical conversion"
-        );
-        ensure!(
-            self.index_stamp == verified.index_stamp,
-            "index changed during canonical conversion"
-        );
+        if self.configuration != verified.configuration {
+            return Err(crate::GitError::ConfigurationChangedDuringCanonicalConversion);
+        }
+        if self.index_stamp != verified.index_stamp {
+            return Err(crate::GitError::IndexChangedDuringCanonicalConversion);
+        }
         for (path, expected) in &self.used {
             check()?;
             let attributes = resolve_attribute_states(
@@ -131,10 +129,9 @@ impl ConversionSession {
                 verified.info.as_deref(),
                 check,
             )?;
-            ensure!(
-                *expected == attribute_digest(&attributes)?,
-                "attributes changed during canonical conversion"
-            );
+            if *expected != attribute_digest(&attributes)? {
+                return Err(crate::GitError::AttributesChangedDuringCanonicalConversion);
+            }
         }
         check()
     }
@@ -242,14 +239,14 @@ impl ConversionSession {
                         *buffer = object.detach().data;
                         Ok(Some(()))
                     })();
-                    result.map_err(anyhow::Error::into_boxed_dyn_error)
+                    result.map_err(Into::into)
                 },
             )?;
             match outcome {
                 ToGitOutcome::Unchanged(_) => None,
                 ToGitOutcome::Buffer(converted) => Some(converted.to_vec()),
                 ToGitOutcome::Process(_) => {
-                    anyhow::bail!("canonical conversion unexpectedly selected an external process")
+                    crate::error::bail!("canonical conversion unexpectedly selected an external process")
                 }
             }
         };
@@ -387,24 +384,21 @@ pub(super) fn verify_context(
     check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
     reload(local, repository, check)?;
-    ensure!(
-        identity.configuration == configuration_digest(local)?,
-        "configuration changed during canonical conversion"
-    );
-    ensure!(
-        identity.index == read_index_stamp(&repository.index, check)?,
-        "index changed during canonical conversion"
-    );
+    if identity.configuration != configuration_digest(local)? {
+        return Err(crate::GitError::ConfigurationChangedDuringCanonicalConversion);
+    }
+    if identity.index != read_index_stamp(&repository.index, check)? {
+        return Err(crate::GitError::IndexChangedDuringCanonicalConversion);
+    }
     let (pipeline, _) = local.filter_pipeline(None)?;
     let (_, mut cache) = pipeline.into_parts();
     let info = read_info(repository, check)?;
     let selection =
         resolve_attributes(local, repository, path, &mut cache, info.as_deref(), check)?;
     let attribute = &selection.attribute;
-    ensure!(
-        identity.attributes == attribute_digest(attribute)?,
-        "attributes changed during canonical conversion"
-    );
+    if identity.attributes != attribute_digest(attribute)? {
+        return Err(crate::GitError::AttributesChangedDuringCanonicalConversion);
+    }
     check()
 }
 

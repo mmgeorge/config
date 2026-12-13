@@ -2,7 +2,7 @@ use crate::{
     exchange::{ConversationSection, Exchange},
     session::HarnessSession,
 };
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use std::path::{Path, PathBuf};
 
 /// Reads committed history without initializing schemas, hydrating output, or acquiring ownership.

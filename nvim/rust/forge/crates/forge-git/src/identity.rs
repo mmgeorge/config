@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 /// Identifies one worktree's private Git directory, independently of shared refs.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

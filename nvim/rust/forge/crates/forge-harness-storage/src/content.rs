@@ -1,4 +1,5 @@
-use anyhow::{Result, ensure};
+use crate::{Result};
+use crate::ensure;
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// A page and its continuation in the offset unit used to request it.
@@ -19,7 +20,7 @@ pub fn read_bytes(
     ensure!(limit > 0, "content page must contain at least one byte");
     let start = i64::try_from(offset)?
         .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("content offset exceeds SQLite integer range"))?;
+        .ok_or_else(|| crate::storage_error!("content offset exceeds SQLite integer range"))?;
     let (content, total) = connection
         .prepare_cached(
             "SELECT substr(CAST(body AS BLOB), ?2, ?3), length(CAST(body AS BLOB))

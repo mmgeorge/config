@@ -89,6 +89,8 @@ mod catalog;
 mod client_generation;
 mod compaction;
 mod error;
+mod failure;
+use failure::CopilotError;
 mod events;
 mod file_change;
 #[cfg(test)]

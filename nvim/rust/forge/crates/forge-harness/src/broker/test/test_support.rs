@@ -2,7 +2,7 @@ use super::super::{
     Exchange, HarnessBroker, InitializeRequest, ProviderEvent, ProviderLaunch, SessionEvent,
 };
 use super::FixedClock;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use std::path::Path;
 use std::sync::Arc;
 /// Create normalized completed message observations for a supplied turn.
@@ -84,7 +84,7 @@ pub(super) fn admit_child_fixture(
         crate::storage::SqliteStore::admit_manual_agent_task,
     )? {
         crate::agent::AgentCommit::Admitted(work) => work,
-        crate::agent::AgentCommit::Existing(_) => anyhow::bail!("fixture reused a child admission"),
+        crate::agent::AgentCommit::Existing(_) => crate::error::bail!("fixture reused a child admission"),
     };
     broker.agent_registry.insert(admission.agent.clone());
     Ok(admission)
@@ -208,7 +208,7 @@ impl HarnessBroker {
         {
             return Ok(());
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             task.agent_id == agent_id && scope.owner() == self.managed_execution_owner(owner),
             "fixture turn belongs to another assignment",
         );

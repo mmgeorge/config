@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::identity::TargetId;
 use forge_buffer::{
     block::{BlockAnchor, BufferBlock, ContentLayout, TextPosition},

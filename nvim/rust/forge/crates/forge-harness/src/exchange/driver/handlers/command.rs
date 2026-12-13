@@ -666,9 +666,8 @@ impl ExchangeDriver {
                     Err(error) => {
                         let steering_unsent = matches!(&error, OperationFailure::SteeringUnsent(_));
                         if let OperationFailure::Validation(error) = error {
-                            if error
-                                .downcast_ref::<crate::provider::ProviderError>()
-                                .is_some_and(configuration_waits_for_child)
+                            if matches!(error.kind(), crate::error::HarnessError::ProviderError(provider_error)
+                                if configuration_waits_for_child(provider_error))
                                 && let Command::ConfigureSession(
                                     crate::exchange::command::ConfigurationChange::Settings(patch),
                                 ) = &run.command.record.request.command
@@ -683,20 +682,14 @@ impl ExchangeDriver {
                                 });
                             }
 
-                            let reason = error
-                                .downcast_ref::<ConfigurationRejection>()
-                                .cloned()
-                                .or_else(|| {
-                                    error.downcast_ref::<crate::provider::ProviderError>().map(
-                                        |error| {
-                                            ConfigurationRejection::provider(
-                                            forge_provider_api::ProviderOperation::ThreadConfigure,
-                                            error,
-                                        )
-                                        },
-                                    )
-                                })
-                                .unwrap_or(ConfigurationRejection::Unavailable);
+                            let reason = match error.kind() {
+                                crate::error::HarnessError::ConfigurationRejection(reason) => reason.clone(),
+                                crate::error::HarnessError::ProviderError(provider_error) => ConfigurationRejection::provider(
+                                    forge_provider_api::ProviderOperation::ThreadConfigure,
+                                    provider_error,
+                                ),
+                                _ => ConfigurationRejection::Unavailable,
+                            };
                             self.commands.finish(
                                 run.command,
                                 Err(CommandFailure::ConfigurationRejected(reason)),

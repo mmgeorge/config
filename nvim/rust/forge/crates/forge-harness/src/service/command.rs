@@ -258,7 +258,7 @@ impl SessionController {
                 | Command::ConfigureSession(_)
                 | Command::CompactContext(_)
                 | Command::CancelExchange(_) => {
-                    anyhow::bail!("input outcome does not match command family")
+                    crate::error::bail!("input outcome does not match command family")
                 }
             },
         };

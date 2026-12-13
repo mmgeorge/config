@@ -2,7 +2,7 @@
 #![allow(clippy::disallowed_methods)]
 //! Seeds a disposable mock Harness session with real captured language fixtures.
 
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::plan::{DeclarationDesign, DeclarationFile, FunctionBody, PlanFileStore};
 use forge_harness::storage::SqliteStore;
 use forge_syntax::syntax::{DeclarationCalls, DeclarationOverview};
@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 fn main() -> Result<()> {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
-    anyhow::ensure!(
+    forge_harness::error::ensure!(
         arguments.len() == 5,
         "expected data directory, workspace, session, plan, language"
     );
@@ -25,7 +25,7 @@ fn main() -> Result<()> {
         "typescript" => &["src/main.ts", "src/model.ts"],
         "lua" => &["main.lua", "model.lua"],
         "behavior" | "tests" | "flows" => &["src/change.rs"],
-        _ => anyhow::bail!("unsupported fixture language"),
+        _ => forge_harness::error::bail!("unsupported fixture language"),
     };
     let files = PlanFileStore::new(&data, &workspace)?;
     let mut document = files.read_working_document(session, plan)?;
@@ -44,9 +44,9 @@ fn main() -> Result<()> {
     for path in paths {
         let source = std::fs::read_to_string(workspace.join(path))?;
         let text = DeclarationOverview::extract(path, &source)
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            .map_err(|error| forge_harness::HarnessError::Rejected(format!("{error:?}")))?;
         let callables = DeclarationCalls::extract(path, &source, false)
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            .map_err(|error| forge_harness::HarnessError::Rejected(format!("{error:?}")))?;
         // Captured baselines record no references, so only the proposal carries behaviors.
         let changed = callables
             .into_iter()

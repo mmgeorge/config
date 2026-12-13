@@ -3,7 +3,8 @@ use super::ExchangeOwner;
 use crate::artifact::record::{ArtifactId, artifact_get, artifact_put};
 use crate::identity::row_id;
 use crate::objects::ObjectStore;
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use forge_exchange::ExchangeNode;
 use forge_plan::implementation_report::ImplementationReport;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -91,7 +92,7 @@ pub fn record(
         report: Some(report),
     } = history.node
     else {
-        anyhow::bail!("implementation report has no prepared immutable content");
+        crate::bail!("implementation report has no prepared immutable content");
     };
     ensure!(
         id == &format!("{}:implementation-report", exchange.id),

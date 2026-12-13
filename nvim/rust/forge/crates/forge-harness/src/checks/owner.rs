@@ -240,7 +240,7 @@ impl CheckSupervisor {
         &self,
         exchange: &crate::exchange::Exchange,
         event: &forge_provider_api::ProviderEvent,
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> crate::error::Result<Vec<String>> {
         use forge_provider_api::{
             AgentMessageRole, ItemEvent, ItemStart, MessageClassification, MessageItemEvent,
             ProviderEvent,
@@ -266,8 +266,8 @@ impl CheckSupervisor {
     pub(crate) fn pending_exchange_checks(
         &self,
         exchange: &crate::exchange::Exchange,
-    ) -> anyhow::Result<Vec<String>> {
-        anyhow::ensure!(
+    ) -> crate::error::Result<Vec<String>> {
+        crate::error::ensure!(
             exchange.session_id == self.session_id,
             "check dependency crosses sessions"
         );
@@ -278,7 +278,7 @@ impl CheckSupervisor {
     fn indexed_tool_receipts(
         &self,
         exchange_id: Option<&str>,
-    ) -> anyhow::Result<Option<Vec<CheckToolReceipt>>> {
+    ) -> crate::error::Result<Option<Vec<CheckToolReceipt>>> {
         if !crate::storage::state::database(&self.data_root).exists() {
             return Ok(None);
         }
@@ -322,7 +322,7 @@ impl CheckOwnerRuns {
     }
 
     /// Publish only changes to the owner's waiting check selections.
-    pub(crate) fn publish_queue(&mut self, sink: &SessionUpdateSink) -> anyhow::Result<()> {
+    pub(crate) fn publish_queue(&mut self, sink: &SessionUpdateSink) -> crate::error::Result<()> {
         let queued = self.queued.iter().map(|check| &check.run);
         if queued.clone().map(|run| &run.id).eq(&self.published_queue) {
             return Ok(());
@@ -447,7 +447,7 @@ impl CheckOwnerRuns {
         if let Err(error) = receipt_commit {
             let message = format!("could not retain queued check receipt: {error:#}");
             let settled = self.runner.finish_queued(run, sink.as_ref(), Some(error));
-            let _ = reply.send(Err(CheckOwnerFailure::Worker(anyhow::anyhow!(message))));
+            let _ = reply.send(Err(CheckOwnerFailure::Worker(crate::error::HarnessError::from(message))));
             return settled.map_err(CheckOwnerFailure::Worker);
         }
         let run_id = run.id.clone();
@@ -524,7 +524,7 @@ impl CheckOwnerRuns {
                         .and_then(|result| {
                             result
                                 .map(|_| ())
-                                .map_err(|error| CheckOwnerFailure::Worker(anyhow::anyhow!(error)))
+                                .map_err(|error| CheckOwnerFailure::Worker(crate::error::HarnessError::from(error)))
                         }),
                     Err(settled) => settled,
                 };
@@ -567,10 +567,10 @@ impl CheckOwnerRuns {
         }
         if !failures.is_empty() {
             failures.sort_unstable();
-            return Err(CheckOwnerFailure::Worker(anyhow::anyhow!(
+            return Err(CheckOwnerFailure::Worker(crate::error::HarnessError::Rejected(format!(
                 "could not cancel check runs: {}",
                 failures.join(", ")
-            )));
+            ))));
         }
         Ok(())
     }
@@ -613,11 +613,11 @@ impl CheckOwnerRuns {
     }
 }
 
-fn write_receipt(path: &std::path::Path, receipt: &impl Serialize) -> anyhow::Result<()> {
+fn write_receipt(path: &std::path::Path, receipt: &impl Serialize) -> crate::error::Result<()> {
     use std::io::Write;
     let directory = path
         .parent()
-        .ok_or_else(|| anyhow::anyhow!("check receipt has no parent"))?;
+        .ok_or_else(|| crate::error::HarnessError::Rejected(format!("check receipt has no parent")))?;
     std::fs::create_dir_all(directory)?;
     let temporary = directory.join(format!(".receipt-{}.tmp", uuid::Uuid::new_v4()));
     let mut file = std::fs::OpenOptions::new()
@@ -637,7 +637,7 @@ fn write_receipt(path: &std::path::Path, receipt: &impl Serialize) -> anyhow::Re
 
 /// Encode an admitted tool receipt for a held check.
 #[cfg(test)]
-pub(super) fn admitted_receipt(scope: &InvocationScope, run_id: &str) -> anyhow::Result<Vec<u8>> {
+pub(super) fn admitted_receipt(scope: &InvocationScope, run_id: &str) -> crate::error::Result<Vec<u8>> {
     Ok(crate::codec::to_vec(&CheckToolReceipt {
         scope: scope.clone(),
         call_id: ToolCallId::new(run_id)?,
@@ -650,10 +650,10 @@ pub(super) fn admitted_receipt(scope: &InvocationScope, run_id: &str) -> anyhow:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::Context;
+    use crate::error::Context;
 
     #[tokio::test]
-    async fn queued_fix_preserves_start_order() -> anyhow::Result<()> {
+    async fn queued_fix_preserves_start_order() -> crate::error::Result<()> {
         let root = tempfile::tempdir()?;
         crate::checks::configure_fixture(root.path());
         let broker = crate::broker::HarnessBroker::initialize(
@@ -669,7 +669,7 @@ mod tests {
             crate::provider::ThreadOwner::root(&owner.runner.session_id),
             "exchange",
         );
-        let command = |purpose, id| -> anyhow::Result<_> {
+        let command = |purpose, id| -> crate::error::Result<_> {
             let request = RunRequest::Selected(super::super::SelectedChecks {
                 purpose,
                 ..Default::default()

@@ -184,10 +184,10 @@ pub enum SettingsReply {
 
 impl SettingsReply {
     /// Require the complete settings result for a normal catalog request.
-    pub fn settings(self) -> anyhow::Result<SettingsView> {
+    pub fn settings(self) -> crate::error::Result<SettingsView> {
         match self {
             Self::Settings(view) => Ok(*view),
-            Self::Features(_) => anyhow::bail!("expected a layered settings report"),
+            Self::Features(_) => crate::error::bail!("expected a layered settings report"),
         }
     }
 }

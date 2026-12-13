@@ -66,7 +66,7 @@ async fn direct_document_changes_share_the_idle_session_batch() -> Result<()> {
             let frame = output.recv().await?.context("visual publisher closed")?;
             let event: SessionEvent = frame.decode()?;
             if event.event == "document_changed" {
-                return Ok::<_, anyhow::Error>(event);
+                return Ok::<_, crate::error::HarnessError>(event);
             }
         }
     })

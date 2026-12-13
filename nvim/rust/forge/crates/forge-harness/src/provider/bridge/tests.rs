@@ -16,7 +16,7 @@ use std::{
 
 #[tokio::test]
 async fn missing_attachment_refuses_before_native_handoff_and_can_be_reprepared()
--> anyhow::Result<()> {
+-> crate::error::Result<()> {
     use forge_provider_api::input::ImageAttachmentDelivery;
 
     let directory = tempfile::tempdir()?;
@@ -604,7 +604,7 @@ fn provider_request(root: &std::path::Path) -> ProviderRequest {
 async fn bridge(
     root: &std::path::Path,
     native: Arc<BridgeFixtureProvider>,
-) -> Result<ProviderBridge, anyhow::Error> {
+) -> Result<ProviderBridge, crate::error::HarnessError> {
     let descriptor = native.descriptor();
     crate::storage::layout::prepare(root)?;
     Ok(ProviderBridge::new(
@@ -621,7 +621,7 @@ fn admit_turn_start(
     request: &ProviderRequest,
     provider: &forge_provider_api::ProviderId,
     label: &str,
-) -> anyhow::Result<forge_provider_api::InvocationScope> {
+) -> crate::error::Result<forge_provider_api::InvocationScope> {
     use crate::session::SessionStore;
     use crate::storage::{SqliteStore, test};
 
@@ -648,7 +648,7 @@ fn admit_turn_start(
 /// Keep both indexed streams until provider-wide collection resolves the ownership conflict.
 #[tokio::test]
 async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_cleanup()
--> anyhow::Result<()> {
+-> crate::error::Result<()> {
     use crate::session::SessionStore;
 
     let stage = std::sync::Mutex::new("open original");
@@ -823,13 +823,13 @@ async fn indexed_duplicate_binding_preserves_original_registry_and_quarantines_c
                 .await
                 .is_err()
         );
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, crate::error::HarnessError>(())
     }
     .await
 }
 
 /// Verify collection, foreground ownership and the returned proof for one native refusal.
-async fn assert_native_rejection(rejection: ProviderError, unconsumed: bool) -> anyhow::Result<()> {
+async fn assert_native_rejection(rejection: ProviderError, unconsumed: bool) -> crate::error::Result<()> {
     let root = tempfile::tempdir()?;
     let native = BridgeFixtureProvider::new(false);
     *native.input_failure.lock().unwrap() = Some(rejection.clone());
@@ -885,7 +885,7 @@ async fn assert_native_rejection(rejection: ProviderError, unconsumed: bool) -> 
 }
 
 #[tokio::test]
-async fn rejection_releases_only_input_proven_unsent() -> anyhow::Result<()> {
+async fn rejection_releases_only_input_proven_unsent() -> crate::error::Result<()> {
     let failure = ProviderFailure::new(
         ProviderOperation::TurnStart,
         ProviderFailureKind::WrongInvocation,
@@ -908,7 +908,7 @@ async fn rejection_releases_only_input_proven_unsent() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> anyhow::Result<()> {
+async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> crate::error::Result<()> {
     use crate::permissions::document::{CATEGORY_TOOL, PermissionDecision};
     use crate::provider::approval_view::ApprovalAnswer;
 
@@ -1068,7 +1068,7 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> any
     effect
         .reply
         .send(Ok(crate::provider::LiveHostCommit::Committed))
-        .map_err(|_| anyhow::anyhow!("callback lost its commit waiter"))?;
+        .map_err(|_| crate::error::HarnessError::Rejected(format!("callback lost its commit waiter")))?;
     let reply = pending.await?;
     assert_eq!(concurrent.await?.message, reply.message);
     invocation.cancel();
@@ -1083,7 +1083,7 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> any
 
 /// Release an unchanged writer rejection before the next explicit resume.
 #[tokio::test]
-async fn provider_error_message_active_writer_conflict_releases_resume() -> anyhow::Result<()> {
+async fn provider_error_message_active_writer_conflict_releases_resume() -> crate::error::Result<()> {
     for message in [
         Some("thread fixture-thread already has an active writer"),
         None,
@@ -1138,7 +1138,7 @@ async fn provider_error_message_active_writer_conflict_releases_resume() -> anyh
 
 /// Shutdown interrupts a pending open before awaiting its shared admission guard.
 #[tokio::test]
-async fn shutdown_revokes_pending_open_before_waiting_for_admission() -> anyhow::Result<()> {
+async fn shutdown_revokes_pending_open_before_waiting_for_admission() -> crate::error::Result<()> {
     for (provisional, uncertain) in [(true, false), (false, true)] {
         let root = tempfile::tempdir()?;
         let native = BridgeFixtureProvider::new(false);
@@ -1181,7 +1181,7 @@ fn session_request(root: &std::path::Path, session: &str) -> ProviderRequest {
 
 /// A configure that cannot get its owner's admission gives up at its deadline and leaves the queue.
 #[tokio::test(start_paused = true)]
-async fn configure_admission_wait_ends_at_its_deadline() -> anyhow::Result<()> {
+async fn configure_admission_wait_ends_at_its_deadline() -> crate::error::Result<()> {
     let root = tempfile::tempdir()?;
     let native = BridgeFixtureProvider::new(false);
     native.open_blocked.store(true, Ordering::Release);
@@ -1244,7 +1244,7 @@ fn root_path_owned(bridge: &ProviderBridge) -> std::path::PathBuf {
 /// refused, or one whose receiver is gone, ends the wait instead of holding admission forever.
 #[tokio::test(start_paused = true)]
 async fn close_watermark_ends_when_the_owner_refuses_or_drops_a_published_event()
--> anyhow::Result<()> {
+-> crate::error::Result<()> {
     for receiver_dropped in [false, true] {
         let root = tempfile::tempdir()?;
         let native = BridgeFixtureProvider::new(false);
@@ -1305,7 +1305,7 @@ async fn close_watermark_ends_when_the_owner_refuses_or_drops_a_published_event(
 async fn restart_after_forced_stop_with_a_streamed_event(
     root: &std::path::Path,
     native: &Arc<BridgeFixtureProvider>,
-) -> anyhow::Result<(Result<(), ProviderError>, Option<String>, usize)> {
+) -> crate::error::Result<(Result<(), ProviderError>, Option<String>, usize)> {
     let bound = std::time::Duration::from_secs(600);
     let poll = std::time::Duration::from_secs(1);
     let provider = Arc::new(bridge(root, native.clone()).await?);
@@ -1367,7 +1367,7 @@ async fn restart_after_forced_stop_with_a_streamed_event(
 /// the stop failed with "provider event delivery closed; cleanup: provider ThreadClose failed",
 /// which left the session unavailable for its lifetime.
 #[tokio::test(start_paused = true)]
-async fn restart_after_streamed_event_respects_forced_termination_result() -> anyhow::Result<()> {
+async fn restart_after_streamed_event_respects_forced_termination_result() -> crate::error::Result<()> {
     for fails in [false, true] {
         let root = tempfile::tempdir()?;
         let native = BridgeFixtureProvider::new(true);

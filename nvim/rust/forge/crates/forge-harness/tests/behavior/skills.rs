@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::{
     Harness,
     permissions::{
@@ -125,12 +125,14 @@ fn skill_grants_require_literal_contained_reads_or_script_launches() -> Result<(
         .expect_err("redirection reached policy evaluation");
     assert!(
         matches!(
-            error
-                .downcast_ref::<forge_provider_api::permissions::CommandAnalysisError>()
-                .map(|e| &e.failure),
-            Some(forge_shell::shell::CommandAnalysisFailure::Unsupported(_))
+            error.kind(),
+            forge_harness::HarnessError::CommandAnalysisError(error)
+                if matches!(
+                    &error.failure,
+                    forge_shell::shell::CommandAnalysisFailure::Unsupported(_)
+                )
         ),
-        "{error:#}"
+        "{error}"
     );
 
     set_permission_rule(&mut rules, CATEGORY_READ, &script, Deny)?;

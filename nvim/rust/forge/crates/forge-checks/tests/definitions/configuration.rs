@@ -6,7 +6,7 @@ use forge_checks::{
 };
 use std::collections::BTreeMap;
 
-fn check_file<T: serde::Serialize>(checks: Vec<T>) -> anyhow::Result<Vec<u8>> {
+fn check_file<T: serde::Serialize>(checks: Vec<T>) -> forge_checks::error::Result<Vec<u8>> {
     #[derive(serde::Serialize)]
     struct Project<T> {
         checks: Vec<T>,
@@ -15,7 +15,7 @@ fn check_file<T: serde::Serialize>(checks: Vec<T>) -> anyhow::Result<Vec<u8>> {
 }
 
 /// Exercise the saved configuration reader, including validation of each named entry.
-pub(super) fn read_definition(check: impl serde::Serialize) -> anyhow::Result<Definition> {
+pub(super) fn read_definition(check: impl serde::Serialize) -> forge_checks::error::Result<Definition> {
     let workspace = tempfile::tempdir()?;
     let root = workspace.path();
     std::fs::create_dir(root.join(".forge"))?;
@@ -29,7 +29,7 @@ pub(super) fn read_definition(check: impl serde::Serialize) -> anyhow::Result<De
 
 /// Prefer the dedicated file, including an explicit empty list, and surface parse errors.
 #[test]
-fn check_document_prefers_dedicated_file_over_legacy_settings() -> anyhow::Result<()> {
+fn check_document_prefers_dedicated_file_over_legacy_settings() -> forge_checks::error::Result<()> {
     let workspace = tempfile::tempdir()?;
     let root = workspace.path();
     let unit = Definition::for_builtin("unit", Builtin::RustNextest)?;
@@ -54,7 +54,7 @@ fn check_document_prefers_dedicated_file_over_legacy_settings() -> anyhow::Resul
 /// Read shared definitions and helper digests through `.forge`, but not through nested links.
 #[cfg(unix)]
 #[test]
-fn check_document_reads_a_linked_forge_directory() -> anyhow::Result<()> {
+fn check_document_reads_a_linked_forge_directory() -> forge_checks::error::Result<()> {
     let workspace = tempfile::tempdir()?;
     let shared = tempfile::tempdir()?;
     let config = shared.path().join("checks.json");
@@ -140,7 +140,7 @@ fn adapter_configuration_errors_name_the_check_and_original_cause() {
 
 /// Preserve legacy configuration when reporting the required upgrade.
 #[test]
-fn legacy_checks_are_rejected_without_rewriting_the_file() -> anyhow::Result<()> {
+fn legacy_checks_are_rejected_without_rewriting_the_file() -> forge_checks::error::Result<()> {
     #[derive(serde::Serialize)]
     struct LegacyProject {
         checks: BTreeMap<String, Check>,

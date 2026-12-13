@@ -1,5 +1,5 @@
 use crate::objects::ObjectStore;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -108,7 +108,7 @@ impl CheckpointCapture {
 
     fn check(&self, cancellation: &ReadCancellation) -> Result<()> {
         cancellation.check()?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             !self
                 .admission
                 .guard
@@ -164,30 +164,30 @@ impl GitCheckpoint {
         let result = tokio::task::spawn_blocking(move || {
             let result = (|| {
                 let current_progress = RestoreJournal::progress(&objects, &preview.session_id)?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     current_progress == expected_progress,
                     "restore journal changed while waiting for repository ownership"
                 );
                 let retained_preview =
                     RestorePreview::load(&objects, &preview.session_id, &preview.id)?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     retained_preview == preview,
                     "restore preview changed while waiting for repository ownership"
                 );
                 let mut journal = if resume {
                     let journal = RestoreJournal::load(&objects, &preview.session_id)?
                         .context("restore journal is missing")?;
-                    anyhow::ensure!(journal.preview.id == preview.id, "restore journal changed");
+                    crate::error::ensure!(journal.preview.id == preview.id, "restore journal changed");
                     journal
                 } else {
                     if let Some(journal) = RestoreJournal::load(&objects, &preview.session_id)? {
-                        anyhow::ensure!(
+                        crate::error::ensure!(
                             journal.state == super::restore::RestoreState::Complete
                                 || preview.recovery_of.as_deref()
                                     == Some(journal.preview.id.as_str()),
                             "an interrupted restore requires recovery"
                         );
-                        anyhow::ensure!(
+                        crate::error::ensure!(
                             journal.preview.id != preview.id,
                             "restore preview was already applied"
                         );
@@ -195,7 +195,7 @@ impl GitCheckpoint {
                     RestoreJournal::begin(&objects, preview)?
                 };
                 journal.apply(&objects, &mut || {
-                    anyhow::ensure!(
+                    crate::error::ensure!(
                         !admission.guard.as_ref().unwrap().cancellation_requested(),
                         "restore cancelled; recovery required"
                     );
@@ -316,7 +316,7 @@ impl GitCheckpoint {
         let previous = self
             .cache
             .lock()
-            .map_err(|_| anyhow::anyhow!("checkpoint cache poisoned"))?
+            .map_err(|_| crate::error::rejected!("checkpoint cache poisoned"))?
             .clone();
         if let Some(previous) = &previous
             && previous.complete
@@ -418,7 +418,7 @@ impl GitCheckpoint {
                             }
                         }
                         Content::Stored(id) => {
-                            anyhow::ensure!(
+                            crate::error::ensure!(
                                 objects.path(id)?.is_file(),
                                 "cached raw checkpoint object is missing: {id}"
                             );
@@ -457,9 +457,7 @@ impl GitCheckpoint {
                     match objects.capture_file(&path, &self.workspace, base, &mut check) {
                         Ok(captured) => captured,
                         Err(error)
-                            if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                                error.kind() == std::io::ErrorKind::NotFound
-                            }) && fs::symlink_metadata(&path).is_err_and(|error| {
+                            if matches!(error.kind(), crate::CheckpointError::Io(source) if source.kind() == std::io::ErrorKind::NotFound) && fs::symlink_metadata(&path).is_err_and(|error| {
                                 error.kind() == std::io::ErrorKind::NotFound
                             }) =>
                         {
@@ -570,7 +568,7 @@ impl GitCheckpoint {
         *self
             .cache
             .lock()
-            .map_err(|_| anyhow::anyhow!("checkpoint cache poisoned"))? = Some(Arc::new(cached));
+            .map_err(|_| crate::error::rejected!("checkpoint cache poisoned"))? = Some(Arc::new(cached));
         Ok(record)
     }
 }
@@ -677,7 +675,7 @@ async fn checkpoint_diff_matching(
                 priority: WorkPriority::Foreground,
             })
             .await
-            .map_err(|error| anyhow::anyhow!("checkpoint comparison failed: {error:?}"))?;
+            .map_err(|error| crate::error::rejected!("checkpoint comparison failed: {error:?}"))?;
         let before_header = if before_id.is_some() {
             before_name.as_str()
         } else {

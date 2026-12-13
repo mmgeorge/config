@@ -6,7 +6,7 @@ use std::{
     time::SystemTime,
 };
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 
 use super::{LineStats, ObjectState, PathRecord, PathState, PreparedAnalysis, WorktreeStamp};
 use crate::{RepositoryPath, resolve_argument};

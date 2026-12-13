@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_buffer::{
     block::BufferBlock, identity::BlockId, node::NodeLifecycle, width::WidthProfile,
 };

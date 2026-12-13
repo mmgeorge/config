@@ -28,16 +28,18 @@ pub(super) fn sdk_failure(
 pub(super) fn contextual_failure(
     operation: ProviderOperation,
     kind: ProviderFailureKind,
-    error: &anyhow::Error,
+    error: &(dyn std::error::Error + 'static),
 ) -> ProviderError {
-    let message = error
-        .downcast_ref::<github_copilot_sdk::Error>()
-        .and_then(sdk_message)
-        .or_else(|| {
-            error
-                .downcast_ref::<ProviderError>()
-                .and_then(ProviderError::message)
-        });
+    let message = std::iter::successors(Some(error), |cause| cause.source()).find_map(|cause| {
+        cause
+            .downcast_ref::<github_copilot_sdk::Error>()
+            .and_then(sdk_message)
+            .or_else(|| {
+                cause
+                    .downcast_ref::<ProviderError>()
+                    .and_then(ProviderError::message)
+            })
+    });
     ProviderError::from_failure(
         ProviderFailure::new(operation, kind),
         message.map(str::to_owned),

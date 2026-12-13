@@ -5,14 +5,14 @@ use crate::broker::ForegroundCollection;
 use crate::exchange::Exchange;
 use crate::exchange::command::InputId;
 use crate::provider::InvocationScope;
-use anyhow::Result;
+use crate::error::Result;
 
 /// Reject a stale selection even if the selected exchange is still resident.
 pub(in crate::broker) fn validate_target(
     current: Option<&Exchange>,
     selected: &Exchange,
 ) -> Result<()> {
-    anyhow::ensure!(
+    crate::error::ensure!(
         current.is_some_and(|exchange| exchange.id == selected.id),
         "selected cancellation exchange changed"
     );
@@ -38,7 +38,7 @@ pub(in crate::broker) fn validate_restart(
     parked: &Exchange,
     scope: &InvocationScope,
 ) -> Result<()> {
-    anyhow::ensure!(
+    crate::error::ensure!(
         parked.id == scope.exchange_id.as_str()
             && parked.is_waiting()
             && owns_last_turn(parked, scope),

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_buffer::block::Decoration;
 use forge_buffer::width::WidthProfile;
 use serde::Serialize;

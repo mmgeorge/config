@@ -20,7 +20,7 @@ fn repository() -> tempfile::TempDir {
 
 /// Missing ordinary blob content must still fail verification instead of becoming a pointer.
 #[test]
-fn check_identity_rejects_missing_file_blobs() -> anyhow::Result<()> {
+fn check_identity_rejects_missing_file_blobs() -> crate::error::Result<()> {
     let repository = repository();
     let data = Arc::new(tempfile::tempdir()?);
     let objects = ObjectStore::with_lease(Arc::clone(&data))?;
@@ -88,7 +88,7 @@ fn interrupted_restore_resumes_from_durable_file_states() {
         journal
             .apply(&objects, &mut || {
                 calls += 1;
-                anyhow::ensure!(calls < 2, "cancelled");
+                crate::error::ensure!(calls < 2, "cancelled");
                 Ok(())
             })
             .is_err()

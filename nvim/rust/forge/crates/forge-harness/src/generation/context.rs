@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_git::store::RepositoryStore;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -65,7 +65,7 @@ impl BackgroundContext {
         let current = Self::read(store, &self.workspace).await?;
         ensure!(
             current.head == self.head && current.branch == self.branch,
-            "repository changed during commit comparison"
+            crate::HarnessError::ComparisonChanged
         );
         Ok(())
     }

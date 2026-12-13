@@ -6,7 +6,8 @@ use crate::{
     state_code::{OpeningKind, StateCode},
     turn::record::Lifecycle,
 };
-use anyhow::{Result, ensure};
+use crate::{Result};
+use crate::ensure;
 use forge_exchange::{
     ExchangeState,
     input::{InputId, PromptId},
@@ -177,7 +178,7 @@ pub fn allocate_turn(
 mod tests {
     use super::*;
     use crate::identity::{read_id, read_optional_id};
-    use anyhow::Context;
+    use crate::Context;
     use rusqlite::{
         Connection, Transaction,
         hooks::{AuthAction, AuthContext, Authorization},

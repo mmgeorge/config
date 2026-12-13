@@ -4791,11 +4791,11 @@ mod tests {
     use super::*;
 
     use crate::provider::{PromptMode, ProviderLaunch};
-    use anyhow::Context;
+    use crate::error::Context;
 
     /// Receipts prevent repeated edits, reject changed documents, and distinguish validation failure.
     #[test]
-    fn plan_effect_receipts_fence_replay_and_ambiguous_mutation() -> anyhow::Result<()> {
+    fn plan_effect_receipts_fence_replay_and_ambiguous_mutation() -> crate::error::Result<()> {
         let cell = Arc::new(SettlementCell::default());
         let first = HostEffectId {
             batch_revision: 1,
@@ -4843,7 +4843,7 @@ mod tests {
 
     /// Durable commit evidence repairs a lost acknowledgement without repeating mutation.
     #[test]
-    fn terminal_receipt_reconciles_ambiguous_effect_and_publication_once() -> anyhow::Result<()> {
+    fn terminal_receipt_reconciles_ambiguous_effect_and_publication_once() -> crate::error::Result<()> {
         let cell = Arc::new(SettlementCell::default());
         let id = HostEffectId {
             batch_revision: 1,
@@ -4886,7 +4886,7 @@ mod tests {
 
     /// Native completion and collected no-start both wait for host collection and effect commit.
     #[tokio::test]
-    async fn native_terminal_waits_for_settlement_and_host_effect_commit() -> anyhow::Result<()> {
+    async fn native_terminal_waits_for_settlement_and_host_effect_commit() -> crate::error::Result<()> {
         for not_started in [false, true] {
             let directory = tempfile::tempdir()?;
             let provider: Arc<Provider> = crate::provider::build(
@@ -5032,7 +5032,7 @@ mod tests {
                 .try_recv()
                 .context("collected invocation did not enqueue its terminal result")?
             else {
-                anyhow::bail!("collection enqueued an unexpected delivery");
+                crate::error::bail!("collection enqueued an unexpected delivery");
             };
             assert!(reply.send(*result).is_ok());
             let ready = response.await??;

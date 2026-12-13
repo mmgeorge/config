@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_buffer::identity::{DocumentId, ViewId};
 use forge_diff::{cache::CacheLimits, engine::DiffEngine};
 use forge_git::store::RepositoryStore;
@@ -77,7 +77,9 @@ async fn background_hosts_keep_separate_conversations_and_reopen_each_others_his
     };
     let opened = writer.timeline(timeline(open("writer"))).await?;
     let Some(BackgroundPresentation::Open(opened)) = opened.presentation() else {
-        anyhow::bail!("missing writer transcript");
+        return Err(forge_harness::HarnessError::Rejected(
+            "missing writer transcript".into(),
+        ));
     };
     let revision = opened.transcript.revision;
     let second = reader.generate(request().await?).await?;
@@ -92,13 +94,17 @@ async fn background_hosts_keep_separate_conversations_and_reopen_each_others_his
         }))
         .await?;
     let Some(BackgroundPresentation::Sync(synced)) = synced.presentation() else {
-        anyhow::bail!("missing writer sync");
+        return Err(forge_harness::HarnessError::Rejected(
+            "missing writer sync".into(),
+        ));
     };
     assert!(!synced.patch.is_empty() || synced.snapshot.is_some());
     writer.shutdown().await?;
     let reopened = reader.timeline(timeline(open("reader"))).await?;
     let Some(BackgroundPresentation::Open(reopened)) = reopened.presentation() else {
-        anyhow::bail!("missing reopened transcript");
+        return Err(forge_harness::HarnessError::Rejected(
+            "missing reopened transcript".into(),
+        ));
     };
     assert!(
         reopened

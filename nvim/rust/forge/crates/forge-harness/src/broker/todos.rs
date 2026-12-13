@@ -3,7 +3,7 @@
 use super::{ForegroundTransaction, HarnessBroker, OwnerObservation, native_turn_address};
 use crate::buffer::session::SessionPresentation;
 use crate::provider::{HarnessEvent, NativeBindingStatus, Provider, ProviderError, ScopeOwner};
-use anyhow::Result;
+use crate::error::Result;
 use forge_provider_api::{BindingId, ProviderEvent, Todo, TurnAddress, TurnEvent};
 use futures_util::future::{BoxFuture, MaybeDone, maybe_done};
 use std::pin::Pin;
@@ -74,7 +74,7 @@ impl TodoRefresh {
     fn publish(&self, todos: &[Todo]) -> Result<()> {
         self.presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .set_todos(todos)
     }
 }

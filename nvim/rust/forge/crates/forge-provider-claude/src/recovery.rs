@@ -10,6 +10,45 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+/// Classify persisted repair journal failures and transcript proof failures.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum RecoveryError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Persist(#[from] tempfile::PersistError),
+    #[error(transparent)]
+    Uuid(#[from] uuid::Error),
+    #[error(transparent)]
+    Join(#[from] tokio::task::JoinError),
+    #[error("Claude transcript is missing")]
+    MissingTranscript,
+    #[error("duplicate Claude transcript")]
+    DuplicateTranscript,
+    #[error("cycle in Claude transcript")]
+    TranscriptCycle,
+    #[error("missing Claude transcript parent")]
+    MissingParent,
+    #[error("later Claude input prevents repair")]
+    LaterInput,
+    #[error("retained Claude boundary is missing")]
+    MissingRetainedBoundary,
+    #[error("Claude cut crosses the retained boundary")]
+    CutCrossesRetainedBoundary,
+    #[error("unanswered Claude input lacks a verified cut")]
+    UnverifiedCut,
+    #[error("Claude branch changed without confirming repair")]
+    UnconfirmedBranchChange,
+    #[error("Claude refused stopped-input repair: {0}")]
+    RepairRefused(String),
+    #[error("Claude changed the pending repair boundary")]
+    RepairBoundaryChanged,
+    #[error("Claude did not save the repaired branch")]
+    RepairedBranchNotSaved,
+}
+
 #[derive(Clone)]
 pub(super) struct RepairJournal {
     record: PathBuf,
@@ -97,7 +136,7 @@ impl RepairJournal {
     }
 
     /// Persist stop intent before the CLI receives its interrupt.
-    pub(super) fn save(&self, intent: &RepairIntent) -> anyhow::Result<()> {
+    pub(super) fn save(&self, intent: &RepairIntent) -> Result<(), RecoveryError> {
         let parent = self
             .record
             .parent()
@@ -112,7 +151,7 @@ impl RepairJournal {
     }
 
     /// Read pending work and retain malformed records for diagnosis.
-    pub(super) fn load(&self) -> anyhow::Result<Option<RepairIntent>> {
+    pub(super) fn load(&self) -> Result<Option<RepairIntent>, RecoveryError> {
         match std::fs::File::open(&self.record) {
             Ok(file) => Ok(Some(serde_json::from_reader(file)?)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -121,7 +160,7 @@ impl RepairJournal {
     }
 
     /// Retire a repair after proving its saved effect.
-    pub(super) fn clear(&self) -> anyhow::Result<()> {
+    pub(super) fn clear(&self) -> Result<(), RecoveryError> {
         match std::fs::remove_file(&self.record) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -130,10 +169,10 @@ impl RepairJournal {
     }
 
     /// Inspect the persisted branch without treating an absent live target as a successful cut.
-    pub(super) fn status(&self, intent: &RepairIntent) -> anyhow::Result<RepairStatus> {
+    pub(super) fn status(&self, intent: &RepairIntent) -> Result<RepairStatus, RecoveryError> {
         let transcript = self
             .transcript()?
-            .ok_or_else(|| anyhow::anyhow!("Claude transcript is missing"))?;
+            .ok_or(RecoveryError::MissingTranscript)?;
         read_branch(BufReader::new(transcript), intent)
     }
 
@@ -144,7 +183,7 @@ impl RepairJournal {
         &self,
         checkpoint: &str,
         live_checkpoint: Option<&str>,
-    ) -> anyhow::Result<bool> {
+    ) -> Result<bool, RecoveryError> {
         let Ok(checkpoint) = Uuid::parse_str(checkpoint) else {
             return Ok(false);
         };
@@ -168,7 +207,7 @@ impl RepairJournal {
     }
 
     /// Open the sole transcript for this native conversation.
-    fn transcript(&self) -> anyhow::Result<Option<File>> {
+    fn transcript(&self) -> Result<Option<File>, RecoveryError> {
         let projects = match std::fs::read_dir(&self.projects) {
             Ok(projects) => projects,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -184,7 +223,9 @@ impl RepairJournal {
             let path = project.path().join(&filename);
             match File::open(path) {
                 Ok(file) => {
-                    anyhow::ensure!(transcript.is_none(), "duplicate Claude transcript");
+                    if transcript.is_some() {
+                        return Err(RecoveryError::DuplicateTranscript);
+                    }
                     transcript = Some(file);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -197,7 +238,7 @@ impl RepairJournal {
 
 impl TranscriptBranch {
     /// Follow the published main-branch leaf while retaining other entries for repair checks.
-    fn read(reader: impl BufRead) -> anyhow::Result<Self> {
+    fn read(reader: impl BufRead) -> Result<Self, RecoveryError> {
         let mut entries = HashMap::new();
         let mut tip = None;
         let mut published_tip = None;
@@ -229,10 +270,12 @@ impl TranscriptBranch {
         let mut seen = HashSet::new();
         let mut chain = Vec::new();
         while let Some(id) = cursor {
-            anyhow::ensure!(seen.insert(id), "cycle in Claude transcript");
+            if !seen.insert(id) {
+                return Err(RecoveryError::TranscriptCycle);
+            }
             let entry = entries
                 .get(&id)
-                .ok_or_else(|| anyhow::anyhow!("missing Claude transcript parent"))?;
+                .ok_or(RecoveryError::MissingParent)?;
             chain.push(id);
             cursor = entry.parent_uuid;
         }
@@ -246,7 +289,7 @@ impl TranscriptBranch {
 }
 
 /// Admit only a cut of an unanswered owned suffix on the published branch.
-fn read_branch(reader: impl BufRead, intent: &RepairIntent) -> anyhow::Result<RepairStatus> {
+fn read_branch(reader: impl BufRead, intent: &RepairIntent) -> Result<RepairStatus, RecoveryError> {
     let TranscriptBranch {
         entries,
         chain,
@@ -277,15 +320,18 @@ fn read_branch(reader: impl BufRead, intent: &RepairIntent) -> anyhow::Result<Re
             candidate.get_or_insert((id, retained_precedes_cut && intent.retained != Some(id)));
             last_input = Some(id);
         } else if entry.kind == "user" && !interrupt_marker(entry) {
-            anyhow::ensure!(candidate.is_none(), "later Claude input prevents repair");
+            if candidate.is_some() {
+                return Err(RecoveryError::LaterInput);
+            }
         }
     }
-    anyhow::ensure!(retained_precedes_cut, "retained Claude boundary is missing");
+    if !retained_precedes_cut {
+        return Err(RecoveryError::MissingRetainedBoundary);
+    }
     if let Some((target, preserves_boundary)) = candidate {
-        anyhow::ensure!(
-            preserves_boundary,
-            "Claude cut crosses the retained boundary"
-        );
+        if !preserves_boundary {
+            return Err(RecoveryError::CutCrossesRetainedBoundary);
+        }
         return Ok(RepairStatus::Cut {
             target,
             last_input: last_input.expect("a target establishes the last input"),
@@ -293,18 +339,16 @@ fn read_branch(reader: impl BufRead, intent: &RepairIntent) -> anyhow::Result<Re
     }
     // An absorbed steer belongs to the interrupted step, which the CLI already closed with its
     // interrupt marker; it never became a turn of its own, so there is nothing to cut.
-    anyhow::ensure!(
-        !intent.unanswered || confirmed_cut || absorbed_unanswered,
-        "unanswered Claude input lacks a verified cut"
-    );
-    anyhow::ensure!(
-        confirmed_cut
+    if intent.unanswered && !confirmed_cut && !absorbed_unanswered {
+        return Err(RecoveryError::UnverifiedCut);
+    }
+    if !(confirmed_cut
             || intent
                 .inputs
                 .iter()
-                .all(|id| !entries.contains_key(id) || seen.contains(id)),
-        "Claude branch changed without confirming repair"
-    );
+                .all(|id| !entries.contains_key(id) || seen.contains(id))) {
+        return Err(RecoveryError::UnconfirmedBranchChange);
+    }
     Ok(RepairStatus::Clean)
 }
 
@@ -321,7 +365,7 @@ fn interrupt_marker(entry: &Entry) -> bool {
 }
 
 /// Attach a safe local diagnostic to a recovery failure.
-pub(super) fn failure(operation: ProviderOperation, error: anyhow::Error) -> ProviderError {
+pub(super) fn failure(operation: ProviderOperation, error: RecoveryError) -> ProviderError {
     ProviderError::from_failure(
         ProviderFailure::new(operation, ProviderFailureKind::HistoryConflict),
         Some(error.to_string()),
@@ -379,7 +423,7 @@ mod tests {
         Blocks([crate::transport::wire::content::TextBlock; 1]),
     }
 
-    fn transcript_lines(records: &[Record]) -> anyhow::Result<String> {
+    fn transcript_lines(records: &[Record]) -> Result<String, RecoveryError> {
         Ok(records
             .iter()
             .map(serde_json::to_string)
@@ -389,7 +433,7 @@ mod tests {
 
     /// Inspect a versioned transcript captured across interrupted recovery and reopen.
     #[test]
-    fn stopped_repair_requires_persisted_branch_proof() -> anyhow::Result<()> {
+    fn stopped_repair_requires_persisted_branch_proof() -> Result<(), RecoveryError> {
         let fixture = tempfile::tempdir()?;
         let projects = fixture.path().join("projects");
         let project = projects.join("workspace");
@@ -463,7 +507,7 @@ mod tests {
     /// `queued_command` attachment only once the interrupt ended the tool. No user entry carries
     /// the steer, so requiring a cut failed the interrupt and every later open of the session.
     #[test]
-    fn a_steer_absorbed_into_an_interrupted_step_needs_no_cut() -> anyhow::Result<()> {
+    fn a_steer_absorbed_into_an_interrupted_step_needs_no_cut() -> Result<(), RecoveryError> {
         let prompt = Uuid::new_v4();
         let tool_result = Uuid::new_v4();
         let steer = Uuid::new_v4();

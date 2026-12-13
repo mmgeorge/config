@@ -729,7 +729,7 @@ impl ExchangeDriver {
                     let mut broker = broker.lock().await;
                     self.input_receipts
                         .observe_acceptance(services)
-                        .map_err(anyhow::Error::from)
+                        .map_err(crate::error::HarnessError::from)
                         .and_then(|()| broker.drain_session_events())
                 };
                 let observed = observed

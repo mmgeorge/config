@@ -5,7 +5,7 @@ use crate::{
     initialize,
     provider::MockProvider,
 };
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::{
     exchange::Exchange, protocol::session::NewSessionRequest, storage::SqliteStore,
 };
@@ -164,7 +164,7 @@ impl Test {
             ..NewSessionRequest::default()
         };
         let session = self.client.rpc(Some(&self.session), request).await?.session;
-        anyhow::ensure!(
+        forge_harness::ensure!(
             session.provider == provider,
             "unexpected fork provider: {}",
             session.provider
@@ -190,7 +190,7 @@ impl Test {
 
     /// Withdraw only if the input is still editable at its original revision.
     pub async fn withdraw(&mut self, input: QueuedInput) -> Result<()> {
-        anyhow::ensure!(
+        forge_harness::ensure!(
             input.session == self.session,
             "queued input belongs to another session"
         );
@@ -209,13 +209,13 @@ impl Test {
             )
             .await?;
         if let Some(error) = result.error {
-            anyhow::bail!("{error}")
+            forge_harness::bail!("{error}")
         }
         Ok(())
     }
 
     pub async fn settled(&self, submission: &Submission) -> Result<Exchange> {
-        anyhow::ensure!(
+        forge_harness::ensure!(
             self.session == submission.session,
             "submission belongs to another session"
         );

@@ -1,7 +1,7 @@
 use crate::workspace_lock::{
     RepositoryAccess, RepositoryExecution, RepositoryReservation, RepositoryScope,
 };
-use anyhow::Result;
+use crate::error::Result;
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -32,10 +32,10 @@ impl MutationReservation {
     pub(crate) fn validate(&self) -> Result<()> {
         self.0
             .lock()
-            .map_err(|_| anyhow::anyhow!("mutation reservation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("mutation reservation lock poisoned")))?
             .as_ref()
             .ok_or_else(|| {
-                anyhow::anyhow!("repository_scope_expired: mutation was already recorded")
+                crate::error::HarnessError::Rejected(format!("repository_scope_expired: mutation was already recorded"))
             })?
             .execution
             .validate()?;
@@ -47,7 +47,7 @@ impl MutationReservation {
         let mut reservation = self
             .0
             .lock()
-            .map_err(|_| anyhow::anyhow!("mutation reservation lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("mutation reservation lock poisoned")))?;
         if let Some(owned) = reservation.as_ref() {
             owned.published()?;
         }

@@ -6,9 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-anyhow = { workspace = true }
 dunce = { workspace = true }
 forge-provider-api = { workspace = true }
 forge-shell = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+thiserror = { workspace = true }

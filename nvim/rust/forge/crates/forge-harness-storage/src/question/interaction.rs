@@ -1,4 +1,5 @@
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use forge_exchange::question::{
@@ -309,7 +310,7 @@ fn save_display_answer(
             }
         }
         PlanQuestionResponse::Other { text } => QuestionAnswer::Other { text: text.clone() },
-        PlanQuestionResponse::Skipped => anyhow::bail!("skipped question has no answer text"),
+        PlanQuestionResponse::Skipped => crate::bail!("skipped question has no answer text"),
     };
     let text = forge_exchange::question::answer_text(content, &answer)?;
     let message_id = match previous {

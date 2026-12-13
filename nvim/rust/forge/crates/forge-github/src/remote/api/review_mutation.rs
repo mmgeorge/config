@@ -3,7 +3,7 @@ use std::{future::Future, pin::Pin};
 use super::{GraphQuery, MutationVariables, NodeVariables};
 use crate::review_api::RequestedReviewers;
 use crate::review_mutation::{DiffSide, ReviewEvent};
-use anyhow::Result;
+use crate::error::Result;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{ApiRequest, GithubClient, remote_result, request_not_sent};

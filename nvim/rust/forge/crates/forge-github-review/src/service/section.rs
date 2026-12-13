@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::identity::DocumentId;
 use forge_diff_view::presentation::file_review::{FileReviewSection, ReviewProgress};
 use forge_github::review_api::{
@@ -122,7 +122,7 @@ impl SectionCharge {
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes)
             })
-            .map_err(|_| anyhow::anyhow!("review section retained-byte accounting overflow"))?;
+            .map_err(|_| ReviewDocumentError::Invalid(format!("review section retained-byte accounting overflow")))?;
         Ok(Arc::new(Self { budget, bytes }))
     }
 }
@@ -384,7 +384,7 @@ impl ReviewService {
                         forge_syntax::workers::WorkBudget::new(0, None),
                     )
                     .map_err(|failure| {
-                        anyhow::anyhow!("review section analysis admission failed: {failure:?}")
+                        ReviewDocumentError::Invalid(format!("review section analysis admission failed: {failure:?}"))
                     })?;
                 let ticket = permit.ticket();
                 let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -407,7 +407,7 @@ impl ReviewService {
                                 normalize(section, record, number, &parent_node).map(Arc::new)
                             })
                             .collect::<Result<Vec<_>>>()?;
-                        Ok::<_, anyhow::Error>((
+                        Ok::<_, ReviewDocumentError>((
                             item,
                             bytes,
                             page.next_cursor,
@@ -483,7 +483,7 @@ impl ReviewService {
                     if let Some(fields) = fields {
                         document.refresh_fields(fields)?;
                     }
-                    Ok::<_, anyhow::Error>(candidate)
+                    Ok::<_, ReviewDocumentError>(candidate)
                 })();
                 match outcome {
                     Ok(candidate) => {
@@ -553,7 +553,7 @@ fn identity(id: ReviewId) -> Result<String> {
     match id {
         ReviewId::String(value) if !value.is_empty() => Ok(value),
         ReviewId::Number(value) if value > 0 => Ok(value.to_string()),
-        _ => anyhow::bail!("review record omitted stable identity"),
+        _ => crate::error::bail!("review record omitted stable identity"),
     }
 }
 
@@ -782,7 +782,7 @@ fn normalize(
                 }
             }
         }
-        _ => anyhow::bail!("review response does not match the requested section"),
+        _ => crate::error::bail!("review response does not match the requested section"),
     }
     Ok(item)
 }

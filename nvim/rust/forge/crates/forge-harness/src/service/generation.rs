@@ -5,7 +5,7 @@ use crate::{
     permissions::store::PermissionStore,
     provider::{self, TextGeneration, text_generation::PreparedGeneration},
 };
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_trace::TraceStore;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;

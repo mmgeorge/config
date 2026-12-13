@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_buffer::block::BufferBlock;
 use forge_buffer::block::{BlockMetadata, Decoration, TargetRange, TextPosition, TextRange};
 use forge_buffer::identity::{BlockId, TargetId};
@@ -74,7 +74,7 @@ struct ContextRow {
 
 /// Insert resolved context before layout, so the fence's ordinary border, syntax and selection
 /// cover the whole excerpt. Keep unresolved fences for the asynchronous syntax queue.
-fn project(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> anyhow::Result<()> {
+fn project(rendered: &mut RenderedMarkdown, cache: &ExcerptCache) -> crate::error::Result<()> {
     let block = &rendered.block.id;
     let owner = cache.fragment_owner.get(block).unwrap_or(block);
     let Some(resolved) = cache.fence.get(owner) else {

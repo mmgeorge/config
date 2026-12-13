@@ -1,6 +1,6 @@
 //! Authorize a resident exchange to continue under the same live owner.
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use rusqlite::TransactionBehavior;
 
 use crate::{

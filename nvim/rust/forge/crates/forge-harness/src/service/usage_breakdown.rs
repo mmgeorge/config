@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_protocol::message::{Request, Response};
 use forge_protocol::outbound::MessageSender;
 use forge_provider_api::ProviderSessionId;
@@ -238,7 +238,7 @@ pub(super) async fn saved(
     tokio::task::spawn_blocking(move || {
         let history = HistoryReader::current(&data_root)?;
         let usage = read_usage(&history, &session_id, view)?;
-        Ok::<_, anyhow::Error>(usage.report(view, Vec::new()))
+        Ok::<_, crate::error::HarnessError>(usage.report(view, Vec::new()))
     })
     .await?
 }

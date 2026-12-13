@@ -48,7 +48,7 @@ pub(crate) enum ReconnectError {
     #[error("reconnect owner response was not observed")]
     ObservationLost,
     #[error("reconnect snapshot could not be captured")]
-    Snapshot(#[source] anyhow::Error),
+    Snapshot(#[source] crate::error::HarnessError),
     #[error(transparent)]
     Publication(#[from] PublicationError),
 }
@@ -78,7 +78,7 @@ impl ReconnectError {
 
 /// Capture state at a coherent boundary in the live publication queue.
 pub(super) fn capture(
-    snapshot: impl FnOnce() -> anyhow::Result<crate::broker::BrokerSnapshot>,
+    snapshot: impl FnOnce() -> crate::error::Result<crate::broker::BrokerSnapshot>,
     services: &OwnerServices,
 ) -> Result<ReconnectSnapshot, ReconnectError> {
     let lease = services.publications.begin_reconciliation()?;

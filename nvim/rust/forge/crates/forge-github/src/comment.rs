@@ -1,7 +1,7 @@
 use crate::service::not_started;
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::pull_request::PullRequestTarget;

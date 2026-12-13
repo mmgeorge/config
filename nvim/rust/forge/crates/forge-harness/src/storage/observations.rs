@@ -1,7 +1,7 @@
 //! Read durable session facts independently of a live exchange or provider binding.
 
 use super::SqliteStore;
-use anyhow::Result;
+use crate::error::Result;
 use forge_harness_storage::{
     authored_prompt::PromptId,
     identity::{read_optional_id, row_id},

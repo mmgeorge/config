@@ -305,7 +305,7 @@ impl CopilotProvider {
             )
             .await
             .map_err(|error| {
-                error.downcast::<ProviderError>().unwrap_or_else(|error| {
+                error.into_provider().unwrap_or_else(|error| {
                     crate::error::contextual_failure(
                         ProviderOperation::ThreadOpen,
                         ProviderFailureKind::Initialization,

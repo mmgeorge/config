@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
 use super::design_document::DesignDocument;
-use anyhow::{Context, Result, bail, ensure};
+use crate::error::{Context, Result, bail, ensure};
 use forge_syntax::syntax::DeclarationOverview;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -463,7 +463,7 @@ impl DeclarationDesign {
             .config
             .validate_selection(&design.document.checks)?;
         for id in &design.document.disabled_checks {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 configuration
                     .config
                     .definitions
@@ -876,9 +876,9 @@ impl DeclarationDesign {
                 }
                 Err(error) => {
                     let (line, reason) =
-                        match error.downcast_ref::<super::calls::DeclarationStructureError>() {
-                            Some(structure) => (structure.line, structure.message.clone()),
-                            None => (1, format!("{error:#}")),
+                        match error.kind() {
+                            crate::PlanError::Structure(structure) => (structure.line, structure.message.clone()),
+                            _ => (1, format!("{error:#}")),
                         };
                     diagnostic.push(crate::declaration::DeclarationDiagnostic {
                         path: path.clone(),
@@ -1380,7 +1380,7 @@ fn patch_file(path: &str, original: &str, patch: &[&str]) -> Result<String> {
                 }
                 Some(b'-') => before.push(line[1..].to_owned()),
                 Some(b'+') => after.push(line[1..].to_owned()),
-                _ => anyhow::bail!("patch line must start with space, +, or -"),
+                _ => crate::error::bail!("patch line must start with space, +, or -"),
             }
             position += 1;
         }

@@ -9,7 +9,6 @@ mod steering;
 mod turns;
 mod usage;
 
-use anyhow::Result;
 use async_trait::async_trait;
 use forge_provider_api::provider::Provider;
 use forge_provider_api::submission::InputReceipt;
@@ -20,6 +19,8 @@ use peer::{
     PeerHandler, PeerLauncher, lifecycle, result_interrupted, result_success, success, text_message,
 };
 use std::sync::{Arc, Mutex};
+
+type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
 #[derive(Default)]
 struct ReceiptState {

@@ -4,7 +4,7 @@ use crate::{
     provider::ProviderRequest,
     storage::{PromptId, SqliteStore, writer::HistoryWriter},
 };
-use anyhow::Result;
+use crate::error::Result;
 pub(super) use forge_harness_storage::admission::{
     ExchangeAdmission, allocate_exchange, allocate_turn,
 };

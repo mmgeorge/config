@@ -1,7 +1,7 @@
 use super::super::{SessionController, SessionFixture};
 use super::bootstrap::{initialize, service};
 use crate::protocol::input::{ApplyInput, InputIntent};
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_protocol::outbound::MessageSender;
 use std::sync::Arc;
 
@@ -64,7 +64,7 @@ pub(super) async fn owner_transition_fixture() -> Result<OwnerTransitionFixture>
             MockResponseCommand::Wait {
                 id: match hold {
                     crate::provider::mock_response::MockReply::Held { id } => id,
-                    _ => anyhow::bail!("missing provider hold"),
+                    _ => crate::error::bail!("missing provider hold"),
                 },
             },
         )

@@ -1,5 +1,5 @@
 //! Check history projections against their owning SQLite rows.
-use anyhow::{Context, Result};
+use forge_harness_storage::{Context, Result};
 use forge_exchange::{ExchangeOutcome, metrics::context::TurnContext};
 use forge_harness_storage::{
     activity::{self, Activity, ActivityRow, DisplayKind, DisplayOrder},
@@ -131,7 +131,7 @@ fn saved_inspection_uses_local_entities_without_event_reads() -> Result<()> {
     assert_eq!(saved.completed_at_ms(), Some(9));
     assert!(inspection::exchange(&connection, directory.path(), "fork", "1")?.is_none());
     inspection::exchanges(&connection, directory.path(), "fork", |_| {
-        anyhow::bail!("fork must not enumerate its source exchange")
+        forge_harness_storage::bail!("fork must not enumerate its source exchange")
     })?;
     Ok(())
 }

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_git::{
     RepositoryPath,
     command::{CommandLimits, read_command},
@@ -224,7 +224,7 @@ fn decode_untracked(output: &[u8], requested: &[PathBuf]) -> Result<Vec<Entity>>
     for entry in &mut entity {
         if entry.file.is_empty() {
             let [path] = requested else {
-                anyhow::bail!("Sem batched entity filename is missing");
+                crate::error::bail!("Sem batched entity filename is missing");
             };
             entry.file = path
                 .to_str()

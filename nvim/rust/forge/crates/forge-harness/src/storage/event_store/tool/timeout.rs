@@ -4,7 +4,7 @@ use crate::buffer::tool_outcome::{timeout_line, timeout_notice_for};
 pub(in crate::storage::event_store) fn retain(
     connection: &rusqlite::Connection,
     exchange: &forge_exchange::Exchange,
-) -> anyhow::Result<()> {
+) -> crate::error::Result<()> {
     forge_harness_storage::tool::timeout::retain(
         connection,
         exchange,

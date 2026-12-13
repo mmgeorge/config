@@ -200,7 +200,7 @@ impl WalkthroughService {
                             DiffViewAction::TogglePresentation
                         })
                         .map_err(|failure| {
-                            anyhow::anyhow!("Walkthrough diff control failed: {failure:?}")
+                            crate::error::rejected!("Walkthrough diff control failed: {failure:?}")
                         })?,
                 ),
                 "source_expand" | "source_collapse" => {
@@ -208,7 +208,7 @@ impl WalkthroughService {
                     None
                 }
                 "demand" => None,
-                _ => anyhow::bail!("unsupported Walkthrough review input"),
+                _ => crate::error::bail!("unsupported Walkthrough review input"),
             };
             annotation.input.insert(input.view.clone(), input.sequence);
             (request, identity, operation)
@@ -258,7 +258,7 @@ impl WalkthroughService {
                         forge_syntax::workers::WorkBudget::new(bytes, None),
                     )
                     .map_err(|failure| {
-                        anyhow::anyhow!("Walkthrough projection admission failed: {failure:?}")
+                        crate::error::rejected!("Walkthrough projection admission failed: {failure:?}")
                     })?;
                 let ticket = permit.ticket();
                 let (prepared_sender, prepared_receiver) = tokio::sync::oneshot::channel();
@@ -391,7 +391,7 @@ impl WalkthroughService {
                     PathState::Untracked | PathState::Tracked { .. } => {
                         SourceVersion::new(Vec::new(), Representation::GitCanonical)?
                     }
-                    _ => anyhow::bail!("Walkthrough review requires a resolved file"),
+                    _ => crate::error::bail!("Walkthrough review requires a resolved file"),
                 };
                 let new = if old_side {
                     if matches!(observed.worktree, WorktreeStamp::Missing) {
@@ -411,7 +411,7 @@ impl WalkthroughService {
                             .await?
                             .value;
                         let ContentResult::Ready(content) = content else {
-                            anyhow::bail!("Walkthrough worktree is unavailable: {content:?}")
+                            crate::error::bail!("Walkthrough worktree is unavailable: {content:?}")
                         };
                         ensure!(
                             matches!(&content.origin, ContentOrigin::Worktree { stamp, .. } if stamp == &observed.worktree),
@@ -473,7 +473,7 @@ impl WalkthroughService {
                     WorkPriority::Visible,
                 )
                 .await
-                .map_err(|failure| anyhow::anyhow!("Walkthrough diff unavailable: {failure:?}"))?;
+                .map_err(|failure| crate::error::rejected!("Walkthrough diff unavailable: {failure:?}"))?;
             let presenter = forge_diff_view::presentation::DiffPresenter::new(Default::default());
             excerpt.projection = Some(SourceDiffProjection::new(
                 analysis.clone(),
@@ -656,7 +656,7 @@ async fn acquired_source(
         .value
     {
         ContentResult::Ready(content) => Ok(content.source),
-        other => anyhow::bail!("Walkthrough baseline is unavailable: {other:?}"),
+        other => crate::error::bail!("Walkthrough baseline is unavailable: {other:?}"),
     }
 }
 

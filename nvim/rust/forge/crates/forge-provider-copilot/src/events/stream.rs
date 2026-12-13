@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use crate::failure::{Context, Result};
 use forge_provider_api::lifecycle::ObservationFailure;
 use forge_provider_runtime::error::now_ms;
 use github_copilot_sdk::SessionEvent;
@@ -208,7 +208,7 @@ impl SessionEventStream {
             // Joining that failed producer proves collection; it is not a second cleanup error.
             Ok(Err(error))
                 if matches!(
-                    error.downcast_ref::<forge_provider_api::ProviderError>(),
+                    error.provider(),
                     Some(forge_provider_api::ProviderError::Observation(_))
                 ) =>
             {
@@ -240,7 +240,7 @@ impl SessionEventStream {
                 )
             })?
             .with_context(|| format!("Copilot session {} event intake failed", self.session_id))?;
-        anyhow::bail!(
+        crate::failure::bail!(
             "Copilot session {} intake task exited without a subscription error",
             self.session_id
         )

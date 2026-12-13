@@ -1,6 +1,6 @@
 //! Retain terminal intent separately from the workflow transition it may authorize.
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_harness_storage::terminal as receipt_store;
 pub(crate) type TerminalCommit = receipt_store::TerminalCommit<TerminalResult>;
 pub(crate) type TerminalDisposition = receipt_store::TerminalDisposition<TerminalResult>;

@@ -2,3 +2,6 @@
 
 pub mod inventory;
 pub mod walkthrough;
+
+pub mod error;
+pub use error::WalkthroughError;

@@ -1,5 +1,5 @@
 use super::*;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 
 /// Tracks an unresolved planning decision set across answers and clarification turns.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -57,7 +57,7 @@ impl PlanElicitation {
 
     /// Preserve confirmed responses and fill only unanswered questions before automatic submission.
     pub fn expire(&mut self) -> Result<()> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.purpose != ElicitationPurpose::PlanReview,
             "plan review requires explicit confirmation"
         );
@@ -263,7 +263,7 @@ impl PlanElicitation {
 
 fn validate_response(question: &PlanQuestion, response: &PlanQuestionResponse) -> Result<()> {
     match response {
-        PlanQuestionResponse::Selected { option, .. } => anyhow::ensure!(
+        PlanQuestionResponse::Selected { option, .. } => crate::error::ensure!(
             question
                 .options
                 .iter()
@@ -271,11 +271,11 @@ fn validate_response(question: &PlanQuestion, response: &PlanQuestionResponse) -
             "selected planning option does not exist"
         ),
         PlanQuestionResponse::Other { text } => {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 question.allow_freeform,
                 "planning question forbids free-form answers"
             );
-            anyhow::ensure!(
+            crate::error::ensure!(
                 !text.trim().is_empty(),
                 "free-form planning answer cannot be empty"
             );
@@ -451,7 +451,7 @@ impl PlanQuestionSet {
 
     /// Validate option limits from the question's domain purpose instead of an opaque identifier.
     pub fn normalize_for(mut self, purpose: ElicitationPurpose) -> Result<Self> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             !self.questions.is_empty() && self.questions.len() <= 3,
             "planning feedback must contain between one and three questions"
         );
@@ -459,7 +459,7 @@ impl PlanQuestionSet {
             self.id = self.content_digest();
         }
         for (index, question) in self.questions.iter_mut().enumerate() {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 !question.question.trim().is_empty(),
                 "planning question text cannot be empty"
             );
@@ -467,13 +467,13 @@ impl PlanQuestionSet {
                 ElicitationPurpose::Workflow => 2..=3,
                 ElicitationPurpose::PlanReview => 1..=4,
             };
-            anyhow::ensure!(
+            crate::error::ensure!(
                 question.options.is_empty() || option_count.contains(&question.options.len()),
                 "workflow questions require two or three choices; review questions require one to four"
             );
             for option in &mut question.options {
                 option.recommended |= option.label.to_ascii_lowercase().contains("(recommended)");
-                anyhow::ensure!(
+                crate::error::ensure!(
                     !option.label.trim().is_empty() && !option.description.trim().is_empty(),
                     "planning question choices require labels and descriptions"
                 );

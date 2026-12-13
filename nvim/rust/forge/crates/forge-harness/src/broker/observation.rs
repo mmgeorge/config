@@ -20,7 +20,7 @@ pub(crate) fn saved_request(
             return Ok(SavedRequest::StatusChanges(request.decode_params()?));
         }
         RuntimeMethod::SessionExchangeList => {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 request.params.is_object(),
                 "expected an empty parameter object"
             );
@@ -30,7 +30,7 @@ pub(crate) fn saved_request(
             SessionRead::Exchanges
         }
         RuntimeMethod::SessionForkTurnList => {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 request.params.is_object(),
                 "expected an empty parameter object"
             );
@@ -72,7 +72,7 @@ pub(crate) fn saved_request(
             SessionRead::Declaration(request.decode_params()?)
         }
         RuntimeMethod::SessionUsageTokensGet => SessionRead::Tokens,
-        _ => anyhow::bail!("request is not a saved read"),
+        _ => crate::error::bail!("request is not a saved read"),
     };
     Ok(SavedRequest::Session(session))
 }
@@ -188,7 +188,7 @@ impl BrokerObserver {
     pub(super) fn resident_settings(&self) -> Result<crate::settings::PortableSettings> {
         self.opening_projection
             .read()
-            .map_err(|_| anyhow::anyhow!("opening projection lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("opening projection lock poisoned")))?
             .as_ref()
             .map(|projection| projection.settings.clone())
             .context("session opening projection has not been initialized")
@@ -199,7 +199,7 @@ impl BrokerObserver {
         let metadata = self
             .metadata
             .read()
-            .map_err(|_| anyhow::anyhow!("observation metadata lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("observation metadata lock poisoned")))?;
         Ok(metadata.context_usage.clone())
     }
 
@@ -215,7 +215,7 @@ impl BrokerObserver {
         let mut metadata = self
             .metadata
             .write()
-            .map_err(|_| anyhow::anyhow!("observation metadata lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("observation metadata lock poisoned")))?;
         metadata.context_usage = usage.cloned();
         Ok(())
     }
@@ -232,7 +232,7 @@ impl BrokerObserver {
         let mut metadata = self
             .metadata
             .write()
-            .map_err(|_| anyhow::anyhow!("observation metadata lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("observation metadata lock poisoned")))?;
         metadata.compaction_started_at_ms = started_at_ms;
         Ok(())
     }
@@ -245,7 +245,7 @@ impl BrokerObserver {
         let metadata = self
             .metadata
             .read()
-            .map_err(|_| anyhow::anyhow!("observation metadata lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("observation metadata lock poisoned")))?;
         Ok(metadata.capability.native_steer)
     }
 
@@ -279,7 +279,7 @@ impl BrokerObserver {
         let metadata = self
             .metadata
             .read()
-            .map_err(|_| anyhow::anyhow!("observation metadata lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("observation metadata lock poisoned")))?
             .clone();
         let native_steer = metadata.capability.native_steer;
         let mut has_approval = false;
@@ -422,7 +422,7 @@ impl BrokerObserver {
         &self,
         request: crate::protocol::session::RenameSession,
     ) -> Result<HarnessSession> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             request.session_id == self.session_id,
             "session rename must target the owning broker"
         );
@@ -441,7 +441,7 @@ impl BrokerObserver {
         request: crate::protocol::session::DeleteSession,
     ) -> Result<crate::protocol::session::DeletedSession> {
         let session_id = request.session_id;
-        anyhow::ensure!(
+        crate::error::ensure!(
             session_id != self.session_id,
             "cannot delete the active session"
         );
@@ -502,7 +502,7 @@ impl BrokerObserver {
         let mut projection = self
             .opening_projection
             .write()
-            .map_err(|_| anyhow::anyhow!("opening projection lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("opening projection lock poisoned")))?;
         if let Some(projection) = projection.as_mut() {
             let projection = Arc::make_mut(projection);
             projection.revision = revision;
@@ -539,7 +539,7 @@ impl BrokerObserver {
             let metadata = self
                 .metadata
                 .read()
-                .map_err(|_| anyhow::anyhow!("observation metadata lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("observation metadata lock poisoned")))?
                 .clone();
             session.context_usage = metadata.context_usage.clone();
             let agents = load_agent_registry(store, &session.id)?.list();
@@ -561,7 +561,7 @@ impl BrokerObserver {
         let mut projection = self
             .opening_projection
             .write()
-            .map_err(|_| anyhow::anyhow!("opening projection lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("opening projection lock poisoned")))?;
         if let Some(projection) = projection.as_mut()
             && projection.agent_revision < revision
         {
@@ -652,7 +652,7 @@ impl BrokerObserver {
             let mut published = self
                 .metadata
                 .write()
-                .map_err(|_| anyhow::anyhow!("observation metadata lock poisoned"))?;
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("observation metadata lock poisoned")))?;
             if metadata.revision >= published.revision {
                 *published = metadata;
             }
@@ -686,7 +686,7 @@ impl BrokerObserver {
             Some(
                 self.opening_projection
                     .read()
-                    .map_err(|_| anyhow::anyhow!("opening projection lock poisoned"))?
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("opening projection lock poisoned")))?
                     .clone()
                     .context("session opening projection has not been initialized")?,
             )
@@ -748,7 +748,7 @@ impl BrokerObserver {
                 Ok(self
                     .presentation
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                     .resident_exchange(id)
                     .filter(|exchange| {
                         exchange.cancellation_requested
@@ -850,7 +850,7 @@ impl BrokerObserver {
         let current = if matches!(source, SnapshotSource::Resident) {
             self.presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                 .unfinished_exchange()
                 .cloned()
         } else {
@@ -878,7 +878,7 @@ impl BrokerObserver {
                 Some(
                     self.presentation
                         .lock()
-                        .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?,
+                        .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?,
                 )
             } else {
                 None
@@ -1082,7 +1082,7 @@ impl BrokerObserver {
             let mut projection = self
                 .opening_projection
                 .write()
-                .map_err(|_| anyhow::anyhow!("opening projection lock poisoned"))?;
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("opening projection lock poisoned")))?;
             if projection
                 .as_ref()
                 .is_none_or(|current| current.revision < revision)
@@ -1174,7 +1174,7 @@ impl BrokerObserver {
         let presentation = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?;
         Ok(presentation
             .unfinished_exchange()
             .map(|exchange| (exchange.id.clone(), exchange.state())))
@@ -1187,7 +1187,7 @@ impl BrokerObserver {
     ) -> Result<Option<crate::buffer::session::InlineThreadStatus>> {
         self.presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
             .inline_thread_status(width)
     }
 
@@ -1201,7 +1201,7 @@ impl BrokerObserver {
             None,
         )?;
         let saved::SavedReply::Exchanges(mut exchanges) = reply else {
-            anyhow::bail!("exchange history is unavailable")
+            crate::error::bail!("exchange history is unavailable")
         };
         Ok(exchanges
             .pop()
@@ -1300,7 +1300,7 @@ impl BrokerObserver {
                         )?)
                     }
                     Some("continue" | "undo") => return Ok(None),
-                    Some(_) => anyhow::bail!("unknown restore recovery action"),
+                    Some(_) => crate::error::bail!("unknown restore recovery action"),
                 }
             }
             RuntimeMethod::SessionPromptHistoryRecord => {
@@ -1364,7 +1364,7 @@ impl BrokerObserver {
         let (path, source) = self
             .permission_store
             .read()
-            .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("permission store lock poisoned")))?
             .open();
         Ok(crate::protocol::settings::PermissionDocument {
             path: path.into(),
@@ -1378,7 +1378,7 @@ impl BrokerObserver {
     ) -> Result<crate::protocol::settings::PermissionDocument> {
         self.permission_store
             .write()
-            .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("permission store lock poisoned")))?
             .save(source)?;
         self.open_permission_document()
     }
@@ -1389,7 +1389,7 @@ impl BrokerObserver {
         expected_digest: &str,
     ) -> Result<crate::plan::review_source::PlanReviewSource> {
         let store = crate::storage::HistoryReader::current(&self.data_root)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             !plan_id.is_empty() && plan_id.len() <= 256,
             "invalid plan identity"
         );
@@ -1397,7 +1397,7 @@ impl BrokerObserver {
             let source = self
                 .plan_file
                 .capture_report(&store, &self.session_id, plan_id)?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 source.saved_digest == expected_digest,
                 "execution report changed"
             );
@@ -1406,11 +1406,11 @@ impl BrokerObserver {
         let plan = store
             .load_plan(plan_id)?
             .context("plan review record is missing")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             plan.session_id == self.session_id,
             "plan belongs to another session"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             plan.review_digest.as_deref() == Some(expected_digest),
             "plan review digest changed"
         );
@@ -1439,11 +1439,11 @@ impl BrokerObserver {
         let plan = store
             .load_plan(plan_id)?
             .context("plan artifact not found")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             plan.session_id == self.session_id,
             "plan belongs to another session"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             revision > 0 && revision <= plan.model_revision,
             "plan revision is unavailable"
         );

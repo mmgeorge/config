@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_diff::edit::EditSelection;
 use forge_syntax::source::{Representation, SourceIdentity, SourcePair};
 use gix::{ObjectId, bstr::ByteSlice};
@@ -129,7 +129,7 @@ struct Trees {
 
 impl Trees {
     fn load(local: &gix::Repository, source: &StashSource, empty: ObjectId) -> Result<Self> {
-        let tree = |commit| Ok::<_, anyhow::Error>(local.find_commit(commit)?.tree_id()?.detach());
+        let tree = |commit| Ok::<_, crate::GitError>(local.find_commit(commit)?.tree_id()?.detach());
         Ok(Self {
             base: tree(source.base)?,
             index: tree(source.index)?,
@@ -722,7 +722,7 @@ fn edit_tree(
     for (path, entry) in entries {
         if let Some(entry) = entry {
             let mode = gix::objs::tree::EntryMode::try_from(entry.mode)
-                .map_err(|mode| anyhow::anyhow!("unsupported stash file mode {mode:o}"))?;
+                .map_err(|mode| crate::error::rejected!("unsupported stash file mode {mode:o}"))?;
             editor.upsert(path.raw().as_bstr(), mode.kind(), entry.object)?;
         }
     }

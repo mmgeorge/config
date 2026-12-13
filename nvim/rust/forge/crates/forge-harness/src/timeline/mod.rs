@@ -5,7 +5,7 @@ use crate::plan::{
     PlanResolutionRecord,
 };
 use crate::session::state_machine::SessionPhase;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 

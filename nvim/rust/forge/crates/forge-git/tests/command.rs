@@ -17,7 +17,7 @@ async fn async_worker_reports_native_command_launch_failure() {
     let mut command = Command::new(directory.path().join("missing-command"));
     let failure = read_command(&mut command, limits(), || Ok(())).unwrap_err();
     assert!(
-        failure.downcast_ref::<std::io::Error>().is_some(),
+        matches!(failure.kind(), forge_git::GitError::Io(_)),
         "{failure:#}"
     );
 }
@@ -34,7 +34,7 @@ async fn async_worker_reports_paired_command_launch_failure() {
     )
     .unwrap_err();
     assert!(
-        failure.downcast_ref::<std::io::Error>().is_some(),
+        matches!(failure.kind(), forge_git::GitError::Io(_)),
         "{failure:#}"
     );
 }

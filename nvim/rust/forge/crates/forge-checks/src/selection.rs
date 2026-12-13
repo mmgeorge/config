@@ -1,5 +1,5 @@
 use super::{CheckConfig, CheckScope, explicit::ScopeBinding};
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -117,7 +117,7 @@ pub enum CheckNames {
 }
 
 impl TryFrom<CheckRunRequest> for RunRequest {
-    type Error = anyhow::Error;
+    type Error = crate::CheckError;
 
     fn try_from(request: CheckRunRequest) -> Result<Self> {
         let names = match request.check {
@@ -207,7 +207,7 @@ pub struct RunRequestWire {
 }
 
 impl TryFrom<RunRequestWire> for RunRequest {
-    type Error = anyhow::Error;
+    type Error = crate::CheckError;
 
     fn try_from(request: RunRequestWire) -> Result<Self> {
         if request.all {
@@ -359,16 +359,16 @@ impl RunRequest {
                     super::CheckRunner::Command(_),
                     CheckSelection::Tests { .. } | CheckSelection::Paths { .. },
                 ) => {
-                    anyhow::bail!(
+                    crate::error::bail!(
                         "{}: structured selection requires an adapter",
                         definition.id
                     )
                 }
-                (super::CheckRunner::Adapter(_), CheckSelection::Inputs { .. }) => anyhow::bail!(
+                (super::CheckRunner::Adapter(_), CheckSelection::Inputs { .. }) => crate::error::bail!(
                     "{}: adapter checks require tests or all, not custom inputs",
                     definition.id
                 ),
-                (super::CheckRunner::Adapter(_), CheckSelection::Files { .. }) => anyhow::bail!(
+                (super::CheckRunner::Adapter(_), CheckSelection::Files { .. }) => crate::error::bail!(
                     "{}: adapter checks require tests, paths, or all",
                     definition.id
                 ),
@@ -379,7 +379,7 @@ impl RunRequest {
                     if matches!(definition.runner, super::CheckRunner::Adapter(_))
                         && category != super::CheckCategory::Test =>
                 {
-                    anyhow::bail!(
+                    crate::error::bail!(
                         "{}: test selection requires the test category",
                         definition.id
                     )
@@ -387,7 +387,7 @@ impl RunRequest {
                 (
                     CheckSelection::Paths { .. },
                     super::CheckCategory::Test | super::CheckCategory::Custom,
-                ) => anyhow::bail!(
+                ) => crate::error::bail!(
                     "{}: paths selection requires a path-category adapter",
                     definition.id
                 ),

@@ -3,7 +3,7 @@
 use super::{BlockId, OpenSession, TargetId, TranscriptChange, WidthProfile};
 use crate::buffer::message::TailEdit;
 use crate::buffer::projection;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_markdown::markdown::stream::{MarkdownStream, MarkdownUpdate};
 use forge_session_view::streaming::{self, fragment};
 use forge_transcript::message::MarkdownRole;

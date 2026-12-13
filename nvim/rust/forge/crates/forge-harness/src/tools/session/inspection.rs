@@ -17,7 +17,7 @@ use crate::settings::SettingsStore;
 use crate::storage::inspection::SessionReader;
 use crate::tools::ControlToolResult;
 use crate::turn::{MessageDelivery, MessageKind, MessageState};
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -211,7 +211,7 @@ impl InspectionLease {
             .0
             .authority
             .write()
-            .map_err(|_| anyhow::anyhow!("inspection authority lock poisoned"))? = authority;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("inspection authority lock poisoned")))? = authority;
         Ok(())
     }
 }
@@ -281,7 +281,7 @@ impl HarnessInspectionScope {
         if let Some(authority) = self
             .authority
             .read()
-            .map_err(|_| anyhow::anyhow!("inspection authority lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("inspection authority lock poisoned")))?
             .clone()
         {
             authority.validate_scope()?;
@@ -374,7 +374,7 @@ impl HarnessInspectionScope {
             let mut pages = self
                 .pages
                 .lock()
-                .map_err(|_| anyhow::anyhow!("inspection snapshot lock poisoned"))?;
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("inspection snapshot lock poisoned")))?;
             let page = pages
                 .get_mut(id)
                 .context("cursor expired or belongs to another interaction")?;
@@ -543,7 +543,7 @@ impl HarnessInspectionScope {
                         match node {
                             ExchangeNode::TimelineEvent { event } => match event.as_ref() {
                                 crate::timeline::TimelineEvent::Check { .. } => {
-                                    anyhow::bail!("exchange checks must belong to commentary")
+                                    crate::error::bail!("exchange checks must belong to commentary")
                                 }
                                 crate::timeline::TimelineEvent::Session { event } => {
                                     page.push(ExchangeActivity::SessionEvent {
@@ -632,12 +632,12 @@ impl HarnessInspectionScope {
                                 value: &tool.change,
                             })?,
 
-                            _ => anyhow::bail!("unknown tool field"),
+                            _ => crate::error::bail!("unknown tool field"),
                         }
                     }
                 }
                 "harness_session_log" => self.logs(&reader, &session, &mut page, input)?,
-                _ => anyhow::bail!("unknown Harness inspection tool"),
+                _ => crate::error::bail!("unknown Harness inspection tool"),
             }
         }
         self.check(name)?;
@@ -652,7 +652,7 @@ impl HarnessInspectionScope {
         let mut pages = self
             .pages
             .lock()
-            .map_err(|_| anyhow::anyhow!("inspection snapshot lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("inspection snapshot lock poisoned")))?;
         self.check(name)?;
         pages.insert(id, page);
         Ok(result)

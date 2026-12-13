@@ -74,7 +74,7 @@ impl ExchangeDriver {
         &mut self,
         services: &OwnerServices,
         stage: &str,
-        error: &anyhow::Error,
+        error: &crate::error::HarnessError,
     ) {
         let reason = format!("{stage}: {}", crate::storage::error_message(error));
         if self.failure_reason.is_none() {

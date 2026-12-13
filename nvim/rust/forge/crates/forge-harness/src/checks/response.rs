@@ -1,6 +1,6 @@
 use super::{CheckRun, CheckState, CommandCheck};
 use crate::session::ShellCommand;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_checks::OutputStream;
 use forge_checks::adapter::TestItemId;
 use forge_checks::request::{DetailCursor, DetailRequest, ResultCollection, ResultPageCursor};
@@ -246,7 +246,7 @@ impl ResultPages for ResultCollection {
                 AdapterResult::Tests(_) | AdapterResult::Format(_),
             )
             | (Self::Files, AdapterResult::Tests(_) | AdapterResult::Diagnostics(_)) => {
-                anyhow::bail!("result cursor collection does not belong to this command")
+                crate::error::bail!("result cursor collection does not belong to this command")
             }
         }
     }
@@ -287,7 +287,7 @@ impl ResultPages for ResultCollection {
                 AdapterResult::Tests(_) | AdapterResult::Format(_),
             )
             | (Self::Files, AdapterResult::Tests(_) | AdapterResult::Diagnostics(_)) => {
-                anyhow::bail!("result cursor collection does not belong to this command")
+                crate::error::bail!("result cursor collection does not belong to this command")
             }
         }
     }

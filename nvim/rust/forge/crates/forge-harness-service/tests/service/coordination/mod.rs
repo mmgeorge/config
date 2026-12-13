@@ -7,7 +7,7 @@ mod recovery;
 mod steering;
 
 use super::{Client, service, settled};
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::protocol::configuration::ConfigureSession;
 use forge_harness::{
     agent::{AgentTask, MessageOutcome, SpawnAccess, SpawnAgentRequest},
@@ -28,7 +28,7 @@ pub(super) async fn wait_for_children(
 ) -> Result<Vec<AgentTask>> {
     loop {
         let tasks = store.list_agent_task(session)?;
-        anyhow::ensure!(tasks.len() <= count, "duplicate assignments: {tasks:?}");
+        forge_harness::ensure!(tasks.len() <= count, "duplicate assignments: {tasks:?}");
         if tasks.len() == count && tasks.iter().all(|task| task.completed_at_ms.is_some()) {
             return Ok(tasks);
         }

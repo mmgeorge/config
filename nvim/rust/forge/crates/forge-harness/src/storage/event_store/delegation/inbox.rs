@@ -6,7 +6,7 @@ use crate::{
     agent::{Agent, AgentMessage, MessageOutcome},
     storage::SqliteStore,
 };
-use anyhow::Result;
+use crate::error::Result;
 use forge_harness_storage::delegation::inbox;
 
 impl SqliteStore {

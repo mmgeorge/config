@@ -1,6 +1,7 @@
 //! Store native lifecycle evidence under the original turn.
 use crate::identity::row_id;
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use forge_provider_api::{CheckpointId, turn::TurnOutcome};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};

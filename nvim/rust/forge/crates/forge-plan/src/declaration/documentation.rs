@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use anyhow::Result;
+use crate::error::Result;
 use forge_syntax::syntax::DeclarationRole;
 
 use crate::declaration::{DeclarationDiagnostic, DeclarationDiagnosticKind};
@@ -24,7 +24,7 @@ pub fn diagnostics(
         };
         let lines = text.lines().collect::<Vec<_>>();
         let documented_end = crate::analysis::comments(path, text)
-            .map_err(|error| anyhow::anyhow!("extract plan comments from {path}: {error:?}"))?
+            .map_err(|error| crate::error::rejected!("extract plan comments from {path}: {error:?}"))?
             .iter()
             .filter(|comment| marker.iter().any(|marker| comment.text.starts_with(marker)))
             .map(|comment| {

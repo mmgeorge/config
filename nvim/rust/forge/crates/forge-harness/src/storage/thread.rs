@@ -1,6 +1,6 @@
 //! Supply live ownership when reading discussions from saved thread rows.
 use super::SqliteStore;
-use anyhow::Result;
+use crate::error::Result;
 use forge_exchange::ExchangeState;
 use forge_harness_storage::thread;
 pub(crate) use forge_harness_storage::thread::{

@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 use crate::{
     RepositoryIdentity,
@@ -25,29 +25,27 @@ enum SnapshotKind {
 }
 
 /// Identifies concurrent repository changes that require collecting fresh read inputs.
-pub fn transient_observation_failure(failure: &anyhow::Error) -> bool {
-    failure.chain().any(|cause| {
-        matches!(
-            cause.to_string().as_str(),
-            "status provider changed during observation"
-                | "status changed during observation"
-                | "worktree metadata changed during observation"
-                | "rename origin changed during observation"
-                | "index changed during observation"
-                | "HEAD changed during observation"
-                | "snapshot was invalidated"
-                | "repository read was superseded by invalidation"
-                | "content acquisition was invalidated"
-                | "observation was invalidated"
-                | "configuration changed during canonical conversion"
-                | "index changed during canonical conversion"
-                | "attributes changed during canonical conversion"
-                | "worktree changed before content acquisition"
-                | "worktree changed during content acquisition"
-                | "worktree path changed during content acquisition"
-                | "worktree changed during conversion"
-        )
-    })
+pub fn transient_observation_failure(failure: &crate::GitError) -> bool {
+    matches!(
+        failure.kind(),
+        crate::GitError::StatusProviderChangedDuringObservation
+            | crate::GitError::StatusChangedDuringObservation
+            | crate::GitError::WorktreeMetadataChangedDuringObservation
+            | crate::GitError::RenameOriginChangedDuringObservation
+            | crate::GitError::IndexChangedDuringObservation
+            | crate::GitError::HeadChangedDuringObservation
+            | crate::GitError::SnapshotInvalidated
+            | crate::GitError::RepositoryReadSupersededByInvalidation
+            | crate::GitError::ContentAcquisitionInvalidated
+            | crate::GitError::ObservationInvalidated
+            | crate::GitError::ConfigurationChangedDuringCanonicalConversion
+            | crate::GitError::IndexChangedDuringCanonicalConversion
+            | crate::GitError::AttributesChangedDuringCanonicalConversion
+            | crate::GitError::WorktreeChangedBeforeContentAcquisition
+            | crate::GitError::WorktreeChangedDuringContentAcquisition
+            | crate::GitError::WorktreePathChangedDuringContentAcquisition
+            | crate::GitError::WorktreeChangedDuringConversion
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -210,10 +208,9 @@ impl RepositoryState {
             let result = async {
                 let request = self.begin_observation()?;
                 let snapshot = self.snapshot_for(store, kind).await?;
-                ensure!(
-                    snapshot.generation == request.generation,
-                    "observation was invalidated"
-                );
+                if snapshot.generation != request.generation {
+                    return Err(crate::GitError::ObservationInvalidated);
+                }
                 let mut timing = snapshot.timing;
                 let observation = self.adopt(RepositoryRead {
                     generation: snapshot.generation,
@@ -230,7 +227,7 @@ impl RepositoryState {
                 timing.queue_wait_ms = queue_wait_ms;
                 timing.attempt_count = attempt + 1;
                 timing.retry_ms = retry_ms;
-                timing.retry_reason = transient.as_ref().map(|failure: &anyhow::Error| {
+                timing.retry_reason = transient.as_ref().map(|failure: &crate::GitError| {
                     failure
                         .chain()
                         .map(ToString::to_string)
@@ -284,10 +281,9 @@ impl RepositoryState {
                 move |local, cancellation| {
                     let mut check = || {
                         cancellation.check()?;
-                        ensure!(
-                            worker.generation() == generation,
-                            "snapshot was invalidated"
-                        );
+                        if worker.generation() != generation {
+                            return Err(crate::GitError::SnapshotInvalidated);
+                        }
                         Ok(())
                     };
                     let root = worker
@@ -350,10 +346,9 @@ impl RepositoryState {
                     let started = Instant::now();
                     let mut check = || {
                         cancellation.check()?;
-                        ensure!(
-                            worker.generation() == generation,
-                            "snapshot was invalidated"
-                        );
+                        if worker.generation() != generation {
+                            return Err(crate::GitError::SnapshotInvalidated);
+                        }
                         ensure!(
                             started.elapsed() < Duration::from_secs(30),
                             "snapshot exceeded 30-second deadline"
@@ -467,10 +462,52 @@ pub struct RepositoryRead<Output> {
 mod tests {
     use super::*;
     use crate::{
+        GitError,
         reader::StatusProvider,
         snapshot::{HeadState, IndexStamp},
         test_support::init_repository,
     };
+
+    #[test]
+    fn transient_observation_failures_use_typed_kinds() {
+        let transient = [
+            GitError::StatusProviderChangedDuringObservation,
+            GitError::StatusChangedDuringObservation,
+            GitError::WorktreeMetadataChangedDuringObservation,
+            GitError::RenameOriginChangedDuringObservation,
+            GitError::IndexChangedDuringObservation,
+            GitError::HeadChangedDuringObservation,
+            GitError::SnapshotInvalidated,
+            GitError::RepositoryReadSupersededByInvalidation,
+            GitError::ContentAcquisitionInvalidated,
+            GitError::ObservationInvalidated,
+            GitError::ConfigurationChangedDuringCanonicalConversion,
+            GitError::IndexChangedDuringCanonicalConversion,
+            GitError::AttributesChangedDuringCanonicalConversion,
+            GitError::WorktreeChangedBeforeContentAcquisition,
+            GitError::WorktreeChangedDuringContentAcquisition,
+            GitError::WorktreePathChangedDuringContentAcquisition,
+            GitError::WorktreeChangedDuringConversion,
+        ];
+        for failure in transient {
+            assert!(
+                transient_observation_failure(&failure),
+                "{} should request a retry",
+                failure
+            );
+        }
+
+        let contextual = GitError::WorktreeMetadataChangedDuringObservation
+            .context("repository observation did not stabilize after three attempts");
+        assert!(transient_observation_failure(&contextual));
+
+        let formerly_classified_by_message =
+            GitError::Rejected("worktree metadata changed during observation".into());
+        assert!(!transient_observation_failure(&formerly_classified_by_message));
+        assert!(!transient_observation_failure(&GitError::Rejected(
+            "unrelated failure".into()
+        )));
+    }
 
     #[test]
     fn newer_request_supersedes_older_completion_and_duplicate_adoption() {

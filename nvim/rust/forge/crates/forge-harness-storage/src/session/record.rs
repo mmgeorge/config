@@ -3,7 +3,8 @@ use std::collections::HashSet;
 
 use super::{ForkState, SessionParent, SessionType, row::ProviderForkPoint};
 use crate::state_code::StateCode;
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use rusqlite::{Connection, OptionalExtension, params};
 /// Keep the selected source turn and any native preparation required to materialize it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -109,7 +110,7 @@ impl ForkRecord {
                     error,
                 }
             }
-            _ => anyhow::bail!("fork state disagrees with its stored boundary or preparation"),
+            _ => crate::bail!("fork state disagrees with its stored boundary or preparation"),
         };
         record.validate()?;
         Ok(record)
@@ -284,7 +285,7 @@ pub fn update_fork(transaction: &Connection, session: &str, record: &ForkRecord)
             ForkRecord::Preparing { point, .. } | ForkRecord::Failed { point, .. },
             ForkRecord::Failed { point: next, .. },
         ) if point == next => {}
-        _ => anyhow::bail!("invalid fork state transition for session {session}"),
+        _ => crate::bail!("invalid fork state transition for session {session}"),
     }
     let (state, point, error) = record.preparation();
     let changed = transaction.execute(

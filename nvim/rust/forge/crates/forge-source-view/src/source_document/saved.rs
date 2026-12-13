@@ -1,5 +1,5 @@
 use super::{BodyState, SourceDelivery, SourceDocument, SourceDocumentService, SourceOpen};
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::{
     block::BufferBlock,
     document::BufferDocument,
@@ -106,7 +106,7 @@ impl SourceDocumentService {
                         Ok(prepared)
                     });
                 match prepared {
-                    Ok(prepared) => Ok::<_, anyhow::Error>(SavedOpening::Prepared {
+                    Ok(prepared) => Ok::<_, crate::SourceViewError>(SavedOpening::Prepared {
                         original,
                         object,
                         prepared: Box::new((prepared, buffer)),
@@ -268,7 +268,7 @@ impl SourceDocumentService {
                             DiffViewAction::TogglePresentation
                         })
                         .map_err(|failure| {
-                            anyhow::anyhow!("saved source control failed: {failure:?}")
+                            crate::error::rejected!("saved source control failed: {failure:?}")
                         })?;
                     (Some(request), SavedChange::Options(request.options))
                 }
@@ -286,7 +286,7 @@ impl SourceDocumentService {
                     Some(target) => (None, SavedChange::Demand(Some(target.file))),
                     None => (None, SavedChange::Demand(None)),
                 },
-                _ => anyhow::bail!("unsupported saved source input"),
+                _ => crate::error::bail!("unsupported saved source input"),
             };
             document.input.insert(input.view.clone(), input.sequence);
             (request, change, operation)
@@ -429,7 +429,7 @@ async fn prepare_saved(
         Some(key) => model
             .analyze_file(key, &diff, &syntax, WorkPriority::Foreground)
             .await
-            .map_err(|failure| anyhow::anyhow!("saved source analysis failed: {failure:?}"))?,
+            .map_err(|failure| crate::error::rejected!("saved source analysis failed: {failure:?}"))?,
         None => None,
     };
     saved_worker(diff.analysis_pool(), 512 * 1024, move || {
@@ -468,7 +468,7 @@ async fn saved_worker<Value: Send + 'static>(
     let permit = pool
         .reserve(WorkPriority::Foreground, WorkBudget::new(bytes, None))
         .map_err(|failure| {
-            anyhow::anyhow!("saved source projection admission failed: {failure:?}")
+            crate::error::rejected!("saved source projection admission failed: {failure:?}")
         })?;
     let ticket = permit.ticket();
     let (sender, receiver) = tokio::sync::oneshot::channel();

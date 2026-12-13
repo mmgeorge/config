@@ -1,6 +1,7 @@
 //! Check rows used for lifecycle validation and saved timeline expansion.
 
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
@@ -416,7 +417,7 @@ pub(super) fn stored_run(
         },
     )?;
     let [invocation] = references.as_slice() else {
-        anyhow::bail!("check {id} requires one saved invocation");
+        crate::bail!("check {id} requires one saved invocation");
     };
     let mut run: CheckRun =
         forge_protocol::codec::from_slice(&invocation.artifact.read(objects, None)?)?;
@@ -654,7 +655,7 @@ mod tests {
         assert!(current(&connection, owner)?.unwrap().result.is_some());
         let pending = pending_messages::load_for_recipient(&connection, EXCHANGE.session_id)?;
         let [result] = pending.as_slice() else {
-            anyhow::bail!("expected one queued check result");
+            crate::bail!("expected one queued check result");
         };
         pending_messages::remove(&connection, EXCHANGE.session_id, &result.id)?;
         let transaction = connection.transaction()?;
@@ -676,8 +677,11 @@ mod tests {
         assert_eq!(active[0].id, "active");
 
         let error = current(&transaction, check("future")).unwrap_err();
-        let rusqlite::Error::FromSqlConversionFailure(_, _, source) = error.downcast()? else {
-            anyhow::bail!("expected SQLite conversion failure");
+        let crate::StorageError::Sqlite(
+            rusqlite::Error::FromSqlConversionFailure(_, _, source),
+        ) = error
+        else {
+            crate::bail!("expected SQLite conversion failure");
         };
         assert_eq!(
             source.downcast_ref::<UnknownStateCode>(),

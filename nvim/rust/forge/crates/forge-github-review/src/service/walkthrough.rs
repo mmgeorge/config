@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::identity::{DocumentId, TargetId};
 use forge_buffer::patch::BufferPatch;
 use forge_syntax::syntax::{SourceSymbol, resolve_symbol};

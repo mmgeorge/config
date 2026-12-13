@@ -1,4 +1,4 @@
-use anyhow::Result;
+use forge_plan::error::Result;
 use forge_plan::resolution_deadline::{LIMIT, ResolutionDeadline, ResolutionTimeout};
 
 /// A timed-out read-only worker observes the same deadline before returning its result.
@@ -19,7 +19,7 @@ async fn expired_worker_cannot_supply_a_result_to_commit() -> Result<()> {
     tokio::time::advance(LIMIT).await;
     let result = processing.await?;
     release.send(())?;
-    assert!(result.unwrap_err().is::<ResolutionTimeout>());
+    assert!(matches!(result.unwrap_err().kind(), forge_plan::PlanError::Timeout(ResolutionTimeout)));
     assert!(observed.await?);
     Ok(())
 }

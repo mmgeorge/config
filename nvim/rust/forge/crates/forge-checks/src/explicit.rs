@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -229,7 +229,7 @@ pub struct Mapping {
 pub struct OutdatedChecksFormat;
 
 impl TryFrom<RawDefinition> for Definition {
-    type Error = anyhow::Error;
+    type Error = crate::CheckError;
 
     fn try_from(raw: RawDefinition) -> Result<Self> {
         let RawDefinition {
@@ -268,7 +268,7 @@ impl TryFrom<RawDefinition> for Definition {
             }
             (None, Some(builtin)) => Backend::Builtin { builtin },
             (Some(_), Some(_)) | (None, None) => {
-                anyhow::bail!("{name}: declare exactly one of command or builtin");
+                crate::error::bail!("{name}: declare exactly one of command or builtin");
             }
         };
         ensure!(
@@ -673,7 +673,7 @@ impl Definition {
                     Selector::Case(CaseAddress::Ids { ids }) => {
                         super::adapter::vitest_cases(ids)?;
                     }
-                    _ => anyhow::bail!("vitest supports run.all, run.file and exact case IDs"),
+                    _ => crate::error::bail!("vitest supports run.all, run.file and exact case IDs"),
                 }
             }
             Backend::Builtin { .. } => {

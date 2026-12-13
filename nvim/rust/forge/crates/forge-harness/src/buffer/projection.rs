@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_buffer::block::{
     BlockAnchor, BufferBlock, ContentLayout, Decoration, FoldRange, TargetRange, TextPosition,
     TextRange,
@@ -477,7 +477,7 @@ impl ProjectedEntry {
 
     pub(super) fn require_workspace_preview(&self) -> Result<()> {
         if let Some(error) = &self.workspace_error {
-            anyhow::bail!("Edits preview failed, retaining the previous document: {error}");
+            crate::error::bail!("Edits preview failed, retaining the previous document: {error}");
         }
         Ok(())
     }
@@ -2607,7 +2607,7 @@ impl<'profile> TimelineRenderer<'profile> {
             match node {
                 ExchangeNode::TimelineEvent { event } => match event.as_ref() {
                     crate::timeline::TimelineEvent::Check { .. } => {
-                        anyhow::bail!("exchange checks must belong to commentary")
+                        crate::error::bail!("exchange checks must belong to commentary")
                     }
                     crate::timeline::TimelineEvent::Session { event } => {
                         self.session_event(event)?
@@ -2655,7 +2655,7 @@ impl<'profile> TimelineRenderer<'profile> {
                     }
                 }
                 ExchangeNode::TurnContent { .. } => {
-                    anyhow::bail!("tool content requires a commentary owner")
+                    crate::error::bail!("tool content requires a commentary owner")
                 }
                 ExchangeNode::PlanEvent { event } => {
                     self.plan_event(event)?;
@@ -4007,7 +4007,7 @@ pub(crate) mod tests {
 
     /// Check all combinations against the same measured exchange before and after settlement.
     #[test]
-    fn live_and_settled_metrics_match_for_each_display_setting() -> anyhow::Result<()> {
+    fn live_and_settled_metrics_match_for_each_display_setting() -> crate::error::Result<()> {
         use crate::exchange::{ExchangeOutcome, metrics::context::TurnContext};
 
         let mut entry = delegating_exchange(&["research"], &[None])?;
@@ -4160,7 +4160,7 @@ pub(crate) mod tests {
     pub(crate) fn delegating_exchange(
         task_names: &[&str],
         child_outcome: &[Option<crate::exchange::ExchangeOutcome>],
-    ) -> anyhow::Result<TimelineEntry> {
+    ) -> crate::error::Result<TimelineEntry> {
         let mut parent = crate::storage::test::running_exchange("parent");
         let address = crate::turn::test_support::address(&parent, "turn");
         parent.start_turn(address, 0)?;

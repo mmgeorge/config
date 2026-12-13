@@ -1,6 +1,7 @@
 //! Persist display observations in the same transaction as their operational evidence.
 
-use anyhow::{Result, ensure};
+use crate::{Result};
+use crate::ensure;
 use rusqlite::{Connection, params};
 
 /// Address the exchange and turn that own a display observation.

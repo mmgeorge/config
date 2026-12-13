@@ -1,5 +1,5 @@
 mod objects;
-use anyhow::{Context, Result};
+use forge_checkpoint::error::{Context, Result};
 use forge_checkpoint::{
     CheckpointRecord, GitCheckpoint, ObjectLease, ObjectStore, RestorePreview, checkpoint_diff,
     object_path,
@@ -298,7 +298,7 @@ fn repository() -> tempfile::TempDir {
 
 /// Compare submodule commit pointers without requiring their objects in the parent repository.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_preserves_gitlinks_without_loading_submodule_commits() -> anyhow::Result<()> {
+async fn checkpoint_preserves_gitlinks_without_loading_submodule_commits() -> forge_checkpoint::error::Result<()> {
     let repository = repository();
     let data = Arc::new(tempfile::tempdir()?);
     let objects = ObjectStore::with_lease(Lease(Arc::clone(&data)))?;
@@ -363,7 +363,7 @@ async fn checkpoint_preserves_gitlinks_without_loading_submodule_commits() -> an
 
 /// Compare the same bytes across a checkpoint and its committed baseline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkpoint_equivalence_survives_committing_unchanged_worktree() -> anyhow::Result<()> {
+async fn checkpoint_equivalence_survives_committing_unchanged_worktree() -> forge_checkpoint::error::Result<()> {
     let repository = repository();
     let data = Arc::new(tempfile::tempdir()?);
     let objects = ObjectStore::with_lease(Lease(Arc::clone(&data)))?;

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use forge_session_view::error::{Context, Result};
 use forge_buffer::block::BufferBlock;
 use forge_buffer::identity::{BlockId, FoldId};
 use forge_buffer::node::{NodeDisplay, NodeKind, NodeLifecycle, NodeState};

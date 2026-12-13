@@ -1,6 +1,6 @@
 //! Validate a review transition before the owner updates the plan record.
 
-use anyhow::{Result, bail};
+use crate::error::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// Represents the review lifecycle of one model-authored plan.

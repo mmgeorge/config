@@ -5,7 +5,7 @@ use crate::review_cache::PlanReviewRevision;
 use crate::review_source::{
     EditableReviewSource, PlanReviewSource, ReviewSourceData, ReviewStorage,
 };
-use anyhow::Result;
+use crate::error::Result;
 use forge_diff_view::presentation::file_review::ReviewProgress;
 use forge_plan::{PlanAnnotationInput, PlanDocument};
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ struct EmptyThread;
 
 impl ReviewStorage for Storage {
     fn definition_paths(&self, _: &Path, _: &Path) -> Result<(PathBuf, PathBuf)> {
-        anyhow::bail!("definition file is unavailable")
+        crate::error::bail!("definition file is unavailable")
     }
     fn workspace_source(&self, _: &Path, _: &str) -> Result<Option<String>> {
         Ok(None)

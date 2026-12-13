@@ -34,7 +34,7 @@ mod fixture;
 pub fn project_fixture(
     document: &PlanDocument,
     width: &forge_buffer::width::WidthProfile,
-) -> anyhow::Result<(
+) -> crate::error::Result<(
     Vec<forge_buffer::block::BufferBlock>,
     std::collections::HashMap<forge_buffer::identity::TargetId, PlanNavigationAnchor>,
 )> {
@@ -55,3 +55,6 @@ pub fn project_fixture(
         },
     )
 }
+
+pub mod error;
+pub use error::PlanReviewError;

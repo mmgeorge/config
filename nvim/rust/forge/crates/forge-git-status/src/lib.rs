@@ -33,3 +33,6 @@ pub enum StatusSection {
     Conflicted,
     Ignored,
 }
+
+pub mod error;
+pub use error::StatusError;

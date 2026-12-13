@@ -271,9 +271,9 @@ impl ExchangePhase {
         });
     }
 
-    pub fn set_disposition(&mut self, disposition: HistoryDisposition) -> anyhow::Result<()> {
+    pub fn set_disposition(&mut self, disposition: HistoryDisposition) -> crate::error::Result<()> {
         let Self::Finished(completion) = self else {
-            anyhow::bail!("running exchange cannot leave current history");
+            crate::error::bail!("running exchange cannot leave current history");
         };
         completion.disposition = disposition;
         Ok(())

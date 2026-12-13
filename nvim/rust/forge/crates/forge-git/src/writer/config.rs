@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{ExitStatus, Output};
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 use crate::mutation::OperationId;
 use crate::repository::RepositoryState;
@@ -70,7 +70,7 @@ pub(super) fn replace(
     let published = temporary.persist(&destination).map_err(|failure| {
         cleanup_failure(
             failure.file,
-            anyhow::Error::new(failure.error).context("publish repository config replacement"),
+            crate::GitError::from(failure.error).context("publish repository config replacement"),
         )
     })?;
     drop(published);
@@ -95,7 +95,7 @@ pub(super) fn replace(
     })
 }
 
-fn cleanup_failure(temporary: tempfile::NamedTempFile, error: anyhow::Error) -> anyhow::Error {
+fn cleanup_failure(temporary: tempfile::NamedTempFile, error: crate::GitError) -> crate::GitError {
     match temporary.close() {
         Ok(()) => error,
         Err(cleanup) => error.context(format!(

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use rusqlite::Connection;
 
 use crate::session::{AsideOrigin, AutoCompaction};

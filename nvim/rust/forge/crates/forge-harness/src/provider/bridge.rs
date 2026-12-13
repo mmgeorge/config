@@ -1,5 +1,5 @@
 use crate::provider::ScopeOwner;
-use anyhow::Context;
+use crate::error::Context;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Weak};
@@ -597,12 +597,13 @@ impl ProviderBridge {
                     None => self
                         .desired_resources(request.into())
                         .map_err(|error| {
-                            error.downcast::<ProviderError>().unwrap_or_else(|_| {
-                                failure(
+                            match error.into_kind() {
+                                crate::error::HarnessError::ProviderError(error) => *error,
+                                _ => failure(
                                     ProviderOperation::ThreadOpen,
                                     ProviderFailureKind::Rejected,
-                                )
-                            })
+                                ),
+                            }
                         })?
                         .unwrap_or_default(),
                 };
@@ -1523,7 +1524,7 @@ impl ProviderBridge {
     pub(crate) async fn configured_resources(
         &self,
         request: &super::ProviderCatalogRequest,
-    ) -> anyhow::Result<(
+    ) -> crate::error::Result<(
         forge_provider_api::QueryContext,
         Option<Arc<crate::settings::SessionResources>>,
     )> {
@@ -1539,7 +1540,7 @@ impl ProviderBridge {
     pub(crate) async fn configuration_resources(
         &self,
         request: &super::ProviderCatalogRequest,
-    ) -> anyhow::Result<ConfigurationResources> {
+    ) -> crate::error::Result<ConfigurationResources> {
         // Exclude publication while a retained open transfers its resource snapshot.
         let immutable_admission = if self.retains_resource_snapshot() {
             Some(self.resource_admission.write().await)
@@ -1572,7 +1573,7 @@ impl ProviderBridge {
     fn desired_resources(
         &self,
         scope: super::ResourceCatalogScope<'_>,
-    ) -> anyhow::Result<Option<Arc<crate::settings::SessionResources>>> {
+    ) -> crate::error::Result<Option<Arc<crate::settings::SessionResources>>> {
         self.descriptor()
             .capability
             .integration
@@ -1596,8 +1597,8 @@ impl ProviderBridge {
         &self,
         request: super::ProviderCatalogRequest,
         changes: &[forge_provider_api::capability::CapabilityId],
-        commit: impl FnOnce() -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
+        commit: impl FnOnce() -> crate::error::Result<T>,
+    ) -> crate::error::Result<T> {
         use forge_provider_api::capability::{ProviderFeature, UnsupportedCapability};
         let _resource_edit = self.resource_admission.write().await;
         self.ensure_admission(ProviderOperation::Inspect)?;
@@ -1621,7 +1622,7 @@ impl ProviderBridge {
             } else {
                 None
             };
-            anyhow::ensure!(
+            crate::error::ensure!(
                 capabilities.is_none_or(|capabilities| {
                     changes
                         .iter()
@@ -1948,15 +1949,15 @@ impl ProviderBridge {
         &self,
         request: &super::ProviderCatalogRequest,
         selection: Option<forge_provider_api::catalog::InstructionSelection>,
-    ) -> anyhow::Result<Vec<forge_provider_api::catalog::InstructionSource>> {
-        anyhow::ensure!(
+    ) -> crate::error::Result<Vec<forge_provider_api::catalog::InstructionSource>> {
+        crate::error::ensure!(
             self.descriptor().kind.as_str() == "copilot",
             "/instructions is not supported for {}.",
             self.descriptor().label
         );
         let query = self.query_context(request).await?;
         let forge_provider_api::QueryContext::Binding(binding) = &query else {
-            anyhow::bail!(
+            crate::error::bail!(
                 "Copilot is not connected yet. Open /instructions once the session connects."
             );
         };

@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -42,7 +42,7 @@ impl InputAttachment {
 }
 
 impl TryFrom<PathBuf> for InputAttachment {
-    type Error = anyhow::Error;
+    type Error = crate::ExchangeError;
 
     fn try_from(path: PathBuf) -> Result<Self> {
         ensure!(

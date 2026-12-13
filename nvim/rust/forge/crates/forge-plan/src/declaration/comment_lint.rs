@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_syntax::syntax::DeclarationPosition;
 
 use crate::DeclarationDesign;

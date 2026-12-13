@@ -9,7 +9,7 @@ use crate::{
     tool::ToolOutputView,
     transcript::{ToolHeading, TranscriptRenderer},
 };
-use anyhow::Result;
+use crate::error::Result;
 use forge_buffer::{
     block::BufferBlock,
     identity::{BlockId, TargetId},

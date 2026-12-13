@@ -321,7 +321,7 @@ enum Entry {
     },
 }
 
-fn transcript_lines(entries: &[Entry]) -> anyhow::Result<String> {
+fn transcript_lines(entries: &[Entry]) -> Result<String, Box<dyn std::error::Error>> {
     Ok(entries
         .iter()
         .map(serde_json::to_string)
@@ -330,14 +330,16 @@ fn transcript_lines(entries: &[Entry]) -> anyhow::Result<String> {
 }
 
 impl SavedBranch {
-    fn publish(&self, leaf: uuid::Uuid) -> anyhow::Result<()> {
+    fn publish(&self, leaf: uuid::Uuid) -> Result<(), Box<dyn std::error::Error>> {
         let marker = serde_json::to_string(&Entry::LastPrompt { leaf_uuid: leaf })?;
         std::fs::write(&self.transcript, format!("{}\n{marker}\n", self.entries))?;
         Ok(())
     }
 }
 
-async fn saved_branch(root: &tempfile::TempDir) -> anyhow::Result<SavedBranch> {
+async fn saved_branch(
+    root: &tempfile::TempDir,
+) -> Result<SavedBranch, Box<dyn std::error::Error>> {
     use forge_provider_api::{CheckpointId, ProviderSessionId};
     let projects = root.path().join("projects");
     let project = projects.join("workspace");
@@ -401,7 +403,8 @@ async fn saved_branch(root: &tempfile::TempDir) -> anyhow::Result<SavedBranch> {
 }
 
 #[tokio::test]
-async fn inherited_checkpoint_membership_follows_the_selected_claude_branch() -> anyhow::Result<()>
+async fn inherited_checkpoint_membership_follows_the_selected_claude_branch(
+) -> Result<(), Box<dyn std::error::Error>>
 {
     use forge_provider_api::ProviderSessionId;
     let root = tempfile::tempdir()?;
@@ -428,7 +431,8 @@ async fn inherited_checkpoint_membership_follows_the_selected_claude_branch() ->
 }
 
 #[tokio::test]
-async fn fork_rechecks_the_checkpoint_against_the_current_transcript_leaf() -> anyhow::Result<()> {
+async fn fork_rechecks_the_checkpoint_against_the_current_transcript_leaf(
+) -> Result<(), Box<dyn std::error::Error>> {
     use forge_provider_api::{ForkSource, ForkTarget, SessionForkRequest};
     let root = tempfile::tempdir()?;
     let branch = saved_branch(&root).await?;
@@ -480,7 +484,8 @@ async fn fork_rechecks_the_checkpoint_against_the_current_transcript_leaf() -> a
 
 /// Finish durable recovery before publishing the reopened binding or admitting a new prompt.
 #[tokio::test]
-async fn reopened_binding_repairs_a_pending_stop_before_admission() -> anyhow::Result<()> {
+async fn reopened_binding_repairs_a_pending_stop_before_admission(
+) -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let runtime = root.path().join("runtime");
     let projects = root.path().join("projects");

@@ -107,7 +107,7 @@ impl CopilotProvider {
                     state.native_retired.store(true, Ordering::Release);
                 }
                 Ok(Err(error)) => {
-                    failures.push(error.downcast::<ProviderError>().unwrap_or_else(|error| {
+                    failures.push(error.into_provider().unwrap_or_else(|error| {
                         crate::error::contextual_failure(
                             ProviderOperation::ThreadClose,
                             ProviderFailureKind::Transport,

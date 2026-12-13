@@ -2,7 +2,7 @@ use super::{
     projection::{Transcript, text},
     settled,
 };
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_buffer::{node::NodeKind, patch::BufferSnapshot};
 use forge_harness::protocol::SessionCommand;
 use forge_harness::protocol::configuration::ConfigureSession;
@@ -413,7 +413,7 @@ async fn opens_saved_managed_child_after_main_timeline_refresh() -> Result<()> {
     let forge_harness::buffer::projection::TranscriptAction::AgentExchange { exchange_id, .. } =
         action
     else {
-        anyhow::bail!("expected an agent exchange link")
+        forge_harness::bail!("expected an agent exchange link")
     };
     assert_eq!(exchange_id, child.id);
     let prompt = format!("{}:prompt", child.id);

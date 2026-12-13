@@ -218,7 +218,7 @@ impl OwnerShutdown {
     /// Preserve the retired generation after a panic so explicit close can retry collection.
     fn retire(
         retirement: ShutdownRetirement,
-    ) -> tokio::task::JoinHandle<(ShutdownRetirement, anyhow::Result<()>)> {
+    ) -> tokio::task::JoinHandle<(ShutdownRetirement, crate::error::Result<()>)> {
         tokio::spawn(async move {
             let result = std::panic::AssertUnwindSafe(retirement.collect())
                 .catch_unwind()
@@ -246,7 +246,7 @@ pub(super) enum ShutdownEvent {
     Transition(TransitionEvent),
     /// Carry actual retained collection after its observation deadline expired.
     Recovered(Box<ShutdownCollectionObservation>),
-    Retired(Result<(ShutdownRetirement, anyhow::Result<()>), tokio::task::JoinError>),
+    Retired(Result<(ShutdownRetirement, crate::error::Result<()>), tokio::task::JoinError>),
 }
 
 impl ShutdownEvent {
@@ -270,7 +270,7 @@ pub(super) struct ShutdownProgress {
 enum ShutdownState {
     Collecting(ExchangeStop),
     Recovering(tokio::task::JoinHandle<ShutdownCollection>),
-    Retiring(tokio::task::JoinHandle<(ShutdownRetirement, anyhow::Result<()>)>),
+    Retiring(tokio::task::JoinHandle<(ShutdownRetirement, crate::error::Result<()>)>),
     RetirementFailed { _resources: ShutdownRetirement },
     // Retain collected ownership while a later explicit close may retry its domain commit.
     Settled { _resources: RetainedTransition },
@@ -289,7 +289,7 @@ pub(super) struct ShutdownRetirement {
 }
 
 impl ShutdownRetirement {
-    async fn collect(&self) -> anyhow::Result<()> {
+    async fn collect(&self) -> crate::error::Result<()> {
         // A registry and provider can serve sibling sessions. Retire only this
         // session's binding; service runtime shutdown owns process-wide teardown.
         self.registry.retire_for_shutdown(&self.owner).await?;

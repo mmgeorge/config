@@ -1,5 +1,24 @@
-use anyhow::{Context, Result, ensure};
 use std::path::{Component, Path, PathBuf};
+
+/// Report invalid directory targets and preserve filesystem resolution causes.
+/// Classify invalid targets and retain filesystem resolution failures.
+#[derive(Debug, thiserror::Error)]
+pub enum ResolvePathError {
+    #[error("file permission target is empty")]
+    EmptyTarget,
+    #[error("file permission workspace must be absolute")]
+    WorkspaceNotAbsolute,
+    #[error("file target escapes filesystem root")]
+    EscapesFilesystemRoot,
+    #[error("file target contains a dangling symlink")]
+    DanglingSymlink,
+    #[error("resolve file permission target {path}")]
+    Resolve {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
 
 /// Persist one saved host directory grant together with the operation it authorizes.
 #[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
@@ -9,26 +28,26 @@ pub struct DirectoryGrant {
 }
 
 /// Resolve each existing component before applying parent traversal to a reported path.
-pub fn resolve_path(path: &Path, workspace: &Path) -> Result<PathBuf> {
-    ensure!(
-        !path.as_os_str().is_empty(),
-        "file permission target is empty"
-    );
+pub fn resolve_path(path: &Path, workspace: &Path) -> Result<PathBuf, ResolvePathError> {
+    if path.as_os_str().is_empty() {
+        return Err(ResolvePathError::EmptyTarget);
+    }
     let absolute = if path.is_absolute() {
         path.to_owned()
     } else {
         workspace.join(path)
     };
-    ensure!(
-        absolute.is_absolute(),
-        "file permission workspace must be absolute"
-    );
+    if !absolute.is_absolute() {
+        return Err(ResolvePathError::WorkspaceNotAbsolute);
+    }
     let mut resolved = PathBuf::new();
     for component in absolute.components() {
         match component {
             Component::CurDir => continue,
             Component::ParentDir => {
-                ensure!(resolved.pop(), "file target escapes filesystem root");
+                if !resolved.pop() {
+                    return Err(ResolvePathError::EscapesFilesystemRoot);
+                }
             }
             component => resolved.push(component.as_os_str()),
         }
@@ -38,14 +57,14 @@ pub fn resolve_path(path: &Path, workspace: &Path) -> Result<PathBuf> {
         match dunce::canonicalize(&resolved) {
             Ok(canonical) => resolved = canonical,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                ensure!(
-                    std::fs::symlink_metadata(&resolved).is_err(),
-                    "file target contains a dangling symlink"
-                );
+                if std::fs::symlink_metadata(&resolved).is_ok() {
+                    return Err(ResolvePathError::DanglingSymlink);
+                }
             }
             Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("resolve file permission target {}", resolved.display())
+                return Err(ResolvePathError::Resolve {
+                    path: resolved,
+                    source: error,
                 });
             }
         }

@@ -2,7 +2,7 @@
 use crate::storage::event_store::exchange::ExchangeFixture as _;
 use std::collections::BTreeSet;
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_harness_storage::exchange::rollback::{
     RollbackExchange, indexed_rollback_scope, record_rewind, snapshot,
 };

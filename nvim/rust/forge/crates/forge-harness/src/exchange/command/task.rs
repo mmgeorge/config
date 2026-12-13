@@ -825,20 +825,22 @@ impl TaskCommandFailure {
     /// A typed failure keeps its identity and a storage failure leaves task state uncertified.
     /// Any other cause is a domain rule that refused this command while storage stayed healthy,
     /// so it rejects only this command instead of closing the session's command queue.
-    pub(crate) fn from_commit_error(error: anyhow::Error) -> Self {
-        match error.downcast::<Self>() {
-            Ok(failure) => failure,
-            Err(error) if crate::exchange::storage_failure(&error) => Self::StateUnavailable,
-            Err(error) => Self::RejectedBecause {
+    pub(crate) fn from_commit_error(error: crate::error::HarnessError) -> Self {
+        match error.into_kind() {
+            crate::error::HarnessError::TaskCommandFailure(failure) => *failure,
+            error if crate::exchange::storage_failure(&error) => Self::StateUnavailable,
+            error => Self::RejectedBecause {
                 reason: format!("{error:#}"),
             },
         }
     }
 
     /// Refuse a preparation for the domain reason in `error`, so the editor can say why.
-    pub(crate) fn preparation(error: &anyhow::Error) -> Self {
-        if let Some(refused @ Self::PreparationRefused { .. }) = error.downcast_ref::<Self>() {
-            return refused.clone();
+    pub(crate) fn preparation(error: &crate::error::HarnessError) -> Self {
+        if let crate::error::HarnessError::TaskCommandFailure(refused) = error.kind() {
+            if let Self::PreparationRefused { .. } = refused.as_ref() {
+                return refused.as_ref().clone();
+            }
         }
         Self::PreparationRefused {
             reason: format!("{error:#}"),

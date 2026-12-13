@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 use forge_syntax::source::{Representation, SourcePair, SourceVersion};
 
 pub fn write_file(

@@ -935,7 +935,7 @@ impl AcpConnection {
         &self,
         parameter: agent_client_protocol::schema::v1::SetSessionConfigOptionRequest,
         cancellation: Option<&PromptCancellation>,
-    ) -> anyhow::Result<Option<crate::events::Catalog>> {
+    ) -> Result<Option<crate::events::Catalog>, ConfigOptionError> {
         use serde::Deserialize;
         let Some(response) = self
             .send_configuration("session/set_config_option", parameter, cancellation)
@@ -950,14 +950,14 @@ impl AcpConnection {
         let catalog: crate::events::Catalog = serde_json::from_value(response)?;
         let options = &catalog.config_options;
         let mut ids = std::collections::HashSet::new();
-        anyhow::ensure!(
-            !options.is_empty()
-                && options.len() == parsed.config_options.len()
-                && options
+        if options.is_empty()
+                || options.len() != parsed.config_options.len()
+                || !options
                     .iter()
-                    .all(|option| !option.id.is_empty() && ids.insert(&option.id)),
-            "ACP setter returned invalid configuration options",
-        );
+                    .all(|option| !option.id.is_empty() && ids.insert(&option.id))
+        {
+            return Err(ConfigOptionError::InvalidOptions);
+        }
         Ok(Some(catalog))
     }
 
@@ -1183,6 +1183,17 @@ impl AcpConnection {
     pub async fn shutdown(&self) -> Result<(), AcpConnectionError> {
         self.resources.collect().await
     }
+}
+
+/// Reject an ACP configuration option snapshot the SDK or Forge cannot validate.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ConfigOptionError {
+    #[error(transparent)]
+    Connection(#[from] AcpConnectionError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("ACP setter returned invalid configuration options")]
+    InvalidOptions,
 }
 
 /// Move prebuilt parameters into the SDK envelope before taking the publication gate.

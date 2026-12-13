@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 use rusqlite::{Connection, params};
 
 use super::graph::retained_history;
@@ -39,7 +39,7 @@ fn deletion_sweep_resumes_failed_cleanup_and_preserves_other_tombstones() -> Res
     store.mark_event_session_deleted("source", 4)?;
     store.mark_event_session_deleted("child", 5)?;
     store.sweep_event_session_deletions([("source".into(), || {
-        anyhow::bail!("reachable source must keep its files")
+        crate::error::bail!("reachable source must keep its files")
     })])?;
     let transaction = store.connection.transaction()?;
     let retained = retained_history(&transaction, &["source".into()].into())?;
@@ -53,7 +53,7 @@ fn deletion_sweep_resumes_failed_cleanup_and_preserves_other_tombstones() -> Res
     assert!(
         store
             .sweep_event_session_deletions([("grandchild".into(), || {
-                anyhow::bail!("interrupted file cleanup")
+                crate::error::bail!("interrupted file cleanup")
             })])
             .is_err()
     );
@@ -149,7 +149,7 @@ fn deletion_reclaims_only_unreachable_submitted_revision_files_after_retry() -> 
         let error = store
             .sweep_event_session_deletions([("source".into(), || Ok(()))])
             .unwrap_err();
-        assert!(format!("{error:#}").contains("submitted revision artifact is not a regular file"));
+        assert!(crate::storage::distinct_cause_message(&error).contains("submitted revision artifact is not a regular file"));
     }
     assert!(!clipped_json.exists());
     assert!(clipped_navigation.is_file());
@@ -161,7 +161,7 @@ fn deletion_reclaims_only_unreachable_submitted_revision_files_after_retry() -> 
     let mut reopened = crate::storage::SqliteStore::open(root.path())?;
     let _owner = reopened.acquire_runtime_lock("source")?;
     reopened.sweep_event_session_deletions([("source".into(), || {
-        anyhow::bail!("a surviving fork still holds the source's files")
+        crate::error::bail!("a surviving fork still holds the source's files")
     })])?;
     for path in [clipped_json, clipped_rendered, clipped_navigation] {
         assert!(!path.exists(), "{} was not reclaimed", path.display());

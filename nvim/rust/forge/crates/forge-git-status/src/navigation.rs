@@ -5,7 +5,7 @@ use crate::{
     document::{FileTarget, StatusDocument},
     protocol::{StatusLocation, file_target},
 };
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_buffer::{block::TextPosition, identity::TargetId};
 use forge_diff::raw::RawHunk;
 use forge_syntax::source::SourceSide;

@@ -1,5 +1,5 @@
 use super::{PlanAnnotationInput, digest, read_optional_review_file, write_bytes_atomically};
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 

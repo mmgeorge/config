@@ -6,7 +6,7 @@ use crate::{
     provider::{HarnessEventSink, PromptMode},
     session::{ApprovalMode, CheckShell},
 };
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_checks::config::SavedChecks;
 use forge_checks::explicit::{Operation, SelectorCapability};
 use serde::Deserialize;
@@ -233,7 +233,7 @@ impl CheckToolLease {
             .0
             .delivery
             .lock()
-            .map_err(|_| anyhow::anyhow!("check delivery lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check delivery lock poisoned")))?;
         let delivery = delivery
             .as_mut()
             .context("check tools belong to an inactive interaction")?;
@@ -304,7 +304,7 @@ impl CheckToolScope {
                 && self
                     .delivery
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("check delivery lock poisoned"))?
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("check delivery lock poisoned")))?
                     .is_some(),
             "check tools belong to an inactive interaction"
         );
@@ -390,7 +390,7 @@ impl CheckToolScope {
         let delivery = self
             .delivery
             .lock()
-            .map_err(|_| anyhow::anyhow!("check delivery lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check delivery lock poisoned")))?
             .clone()
             .context("check tools belong to an inactive interaction")?;
         ensure!(
@@ -506,7 +506,7 @@ impl CheckToolScope {
                         && self
                             .delivery
                             .lock()
-                            .map_err(|_| anyhow::anyhow!("check delivery lock poisoned"))?
+                            .map_err(|_| crate::error::HarnessError::Rejected(format!("check delivery lock poisoned")))?
                             .is_some(),
                     "check configuration was interrupted during review"
                 );
@@ -618,7 +618,7 @@ impl CheckToolScope {
                     cancellation_requested: true,
                 }
             }
-            _ => anyhow::bail!("unknown checks tool"),
+            _ => crate::error::bail!("unknown checks tool"),
         };
         if let Some(authority) = &self.task_authority {
             authority.validate_scope()?;
@@ -678,7 +678,7 @@ impl CheckToolScope {
         ensure!(
             self.delivery
                 .lock()
-                .map_err(|_| anyhow::anyhow!("check delivery lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("check delivery lock poisoned")))?
                 .is_some()
                 && !*self.cancelled.borrow(),
             "check operation was interrupted during authorization"
@@ -1101,7 +1101,7 @@ impl CheckSupervisor {
             } => {
                 super::explicit::definitions(&document)?;
                 let SavedChecks::List(checks) = &mut document.checks else {
-                    anyhow::bail!("checks are not configured");
+                    crate::error::bail!("checks are not configured");
                 };
                 let index = checks
                     .iter()
@@ -1188,7 +1188,7 @@ impl CheckSupervisor {
             temporary
                 .persist(&destination)
                 .map_err(|error| error.error)?;
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, crate::error::HarnessError>(())
         };
         let publication = || {
             let mut written_helpers = 0;

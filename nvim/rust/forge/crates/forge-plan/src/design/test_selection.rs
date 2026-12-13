@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 

@@ -723,9 +723,9 @@ impl InputDeliveryRun {
                     )
                     && request.input.authored_prompt_id().is_none()
                 {
-                    return Err(OperationFailure::Domain(anyhow::anyhow!(
+                    return Err(OperationFailure::Domain(crate::error::HarnessError::Rejected(format!(
                         "user steering requires its original authored prompt before dispatch"
-                    )));
+                    ))));
                 }
                 let policy = self
                     .message
@@ -757,7 +757,7 @@ impl InputDeliveryRun {
                     }
                     Err(error) => {
                         return Err(OperationFailure::Validation(
-                            anyhow::Error::new(error)
+                            crate::error::HarnessError::from(error)
                                 .context(super::command::CommandFailure::SubmissionReceiptFailed),
                         ));
                     }
@@ -1019,7 +1019,7 @@ impl InputDeliveryRun {
                         },
                         result.event,
                     ),
-                    Err(error) if error.is::<crate::broker::TurnCancelled>() => {
+                    Err(error) if matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)) => {
                         (InputExecutionResult::Cancelled, Vec::new())
                     }
                     Err(error) => (InputExecutionResult::Failed(error.to_string()), Vec::new()),
@@ -1605,7 +1605,7 @@ pub(super) struct RetainedInput {
 /// Retain response-only publications after an internal replacement's dispatch is confirmed.
 pub(super) struct InputDeliveryCompletion {
     pub(super) work: uuid::Uuid,
-    pub(super) response: oneshot::Receiver<anyhow::Result<ForegroundResult>>,
+    pub(super) response: oneshot::Receiver<crate::error::Result<ForegroundResult>>,
 }
 
 impl InputDeliveryCompletion {
@@ -1636,7 +1636,7 @@ pub(super) struct InputForegroundStart {
     pub(super) transaction: TurnTransaction,
     pub(super) updates: SessionUpdateStream,
     pub(super) execution: ExecutionPermit,
-    pub(super) completion: oneshot::Sender<anyhow::Result<ForegroundResult>>,
+    pub(super) completion: oneshot::Sender<crate::error::Result<ForegroundResult>>,
     pub(super) committed: Vec<SessionUpdate>,
     pub(super) input: Option<InputUpdate>,
 }
@@ -1688,12 +1688,12 @@ pub(super) enum InputDeliveryEvent {
     Compaction(CompactionEvent),
     Transition(TransitionEvent),
     Attachments(
-        Result<anyhow::Result<Vec<crate::attachment::InputAttachment>>, tokio::task::JoinError>,
+        Result<crate::error::Result<Vec<crate::attachment::InputAttachment>>, tokio::task::JoinError>,
     ),
     Receipt(
         Result<Result<Arc<Submission>, crate::provider::ProviderError>, tokio::task::JoinError>,
     ),
-    Foreground(Result<anyhow::Result<ForegroundResult>, oneshot::error::RecvError>),
+    Foreground(Result<crate::error::Result<ForegroundResult>, oneshot::error::RecvError>),
     /// Observe steering completion independently of its selected queue's earlier handoff.
     Steered(Result<Result<(), crate::provider::ProviderError>, tokio::task::JoinError>),
     /// Release serial admission once the captured queue owns this steering input.
@@ -1751,7 +1751,7 @@ enum DeliveryStage {
     Work,
     Collecting,
     Attachments {
-        task: JoinHandle<anyhow::Result<Vec<crate::attachment::InputAttachment>>>,
+        task: JoinHandle<crate::error::Result<Vec<crate::attachment::InputAttachment>>>,
     },
     Receipt {
         task: JoinHandle<Result<Arc<Submission>, crate::provider::ProviderError>>,
@@ -1759,7 +1759,7 @@ enum DeliveryStage {
     },
     Foreground {
         work: uuid::Uuid,
-        response: oneshot::Receiver<anyhow::Result<ForegroundResult>>,
+        response: oneshot::Receiver<crate::error::Result<ForegroundResult>>,
         submission: Arc<Submission>,
         confirmed: bool,
     },
@@ -1777,7 +1777,7 @@ enum DeliveryStage {
     },
     Replacement {
         work: uuid::Uuid,
-        response: oneshot::Receiver<anyhow::Result<ForegroundResult>>,
+        response: oneshot::Receiver<crate::error::Result<ForegroundResult>>,
         confirmed: bool,
     },
     Local,

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::{
     admission::{DocumentAdmission, DocumentAdmissionStore},
     block::{BufferBlock, TargetRange, TextPosition, TextRange},

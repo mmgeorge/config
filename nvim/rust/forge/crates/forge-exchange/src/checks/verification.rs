@@ -4,7 +4,7 @@
 //! entries describe the old run and do not participate in check selection.
 
 use super::{CheckDefinition, CheckSelection};
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -93,7 +93,7 @@ struct RawResolutionRequirements {
 }
 
 impl TryFrom<RawResolutionRequirements> for ResolutionRequirements {
-    type Error = anyhow::Error;
+    type Error = crate::ExchangeError;
 
     /// Reject malformed obligations before they can alter planned execution selection.
     fn try_from(raw: RawResolutionRequirements) -> Result<Self> {

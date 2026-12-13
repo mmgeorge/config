@@ -201,7 +201,11 @@ fn failed_live_commit_never_publishes_dependent_observations() -> Result<()> {
             .apply_exchange_content(&mut runtime, &mut exchange, event, None, &[])
             .err()
             .context("initial content rejection did not reach the live owner")?;
-        assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        assert!(
+            crate::broker::display_error_chain(&error).contains(diagnostic),
+            "{}",
+            crate::broker::display_error_chain(&error)
+        );
         assert_eq!(exchange, before_admission);
         assert_eq!(exchange.metrics.observed_elapsed_ms, elapsed);
         assert_eq!(
@@ -259,7 +263,7 @@ fn failed_live_commit_never_publishes_dependent_observations() -> Result<()> {
         .apply_exchange_content(&mut runtime, &mut exchange, completed(), None, &[])
         .err()
         .context("completion rejection did not reach the live owner")?;
-    assert!(format!("{error:#}").contains("completion text refused"));
+    assert!(crate::broker::display_error_chain(&error).contains("completion text refused"));
     assert_eq!(read_body()?, None);
     let message = exchange.turn[0]
         .provider_message(&item_id)

@@ -127,8 +127,8 @@ pub(crate) fn input_purpose_is_current(
 pub(crate) enum InputAuthorityError {
     /// Existing task storage could not supply its committed authority.
     #[error("input task authority is unavailable")]
-    Task(#[source] anyhow::Error),
+    Task(#[source] crate::error::HarnessError),
     /// Existing question storage could not supply its committed authority.
     #[error("input question authority is unavailable")]
-    Questions(#[source] anyhow::Error),
+    Questions(#[source] crate::error::HarnessError),
 }

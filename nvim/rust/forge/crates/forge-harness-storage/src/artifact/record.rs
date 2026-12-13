@@ -1,7 +1,8 @@
 use std::fmt;
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use forge_exchange::checks::facts::CheckRunFacts;
 use rusqlite::{
     Connection, OptionalExtension, Row, ToSql, params,

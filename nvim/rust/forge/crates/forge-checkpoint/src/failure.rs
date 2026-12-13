@@ -8,7 +8,7 @@ pub enum CheckpointFailure {
     ///
     /// Git discovery and immutable-object capture remain legacy host orchestration.
     /// Their original source chain crosses this adapter boundary without entering
-    /// the provider or engine contracts as an anyhow value or a rendered string.
+    /// the provider or engine contracts as an opaque value or a rendered string.
     SnapshotCapture {
         source: Box<dyn Error + Send + Sync>,
     },

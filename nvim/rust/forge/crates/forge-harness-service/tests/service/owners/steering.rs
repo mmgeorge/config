@@ -175,8 +175,8 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
     tokio::select! {
         biased;
         result = admission => { result?; }
-        result = &mut interrupt => anyhow::bail!("steering was not interrupted: {result:?}"),
-        _ = tokio::time::sleep(Duration::from_secs(4)) => anyhow::bail!("native interrupt never requested"),
+        result = &mut interrupt => forge_harness::bail!("steering was not interrupted: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(4)) => forge_harness::bail!("native interrupt never requested"),
     }
     let attachment = workspace.path().join("new-steer.txt");
     std::fs::write(&attachment, "attachment submitted during the interrupt")?;
@@ -213,7 +213,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
         } else {
             start_replacement.add_permits(1);
         }
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), forge_harness::HarnessError>(())
     };
     let (response, _, later, _) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::try_join!(interrupt, queued, later, handoff)
@@ -235,7 +235,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
             ["before interrupt", "during interrupt"]
         );
         let [attachment] = replacement.attachments.as_ref() else {
-            anyhow::bail!("later attachment must be delivered once");
+            forge_harness::bail!("later attachment must be delivered once");
         };
         assert_eq!(
             std::fs::read_to_string(&attachment.path)?,

@@ -64,7 +64,7 @@ impl TaskReplaced {
     pub(crate) fn check(
         controller: &crate::task::SessionTaskController,
         captured: &crate::task::TaskPermit,
-    ) -> anyhow::Result<()> {
+    ) -> crate::error::Result<()> {
         let Some(task) = controller.current()? else {
             return Ok(());
         };
@@ -88,19 +88,19 @@ impl ControlToolInvocation {
         &mut self,
         controller: Option<&crate::task::SessionTaskController>,
         turn_permit: Option<&crate::task::TaskPermit>,
-    ) -> anyhow::Result<()> {
+    ) -> crate::error::Result<()> {
         if !matches!(
             self.request.name(),
             "goal_complete" | "goal_blocked" | "goal_status"
         ) {
             return Ok(());
         }
-        let controller = anyhow::Context::context(
+        let controller = crate::error::Context::context(
             controller,
             "goal control requires a session task controller",
         )?;
         let captured =
-            anyhow::Context::context(turn_permit, "goal control has no admitted turn permit")?;
+            crate::error::Context::context(turn_permit, "goal control has no admitted turn permit")?;
         TaskReplaced::check(controller, captured)?;
         let current =
             controller.admit_dispatched_goal(captured, self.request.name() == "goal_complete")?;
@@ -121,7 +121,7 @@ impl ControlToolInvocation {
         controller: Option<&crate::task::SessionTaskController>,
         turn_permit: Option<&crate::task::TaskPermit>,
         mode: crate::provider::PromptMode,
-    ) -> anyhow::Result<()> {
+    ) -> crate::error::Result<()> {
         self.admit_task_control(controller, turn_permit)?;
         let Some(controller) = controller else {
             return Ok(());
@@ -141,7 +141,7 @@ impl ControlToolInvocation {
             _ => return Ok(()),
         };
         let captured =
-            anyhow::Context::context(turn_permit, "task control has no admitted turn permit")?;
+            crate::error::Context::context(turn_permit, "task control has no admitted turn permit")?;
         TaskReplaced::check(controller, captured)?;
         if kind == crate::task::TaskKind::Implement
             && self.request.name() == "plan_complete"
@@ -151,7 +151,7 @@ impl ControlToolInvocation {
                         if execution.record.pending_revision_reason.is_some())
             })
         {
-            anyhow::bail!("review_pending: the submitted amendment awaits a decision");
+            crate::error::bail!("review_pending: the submitted amendment awaits a decision");
         }
         // Reads change nothing, so an execution discussion reads its plan while the execution
         // is paused or blocked; only the task identity and revision must still match.

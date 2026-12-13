@@ -1,4 +1,4 @@
-use anyhow::Context;
+use crate::error::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::provider::{ProviderModel, ServiceTier};
@@ -82,7 +82,7 @@ pub(crate) enum AskModelError {
 
 impl super::SettingsSnapshot {
     /// Read provider-local Ask settings, defaulting older records to the planning model.
-    pub(crate) fn ask_model(&self) -> anyhow::Result<AskModel> {
+    pub(crate) fn ask_model(&self) -> crate::error::Result<AskModel> {
         self.provider
             .as_ref()
             .and_then(|provider| provider.ask_model.clone())

@@ -1,5 +1,5 @@
 use crate::task::{Task, WorkflowSnapshot};
-use anyhow::Result;
+use crate::error::Result;
 use forge_harness_storage::retention::objects::{self, WorkflowObjects};
 use std::path::Path;
 

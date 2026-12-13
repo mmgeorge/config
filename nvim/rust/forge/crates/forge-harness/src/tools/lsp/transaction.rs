@@ -751,7 +751,7 @@ mod tests {
 
     /// Parent revocation prevents a prepared descendant from applying its first disk change.
     #[test]
-    fn revoked_borrow_rejects_commit_without_releasing_uncollected_work() -> anyhow::Result<()> {
+    fn revoked_borrow_rejects_commit_without_releasing_uncollected_work() -> crate::error::Result<()> {
         use crate::workspace_lock::{RepositoryAccess, RepositoryReservation};
         for revoked in [false, true] {
             let root = tempfile::tempdir()?;
@@ -802,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn subtree_move_then_text_edit_keeps_original_content_for_attribution() -> anyhow::Result<()> {
+    fn subtree_move_then_text_edit_keeps_original_content_for_attribution() -> crate::error::Result<()> {
         let root = tempfile::tempdir()?;
         fs::create_dir_all(root.path().join("before/nested"))?;
         fs::write(root.path().join("before/nested/a"), b"old\n")?;

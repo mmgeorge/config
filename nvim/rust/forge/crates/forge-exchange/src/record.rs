@@ -893,11 +893,11 @@ impl Exchange {
         opening: super::ExchangeOpening,
         state: ExchangeState,
         created_at_ms: i64,
-    ) -> anyhow::Result<Self> {
+    ) -> crate::error::Result<Self> {
         let phase = match state {
             ExchangeState::Queued => super::ExchangePhase::Queued,
             ExchangeState::Running => super::ExchangePhase::Running,
-            _ => anyhow::bail!("retained exchange opening must be queued or running"),
+            _ => crate::error::bail!("retained exchange opening must be queued or running"),
         };
         let mut clock = super::ExchangeClock::Paused { elapsed_ms: 0 };
         if state == ExchangeState::Running {
@@ -1129,7 +1129,7 @@ impl Exchange {
     pub fn edit<'a>(
         &'a mut self,
         scope: &'a forge_provider_api::InvocationScope,
-    ) -> anyhow::Result<ExchangeEdit<'a>> {
+    ) -> crate::error::Result<ExchangeEdit<'a>> {
         ExchangeEdit::new(self, scope)
     }
 
@@ -1486,8 +1486,8 @@ impl Exchange {
     }
 
     /// Append the reserved task identity without allocating a second child exchange.
-    pub fn append_agent_task(&mut self, task: &crate::agent::AgentTask) -> anyhow::Result<bool> {
-        anyhow::ensure!(
+    pub fn append_agent_task(&mut self, task: &crate::agent::AgentTask) -> crate::error::Result<bool> {
+        crate::error::ensure!(
             task.session_id == self.session_id && task.parent_exchange_id == self.id,
             "child admission crosses causal ownership"
         );
@@ -1561,7 +1561,7 @@ impl Exchange {
         &mut self,
         outcome: ExchangeOutcome,
         now_ms: i64,
-    ) -> anyhow::Result<()> {
+    ) -> crate::error::Result<()> {
         self.validate_finalization(outcome)?;
         self.settle_tools(now_ms);
         self.stage_exchange_settlement(super::ExchangePhase::Finalizing(outcome), now_ms);
@@ -1573,8 +1573,8 @@ impl Exchange {
         &mut self,
         outcome: ExchangeOutcome,
         now_ms: i64,
-        commit: impl FnOnce(&Exchange, Option<CheckpointSettlement<'_>>) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
+        commit: impl FnOnce(&Exchange, Option<CheckpointSettlement<'_>>) -> crate::error::Result<T>,
+    ) -> crate::error::Result<T> {
         self.validate_finalization(outcome)?;
         let tools = self.stage_tool_settlement(now_ms);
         let previous =
@@ -1594,15 +1594,15 @@ impl Exchange {
         result
     }
 
-    fn validate_finalization(&self, outcome: ExchangeOutcome) -> anyhow::Result<()> {
-        anyhow::ensure!(
+    fn validate_finalization(&self, outcome: ExchangeOutcome) -> crate::error::Result<()> {
+        crate::error::ensure!(
             outcome == ExchangeOutcome::Failed
                 || self
                     .finalization_outcome()
                     .is_none_or(|previous| previous == outcome),
             "finalization cannot change the recorded outcome"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             matches!(
                 self.state(),
                 ExchangeState::Running | ExchangeState::Finalizing
@@ -1639,7 +1639,7 @@ impl Exchange {
         &mut self,
         source: &Exchange,
         position: usize,
-    ) -> anyhow::Result<Option<bool>> {
+    ) -> crate::error::Result<Option<bool>> {
         let Some(node @ ExchangeNode::Compaction { .. }) = source.node_list.get(position) else {
             return Ok(None);
         };
@@ -1747,7 +1747,7 @@ impl Exchange {
         &mut self,
         node: &ExchangeNode,
         predecessor: &CompactionPredecessor,
-    ) -> anyhow::Result<Option<(usize, bool)>> {
+    ) -> crate::error::Result<Option<(usize, bool)>> {
         match predecessor {
             CompactionPredecessor::Existing(_) => {
                 let Some(position) = self.content_node_position(node.id()) else {
@@ -1796,7 +1796,7 @@ impl Exchange {
     pub fn record_host_file_change(
         &mut self,
         change: &crate::HostFileChange,
-    ) -> anyhow::Result<bool> {
+    ) -> crate::error::Result<bool> {
         self.commit_host_file_change(change, |_, _| Ok(()))
     }
 
@@ -1804,16 +1804,16 @@ impl Exchange {
     pub fn commit_host_file_change(
         &mut self,
         change: &crate::HostFileChange,
-        commit: impl FnOnce(&Exchange, HostFileChangeEdit) -> anyhow::Result<()>,
-    ) -> anyhow::Result<bool> {
-        anyhow::ensure!(
+        commit: impl FnOnce(&Exchange, HostFileChangeEdit) -> crate::error::Result<()>,
+    ) -> crate::error::Result<bool> {
+        crate::error::ensure!(
             self.owns_scope(&forge_provider_api::EventScope::Invocation {
                 invocation: change.scope.clone()
             }),
             "host file operation crosses invocation ownership"
         );
         if let Some(item_id) = &change.native_item_id {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 self.turn
                     .iter()
                     .any(|turn| turn.provider().scope == change.scope
@@ -1835,17 +1835,17 @@ impl Exchange {
     pub fn stage_host_file_record(
         records: &mut Vec<crate::HostFileChange>,
         change: &crate::HostFileChange,
-    ) -> anyhow::Result<Option<HostFileChangeEdit>> {
+    ) -> crate::error::Result<Option<HostFileChangeEdit>> {
         if let Some(position) = records.iter().position(|previous| {
             previous.scope == change.scope && previous.call_id == change.call_id
         }) {
             let previous = &records[position];
-            anyhow::ensure!(
+            crate::error::ensure!(
                 previous.changes == change.changes,
                 "committed host file operation cannot change"
             );
             match (&previous.native_item_id, &change.native_item_id) {
-                (Some(before), Some(after)) => anyhow::ensure!(
+                (Some(before), Some(after)) => crate::error::ensure!(
                     before == after,
                     "host callback cannot move to another native item"
                 ),
@@ -1867,7 +1867,7 @@ impl Exchange {
         &mut self,
         prior_count: usize,
         changes: &[crate::HostFileChange],
-    ) -> anyhow::Result<bool> {
+    ) -> crate::error::Result<bool> {
         if self.host_file_changes.len() != prior_count {
             return Ok(false);
         }
@@ -1914,7 +1914,7 @@ impl Exchange {
         scope: &forge_provider_api::EventScope,
         event: &forge_provider_api::ProviderEvent,
         now_ms: i64,
-    ) -> anyhow::Result<bool> {
+    ) -> crate::error::Result<bool> {
         Ok(!matches!(
             self.observe_provider_evidence(scope, event, now_ms, Vec::new())?,
             ExchangeChange::Unchanged
@@ -1929,7 +1929,7 @@ impl Exchange {
         event: &forge_provider_api::ProviderEvent,
         now_ms: i64,
         pending_check_results: Vec<String>,
-    ) -> anyhow::Result<ExchangeChange> {
+    ) -> crate::error::Result<ExchangeChange> {
         use forge_provider_api::{ProviderEvent, TurnEvent};
         if !self.owns_scope(scope) {
             return Ok(ExchangeChange::Unchanged);
@@ -2006,8 +2006,8 @@ impl Exchange {
         event: &forge_provider_api::ItemEvent,
         now_ms: i64,
         pending_checks: Vec<String>,
-        save: impl FnOnce(&Exchange, &MessageChange) -> anyhow::Result<()>,
-    ) -> anyhow::Result<ExchangeChange> {
+        save: impl FnOnce(&Exchange, &MessageChange) -> crate::error::Result<()>,
+    ) -> crate::error::Result<ExchangeChange> {
         let Some((edit, undo)) =
             super::message::stage(self, address, event, now_ms, pending_checks)?
         else {
@@ -2026,8 +2026,8 @@ impl Exchange {
         call: &crate::turn::ToolAddress,
         event: &forge_provider_api::ItemEvent,
         now_ms: i64,
-        save: impl FnOnce(&Exchange, &ToolEdit) -> anyhow::Result<()>,
-    ) -> anyhow::Result<ExchangeChange> {
+        save: impl FnOnce(&Exchange, &ToolEdit) -> crate::error::Result<()>,
+    ) -> crate::error::Result<ExchangeChange> {
         let Some((edit, undo)) = super::tool::stage(self, call, event, now_ms)? else {
             return Ok(ExchangeChange::Unchanged);
         };
@@ -2191,7 +2191,7 @@ impl Exchange {
         address: &forge_provider_api::TurnAddress,
         completed: &forge_provider_api::CompletedTurn,
         now_ms: i64,
-    ) -> anyhow::Result<Option<TerminalTurn>> {
+    ) -> crate::error::Result<Option<TerminalTurn>> {
         self.prepare_terminal_turn_with_compactions(
             address,
             completed,
@@ -2207,7 +2207,7 @@ impl Exchange {
         completed: &forge_provider_api::CompletedTurn,
         now_ms: i64,
         compaction_policy: TerminalCompactionPolicy,
-    ) -> anyhow::Result<Option<TerminalTurn>> {
+    ) -> crate::error::Result<Option<TerminalTurn>> {
         let Some(owned) = self.turn_by_address(address) else {
             return Ok(None);
         };
@@ -2414,19 +2414,19 @@ impl Exchange {
         &mut self,
         address: forge_provider_api::TurnAddress,
         now_ms: i64,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
+    ) -> crate::error::Result<()> {
+        crate::error::ensure!(
             matches!(
                 self.state(),
                 ExchangeState::Running | ExchangeState::Finalizing
             ),
             "completed exchange rejects new turns"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             !address.thread_id.as_str().is_empty() && !address.turn_id.as_str().is_empty(),
             "provider turn address is incomplete"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             (address.scope.exchange_id == forge_provider_api::ExchangeId::from(self.id.as_str())
                 || self.has_invocation(&address.scope))
                 && *address.scope.owner().session_id()
@@ -2435,19 +2435,19 @@ impl Exchange {
                 && !address.scope.turn_id.as_str().is_empty(),
             "provider invocation does not belong to this exchange"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             address.thread_id == address.scope.owner().thread_id()
                 && address.turn_id == address.scope.turn_id()?,
             "native turn identity disagrees with original owner"
         );
         if let Some(index) = self.turn_position(&address) {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 self.turn[index].started_at_ms() == now_ms,
                 "native start timestamp cannot change"
             );
             return Ok(());
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.turn
                 .last()
                 .is_none_or(|turn| turn.state() != crate::turn::TurnState::Running),
@@ -2479,16 +2479,16 @@ impl Exchange {
     pub fn turn_mut(
         &mut self,
         address: &forge_provider_api::TurnAddress,
-    ) -> anyhow::Result<&mut crate::turn::Turn> {
+    ) -> crate::error::Result<&mut crate::turn::Turn> {
         let index = self
             .turn_position(address)
-            .ok_or_else(|| anyhow::anyhow!("provider event has no admitted turn"))?;
+            .ok_or_else(|| crate::error::rejected!("provider event has no admitted turn"))?;
         Ok(&mut self.turn[index])
     }
 
     /// Reject continuation after the request has reached a terminal outcome.
-    pub fn resume(&mut self, now_ms: i64) -> anyhow::Result<()> {
-        anyhow::ensure!(
+    pub fn resume(&mut self, now_ms: i64) -> crate::error::Result<()> {
+        crate::error::ensure!(
             self.state() == ExchangeState::Running,
             "completed exchange cannot resume"
         );
@@ -2507,8 +2507,8 @@ impl Exchange {
         &mut self,
         question: &crate::question::QuestionRecord,
         now_ms: i64,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
+    ) -> crate::error::Result<()> {
+        crate::error::ensure!(
             question.exchange_id == self.id
                 && question.requirement == crate::question::QuestionRequirement::Required
                 && question.delivery == crate::question::QuestionDelivery::ToolResult
@@ -2518,7 +2518,7 @@ impl Exchange {
                 ),
             "required answer does not authorize this exchange"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.state() == ExchangeState::Running
                 && self
                     .turn
@@ -2533,8 +2533,8 @@ impl Exchange {
 
     /// Resume collected check evidence without replacing the request or reviving cancellation.
     #[cfg(any(test, feature = "test-fixtures"))]
-    pub fn continue_check_result(&mut self, now_ms: i64) -> anyhow::Result<()> {
-        anyhow::ensure!(
+    pub fn continue_check_result(&mut self, now_ms: i64) -> crate::error::Result<()> {
+        crate::error::ensure!(
             matches!(
                 self.state(),
                 ExchangeState::Complete | ExchangeState::Running
@@ -2551,8 +2551,8 @@ impl Exchange {
     }
 
     /// Preserve the exchange and settle interrupted turns before a policy restart.
-    pub fn pause_for_restart(&mut self, now_ms: i64) -> anyhow::Result<()> {
-        anyhow::ensure!(
+    pub fn pause_for_restart(&mut self, now_ms: i64) -> crate::error::Result<()> {
+        crate::error::ensure!(
             self.state() == ExchangeState::Running,
             "only an open exchange can pause for restart"
         );
@@ -2767,10 +2767,10 @@ impl Exchange {
     pub fn retain_approval_terminal(
         &mut self,
         event: &crate::approval::PermissionApprovalEvent,
-    ) -> anyhow::Result<bool> {
+    ) -> crate::error::Result<bool> {
         let id = event.request_id().as_str();
         if let Some(&position) = self.content_index.approval_resolution.get(id) {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 &self.approval_resolution[position] == event,
                 "permission terminal resolution cannot change"
             );
@@ -2789,8 +2789,8 @@ impl Exchange {
         scope: &forge_provider_api::EventScope,
         event: &crate::approval::PermissionApprovalEvent,
         now_ms: i64,
-        commit: impl FnOnce(&Self, &ApprovalObservationEdit) -> anyhow::Result<()>,
-    ) -> anyhow::Result<Option<ApprovalObservationEdit>> {
+        commit: impl FnOnce(&Self, &ApprovalObservationEdit) -> crate::error::Result<()>,
+    ) -> crate::error::Result<Option<ApprovalObservationEdit>> {
         let pending = event.is_requested();
         if !pending && !self.owns_scope(scope) {
             return Ok(None);
@@ -2860,8 +2860,8 @@ impl Exchange {
         &mut self,
         waiting: bool,
         now_ms: i64,
-        commit: impl FnOnce(&Self, WaitBlockerState) -> anyhow::Result<()>,
-    ) -> anyhow::Result<Option<WaitBlockerState>> {
+        commit: impl FnOnce(&Self, WaitBlockerState) -> crate::error::Result<()>,
+    ) -> crate::error::Result<Option<WaitBlockerState>> {
         let previous = self.metrics.agent_wait_state();
         if previous.waiting == waiting {
             return Ok(None);
@@ -2879,8 +2879,8 @@ impl Exchange {
         &mut self,
         waiting: &std::collections::BTreeSet<String>,
         now_ms: i64,
-        commit: impl FnOnce(&Self, super::ExchangeClock, &[String], usize) -> anyhow::Result<()>,
-    ) -> anyhow::Result<bool> {
+        commit: impl FnOnce(&Self, super::ExchangeClock, &[String], usize) -> crate::error::Result<()>,
+    ) -> crate::error::Result<bool> {
         let previous = self
             .metrics
             .awaited_questions()
@@ -2952,7 +2952,7 @@ impl Exchange {
     }
 
     /// Mark restored history without erasing the original execution outcome.
-    pub fn set_disposition(&mut self, disposition: HistoryDisposition) -> anyhow::Result<()> {
+    pub fn set_disposition(&mut self, disposition: HistoryDisposition) -> crate::error::Result<()> {
         self.phase.set_disposition(disposition)
     }
 
@@ -2964,7 +2964,7 @@ impl Exchange {
         &mut self,
         outcome: ExchangeOutcome,
         now_ms: i64,
-    ) -> anyhow::Result<()> {
+    ) -> crate::error::Result<()> {
         self.settle_running_turns_with(outcome, now_ms, None)
     }
 
@@ -2973,11 +2973,11 @@ impl Exchange {
         outcome: ExchangeOutcome,
         now_ms: i64,
         mut undo: Option<&mut Vec<TurnSettlement>>,
-    ) -> anyhow::Result<()> {
+    ) -> crate::error::Result<()> {
         for index in 0..self.turn.len() {
             let turn = &mut self.turn[index];
             if turn.state() == crate::turn::TurnState::Running {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     outcome != ExchangeOutcome::Complete,
                     "exchange completion requires settled provider turns"
                 );
@@ -3023,10 +3023,10 @@ impl Exchange {
     }
 
     /// Settle every execution segment before publishing the terminal outcome.
-    pub fn finish(&mut self, outcome: ExchangeOutcome, now_ms: i64) -> anyhow::Result<()> {
+    pub fn finish(&mut self, outcome: ExchangeOutcome, now_ms: i64) -> crate::error::Result<()> {
         self.provider_retry = None;
         if matches!(self.phase, super::ExchangePhase::Finished(_)) {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 self.state() == outcome.state(),
                 "completed exchange outcome cannot change"
             );
@@ -3048,8 +3048,8 @@ impl Exchange {
         &mut self,
         outcome: ExchangeOutcome,
         now_ms: i64,
-        commit: impl FnOnce(&Exchange, Option<CheckpointSettlement<'_>>) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
+        commit: impl FnOnce(&Exchange, Option<CheckpointSettlement<'_>>) -> crate::error::Result<T>,
+    ) -> crate::error::Result<T> {
         self.commit_finish_with(outcome, now_ms, |exchange, undo| {
             commit(exchange, undo.receipt(exchange))
         })
@@ -3059,8 +3059,8 @@ impl Exchange {
     pub fn commit_stop<T>(
         &mut self,
         now_ms: i64,
-        commit: impl FnOnce(&Exchange, StopSettlement<'_>) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
+        commit: impl FnOnce(&Exchange, StopSettlement<'_>) -> crate::error::Result<T>,
+    ) -> crate::error::Result<T> {
         self.commit_finish_with(ExchangeOutcome::Cancelled, now_ms, |exchange, undo| {
             let turns = match undo {
                 ExchangeFinishUndo::AlreadyFinished(_) => &[],
@@ -3074,8 +3074,8 @@ impl Exchange {
         &mut self,
         outcome: ExchangeOutcome,
         now_ms: i64,
-        commit: impl FnOnce(&Exchange, &ExchangeFinishUndo) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
+        commit: impl FnOnce(&Exchange, &ExchangeFinishUndo) -> crate::error::Result<T>,
+    ) -> crate::error::Result<T> {
         let undo = self.stage_finish(outcome, now_ms)?;
         let result = commit(self, &undo);
         if result.is_err() {
@@ -3088,9 +3088,9 @@ impl Exchange {
         &mut self,
         outcome: ExchangeOutcome,
         now_ms: i64,
-    ) -> anyhow::Result<ExchangeFinishUndo> {
+    ) -> crate::error::Result<ExchangeFinishUndo> {
         if self.is_finished() {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 self.state() == outcome.state(),
                 "completed exchange outcome cannot change"
             );
@@ -3177,7 +3177,7 @@ impl Exchange {
         &mut self,
         source: &Exchange,
         previous: &ChildSettlementProjection,
-    ) -> anyhow::Result<bool> {
+    ) -> crate::error::Result<bool> {
         let Some(completed_at_ms) = source.completed_at_ms().filter(|_| source.is_finished())
         else {
             return Ok(false);
@@ -3247,8 +3247,8 @@ impl Exchange {
         operation_id: &str,
         task: &str,
         now_ms: i64,
-    ) -> anyhow::Result<bool> {
-        anyhow::ensure!(
+    ) -> crate::error::Result<bool> {
+        crate::error::ensure!(
             matches!(
                 self.state(),
                 ExchangeState::Running | ExchangeState::Finalizing
@@ -3257,7 +3257,7 @@ impl Exchange {
         );
         let delegation_id = Delegation::reference_id(&self.id, run_id, operation_id);
         if let Some(position) = self.content_node_position(&delegation_id) {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 matches!(
                     &self.node_list[position],
                     ExchangeNode::AgentReference { .. }
@@ -3291,7 +3291,7 @@ impl Exchange {
         intent: InputIntent,
         text: String,
         now_ms: i64,
-    ) -> anyhow::Result<&ExchangeInput> {
+    ) -> crate::error::Result<&ExchangeInput> {
         self.record_input(InputAppend::User, None, None, intent, text, None, now_ms)
     }
 
@@ -3301,12 +3301,12 @@ impl Exchange {
         message: &crate::input::InputMessage,
         attachments: Vec<crate::input::InputAttachment>,
         now_ms: i64,
-    ) -> anyhow::Result<ExchangeInput> {
-        anyhow::ensure!(
+    ) -> crate::error::Result<ExchangeInput> {
+        crate::error::ensure!(
             self.is_waiting() && message.is_pending_steering(),
             "steering transfer lost its parked exchange or pending input"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             !self.has_content_node(&message.id),
             "steering identity already retained"
         );
@@ -3341,7 +3341,7 @@ impl Exchange {
         intent: InputIntent,
         text: String,
         now_ms: i64,
-    ) -> anyhow::Result<ExchangeInput> {
+    ) -> crate::error::Result<ExchangeInput> {
         self.record_input(
             InputAppend::Acknowledged(invocation.clone()),
             id,
@@ -3390,7 +3390,7 @@ impl Exchange {
         submission: forge_provider_api::SubmissionId,
         text: String,
         now_ms: i64,
-    ) -> anyhow::Result<PreparedInput> {
+    ) -> crate::error::Result<PreparedInput> {
         self.prepare_input(
             InputAppend::RecoveredPrompt(invocation.clone()),
             Some(id),
@@ -3409,7 +3409,7 @@ impl Exchange {
         id: String,
         input: &crate::input::ProviderInput,
         now_ms: i64,
-    ) -> anyhow::Result<PreparedInput> {
+    ) -> crate::error::Result<PreparedInput> {
         let text = input.text();
         self.prepare_input(
             InputAppend::RecoveredPrompt(invocation.clone()),
@@ -3437,7 +3437,7 @@ impl Exchange {
         intent: InputIntent,
         text: String,
         now_ms: i64,
-    ) -> anyhow::Result<ExchangeInput> {
+    ) -> crate::error::Result<ExchangeInput> {
         self.record_input(
             InputAppend::Dispatched(invocation.clone()),
             id,
@@ -3464,7 +3464,7 @@ impl Exchange {
         text: String,
         delivery: crate::input::AcceptedInputDelivery,
         now_ms: i64,
-    ) -> anyhow::Result<PreparedInput> {
+    ) -> crate::error::Result<PreparedInput> {
         use crate::input::AcceptedInputDelivery;
         let admission = match delivery {
             AcceptedInputDelivery::Steering => InputAppend::Acknowledged(invocation.clone()),
@@ -3641,7 +3641,7 @@ impl Exchange {
         text: String,
         question: Option<QuestionInput>,
         now_ms: i64,
-    ) -> anyhow::Result<&ExchangeInput> {
+    ) -> crate::error::Result<&ExchangeInput> {
         let prepared =
             self.prepare_input(admission, id, submission_id, intent, text, question, now_ms)?;
         Ok(self.apply_prepared_input(prepared))
@@ -3657,7 +3657,7 @@ impl Exchange {
         text: String,
         question: Option<QuestionInput>,
         now_ms: i64,
-    ) -> anyhow::Result<PreparedInput> {
+    ) -> crate::error::Result<PreparedInput> {
         let accepts_input = match admission {
             InputAppend::User => self.state() == ExchangeState::Running,
             InputAppend::QuestionFeedback => matches!(
@@ -3687,7 +3687,7 @@ impl Exchange {
         {
             return Ok(PreparedInput(PreparedInputRecord::Existing(position)));
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             accepts_input,
             "input append rejected: exchange={}, state={:?}, admission={admission:?}, input_id={id:?}, question={}",
             self.id,
@@ -4016,10 +4016,10 @@ impl Exchange {
         &mut self,
         id: &str,
         submission: forge_provider_api::SubmissionId,
-    ) -> anyhow::Result<()> {
+    ) -> crate::error::Result<()> {
         let position = self
             .input_handle(id)
-            .ok_or_else(|| anyhow::anyhow!("restarted steer missing from originating exchange"))?;
+            .ok_or_else(|| crate::error::rejected!("restarted steer missing from originating exchange"))?;
         let ExchangeNode::ExchangeInput { prompt } = &mut self.node_list[position] else {
             unreachable!("position matched an input node");
         };
@@ -4038,14 +4038,14 @@ impl Exchange {
     }
 
     /// Restore the consumed state of a carried steer at its original source position.
-    pub fn restore_restarted_steering_consumed(&mut self, id: &str) -> anyhow::Result<()> {
+    pub fn restore_restarted_steering_consumed(&mut self, id: &str) -> crate::error::Result<()> {
         let position = self
             .input_handle(id)
-            .ok_or_else(|| anyhow::anyhow!("consumed steer lost its original row"))?;
+            .ok_or_else(|| crate::error::rejected!("consumed steer lost its original row"))?;
         let ExchangeNode::ExchangeInput { prompt } = &mut self.node_list[position] else {
             unreachable!("position matched an input node");
         };
-        anyhow::ensure!(
+        crate::error::ensure!(
             prompt.consumption == InputConsumption::Unconfirmed
                 && prompt.restarted_submission.is_none(),
             "restored steer has conflicting consumption evidence"
@@ -4172,12 +4172,12 @@ impl Exchange {
         text: String,
         question: QuestionInput,
         now_ms: i64,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
+    ) -> crate::error::Result<()> {
+        crate::error::ensure!(
             matches!(intent, InputIntent::Clarification | InputIntent::Answer),
             "question feedback requires clarification or answer intent"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             !question.set_id.is_empty()
                 && (intent != InputIntent::Clarification || question.question_id.is_some()),
             "question clarification requires a durable question target"

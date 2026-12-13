@@ -1,7 +1,7 @@
 //! Revalidate live question authority and apply plan decisions inside their original transaction.
 use crate::exchange::command::ExchangeContinuationAuthority as _;
 use crate::question::QuestionId;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension};
 
 mod presentation;

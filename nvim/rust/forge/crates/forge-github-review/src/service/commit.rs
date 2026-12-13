@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, ops::Range, path::PathBuf, sync::Arc, time::Instant};
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::{
     block::{BlockMetadata, BufferBlock, Decoration, TextPosition, TextRange},
     document::BufferDocument,
@@ -263,7 +263,7 @@ impl ReviewService {
             relocation,
         } = record.state
         else {
-            anyhow::bail!("Commit comparison returned a non-committed path");
+            crate::error::bail!("Commit comparison returned a non-committed path");
         };
         let old_path = relocation.map_or_else(|| record.path.clone(), |change| change.origin);
         let path = record.path.display_label();
@@ -277,11 +277,11 @@ impl ReviewService {
             ChangeKind::TypeChanged => "changed",
             ChangeKind::Modified => "modified",
             ChangeKind::Unchanged | ChangeKind::Unmerged => {
-                anyhow::bail!("Unexpected change kind in a commit comparison");
+                crate::error::bail!("Unexpected change kind in a commit comparison");
             }
         };
         let acquired = if head.mode == 0o160000 || index.mode == 0o160000 {
-            Err(anyhow::anyhow!("Submodule commit IDs"))
+            Err(ReviewDocumentError::Invalid(format!("Submodule commit IDs")))
         } else {
             let started = Instant::now();
             let [old, new] = pinned::blobs(

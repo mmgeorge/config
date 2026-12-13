@@ -35,7 +35,7 @@ pub(crate) struct OwnedCheckCompletion {
     sink: publication::SessionUpdateSink,
     cancellation: Option<check_admission::AutomaticCheckCancellation>,
     stopping: bool,
-    failure: Option<anyhow::Error>,
+    failure: Option<crate::error::HarnessError>,
 }
 
 impl OwnedCheckCompletion {
@@ -73,7 +73,7 @@ impl OwnedCheckCompletion {
                             forge_protocol::contract::SessionEventName::ProviderEvent,
                             ProviderErrorEvent {
                                 kind: "error",
-                                text: format!("Automatic checks failed: {error:#}"),
+                                text: format!("Automatic checks failed: {}", crate::broker::display_error_chain(&error)),
                             },
                         )
                         .expect("provider error contains only text"),
@@ -134,7 +134,7 @@ impl OwnedCheckCompletion {
     /// Await only the owned worker; the caller must continue servicing provider and command inputs.
     pub(crate) async fn next(&mut self) -> Option<Result<OwnedCheckResult>> {
         let worker = self.worker.as_mut()?;
-        let result = worker.await.map_err(anyhow::Error::from);
+        let result = worker.await.map_err(crate::error::HarnessError::from);
         self.worker = None;
         Some(result)
     }
@@ -233,10 +233,10 @@ impl OwnedCheckCompletion {
     }
 
     /// Fail the response after collection; dropping a waiter never cancels the retained operation.
-    pub(crate) fn fail(&mut self, error: anyhow::Error) {
+    pub(crate) fn fail(&mut self, error: crate::error::HarnessError) {
         if let Some(reply) = self.reply.take() {
             let _ = reply.send(Err(CheckOwnerFailure::Worker(error)));
-        } else if !error.is::<TurnCancelled>() {
+        } else if !matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)) {
             self.failure = Some(error);
         }
     }

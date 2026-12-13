@@ -6,7 +6,8 @@ use crate::{
     identity::{read_id, row_id},
     session,
 };
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use forge_exchange::{ExchangeState, ManagedSpawnHistory, agent::AgentSource};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
@@ -168,7 +169,7 @@ pub fn decode_source(source: &str) -> Result<AgentSource> {
         "root" => Ok(AgentSource::Root),
         "model" => Ok(AgentSource::Model),
         "user" => Ok(AgentSource::User),
-        other => anyhow::bail!("unknown managed assignment source {other}"),
+        other => crate::bail!("unknown managed assignment source {other}"),
     }
 }
 

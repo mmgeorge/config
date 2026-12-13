@@ -54,7 +54,7 @@ fn completed_response(
     text: &str,
     at: i64,
     pending: &[&str],
-) -> anyhow::Result<()> {
+) -> forge_exchange::error::Result<()> {
     let NativeEvent { scope, event } =
         test_support::message(address, id, Some(AgentMessageRole::Response), text);
     exchange.observe_provider_evidence(
@@ -69,7 +69,7 @@ fn completed_response(
 
 /// Reject a start at both writer failure boundaries and retry under the same invocation.
 #[test]
-fn rejected_start_restores_stop_flags_and_turn_indexes() -> anyhow::Result<()> {
+fn rejected_start_restores_stop_flags_and_turn_indexes() -> forge_exchange::error::Result<()> {
     let mut exchange = interaction();
     exchange.resume(1)?;
     exchange.cancellation_requested = true;
@@ -79,7 +79,7 @@ fn rejected_start_restores_stop_flags_and_turn_indexes() -> anyhow::Result<()> {
     let before = exchange.clone();
     for result in [
         Ok((false, false)),
-        Err(anyhow::anyhow!("start write failed")),
+        Err(forge_exchange::ExchangeError::Rejected("start write failed".into())),
     ] {
         let rejected = exchange.edit(&address.scope)?.apply_start(
             &address,
@@ -267,7 +267,7 @@ fn consumption(exchange: &Exchange, id: &str) -> InputConsumption {
 }
 
 #[test]
-fn pending_checks_keep_steering_with_the_request_until_the_complete_results() -> anyhow::Result<()>
+fn pending_checks_keep_steering_with_the_request_until_the_complete_results() -> forge_exchange::error::Result<()>
 {
     let (mut exchange, original) = started("original");
     let runs = ["build", "test"];
@@ -331,7 +331,7 @@ fn pending_checks_keep_steering_with_the_request_until_the_complete_results() ->
 }
 
 #[test]
-fn replaced_response_yields_to_the_first_streaming_text() -> anyhow::Result<()> {
+fn replaced_response_yields_to_the_first_streaming_text() -> forge_exchange::error::Result<()> {
     let (mut exchange, original) = started("original");
     completed_response(
         &mut exchange,
@@ -368,7 +368,7 @@ fn replaced_response_yields_to_the_first_streaming_text() -> anyhow::Result<()> 
 }
 
 #[test]
-fn continuation_keeps_the_previous_answer_until_its_checks_arrive() -> anyhow::Result<()> {
+fn continuation_keeps_the_previous_answer_until_its_checks_arrive() -> forge_exchange::error::Result<()> {
     let (mut exchange, first) = started("first");
     let result = |run: &str, complete| InputIntent::User {
         content: forge_exchange::input::UserInputContent::CheckResult {
@@ -403,7 +403,7 @@ fn continuation_keeps_the_previous_answer_until_its_checks_arrive() -> anyhow::R
     )?;
     exchange.append_input(result("next-build", false), "Partial results".into(), 6)?;
 
-    let respond = |exchange: &mut Exchange, id, text, at| -> anyhow::Result<()> {
+    let respond = |exchange: &mut Exchange, id, text, at| -> forge_exchange::error::Result<()> {
         let NativeEvent { scope, event } =
             test_support::message(&second, id, Some(AgentMessageRole::Response), text);
         exchange.observe_provider_evidence(&scope, &event, at, vec!["next-build".into()])?;
@@ -675,7 +675,7 @@ fn tools_after_a_steering_message_are_owned_after_it() {
 }
 
 #[test]
-fn rejected_first_tool_event_leaves_the_item_unadmitted() -> anyhow::Result<()> {
+fn rejected_first_tool_event_leaves_the_item_unadmitted() -> forge_exchange::error::Result<()> {
     use forge_provider_api::{ItemEvent, ItemStart, TextUpdate, ToolDescriptor, ToolItemEvent};
 
     let mut exchange = interaction();
@@ -710,7 +710,7 @@ fn rejected_first_tool_event_leaves_the_item_unadmitted() -> anyhow::Result<()> 
 
 /// Reject each durable transition and verify that its retry still changes the original call.
 #[test]
-fn rejected_tool_lifecycle_restores_call_timing_and_counters() -> anyhow::Result<()> {
+fn rejected_tool_lifecycle_restores_call_timing_and_counters() -> forge_exchange::error::Result<()> {
     let (mut exchange, turn) = started("first");
     let call = forge_exchange::turn::ToolAddress {
         turn,
@@ -740,7 +740,7 @@ fn rejected_tool_lifecycle_restores_call_timing_and_counters() -> anyhow::Result
             .edit(&call.turn.scope)?
             .apply_tool(&call, &event, 8, |_, edit| {
                 assert!(matches!(edit, ToolEdit::Lifecycle(_)));
-                anyhow::bail!("rejected tool write")
+                Err(forge_exchange::ExchangeError::Rejected("rejected tool write".into()))
             });
         assert_eq!(rejected.unwrap_err().to_string(), "rejected tool write");
         assert_eq!(exchange, before);
@@ -768,7 +768,7 @@ fn rejected_tool_lifecycle_restores_call_timing_and_counters() -> anyhow::Result
 }
 
 #[test]
-fn running_tool_index_preserves_ties_and_detached_owners_after_reload() -> anyhow::Result<()> {
+fn running_tool_index_preserves_ties_and_detached_owners_after_reload() -> forge_exchange::error::Result<()> {
     use forge_provider_api::ToolOutcome;
     use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
 
@@ -824,7 +824,7 @@ fn running_tool_index_preserves_ties_and_detached_owners_after_reload() -> anyho
 }
 
 #[test]
-fn compaction_projection_updates_one_retained_source_row() -> anyhow::Result<()> {
+fn compaction_projection_updates_one_retained_source_row() -> forge_exchange::error::Result<()> {
     let mut source = interaction();
     source.resume(1)?;
     let mut projected = interaction();
@@ -870,7 +870,7 @@ fn compaction_projection_updates_one_retained_source_row() -> anyhow::Result<()>
 }
 
 #[test]
-fn unacknowledged_echo_preserves_order_after_reload() -> anyhow::Result<()> {
+fn unacknowledged_echo_preserves_order_after_reload() -> forge_exchange::error::Result<()> {
     let (mut exchange, address) = started("first");
     exchange.observe_event(
         &test_support::message(
@@ -958,7 +958,7 @@ fn early_echo_anchors_acknowledgement_before_later_output() {
 }
 
 #[test]
-fn rejected_question_feedback_restores_the_input_tail() -> anyhow::Result<()> {
+fn rejected_question_feedback_restores_the_input_tail() -> forge_exchange::error::Result<()> {
     let mut exchange = interaction();
     exchange.resume(1)?;
     let question = QuestionInput {
@@ -971,7 +971,7 @@ fn rejected_question_feedback_restores_the_input_tail() -> anyhow::Result<()> {
     let error = exchange
         .commit_question_feedback("feedback".into(), question.clone(), 2, |staged| {
             assert!(staged.has_input_node(&prompt));
-            Err::<(), _>(anyhow::anyhow!("feedback rejected"))
+            Err::<(), _>(forge_exchange::ExchangeError::Rejected("feedback rejected".into()))
         })
         .unwrap_err();
     assert_eq!(error.to_string(), "feedback rejected");
@@ -989,7 +989,7 @@ fn rejected_question_feedback_restores_the_input_tail() -> anyhow::Result<()> {
 }
 
 #[test]
-fn stop_receipt_owns_only_messages_still_streaming() -> anyhow::Result<()> {
+fn stop_receipt_owns_only_messages_still_streaming() -> forge_exchange::error::Result<()> {
     use forge_exchange::turn::MessageState;
 
     let (mut exchange, address) = started("first");
@@ -1021,7 +1021,7 @@ fn stop_receipt_owns_only_messages_still_streaming() -> anyhow::Result<()> {
         assert_eq!(turn.messages()[1].state(), MessageState::Interrupted);
         assert_eq!(ids[0], turn.messages()[1].id());
         assert!(turns.next().is_none());
-        Err::<(), _>(anyhow::anyhow!("Stop write refused"))
+        Err::<(), _>(forge_exchange::ExchangeError::Rejected("Stop write refused".into()))
     });
     assert_eq!(error.unwrap_err().to_string(), "Stop write refused");
     assert_eq!(exchange, before);
@@ -1029,8 +1029,8 @@ fn stop_receipt_owns_only_messages_still_streaming() -> anyhow::Result<()> {
 }
 
 #[test]
-fn checkpoint_finish_restores_running_execution_on_commit_failure() -> anyhow::Result<()> {
-    let running = || -> anyhow::Result<Exchange> {
+fn checkpoint_finish_restores_running_execution_on_commit_failure() -> forge_exchange::error::Result<()> {
+    let running = || -> forge_exchange::error::Result<Exchange> {
         let (mut exchange, address) = started("first");
         exchange.observe_event(
             &item_event(
@@ -1069,7 +1069,7 @@ fn checkpoint_finish_restores_running_execution_on_commit_failure() -> anyhow::R
             forge_exchange::turn::MessageState::Interrupted
         );
         assert!(staged.has_final_assistant());
-        Err::<(), _>(anyhow::anyhow!("checkpoint write refused"))
+        Err::<(), _>(forge_exchange::ExchangeError::Rejected("checkpoint write refused".into()))
     });
     assert_eq!(failure.unwrap_err().to_string(), "checkpoint write refused");
     assert_eq!(exchange, before);
@@ -1157,7 +1157,7 @@ fn foreign_evidence_cannot_consume_input() {
 
 /// Roll back the source and entry indexes before accepting the same read once.
 #[test]
-fn rejected_instruction_read_restores_indexes_and_elapsed_time() -> anyhow::Result<()> {
+fn rejected_instruction_read_restores_indexes_and_elapsed_time() -> forge_exchange::error::Result<()> {
     use forge_exchange::ReadEvidence;
     let (mut exchange, address) = started("first");
     let read = forge_provider_api::InstructionRead {
@@ -1193,7 +1193,7 @@ fn rejected_instruction_read_restores_indexes_and_elapsed_time() -> anyhow::Resu
 }
 
 #[test]
-fn failed_native_echo_admission_restores_steering_and_source_order() -> anyhow::Result<()> {
+fn failed_native_echo_admission_restores_steering_and_source_order() -> forge_exchange::error::Result<()> {
     let (mut exchange, address) = started("first");
     let pending = submission("pending");
     let prompt = acknowledge(&mut exchange, &address, &pending, 2);
@@ -1221,7 +1221,7 @@ fn failed_native_echo_admission_restores_steering_and_source_order() -> anyhow::
             Vec::new(),
             |_, change| {
                 assert!(change.input.is_some());
-                anyhow::bail!("rejected native input")
+                Err(forge_exchange::ExchangeError::Rejected("rejected native input".into()))
             },
         );
         assert_eq!(rejected.unwrap_err().to_string(), "rejected native input");

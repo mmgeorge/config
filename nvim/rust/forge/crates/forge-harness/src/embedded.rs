@@ -10,7 +10,7 @@ use crate::{
     settings::{PortableSettings, SkillResource, select_skills},
     skill::{SkillAccess, SkillFiles, expand_skill},
 };
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_provider_api::{PromptInput, ProviderDescriptor};
 use std::{
     collections::{BTreeSet, HashMap},

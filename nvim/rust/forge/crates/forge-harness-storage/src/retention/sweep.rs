@@ -3,7 +3,8 @@ use super::{
     graph::{RetainedHistory, retained_history},
     prune::prune_reachable,
 };
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use rusqlite::{Connection, TransactionBehavior, params};
 use std::{collections::BTreeSet, fs::OpenOptions, io::ErrorKind, path::Path};
 

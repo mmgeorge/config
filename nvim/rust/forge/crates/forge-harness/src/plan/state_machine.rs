@@ -1,5 +1,5 @@
 use super::PlanRecord;
-use anyhow::Result;
+use crate::error::Result;
 pub use forge_plan::PlanEvent;
 
 /// Apply validated lifecycle changes to the broker's plan record.

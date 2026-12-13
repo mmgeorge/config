@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 use super::{
     CommentAnchor, CommentId, CommentRecord, CommentStore, RemoteComment, RemoteCommentIdentity,
@@ -105,7 +105,7 @@ impl CommentStore {
                 remote: remote.clone(),
             },
             (CommentSaveAction::Delete, None, _) => {
-                anyhow::bail!("local draft has no remote deletion target")
+                crate::error::bail!("local draft has no remote deletion target")
             }
             (CommentSaveAction::Save, Some(remote), _) => {
                 if !edits.snapshot(&record.region)?.dirty {

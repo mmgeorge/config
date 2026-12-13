@@ -4,9 +4,15 @@ use forge_provider_api::{
 use forge_provider_bridge::session_execution::{DeliveryState, ExecutionReadiness, ExecutionState};
 use forge_thread_identity::ThreadOwner;
 
+#[derive(Debug, thiserror::Error)]
+enum TestError {
+    #[error(transparent)]
+    Lifecycle(#[from] LifecycleError),
+}
+
 /// Require a matching attempt for every member of an accepted recovery group.
 #[test]
-fn recovered_inputs_keep_their_own_attempts_until_acceptance() -> anyhow::Result<()> {
+fn recovered_inputs_keep_their_own_attempts_until_acceptance() -> Result<(), TestError> {
     let owner = ThreadOwner::root("recovery");
     let scope = InvocationScope::new(owner.clone(), "exchange");
     let mut state = ExecutionState::new(owner);

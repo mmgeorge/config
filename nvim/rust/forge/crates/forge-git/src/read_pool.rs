@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -375,7 +375,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            failure.downcast_ref::<std::io::Error>().is_some(),
+            matches!(failure.kind(), crate::GitError::Io(_)),
             "{failure:#}"
         );
         assert_eq!(pool.status().active_jobs, 0);

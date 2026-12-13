@@ -139,7 +139,7 @@ impl PlanSubmissionJob {
             return Ok(PlanSubmissionResult::Applied(output));
         }
         let before = self.plan.clone();
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.request.plan_id == self.plan.id,
             "submitted plan id does not match active plan"
         );
@@ -169,7 +169,7 @@ impl PlanSubmissionJob {
             permit,
         } = self;
         let original = store.read_working_document(&session_id, &plan.id)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             original.version == request.expected_version,
             "plan version changed before submission validation"
         );
@@ -232,10 +232,11 @@ impl PlanSubmissionJob {
         let (document, rendered, digest) = match result {
             Ok(result) => result,
             Err(error) => {
-                if error
-                    .downcast_ref::<crate::plan::WorkingDocumentChanged>()
-                    .is_some()
-                    || error.downcast_ref::<crate::task::StaleTask>().is_some()
+                if matches!(
+                    error.kind(),
+                    crate::error::HarnessError::WorkingDocumentChanged(_)
+                )
+                    || matches!(error.kind(), crate::error::HarnessError::StaleTask(_))
                 {
                     guard.cancel_definite()?;
                 }
@@ -340,7 +341,7 @@ impl PlanMutationQueue {
                 })
             })
             .collect();
-        anyhow::ensure!(
+        crate::error::ensure!(
             edits.len() == staged.output.plan_edit.len()
                 && designs.len() == staged.output.design_patch.len(),
             "plan mutation batch provenance does not match completion"
@@ -370,7 +371,7 @@ impl PlanMutationQueue {
 
     /// Prepare one job at a time so its receipt order matches the host mutation order.
     pub(crate) fn next_job(&mut self, broker: &HarnessBroker) -> Result<Option<PlanMutationJob>> {
-        anyhow::ensure!(!self.in_flight, "plan mutation is already in flight");
+        crate::error::ensure!(!self.in_flight, "plan mutation is already in flight");
         self.permit
             .validate(broker.task_controller.current()?.as_ref())?;
         let Some((id, mutation)) = self.pending.pop_front() else {
@@ -398,7 +399,7 @@ impl PlanMutationQueue {
         broker: &mut HarnessBroker,
         result: Result<PlanMutationResult>,
     ) -> Result<()> {
-        anyhow::ensure!(self.in_flight, "plan mutation has no active job");
+        crate::error::ensure!(self.in_flight, "plan mutation has no active job");
         self.in_flight = false;
         broker.commit_plan_mutation(
             &mut self.plan,
@@ -449,7 +450,7 @@ impl PlanMutationJob {
             PlanMutation::Edit(request) => {
                 if request.plan_id != plan.id {
                     guard.cancel_definite()?;
-                    anyhow::bail!("edited plan id does not match active plan");
+                    crate::error::bail!("edited plan id does not match active plan");
                 }
                 match crate::plan::apply_plan_edit(&original, *request) {
                     Ok(result) => result.document,
@@ -488,10 +489,11 @@ impl PlanMutationJob {
             store.write_working_mutation_guarded(&before, &original, &updated)
         });
         if let Err(error) = result {
-            if error
-                .downcast_ref::<crate::plan::WorkingDocumentChanged>()
-                .is_some()
-                || error.downcast_ref::<crate::task::StaleTask>().is_some()
+            if matches!(
+                error.kind(),
+                crate::error::HarnessError::WorkingDocumentChanged(_)
+            )
+                || matches!(error.kind(), crate::error::HarnessError::StaleTask(_))
             {
                 guard.cancel_definite()?;
             }
@@ -548,13 +550,13 @@ impl HarnessBroker {
             } => {
                 let before = *before;
                 let document = *document;
-                anyhow::ensure!(*current == before, "plan metadata changed before question");
+                crate::error::ensure!(*current == before, "plan metadata changed before question");
                 let task = self
                     .task_controller
                     .current()?
                     .context("planning task disappeared")?;
                 permit.validate(Some(&task))?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     task.entry.as_ref().map(|entry| &entry.id) == entry_id,
                     "planning task entry changed"
                 );
@@ -631,10 +633,11 @@ impl HarnessBroker {
                 );
                 if let Err(error) = result {
                     interaction.set_awaiting_input(previous_waiting);
-                    if error
-                        .downcast_ref::<crate::plan::WorkingDocumentChanged>()
-                        .is_some()
-                        || error.downcast_ref::<crate::task::StaleTask>().is_some()
+                    if matches!(
+                        error.kind(),
+                        crate::error::HarnessError::WorkingDocumentChanged(_)
+                    )
+                        || matches!(error.kind(), crate::error::HarnessError::StaleTask(_))
                     {
                         guard.cancel_definite()?;
                     }
@@ -699,7 +702,7 @@ impl HarnessBroker {
                 let before = *before;
                 let document = *document;
                 let mut plan = *plan;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     *current == before,
                     "plan metadata changed during submission"
                 );
@@ -708,7 +711,7 @@ impl HarnessBroker {
                     .current()?
                     .context("planning task disappeared")?;
                 permit.validate(Some(&task))?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     task.entry.as_ref().map(|entry| &entry.id) == entry_id,
                     "planning task entry changed"
                 );
@@ -801,7 +804,7 @@ impl HarnessBroker {
                     created_at_ms: now_ms,
                 };
                 let effects = {
-                    anyhow::ensure!(
+                    crate::error::ensure!(
                         scope.exchange_id.as_str() == interaction.id,
                         "plan submission belongs to another exchange"
                     );
@@ -919,7 +922,7 @@ impl HarnessBroker {
                 let before = *before;
                 let document = *document;
                 let plan = *plan;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     *current == before,
                     "plan metadata changed during the owned mutation"
                 );
@@ -928,7 +931,7 @@ impl HarnessBroker {
                     .current()?
                     .context("planning task disappeared")?;
                 permit.validate(Some(&task))?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     task.entry.as_ref().map(|entry| &entry.id) == entry_id,
                     "planning task entry changed"
                 );

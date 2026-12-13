@@ -12,10 +12,10 @@ pub mod prelude {
         Test, TestState,
         provider::{MockProvider, step},
     };
-    pub use anyhow::Result;
+    pub use forge_harness::error::Result;
 }
 use crate::provider::{EventFixtureProvider, MockProvider};
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_diff::cache::CacheLimits;
 use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
@@ -128,7 +128,7 @@ pub async fn response_for(
 pub async fn settled(store: &SqliteStore, session: &str, count: usize) -> Result<Vec<Exchange>> {
     loop {
         let exchanges = store.list_exchange(session)?;
-        anyhow::ensure!(
+        forge_harness::ensure!(
             exchanges.len() <= count,
             "expected {count} exchanges, found {}",
             exchanges.len()

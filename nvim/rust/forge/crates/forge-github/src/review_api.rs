@@ -2,7 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 mod record;
@@ -62,7 +62,7 @@ impl ReviewPage {
         );
         match self.records.into_iter().next() {
             Some(ReviewRecord::EditableFields(fields)) => Ok(fields),
-            _ => anyhow::bail!("PR discovery omitted editable fields"),
+            _ => crate::error::bail!("PR discovery omitted editable fields"),
         }
     }
 }
@@ -173,7 +173,7 @@ impl GithubService {
             remote
                 .read_review(request)
                 .await
-                .map_err(anyhow::Error::from)
+                .map_err(GithubError::from)
         })
         .await
     }

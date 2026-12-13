@@ -1,5 +1,5 @@
 use super::SqliteStore;
-use anyhow::Result;
+use crate::error::Result;
 pub(crate) use forge_harness_storage::exchange::lifecycle::ExchangeCloseIntent;
 
 impl SqliteStore {

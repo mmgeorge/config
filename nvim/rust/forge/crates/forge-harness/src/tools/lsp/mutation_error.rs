@@ -26,9 +26,9 @@ pub(crate) enum MutationError {
     #[error("invalid rename payload: {0}")]
     Json(#[from] serde_json::Error),
     #[error("editor or permission service failed: {0}")]
-    Service(#[source] anyhow::Error),
+    Service(#[source] crate::error::HarnessError),
     #[error("repository mutation admission failed: {0}")]
-    Reservation(#[source] anyhow::Error),
+    Reservation(#[source] crate::error::HarnessError),
     #[error("rename worker failed: {0}")]
     Worker(#[from] tokio::task::JoinError),
     #[error("rollback_failed: {path}: {rollback}; original failure: {cause}")]

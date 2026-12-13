@@ -1,7 +1,7 @@
 use crate::protocol::session::NewSessionRequest;
 use crate::provider::{Provider, ServiceTier};
 use crate::session::{ApprovalMode, HarnessSession, ProviderForkState, SessionStore};
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_provider_api::{QueryContext, WorkspaceContext};
 use std::path::Path;
 use std::time::Duration;
@@ -122,7 +122,7 @@ pub(crate) fn prepare_new_session_with_model(
     let source = store
         .load_session(source_session_id)?
         .context("source session not found")?;
-    anyhow::ensure!(
+    crate::error::ensure!(
         source.provider == configured_provider,
         "source session uses a different configured provider"
     );

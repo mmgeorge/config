@@ -1,6 +1,6 @@
 use super::import::{ImportedServer, ImportedTransport, NativeValues};
 use crate::provider::ResourceScope;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_provider_api::session::{McpLaunch, McpTransport};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -437,7 +437,7 @@ impl ResourceCatalog {
                     Some("sse") => ServerTransport::Sse,
                     None if definition.url.is_some() => ServerTransport::Http,
                     None => ServerTransport::Stdio,
-                    Some(transport) => anyhow::bail!("unsupported MCP transport {transport}"),
+                    Some(transport) => crate::error::bail!("unsupported MCP transport {transport}"),
                 };
                 server_list.push(ServerResource {
                     id,

@@ -204,9 +204,8 @@ pub(super) async fn reconcile_stopped_input(
     if !response.rewound
         || response.target_message_uuid.as_deref() != Some(target.to_string().as_str())
     {
-        return Err(report(anyhow::anyhow!(
-            "Claude refused stopped-input repair: {}",
-            response.error.unwrap_or_default()
+        return Err(report(crate::recovery::RecoveryError::RepairRefused(
+            response.error.unwrap_or_default(),
         )));
     }
     // Claude acknowledges an in-memory cut before its transcript writer flushes the branch.
@@ -218,9 +217,9 @@ pub(super) async fn reconcile_stopped_input(
                     target: pending, ..
                 }) if pending == target => {}
                 Ok(RepairStatus::Cut { .. }) => {
-                    return Err(report(anyhow::anyhow!(
-                        "Claude changed the pending repair boundary"
-                    )));
+                    return Err(report(
+                        crate::recovery::RecoveryError::RepairBoundaryChanged,
+                    ));
                 }
                 Err(error) => return Err(report(error)),
             }
@@ -228,7 +227,9 @@ pub(super) async fn reconcile_stopped_input(
         }
     })
     .await;
-    persisted.map_err(|_| report(anyhow::anyhow!("Claude did not save the repaired branch")))?
+    persisted.map_err(|_| {
+        report(crate::recovery::RecoveryError::RepairedBranchNotSaved)
+    })?
 }
 
 /// Apply an exclusive cut on the live CLI and require it to confirm the requested target.

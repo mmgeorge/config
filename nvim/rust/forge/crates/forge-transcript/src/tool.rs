@@ -2,7 +2,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use serde::Serialize;
 
 const INLINE_CHUNK_BYTES: usize = 16 * 1024;
@@ -82,7 +82,7 @@ impl ParsedOutput {
             &mut *self
                 .collected
                 .lock()
-                .map_err(|_| anyhow::anyhow!("tool output collector poisoned"))?,
+                .map_err(|_| crate::error::rejected!("tool output collector poisoned"))?,
         ))?;
         let display = &mut self.display;
         let row = &mut self.row;
@@ -211,7 +211,7 @@ impl ToolOutputView {
         self.parsed
             .get_or_init(|| ParsedOutput::new(&self.saved).map_err(|error| format!("{error:#}")))
             .as_ref()
-            .map_err(|error| anyhow::anyhow!(error.clone()))
+            .map_err(|error| crate::TranscriptError::Rejected(error.clone()))
     }
 
     pub fn snapshot(&self) -> ToolOutputSnapshot {
@@ -444,7 +444,7 @@ impl ToolOutputView {
         };
         let parsed = parsed
             .as_mut()
-            .map_err(|error| anyhow::anyhow!(error.clone()))?;
+            .map_err(|error| crate::TranscriptError::Rejected(error.clone()))?;
         parsed.append(delta)?;
         self.saved.push_str(delta);
         Ok(())

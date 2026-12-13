@@ -4,7 +4,7 @@ use super::PlanExecutionRecord;
 #[cfg(test)]
 use crate::checkpoint::CheckpointRecord;
 use crate::storage::objects::ObjectStore;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 pub use forge_plan::implementation_report::*;
 #[cfg(test)]
 use std::collections::BTreeMap;

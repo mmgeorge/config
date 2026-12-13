@@ -75,7 +75,7 @@ impl ExchangeOutcome {
 }
 
 impl TryFrom<ExchangeState> for ExchangeOutcome {
-    type Error = anyhow::Error;
+    type Error = crate::ExchangeError;
 
     fn try_from(state: ExchangeState) -> Result<Self, Self::Error> {
         match state {
@@ -83,7 +83,7 @@ impl TryFrom<ExchangeState> for ExchangeOutcome {
             ExchangeState::Failed => Ok(Self::Failed),
             ExchangeState::Cancelled => Ok(Self::Cancelled),
             ExchangeState::Interrupted => Ok(Self::Interrupted),
-            _ => anyhow::bail!("exchange state has no terminal outcome"),
+            _ => crate::error::bail!("exchange state has no terminal outcome"),
         }
     }
 }

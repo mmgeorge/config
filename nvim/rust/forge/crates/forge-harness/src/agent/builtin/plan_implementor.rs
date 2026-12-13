@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Result, bail};
 
 use super::{AgentContext, BuiltinAgent, BuiltinDefinition};
 use crate::{
@@ -28,7 +28,7 @@ impl BuiltinAgent for PlanImplementor {
             bail!("plan-implementor requires an active Implement task");
         };
         let execution = implementation.execution_record();
-        anyhow::ensure!(
+        crate::error::ensure!(
             execution.pending_revision_reason.is_none(),
             "plan-implementor requires an Implement task that can accept work"
         );

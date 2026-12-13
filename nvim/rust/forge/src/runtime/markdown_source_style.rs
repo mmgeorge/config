@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_buffer::block::{BlockMetadata, BufferBlock};
 use forge_buffer::identity::BlockId;
 use forge_buffer::text::BufferText;
@@ -68,7 +68,7 @@ pub(crate) async fn style(
             deadline: Some(Instant::now() + SYNTAX_DEADLINE),
         })
         .await
-        .map_err(|failure| anyhow::anyhow!("Markdown source style analysis failed: {failure:?}"))?;
+        .map_err(|failure| crate::HostError::Rejected(format!("Markdown source style analysis failed: {failure:?}")))?;
     let text = BufferText::from_rows(source.split('\n'))?;
     let mut metadata = BlockMetadata::default();
     for row in 0..text.row_count() {

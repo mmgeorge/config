@@ -17,7 +17,6 @@ forge-checkpoint = { workspace = true }
 forge-permissions = { workspace = true }
 forge-provider-api = { workspace = true }
 forge-thread-identity = { workspace = true }
-anyhow = { workspace = true }
 async-trait = { workspace = true }
 dunce = { workspace = true }
 forge-buffer = { workspace = true }

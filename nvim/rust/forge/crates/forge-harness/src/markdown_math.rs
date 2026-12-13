@@ -5,7 +5,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_markdown::markdown::MarkdownFormula;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::io::AsyncWriteExt;
@@ -62,7 +62,7 @@ impl MarkdownMath {
                 executable,
                 arguments: command.collect(),
             })
-            .map_err(|_| anyhow::anyhow!("Markdown math converter already configured"))
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("Markdown math converter already configured")))
     }
 
     /// Get whether every nonempty formula already has a settled conversion.
@@ -211,7 +211,7 @@ mod tests {
                 calls.fetch_add(1, Ordering::Relaxed);
                 tokio::task::yield_now().await;
                 if failure {
-                    anyhow::bail!("converter unavailable");
+                    crate::error::bail!("converter unavailable");
                 }
                 Ok("λ".to_owned())
             }

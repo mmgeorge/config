@@ -23,7 +23,9 @@ impl HarnessBroker {
                 result
             }
             Err(error) => {
-                let response = if let Some(retracted) = error.downcast_ref::<TurnRetracted>() {
+                let response = if let crate::error::HarnessError::TurnRetracted(retracted) =
+                    error.kind()
+                {
                     Response::failure_with_details(
                         id,
                         "turn_retracted",
@@ -73,8 +75,9 @@ impl HarnessBroker {
                     Ok(events) => forwarded.extend(events),
                     Err(error)
                         if matches!(
-                            error.downcast_ref::<ProviderError>(),
-                            Some(ProviderError::Observation(_))
+                            error.kind(),
+                            crate::error::HarnessError::ProviderError(provider_error)
+                                if matches!(provider_error.as_ref(), ProviderError::Observation(_))
                         ) =>
                     {
                         forwarded.push(self.event(
@@ -134,8 +137,8 @@ impl HarnessBroker {
                     signal = dispatch.next() => (signal.unwrap_or_else(ForegroundSignal::EffectFailed), false),
                     result = jobs.join_next(), if !jobs.is_empty() => match result {
                         Some(Ok((publication, result))) => (result.unwrap_or_else(ForegroundSignal::EffectFailed), publication),
-                        Some(Err(error)) => (ForegroundSignal::EffectFailed(anyhow::anyhow!("foreground effect task failed: {error}")), false),
-                        None => (ForegroundSignal::EffectFailed(anyhow::anyhow!("foreground effect task disappeared")), false),
+                        Some(Err(error)) => (ForegroundSignal::EffectFailed(crate::error::HarnessError::Rejected(format!("foreground effect task failed: {error}"))), false),
+                        None => (ForegroundSignal::EffectFailed(crate::error::HarnessError::Rejected(format!("foreground effect task disappeared"))), false),
                     }
                 }
             };
@@ -228,7 +231,7 @@ impl HarnessBroker {
                     }
                 }
                 ForegroundAction::Finish => {
-                    anyhow::ensure!(
+                    crate::error::ensure!(
                         jobs.is_empty() && publications.is_empty(),
                         "foreground effects remain pending"
                     );
@@ -238,7 +241,7 @@ impl HarnessBroker {
                     return Ok(result);
                 }
                 ForegroundAction::FinishFailure(error) => {
-                    anyhow::ensure!(
+                    crate::error::ensure!(
                         jobs.is_empty() && publications.is_empty(),
                         "foreground failure still has pending effects"
                     );
@@ -256,6 +259,6 @@ async fn local_foreground_job(
     let result = std::panic::AssertUnwindSafe(job.run()).catch_unwind().await;
     (
         publication,
-        result.unwrap_or_else(|_| Err(anyhow::anyhow!("foreground effect panicked"))),
+        result.unwrap_or_else(|_| Err(crate::error::HarnessError::Rejected(format!("foreground effect panicked")))),
     )
 }

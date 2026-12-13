@@ -9,14 +9,14 @@ impl super::HarnessBroker {
     pub(crate) fn prepare_prompt_admission(
         &mut self,
         admitted: bool,
-    ) -> anyhow::Result<super::AppliedProviderEvent> {
+    ) -> crate::error::Result<super::AppliedProviderEvent> {
         let Some((document, token)) = self.prompt_admission.take() else {
             return Ok(super::AppliedProviderEvent::None);
         };
         let transition = if let Some(document) = document {
             self.presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                 .complete_submission(&document, token, admitted)?
         } else {
             Some(SubmissionUpdate {
@@ -709,9 +709,9 @@ pub(super) fn project_change(
     source: &crate::exchange::Exchange,
     change: crate::exchange::ExchangeChange,
     target: ProjectionTarget,
-) -> anyhow::Result<Option<crate::timeline::stream::TimelinePatch>> {
+) -> crate::error::Result<Option<crate::timeline::stream::TimelinePatch>> {
     use crate::exchange::{ExchangeChange, ToolEdit};
-    let status = || -> anyhow::Result<_> {
+    let status = || -> crate::error::Result<_> {
         Ok((
             broker.live_interaction_status(Some(source))?,
             broker
@@ -724,7 +724,7 @@ pub(super) fn project_change(
         broker
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))
     };
     match change {
         ExchangeChange::Unchanged => unreachable!("no-op handled by owner"),
@@ -743,14 +743,14 @@ pub(super) fn project_change(
             usage,
         ),
         ExchangeChange::Context(change) => {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 target == ProjectionTarget::Root,
                 "child cannot update root context"
             );
             presentation()?.update_exchange_context(&change)
         }
         ExchangeChange::Compaction { position, context } => {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 target == ProjectionTarget::Root,
                 "child cannot update root compaction"
             );
@@ -774,7 +774,7 @@ pub(super) fn project_change(
             )
         }
         ExchangeChange::Read { turn, source_start } => {
-            anyhow::ensure!(source.has_turn(&turn), "read lost its original turn");
+            crate::error::ensure!(source.has_turn(&turn), "read lost its original turn");
             let phase = (target == ProjectionTarget::Root)
                 .then(status)
                 .transpose()?;
@@ -816,7 +816,7 @@ pub(super) fn publish_change(
     source: &crate::exchange::Exchange,
     mut change: crate::exchange::ExchangeChange,
     notification: Option<SessionUpdate>,
-) -> anyhow::Result<super::AppliedProviderEvent> {
+) -> crate::error::Result<super::AppliedProviderEvent> {
     use super::AppliedProviderEvent;
     use crate::exchange::ExchangeChange;
     if matches!(change, ExchangeChange::Unchanged) {

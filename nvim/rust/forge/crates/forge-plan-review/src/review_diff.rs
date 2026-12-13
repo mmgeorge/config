@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 use forge_diff::cache::{AnalysisBytes, AnalysisCache, AnalysisKey, CacheLimits};
 use forge_diff::display::DisplayHunk;
 use forge_diff::display::{ChunkLimits, DisplayCursor, DisplayRow, DisplayState, RowKind};
@@ -173,10 +173,10 @@ impl FileDiff {
         };
         let reservation = cache
             .reserve(bytes)
-            .map_err(|error| anyhow::anyhow!("retain declaration comparison: {error:?}"))?;
+            .map_err(|error| crate::error::rejected!("retain declaration comparison: {error:?}"))?;
         let handle = cache
             .insert(key, reservation, diff)
-            .map_err(|error| anyhow::anyhow!("retain declaration comparison: {error:?}"))?;
+            .map_err(|error| crate::error::rejected!("retain declaration comparison: {error:?}"))?;
         let mut cursor = DisplayCursor::new(handle, 3).with_context(|side, row| match side {
             SourceSide::Old => old_context.as_ref()?.at(row),
             SourceSide::New => new_context.as_ref()?.at(row),

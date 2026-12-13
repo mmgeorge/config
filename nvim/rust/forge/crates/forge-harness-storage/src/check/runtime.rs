@@ -1,4 +1,5 @@
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
@@ -196,7 +197,7 @@ pub fn save_live_check_finding(
         .exchange_id()
         .context("check finding requires an exchange owner")?;
     let [command] = partial.commands.as_slice() else {
-        anyhow::bail!("check finding must contain one finished command");
+        crate::bail!("check finding must contain one finished command");
     };
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     write_finding(&transaction, objects, &partial.id, ordinal, command)?;
@@ -612,6 +613,6 @@ fn read_bytes(
     match references.as_slice() {
         [] => Ok(None),
         [reference] => Ok(Some(reference.artifact.read(objects, None)?)),
-        _ => anyhow::bail!("check {id} has multiple {role} artifacts"),
+        _ => crate::bail!("check {id} has multiple {role} artifacts"),
     }
 }

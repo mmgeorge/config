@@ -5,7 +5,7 @@ use std::sync::{
 };
 
 use crate::tools::ControlToolResult;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_diff::engine::{DiffEngine, DiffRequest};
 use forge_git::RepositoryPath;
 use forge_git::content::{ContentRequest, ContentResult, ContentSource, WorktreeConversion};
@@ -121,7 +121,7 @@ impl RepositoryToolLease {
             .0
             .authority
             .write()
-            .map_err(|_| anyhow::anyhow!("repository authority lock poisoned"))? = authority;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("repository authority lock poisoned")))? = authority;
         Ok(())
     }
 }
@@ -174,7 +174,7 @@ impl RepositoryToolScope {
         if let Some(authority) = self
             .authority
             .read()
-            .map_err(|_| anyhow::anyhow!("repository authority lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("repository authority lock poisoned")))?
             .clone()
         {
             authority.validate_scope()?;
@@ -380,7 +380,7 @@ impl RepositoryToolScope {
             self.check()?;
             let end = (input.offset + result.len()).min(selected.len());
             let value = page(&result, (end < selected.len()).then_some(end));
-            Ok::<_, anyhow::Error>(ControlToolResult::structured(value)?)
+            Ok::<_, crate::error::HarnessError>(ControlToolResult::structured(value)?)
         };
         self.collect(operation).await
     }
@@ -418,7 +418,7 @@ impl RepositoryToolScope {
         let empty = || {
             SourceVersion::new(Vec::new(), Representation::GitCanonical)
                 .map(ContentSource::Supplied)
-                .map_err(anyhow::Error::from)
+                .map_err(crate::error::HarnessError::from)
         };
         let (old, new) = match (&path.state, side) {
             (PathState::Tracked { head, index, .. }, DiffSide::Staged) => (
@@ -480,7 +480,7 @@ impl RepositoryToolScope {
                 priority: WorkPriority::Foreground,
             })
             .await
-            .map_err(|error| anyhow::anyhow!("repository diff unavailable: {error:?}"))?;
+            .map_err(|error| crate::error::HarnessError::Rejected(format!("repository diff unavailable: {error:?}")))?;
         self.check()?;
         let mut hunks = Vec::new();
         for hunk in analysis.hunks() {

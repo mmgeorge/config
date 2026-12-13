@@ -230,7 +230,7 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
             },
         )?;
         let ExchangeDetail::Summary(summary) = &selected[0] else {
-            anyhow::bail!("exchange detail must begin with its summary");
+            crate::error::bail!("exchange detail must begin with its summary");
         };
         assert_eq!(summary, row);
         assert_eq!(
@@ -293,7 +293,7 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
         },
     )?;
     let ExchangeDetail::Summary(summary) = &direct[0] else {
-        anyhow::bail!("rolled-back exchange must begin with its summary");
+        crate::error::bail!("rolled-back exchange must begin with its summary");
     };
     assert_eq!(summary.history, Some(HistoryDisposition::RolledBack));
     let retired = search()?;

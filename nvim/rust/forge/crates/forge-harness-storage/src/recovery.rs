@@ -7,7 +7,7 @@ use crate::{
     state_code::StateCode,
     turn::{self, InterruptionCause, TurnFinish, TurnOwner},
 };
-use anyhow::Result;
+use crate::Result;
 use forge_exchange::{ExchangeOutcome, ExchangeState};
 use forge_provider_api::turn::TurnOutcome;
 use rusqlite::{Connection, OptionalExtension, params};

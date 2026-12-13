@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::Result;
 
 use forge_checkpoint::{CheckpointRecord, ObjectStore};
 
@@ -29,7 +29,7 @@ impl StorageKind {
         match code {
             "object" => Ok(Self::Object),
             "git" => Ok(Self::Git),
-            _ => anyhow::bail!("unknown artifact storage kind {code}"),
+            _ => crate::bail!("unknown artifact storage kind {code}"),
         }
     }
 }

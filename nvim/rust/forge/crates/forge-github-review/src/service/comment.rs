@@ -117,7 +117,7 @@ impl ReviewService {
                         | ReviewMutation::InlineDelete { .. } => {
                             CommentKind::PullRequestReviewComment
                         }
-                        _ => anyhow::bail!("retained operation is not a native comment mutation"),
+                        _ => crate::error::bail!("retained operation is not a native comment mutation"),
                     };
                     let capture = CommentCapture {
                         parent_node_id: captured.parent_node_id.unwrap_or_default(),
@@ -139,7 +139,7 @@ impl ReviewService {
                                 message: diagnostic.clone(),
                             }
                         }
-                        _ => anyhow::bail!("comment outcome remains unresolved"),
+                        _ => crate::error::bail!("comment outcome remains unresolved"),
                     };
                     let _publication = guard.owner.publication.lock().await;
                     let draft = guard
@@ -401,7 +401,7 @@ impl ReviewService {
                 forge_syntax::workers::WorkBudget::new(2 * 1024 * 1024, None),
             )
             .map_err(|failure| {
-                anyhow::anyhow!("comment projection admission failed: {failure:?}")
+                ReviewDocumentError::Invalid(format!("comment projection admission failed: {failure:?}"))
             })?;
         let ticket = permit.ticket();
         let projection_owner = owner.clone();

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
 use forge_protocol::{
@@ -258,11 +258,11 @@ impl BackgroundManager {
         let (_admission, _runtime) = tokio::select! {
             biased;
             _ = request.cancellation.cancelled() => {
-                let _ = sender.send(Err(anyhow::anyhow!("Background generation cancelled")));
+                let _ = sender.send(Err(crate::error::HarnessError::Rejected(format!("Background generation cancelled"))));
                 return;
             }
             _ = self.shutdown.cancelled() => {
-                let _ = sender.send(Err(anyhow::anyhow!("Background generation cancelled")));
+                let _ = sender.send(Err(crate::error::HarnessError::Rejected(format!("Background generation cancelled"))));
                 return;
             }
             admitted = admitted => admitted,
@@ -323,12 +323,12 @@ impl BackgroundManager {
                 _ = request.cancellation.cancelled() => {
                     cancellation.request();
                     let _ = generation.await;
-                    Err(anyhow::anyhow!("Background generation cancelled"))
+                    Err(crate::error::HarnessError::Rejected(format!("Background generation cancelled")))
                 }
                 _ = self.shutdown.cancelled() => {
                     cancellation.request();
                     let _ = generation.await;
-                    Err(anyhow::anyhow!("Background generation cancelled"))
+                    Err(crate::error::HarnessError::Rejected(format!("Background generation cancelled")))
                 }
                 result = &mut generation => result.and_then(|text| request.purpose.validate(&text)),
             }
@@ -518,8 +518,8 @@ impl BackgroundManager {
         // cannot each observe an available native-runtime slot before publishing it.
         let _preparation = tokio::select! {
             biased;
-            _ = request.cancellation.cancelled() => anyhow::bail!("Background generation cancelled"),
-            _ = self.shutdown.cancelled() => anyhow::bail!("Background generation cancelled"),
+            _ = request.cancellation.cancelled() => crate::error::bail!("Background generation cancelled"),
+            _ = self.shutdown.cancelled() => crate::error::bail!("Background generation cancelled"),
             preparation = self.preparation.lock() => preparation,
         };
         let pending: Vec<_> = self
@@ -664,7 +664,7 @@ impl BackgroundManager {
                     retained = replacement_lease;
                 }
                 request.context.verify(&self.repositories).await?;
-                Ok::<_, anyhow::Error>(retained)
+                Ok::<_, crate::error::HarnessError>(retained)
             }
             .await;
             let retained = match recovery {
@@ -762,7 +762,7 @@ impl BackgroundManager {
         let owner = crate::provider::ThreadOwner::root(&session_id);
         let observation = async {
             registry.owner(owner.clone()).await?;
-            Ok::<_, anyhow::Error>(registry.observer(owner)?)
+            Ok::<_, crate::error::HarnessError>(registry.observer(owner)?)
         }
         .await;
         let observer = match observation {
@@ -790,7 +790,7 @@ impl BackgroundManager {
         let prepared = async {
             let model = broker.configure_background_model(&request.config).await?;
             request.context.verify(&self.repositories).await?;
-            Ok::<_, anyhow::Error>(model)
+            Ok::<_, crate::error::HarnessError>(model)
         }
         .await;
         match prepared {
@@ -845,7 +845,7 @@ impl BackgroundManager {
         let mut tasks = self.tasks.lock().await;
         while let Some(result) = tasks.join_next().await {
             if let Err(error) = result {
-                failure.get_or_insert_with(|| anyhow::Error::from(error));
+                failure.get_or_insert_with(|| crate::error::HarnessError::from(error));
             }
         }
         drop(tasks);
@@ -979,7 +979,7 @@ impl BackgroundManager {
             } else if let PresentationRequest::Highlight { document } = request {
                 let job = presentation
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("Background presentation lock poisoned"))?
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("Background presentation lock poisoned")))?
                     .capture_syntax(&document)?;
                 if let Some(job) = job {
                     let highlighted = job
@@ -991,14 +991,14 @@ impl BackgroundManager {
                         .await?;
                     presentation
                         .lock()
-                        .map_err(|_| anyhow::anyhow!("Background presentation lock poisoned"))?
+                        .map_err(|_| crate::error::HarnessError::Rejected(format!("Background presentation lock poisoned")))?
                         .apply_syntax(&document, &job, highlighted)?;
                 }
                 Some(BackgroundPresentation::Highlighted {})
             } else {
                 let mut presentation = presentation
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("Background presentation lock poisoned"))?;
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("Background presentation lock poisoned")))?;
                 Some(match request {
                     PresentationRequest::Open {
                         document,
@@ -1087,7 +1087,7 @@ async fn forward_progress(
             delivery.send_progress(Message::RequestEvent(progress))?;
         }
     }
-    Ok::<_, anyhow::Error>(())
+    Ok::<_, crate::error::HarnessError>(())
 }
 
 async fn report(delivery: &Option<(MessageSender, u64)>, session: &str, error: String) {

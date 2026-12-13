@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::Result;
+use crate::Result;
 
 use crate::{owner::HistoryOwner, writer::HistoryWriter};
 

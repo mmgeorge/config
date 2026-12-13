@@ -1,4 +1,4 @@
-use anyhow::Result;
+use forge_harness::error::Result;
 use forge_harness::{
     Harness,
     agent::{AgentProfileAccess, ProfileHistory},

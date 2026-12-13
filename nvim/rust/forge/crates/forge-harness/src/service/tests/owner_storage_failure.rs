@@ -3,7 +3,7 @@ use super::super::{HarnessBroker, SessionController, prompt};
 use super::bootstrap::initialize;
 use crate::protocol::configuration::{PermissionChange, PermissionCommand};
 use crate::storage::writer::{HistoryWriter, WriteScope};
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_protocol::RpcRequest;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -117,7 +117,7 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
             .execute_identified(command.clone(), sink.clone()),
     );
     tokio::select! {
-        result = &mut operation => anyhow::bail!("cleanup unexpectedly completed before barrier: {result:?}"),
+        result = &mut operation => crate::error::bail!("cleanup unexpectedly completed before barrier: {result:?}"),
         () = started.notified() => {}
     }
     let mut duplicate = Box::pin(

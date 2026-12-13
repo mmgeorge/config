@@ -1,5 +1,5 @@
 use super::CheckPreview;
-use anyhow::Result;
+use crate::error::Result;
 use forge_checks::preview::{self, PlannedTests};
 use std::path::Path;
 

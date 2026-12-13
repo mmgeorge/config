@@ -1,4 +1,4 @@
-use anyhow::Result;
+use forge_harness_storage::Result;
 #[test]
 fn settings_can_replace_only_a_provisional_native_conversation() -> Result<()> {
     use forge_harness_storage::turn;
@@ -525,7 +525,7 @@ fn finish_pinned_turn(connection: &mut Connection) -> Result<ProviderForkPoint> 
     transaction.commit()?;
     Ok(point)
 }
-use anyhow::Context;
+use forge_harness_storage::Context;
 use forge_harness_storage::{
     fork::{Boundary, admit, advance_waiting},
     session::{
@@ -884,7 +884,7 @@ fn nested_subagent_stops_at_the_first_non_subagent() -> Result<()> {
     let Admission::Inserted { child_exchange_id } =
         assignment.admit::<(), Settings>(&transaction, 2, 1, None, None)?
     else {
-        anyhow::bail!("fresh assignment was replayed");
+        forge_harness_storage::bail!("fresh assignment was replayed");
     };
     let tasks = operations(&transaction, "fork")?;
     assert_eq!(tasks, [("first".to_owned(), "nested-work".to_owned())]);

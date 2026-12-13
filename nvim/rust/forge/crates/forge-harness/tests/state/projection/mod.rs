@@ -5,7 +5,7 @@ mod document;
 mod record;
 mod review;
 
-use anyhow::Result;
+use forge_harness::error::Result;
 use forge_buffer::width::WidthProfile;
 use forge_exchange::turn::test_support::ObserveEvent;
 use forge_harness::{
@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 /// Project one instruction row per turn and show its full navigation path.
 #[test]
-fn instruction_reads_render_paths_and_preserve_navigation() -> anyhow::Result<()> {
+fn instruction_reads_render_paths_and_preserve_navigation() -> forge_harness::error::Result<()> {
     let mut exchange = forge_exchange::test_support::running_exchange("instruction-timeline");
     let address = forge_exchange::turn::test_support::address(&exchange, "turn");
     exchange.start_turn(address.clone(), 0)?;
@@ -69,7 +69,7 @@ fn instruction_reads_render_paths_and_preserve_navigation() -> anyhow::Result<()
 
 /// Record each delegation as one static event and summarize only finished children.
 #[test]
-fn delegations_render_spawn_events_and_summarize_finished_children() -> anyhow::Result<()> {
+fn delegations_render_spawn_events_and_summarize_finished_children() -> forge_harness::error::Result<()> {
     use forge_harness::exchange::ExchangeOutcome;
     let entry = delegating_exchange(
         &["explorer-done", "explorer-running", "explorer-cancelled"],
@@ -130,7 +130,7 @@ fn delegations_render_spawn_events_and_summarize_finished_children() -> anyhow::
 /// A child the parent ran twice in one exchange is summarized once, by its latest run. The
 /// summary once listed it twice with the two runs' different results.
 #[test]
-fn agents_summary_names_a_child_run_twice_once() -> anyhow::Result<()> {
+fn agents_summary_names_a_child_run_twice_once() -> forge_harness::error::Result<()> {
     use forge_harness::exchange::ExchangeOutcome;
     let mut parent = forge_exchange::test_support::running_exchange("parent");
     let address = forge_exchange::turn::test_support::address(&parent, "turn");
@@ -280,7 +280,7 @@ fn delegate(
     run_id: &str,
     task_name: &str,
     at_ms: i64,
-) -> anyhow::Result<()> {
+) -> forge_harness::error::Result<()> {
     let TimelineEntry::Exchange {
         exchange: parent,
         agent_by_id,
@@ -314,7 +314,7 @@ fn finish_child(
     run_id: &str,
     outcome: forge_harness::exchange::ExchangeOutcome,
     at_ms: i64,
-) -> anyhow::Result<()> {
+) -> forge_harness::error::Result<()> {
     let TimelineEntry::Exchange { agent_by_id, .. } = entry else {
         unreachable!("the fixture owns its parent exchange");
     };
@@ -382,7 +382,7 @@ fn child_agent(id: &str, task_name: &str) -> forge_harness::agent::Agent {
 fn delegating_exchange(
     task_names: &[&str],
     child_outcome: &[Option<forge_harness::exchange::ExchangeOutcome>],
-) -> anyhow::Result<TimelineEntry> {
+) -> forge_harness::error::Result<TimelineEntry> {
     let mut parent = forge_exchange::test_support::running_exchange("parent");
     let address = forge_exchange::turn::test_support::address(&parent, "turn");
     parent.start_turn(address, 0)?;
@@ -403,7 +403,7 @@ fn delegating_exchange(
 }
 
 #[test]
-fn only_settled_replies_to_a_selection_offer_suggestion_actions() -> anyhow::Result<()> {
+fn only_settled_replies_to_a_selection_offer_suggestion_actions() -> forge_harness::error::Result<()> {
     let prompt = "Improve this\n\n```lua a.lua#L1-L3\none\ntwo\nthree\n```";
     let projected = project_exchange_at(&suggestion_exchange(prompt, true)?, 3)?;
     assert_eq!(suggestion_actions(&projected), 1);
@@ -441,7 +441,7 @@ fn only_settled_replies_to_a_selection_offer_suggestion_actions() -> anyhow::Res
     Ok(())
 }
 
-fn suggestion_exchange(prompt: &str, complete: bool) -> anyhow::Result<Exchange> {
+fn suggestion_exchange(prompt: &str, complete: bool) -> forge_harness::error::Result<Exchange> {
     let mut exchange = super::running_exchange("suggest", prompt)?;
     let address = forge_exchange::turn::test_support::address(&exchange, "turn");
     exchange.start_turn(address.clone(), 0)?;

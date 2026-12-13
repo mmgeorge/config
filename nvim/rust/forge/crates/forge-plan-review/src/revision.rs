@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use anyhow::Result;
+use crate::error::Result;
 pub use forge_plan::revision::write_file;
 
 use super::review_file_layout::ReviewFileRef;

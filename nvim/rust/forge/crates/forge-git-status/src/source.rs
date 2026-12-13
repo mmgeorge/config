@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anyhow::Result;
+use crate::error::Result;
 use forge_diff::body::BodyKind;
 use forge_git::{
     content::{ContentSource, SourceUnavailable, WorktreeConversion, acquire_source},
@@ -123,7 +123,7 @@ pub(crate) async fn ensure_non_lfs(
     selected: Vec<forge_git::RepositoryPath>,
 ) -> Result<()> {
     if let Some(path) = repository.lfs_paths(store, selected).await?.value.first() {
-        anyhow::bail!(
+        crate::error::bail!(
             "This action does not support Git LFS files: {}",
             path.display_label()
         );

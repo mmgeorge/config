@@ -1,7 +1,7 @@
 //! Races at admission, commit, and shutdown that a service client cannot pause.
 use super::super::{HarnessBroker, SessionController};
 use crate::storage::SqliteStore;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_protocol::message::Request;
 use forge_protocol::outbound::MessageSender;
 
@@ -91,7 +91,7 @@ impl MockOwnerFixture {
                 MockResponseCommand::Wait {
                     id: match hold {
                         crate::provider::mock_response::MockReply::Held { id } => id,
-                        _ => anyhow::bail!("missing provider hold"),
+                        _ => crate::error::bail!("missing provider hold"),
                     },
                 },
             )
@@ -224,7 +224,7 @@ async fn write_scope_leaves_old_policy_on_commit_failure() -> Result<()> {
                 .first()
                 .is_some_and(|exchange| exchange.turn.len() == 1)
             {
-                return Ok::<_, anyhow::Error>(());
+                return Ok::<_, crate::error::HarnessError>(());
             }
             tokio::task::yield_now().await;
         }

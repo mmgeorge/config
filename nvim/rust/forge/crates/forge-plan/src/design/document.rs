@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -118,7 +118,7 @@ impl DesignDocument {
                 .definitions
                 .iter()
                 .find(|check| &check.id == id)
-                .ok_or_else(|| anyhow::anyhow!("unknown planned check: {id}"))?;
+                .ok_or_else(|| crate::error::rejected!("unknown planned check: {id}"))?;
             ensure!(
                 !enabled || check.enabled,
                 "configured check is disabled: {id}"

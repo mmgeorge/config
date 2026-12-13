@@ -362,12 +362,12 @@ impl BrokerObserver {
         let exchange = store
             .latest_exchange(&self.session_id)?
             .context("task has no completed exchange")?;
-        anyhow::ensure!(exchange.is_finished(), "task exchange has not completed");
+        crate::error::ensure!(exchange.is_finished(), "task exchange has not completed");
         let completed = completed.cloned().unwrap_or(crate::task::TaskTurnId {
             exchange_ordinal: exchange.ordinal,
             turn_ordinal: exchange.turn.len(),
         });
-        anyhow::ensure!(
+        crate::error::ensure!(
             current.entry_accepted() && current.status() == crate::task::TaskStatus::Running,
             "task cannot continue before its entry is accepted or while paused"
         );
@@ -386,7 +386,7 @@ impl BrokerObserver {
                 ),
             },
             WorkflowSnapshot::Plan { .. } => {
-                anyhow::bail!("planning continuation is owned by its terminal turn")
+                crate::error::bail!("planning continuation is owned by its terminal turn")
             }
         };
         let mut task = current.draft();
@@ -418,11 +418,11 @@ impl BrokerObserver {
                 let record = store
                     .load_plan(&plan_id)?
                     .context("selected plan is missing")?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     record.session_id == self.session_id,
                     "plan belongs to another conversation"
                 );
-                anyhow::ensure!(
+                crate::error::ensure!(
                     record.accepted_revision.is_none(),
                     "accepted plan must be forked before editing"
                 );
@@ -455,12 +455,12 @@ impl BrokerObserver {
                 let source = store
                     .load_plan(&plan_id)?
                     .context("source plan is missing")?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     source.session_id == self.session_id,
                     "source plan belongs to another conversation"
                 );
                 let reopening = source.state == PlanState::Cancelled;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     !reopening
                         || source.model_revision > 0
                         || self
@@ -508,11 +508,11 @@ impl BrokerObserver {
                 let session = store
                     .load_session(&self.session_id)?
                     .context("session is missing")?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     owner.workspace == session.workspace,
                     "source plan belongs to another workspace"
                 );
-                anyhow::ensure!(
+                crate::error::ensure!(
                     revision > 0 && revision <= source.model_revision,
                     "source revision is unavailable"
                 );

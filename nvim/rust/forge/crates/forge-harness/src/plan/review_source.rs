@@ -1,5 +1,5 @@
 use super::{PlanDocument, PlanFileStore, PlanReviewRevision, RenderedPlan, digest};
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_diff_view::presentation::file_review::ReviewProgress;
 use forge_plan_review::review_annotation::AnnotationSession;
 pub use forge_plan_review::review_source::*;
@@ -14,7 +14,7 @@ impl ReviewStorage for SavedReview {
         workspace: &Path,
     ) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
         let absolute = dunce::canonicalize(target).context("definition file is unavailable")?;
-        anyhow::ensure!(absolute.is_file(), "definition target is not a file");
+        crate::error::ensure!(absolute.is_file(), "definition target is not a file");
         Ok((absolute, dunce::canonicalize(workspace)?))
     }
     fn workspace_source(&self, workspace: &Path, path: &str) -> Result<Option<String>> {
@@ -93,14 +93,14 @@ impl PlanFileStore {
         plan_id: &str,
         revision: u32,
     ) -> Result<PlanReviewSource> {
-        anyhow::ensure!(revision > 0, "plan revision must be positive");
+        crate::error::ensure!(revision > 0, "plan revision must be positive");
         let path = self
             .plan_dir(session_id, plan_id)
             .join("revisions")
             .join(format!("submitted-{revision:04}.json"));
         let submitted = read_source(&path)?;
         let document: PlanDocument = super::codec::from_slice(&submitted)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             document.plan_id == plan_id,
             "submitted plan identity changed"
         );
@@ -138,11 +138,11 @@ impl PlanFileStore {
         let directory = self.plan_dir(session_id, plan_id);
         let working = read_source(&directory.join("working.json"))?;
         let document: PlanDocument = super::codec::from_slice(&working)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             document.plan_id == plan_id,
             "reviewed plan identity changed"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             forge_plan::digest_serialized(&document)? == expected_digest,
             "working plan changed after review"
         );
@@ -154,12 +154,12 @@ impl PlanFileStore {
             let submitted = read_source(&submitted_path)?;
             if submitted != working {
                 let submitted: PlanDocument = super::codec::from_slice(&submitted)?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     forge_plan::digest_serialized(&submitted)? == expected_digest,
                     "submitted plan bytes changed after review"
                 );
             }
-            anyhow::ensure!(
+            crate::error::ensure!(
                 physical == read_source(&submitted_path.with_extension("md"))?,
                 "physical plan review changed after the submitted revision"
             );
@@ -194,7 +194,7 @@ impl PlanFileStore {
 pub(crate) fn read_source(path: &Path) -> Result<Vec<u8>> {
     let metadata = std::fs::symlink_metadata(path)
         .with_context(|| format!("inspect physical plan source {}", path.display()))?;
-    anyhow::ensure!(
+    crate::error::ensure!(
         metadata.is_file() && !metadata.file_type().is_symlink(),
         "plan source is not a regular file"
     );

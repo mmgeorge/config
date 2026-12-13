@@ -39,7 +39,7 @@ pub(super) fn disposition<'a>(
     owner: Option<&str>,
     replies: impl Iterator<Item = &'a forge_provider_api::QuestionReply>,
     context: ReplyContext<'_>,
-) -> anyhow::Result<ReplyDisposition> {
+) -> crate::error::Result<ReplyDisposition> {
     use ReplyDisposition::*;
 
     if let Some(owner) = owner {

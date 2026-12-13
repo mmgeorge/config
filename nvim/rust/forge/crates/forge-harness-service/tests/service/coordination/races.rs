@@ -200,7 +200,7 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
         let mut answer = ask(turn);
         let requested = tokio::select! {
             frame = test.client.wait_for_event::<ChildUpdate<ChildApproval>>(|_, update| update.kind == "approval_requested") => frame?,
-            result = &mut answer => anyhow::bail!("child permission returned before asking: {result:?}"),
+            result = &mut answer => forge_harness::bail!("child permission returned before asking: {result:?}"),
         };
         let saved = test
             .store
@@ -218,7 +218,7 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
             turn_id, item_id, ..
         } = &approval.request.scope
         else {
-            anyhow::bail!("child approval did not identify the tool item");
+            forge_harness::bail!("child approval did not identify the tool item");
         };
         assert_eq!(turn_id.as_str(), turn.request.turn_id.as_str());
         assert_eq!(item_id.as_str(), "probe");

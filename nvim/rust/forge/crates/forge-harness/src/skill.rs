@@ -3,7 +3,7 @@ use crate::permissions::matcher::PermissionTarget;
 use crate::permissions::shell::CommandShell;
 use crate::provider::{ProviderEvent, ThreadOwner};
 use crate::settings::SkillResource;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -21,7 +21,7 @@ impl SkillFiles {
         match self {
             Self::Disk => Ok(dunce::canonicalize(path)?),
             Self::Memory(files) => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     files.keys().any(|file| file.starts_with(path)),
                     "unknown skill path {}",
                     path.display()
@@ -432,8 +432,8 @@ pub(crate) fn expand_text_prompt(
     session_id: &str,
     provider: &str,
     body: &str,
-) -> anyhow::Result<String> {
-    use anyhow::Context;
+) -> crate::error::Result<String> {
+    use crate::error::Context;
     let (name, arguments) = match crate::provider::parse_user_input(body) {
         forge_provider_api::PromptInput::Text(text) => return Ok(text),
         forge_provider_api::PromptInput::Skill { name, arguments } => (name, arguments),

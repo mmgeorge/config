@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::identity::{DocumentId, InputSequence, ViewId};
 use forge_buffer::input::DocumentInput;
 use forge_buffer::width::WidthProfile;

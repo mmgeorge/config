@@ -1845,9 +1845,9 @@ pub async fn query_tool<T: serde::de::DeserializeOwned>(
     request: &PromptRequest,
     name: &str,
     arguments: impl serde::Serialize,
-) -> anyhow::Result<T> {
+) -> forge_harness::error::Result<T> {
     let reply = call_tool(request, name, arguments).await?;
-    anyhow::ensure!(!reply.is_failure(), "{name} failed: {}", reply.text);
+    forge_harness::ensure!(!reply.is_failure(), "{name} failed: {}", reply.text);
     Ok(serde_json::from_str(&reply.text)?)
 }
 

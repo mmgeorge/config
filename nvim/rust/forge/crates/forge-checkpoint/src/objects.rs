@@ -4,7 +4,7 @@ use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_git::checkpoint::BaseFile;
 use sha2::{Digest, Sha256};
 
@@ -124,7 +124,7 @@ impl ObjectStore {
             .shared
             .cache
             .lock()
-            .map_err(|_| anyhow::anyhow!("checkpoint cache poisoned"))?
+            .map_err(|_| crate::error::rejected!("checkpoint cache poisoned"))?
             .get(&cache_key)
             && captured.stamp == stamp
             && (captured.unchanged || self.path(&captured.object_id)?.is_file())
@@ -171,7 +171,7 @@ impl ObjectStore {
             .shared
             .cache
             .lock()
-            .map_err(|_| anyhow::anyhow!("checkpoint cache poisoned"))?;
+            .map_err(|_| crate::error::rejected!("checkpoint cache poisoned"))?;
         if cache.len() >= 65536 {
             cache.clear();
         }
@@ -212,7 +212,7 @@ impl ObjectStore {
             .shared
             .baseline
             .lock()
-            .map_err(|_| anyhow::anyhow!("baseline cache poisoned"))?
+            .map_err(|_| crate::error::rejected!("baseline cache poisoned"))?
             .get(baseline)
         {
             return Ok(digest.clone());
@@ -227,7 +227,7 @@ impl ObjectStore {
             .shared
             .baseline
             .lock()
-            .map_err(|_| anyhow::anyhow!("baseline cache poisoned"))?;
+            .map_err(|_| crate::error::rejected!("baseline cache poisoned"))?;
         if cache.len() >= 65536 {
             cache.clear();
         }
@@ -528,7 +528,7 @@ fn copy_checked(
     loop {
         match reader.read(&mut buffer[..1]) {
             Ok(0) => break,
-            Ok(_) => anyhow::bail!("checkpoint source grew during acquisition"),
+            Ok(_) => crate::error::bail!("checkpoint source grew during acquisition"),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error.into()),
         }

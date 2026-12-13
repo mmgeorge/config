@@ -64,11 +64,11 @@ impl SessionHistory<'_> {
             store.read_snapshot(|| {
                 let session =
                     SessionNotFound::require(store.load_session(&session_id)?, &session_id)?;
-                anyhow::ensure!(
+                crate::error::ensure!(
                     !session.background,
                     "source session is a Background conversation"
                 );
-                anyhow::ensure!(
+                crate::error::ensure!(
                     crate::workspace::same(&session.workspace, &workspace.to_string_lossy()),
                     "session uses a different workspace"
                 );
@@ -115,7 +115,7 @@ impl SessionHistory<'_> {
                         )?;
                         Ok(Response::success(request.id, detail)?)
                     }
-                    _ => anyhow::bail!("unknown saved transcript method {}", request.method),
+                    _ => crate::error::bail!("unknown saved transcript method {}", request.method),
                 }
             })
         })

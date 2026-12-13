@@ -85,7 +85,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn empty_cache_snapshot_matches_editor_recording() -> anyhow::Result<()> {
+    async fn empty_cache_snapshot_matches_editor_recording() -> crate::error::Result<()> {
         let runtime = ForgeRuntime::new()?;
         forge_test_support::protocol::assert_matches_recording(
             "cache-usage.json",

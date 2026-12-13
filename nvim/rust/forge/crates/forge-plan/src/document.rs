@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;
@@ -332,7 +332,7 @@ struct PlanFlowEdgeWire {
 }
 
 impl TryFrom<PlanFlowEdgeWire> for PlanFlowEdge {
-    type Error = anyhow::Error;
+    type Error = crate::PlanError;
 
     fn try_from(mut edge: PlanFlowEdgeWire) -> Result<Self> {
         let operation = match edge.relation {
@@ -340,7 +340,7 @@ impl TryFrom<PlanFlowEdgeWire> for PlanFlowEdge {
             PlanFlowRelation::Read => PlanFlowOperation::Read(edge.take_call()?),
             PlanFlowRelation::Write => PlanFlowOperation::Write(edge.take_call()?),
             PlanFlowRelation::Construct => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     edge.callable.is_none()
                         && edge.payload_type.is_none()
                         && edge.return_type.is_none(),
@@ -374,7 +374,7 @@ impl PlanFlowEdgeWire {
     }
 
     fn take_payload(&mut self) -> Result<String> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             self.callable.is_none() && self.return_type.is_none(),
             "payload relations do not accept callable fields"
         );
@@ -874,11 +874,11 @@ impl PlanDocument {
         workspace: &impl super::design::DesignSources,
         request: super::DesignPatchRequest,
     ) -> Result<Self> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             request.plan_id == self.plan_id,
             "design plan id does not match the active plan"
         );
-        anyhow::ensure!(
+        crate::error::ensure!(
             request.expected_version == self.version,
             "design version conflict: expected_version must be {}",
             self.version
@@ -980,11 +980,11 @@ impl PlanDocument {
     /// Validate references and structural invariants after every semantic edit.
     pub fn validate(&self) -> Result<()> {
         if let Some(design) = &self.design {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 self.schema_version == PLAN_SCHEMA_VERSION,
                 "obsolete plan format. Create a new declaration design."
             );
-            anyhow::ensure!(
+            crate::error::ensure!(
                 self.version > 0 && !self.plan_id.is_empty() && !self.title.trim().is_empty(),
                 "design identity, title, and version are required"
             );
@@ -1000,7 +1000,7 @@ impl PlanDocument {
             design.parsed()?;
             let overview =
                 super::design_artifact_text(super::PlanArtifact::Overview, &self.title, design)?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 !overview.trim().is_empty(),
                 "plan:overview.md must contain non-whitespace text"
             );

@@ -26,7 +26,7 @@ impl PriorObservationJob {
             biased;
             () = self.cancellation.cancelled() => Err(TurnCancelled.into()),
             () = self.settlement.notified() => Ok(()),
-            result = self.inbox.notified() => result.map_err(anyhow::Error::new),
+            result = self.inbox.notified() => result.map_err(crate::error::HarnessError::from),
         }
     }
 }
@@ -55,7 +55,7 @@ impl PriorInitialJob {
         (&mut self.task.0)
             .await
             .context("prior checkpoint worker failed")?
-            .map_err(anyhow::Error::new)
+            .map_err(crate::error::HarnessError::from)
     }
 }
 
@@ -93,7 +93,7 @@ impl HarnessBroker {
         state: &mut PriorFinalization,
         events: &mut Vec<SessionEvent>,
     ) -> Result<PriorFinalizationAction> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             !self.turn_cancellation.is_requested(),
             "prior finalization cancelled"
         );
@@ -132,7 +132,7 @@ impl HarnessBroker {
             .require_settled_resident_descendants(&state.exchange)
             .context("prior exchange finalization requires settled child work")
         {
-            state.exchange.finalization_error = Some(format!("{error:#}"));
+            state.exchange.finalization_error = Some(crate::broker::display_error_chain(&error));
             self.store
                 .save_event_finalization(&state.exchange, self.clock.now_ms())?;
             return Err(error);
@@ -169,7 +169,7 @@ impl HarnessBroker {
                 cancellation: self.turn_cancellation.capture(),
             }))),
             Err(error) => {
-                state.exchange.finalization_error = Some(format!("{error:#}"));
+                state.exchange.finalization_error = Some(crate::broker::display_error_chain(&error));
                 self.close_prior_without_checkpoint(state, outcome, events)
             }
         }
@@ -188,9 +188,9 @@ impl HarnessBroker {
         let applied = if runtime.exchange_id == state.exchange.id {
             self.finish_initial_checkpoint(&mut runtime, &mut state.exchange, result)
         } else {
-            Err(anyhow::anyhow!(
+            Err(crate::error::HarnessError::Rejected(format!(
                 "prior checkpoint crossed exchange ownership"
-            ))
+            )))
         };
         self.exchange_runtime = Some(runtime);
         applied
@@ -205,7 +205,7 @@ impl HarnessBroker {
     ) -> Result<PriorFinalizationAction> {
         if result
             .as_ref()
-            .is_err_and(|error| error.is::<TurnCancelled>())
+            .is_err_and(|error| matches!(error.kind(), crate::error::HarnessError::TurnCancelled(_)))
         {
             return Err(TurnCancelled.into());
         }
@@ -219,7 +219,7 @@ impl HarnessBroker {
                 "closing checkpoint became stale".to_owned()
             }
             Err(error) if state.exchange.is_finished() => return Err(error),
-            Err(error) => format!("{error:#}"),
+            Err(error) => crate::broker::display_error_chain(&error),
         };
         let outcome = state
             .exchange
@@ -293,7 +293,7 @@ impl HarnessBroker {
     pub(crate) fn abort_prior_finalization(
         &mut self,
         state: &mut PriorFinalization,
-        error: &anyhow::Error,
+        error: &crate::error::HarnessError,
     ) -> Result<()> {
         if state.owns_settlement
             && let Some(scope) = &state.scope
@@ -301,7 +301,7 @@ impl HarnessBroker {
             self.host_settlement.end_settlement(scope);
         }
         state.owns_settlement = false;
-        state.exchange.finalization_error = Some(format!("{error:#}"));
+        state.exchange.finalization_error = Some(crate::broker::display_error_chain(&error));
         self.store
             .save_event_finalization(&state.exchange, self.clock.now_ms())
     }

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 pub(crate) use forge_exchange::agent::BuiltinAgentId;
 
 use super::AgentProfileAccess;

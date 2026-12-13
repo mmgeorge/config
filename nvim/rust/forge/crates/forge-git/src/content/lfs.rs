@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use crate::error::{Context, Result, bail, ensure};
 use forge_syntax::source::{Representation, SourceIdentity, SourcePair, SourceVersion};
 
 use super::{
@@ -158,10 +158,9 @@ impl RepositoryState {
                     let started = Instant::now();
                     let mut check = || {
                         cancellation.check()?;
-                        ensure!(
-                            worker.generation() == generation,
-                            "content acquisition was invalidated"
-                        );
+                        if worker.generation() != generation {
+                            return Err(crate::GitError::ContentAcquisitionInvalidated);
+                        }
                         ensure!(
                             started.elapsed() < Duration::from_secs(30),
                             "LFS content acquisition exceeded 30-second deadline"
@@ -209,10 +208,9 @@ impl RepositoryState {
                     let started = Instant::now();
                     let mut check = || {
                         cancellation.check()?;
-                        ensure!(
-                            worker.generation() == generation,
-                            "content acquisition was invalidated"
-                        );
+                        if worker.generation() != generation {
+                            return Err(crate::GitError::ContentAcquisitionInvalidated);
+                        }
                         ensure!(
                             started.elapsed() < Duration::from_secs(30),
                             "LFS attribute read exceeded 30-second deadline"

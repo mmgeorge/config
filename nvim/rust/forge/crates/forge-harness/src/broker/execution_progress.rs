@@ -107,7 +107,7 @@ impl HarnessBroker {
             document,
             changed,
         } = result;
-        anyhow::ensure!(
+        crate::error::ensure!(
             session_id == self.session.id
                 && workspace.as_path() == Path::new(&self.session.workspace),
             "execution progress crossed session ownership"

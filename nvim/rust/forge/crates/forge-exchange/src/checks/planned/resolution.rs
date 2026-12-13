@@ -408,7 +408,7 @@ mod tests {
         assert_eq!(describe(candidates), "a (same-id), b (same-id)");
         inventories[1] = PlannedInventory::new(
             "b".into(),
-            Err(crate::checks::CheckOwnerFailure::Worker(anyhow::anyhow!(
+            Err(crate::checks::CheckOwnerFailure::Worker(crate::error::rejected!(
                 "native list failed"
             ))),
         )

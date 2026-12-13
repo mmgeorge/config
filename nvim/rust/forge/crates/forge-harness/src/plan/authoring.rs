@@ -2,7 +2,7 @@
 
 use super::capture_store::{CAPTURE, CaptureRecord};
 use super::{DeclarationFile, PlanArtifact, PlanDocument, PlanFileStore};
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_plan_review::review_annotation::AnnotationSession;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -109,7 +109,7 @@ impl PlanAuthoringScope {
         let gate = files.working_document_gate(&namespace, plan_id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("amendment gate poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("amendment gate poisoned")))?;
         if !files
             .authoring_directory(&namespace, plan_id)
             .try_exists()?
@@ -255,7 +255,7 @@ impl PlanAuthoringScope {
             .working_document_gate(&self.session_id, &self.plan_id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
         self.files
             .authoring_capture_recover(&self.session_id, &self.plan_id)?;
         self.files
@@ -358,7 +358,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(session_id, plan_id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
         self.authoring_capture_recover(session_id, plan_id)?;
         let captures = self.captures(session_id, plan_id);
         let directory = self.plan_dir(session_id, plan_id);
@@ -390,7 +390,7 @@ impl PlanFileStore {
         let gate = self.working_document_gate(source_session_id, source_plan_id)?;
         let _guard = gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
         ensure!(
             !self
                 .plan_dir(source_session_id, source_plan_id)
@@ -634,7 +634,7 @@ impl PlanFileStore {
             let gate = self.working_document_gate(session_id, plan_id)?;
             let _guard = gate
                 .lock()
-                .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("plan mutation gate poisoned")))?;
             self.authoring_capture_recover(session_id, plan_id)?;
             let existing = captures.get(path)?;
             let digest = existing
@@ -1249,7 +1249,7 @@ fn read_directory(
                     relative,
                     match cache {
                         Some(cache) => cache.read_draft(&path),
-                        None => fs::read_to_string(&path).map_err(anyhow::Error::from),
+                        None => fs::read_to_string(&path).map_err(crate::error::HarnessError::from),
                     }
                     .with_context(|| format!("read {}", path.display()))?,
                 );

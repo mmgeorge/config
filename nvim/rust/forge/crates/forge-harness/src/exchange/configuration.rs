@@ -204,20 +204,20 @@ pub(super) enum ConfigurationCommitError {
     Publication(#[source] super::publication::PublicationError),
     /// The committed policy snapshot could not be read.
     #[error("configuration snapshot failed: {0}")]
-    Snapshot(#[source] anyhow::Error),
+    Snapshot(#[source] crate::error::HarnessError),
     /// Validated policy could not apply to its captured scope or available definitions.
     #[error(transparent)]
     Rejected(super::command::ConfigurationRejection),
     /// Session authority could not be read from the existing storage API.
     #[error("configuration session read failed: {0}")]
-    Session(#[source] anyhow::Error),
+    Session(#[source] crate::error::HarnessError),
     /// The command's session was removed before its local policy could commit.
     #[error("configuration session is missing")]
     MissingSession,
     /// The existing settings store could not commit or read back the selected policy.
     #[error("configuration settings commit failed: {0}")]
-    Settings(#[source] anyhow::Error),
+    Settings(#[source] crate::error::HarnessError),
     /// Automatic-check admission state could not reflect the committed policy.
     #[error("configuration check policy commit failed: {0}")]
-    CheckPolicy(#[source] anyhow::Error),
+    CheckPolicy(#[source] crate::error::HarnessError),
 }

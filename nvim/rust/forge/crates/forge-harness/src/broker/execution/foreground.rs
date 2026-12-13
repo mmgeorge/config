@@ -185,7 +185,7 @@ impl TurnTransaction {
                 .clone()
                 .context("foreground publication sink is detached"),
             Self::Done(_) | Self::Transitioning => {
-                anyhow::bail!("foreground publication owner is unavailable")
+                crate::error::bail!("foreground publication owner is unavailable")
             }
         }
     }
@@ -388,7 +388,7 @@ impl TurnTransaction {
         attachments: Vec<crate::attachment::InputAttachment>,
     ) -> Result<()> {
         let Self::Admitting(admission) = self else {
-            anyhow::bail!("attachments arrived after admission");
+            crate::error::bail!("attachments arrived after admission");
         };
         admission.set_attachments(attachments)
     }
@@ -454,8 +454,8 @@ impl TurnTransaction {
                     transaction.next().await
                 }
             }
-            Self::Done(_) => anyhow::bail!("settled foreground dispatch cannot be polled"),
-            Self::Transitioning => anyhow::bail!("foreground dispatch is transferring ownership"),
+            Self::Done(_) => crate::error::bail!("settled foreground dispatch cannot be polled"),
+            Self::Transitioning => crate::error::bail!("foreground dispatch is transferring ownership"),
         }
     }
 }
@@ -613,7 +613,7 @@ impl ForegroundTransaction {
                 tokio::select! {
                     checkpoint = async {
                         match self.state.runtime.as_mut().and_then(|runtime| runtime.checkpoint.as_mut()) {
-                            Some(task) => (&mut task.0).await.context("checkpoint worker failed").and_then(|result| result.map_err(anyhow::Error::new)),
+                            Some(task) => (&mut task.0).await.context("checkpoint worker failed").and_then(|result| result.map_err(crate::error::HarnessError::from)),
                             None => std::future::pending().await,
                         }
                     } => return Ok(ForegroundSignal::Checkpoint(checkpoint)),
@@ -680,7 +680,7 @@ impl ForegroundTransaction {
                 }
                 checkpoint = async {
                     match self.state.runtime.as_mut().and_then(|runtime| runtime.checkpoint.as_mut()) {
-                        Some(task) => (&mut task.0).await.context("checkpoint worker failed").and_then(|result| result.map_err(anyhow::Error::new)),
+                        Some(task) => (&mut task.0).await.context("checkpoint worker failed").and_then(|result| result.map_err(crate::error::HarnessError::from)),
                         None => std::future::pending().await,
                     }
                 } => return Ok(ForegroundSignal::Checkpoint(checkpoint)),
@@ -736,7 +736,7 @@ impl HarnessBroker {
     ) -> Result<ForegroundResult> {
         match dispatch {
             TurnTransaction::Done(result) => Ok(result),
-            _ => anyhow::bail!("foreground dispatch has not settled"),
+            _ => crate::error::bail!("foreground dispatch has not settled"),
         }
     }
 }

@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use crate::error::Result;
 use forge_buffer::block::{BlockMetadata, BufferBlock};
 use forge_buffer::identity::{BlockId, TargetId};
 use forge_buffer::text::BufferText;
@@ -116,7 +116,7 @@ impl SavedDiffSyntax {
                     .analyze(engine, deadline)
                     .await
                     .map_err(|error| {
-                        anyhow::anyhow!("Saved diff syntax analysis failed: {error:?}")
+                        crate::error::HarnessError::Rejected(format!("Saved diff syntax analysis failed: {error:?}"))
                     })?;
                 let hunk_id = format!("{file_id}:hunk:{hunk_index}");
                 for (batch, rows) in hunk.row.chunks(128).enumerate() {

@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-anyhow = { workspace = true }
 forge-buffer = { workspace = true }
 forge-diff = { workspace = true }
 forge-diff-view = { workspace = true }
@@ -19,6 +18,7 @@ serde = { workspace = true, features = ["derive", "rc"] }
 sha2 = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+thiserror = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]

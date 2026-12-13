@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 use forge_checkpoint::CheckpointRecord;
 pub(super) use forge_harness_storage::artifact::*;
 

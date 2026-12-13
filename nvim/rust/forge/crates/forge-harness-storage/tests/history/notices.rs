@@ -1,4 +1,4 @@
-use anyhow::Result;
+use forge_harness_storage::Result;
 use forge_harness_storage::{
     notice::{
         NoticeKind, NoticeOwner, NoticeRowWrite, StatusNotice, current_for_session, insert_row,

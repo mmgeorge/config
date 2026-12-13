@@ -10,7 +10,7 @@ license.workspace = true
 test-fixtures = []
 
 [dependencies]
-anyhow = { workspace = true }
+thiserror = { workspace = true }
 dunce = { workspace = true }
 forge-diff = { workspace = true }
 forge-syntax = { workspace = true }

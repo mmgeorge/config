@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::block::{
     BlockAnchor, BlockMetadata, BufferBlock, Decoration, EditableRegion, FoldRange, Gutter,
     TextChunk, TextPosition, TextRange,
@@ -238,7 +238,7 @@ impl ReviewService {
                     })
                     .await
                     .map_err(|failure| {
-                        anyhow::anyhow!("PR description syntax analysis failed: {failure:?}")
+                        ReviewDocumentError::Invalid(format!("PR description syntax analysis failed: {failure:?}"))
                     })?,
             )
         } else {
@@ -260,7 +260,7 @@ impl ReviewService {
                 .sum::<usize>();
         let permit = analysis
             .reserve(WorkPriority::Foreground, WorkBudget::new(input_bytes, None))
-            .map_err(|failure| anyhow::anyhow!("review analysis admission failed: {failure:?}"))?;
+            .map_err(|failure| ReviewDocumentError::Invalid(format!("review analysis admission failed: {failure:?}")))?;
         let ticket = permit.ticket();
         let projection_width = width.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -762,7 +762,7 @@ impl ReviewService {
                     block.push(title_block("space:description".into(), "")?);
                     block.append(&mut description);
                 }
-                Ok::<_, anyhow::Error>((
+                Ok::<_, ReviewDocumentError>((
                     block,
                     link,
                     target,
@@ -967,7 +967,7 @@ impl ReviewDocument {
                 })? {
                     LocalEditPreparation::Prepared(prepared) => Some(prepared),
                     LocalEditPreparation::Rejected(result) => {
-                        anyhow::bail!("review projection rejected local edit: {result:?}")
+                        crate::error::bail!("review projection rejected local edit: {result:?}")
                     }
                 }
             } else {

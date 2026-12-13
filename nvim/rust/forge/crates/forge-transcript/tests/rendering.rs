@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use forge_transcript::error::{Context, Result};
 use forge_buffer::{
     block::{BlockMetadata, BufferBlock, Decoration, TargetRange, TextPosition, TextRange},
     identity::{BlockId, FoldId, TargetId},
@@ -447,7 +447,7 @@ fn expanding_a_preview_restores_annotations_without_clipping_the_source() -> Res
     Ok(())
 }
 
-fn block(kind: NodeKind, lifecycle: NodeLifecycle) -> anyhow::Result<BufferBlock> {
+fn block(kind: NodeKind, lifecycle: NodeLifecycle) -> forge_transcript::error::Result<BufferBlock> {
     let mut node = NodeState::new(FoldId("node".into()), kind, NodeDisplay::Heading);
     node.lifecycle = lifecycle;
     Ok(BufferBlock {
@@ -465,7 +465,7 @@ fn block(kind: NodeKind, lifecycle: NodeLifecycle) -> anyhow::Result<BufferBlock
 /// Settling used to clear the choice for Tools groups as it does for live commentary, so a
 /// group opened just before its calls finished folded again about a tenth of a second later.
 #[test]
-fn settling_keeps_an_opened_tools_group_open_and_clears_live_commentary() -> anyhow::Result<()> {
+fn settling_keeps_an_opened_tools_group_open_and_clears_live_commentary() -> forge_transcript::error::Result<()> {
     for (kind, kept) in [(NodeKind::ToolGroup, true), (NodeKind::Thought, false)] {
         let mut nodes = NodeMap::default();
         nodes.register(&block(kind, NodeLifecycle::Live)?)?;

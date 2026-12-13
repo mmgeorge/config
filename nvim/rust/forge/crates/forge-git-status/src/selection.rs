@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_diff::{
     cache::AnalysisHandle,
     edit::{EditDirection, EditSelection, HunkLineSelection},
@@ -168,7 +168,7 @@ impl SelectedSource {
             {
                 Ok((analysis, old, new, diagnostic)) => {
                     if let Some(diagnostic) = diagnostic {
-                        anyhow::bail!("cannot classify a collapsed Public selection: {diagnostic}");
+                        crate::error::bail!("cannot classify a collapsed Public selection: {diagnostic}");
                     }
                     self.analysis = Some(analysis);
                     self.old_syntax = old;
@@ -176,9 +176,7 @@ impl SelectedSource {
                 }
                 Err(error)
                     if whole
-                        && error
-                            .downcast_ref::<forge_git::content::SourceUnavailable>()
-                            .is_some() =>
+                        && error.source_unavailable() =>
                 {
                     return Ok(());
                 }
@@ -205,7 +203,7 @@ impl SelectedSource {
                             })
                             .await
                             .map_err(|error| {
-                                anyhow::anyhow!("selected source classification failed: {error:?}")
+                                crate::error::rejected!("selected source classification failed: {error:?}")
                             })?,
                     );
                 }
@@ -224,7 +222,7 @@ impl SelectedSource {
                 ),
             )
             .map_err(|error| {
-                anyhow::anyhow!("selected source classification admission failed: {error:?}")
+                crate::error::rejected!("selected source classification admission failed: {error:?}")
             })?;
         let ticket = permit.ticket();
         let (sender, receiver) = tokio::sync::oneshot::channel();

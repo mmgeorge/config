@@ -1,7 +1,7 @@
 //! Queue behavior for the next provider invocation in a specific session.
 use super::step;
 use crate::client::Client;
-use anyhow::Result;
+use forge_harness::error::Result;
 use forge_harness::provider::mock_response::{MockReply, MockResponseCommand};
 use forge_provider_api::testing::{
     TestInputAcceptance, TestPromptScript, TestPromptStep, TestPromptTerminal,
@@ -29,7 +29,7 @@ impl ProviderTurn<'_> {
 
     pub async fn hold_rewind(&mut self) -> Result<String> {
         let MockReply::Held { id } = self.control(MockResponseCommand::HoldRewind).await? else {
-            anyhow::bail!("missing rewind hold")
+            forge_harness::bail!("missing rewind hold")
         };
         Ok(id)
     }
@@ -43,7 +43,7 @@ impl ProviderTurn<'_> {
     pub async fn history(&mut self) -> Result<Vec<String>> {
         let MockReply::History { checkpoints } = self.control(MockResponseCommand::History).await?
         else {
-            anyhow::bail!("missing provider checkpoints")
+            forge_harness::bail!("missing provider checkpoints")
         };
         Ok(checkpoints)
     }

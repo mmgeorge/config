@@ -1,7 +1,7 @@
 //! Route provider diagnostics independently of native child execution.
 use super::{AppliedProviderEvent, HarnessBroker, SessionUpdate};
 use crate::provider::{HarnessEvent, ScopeOwner};
-use anyhow::Result;
+use crate::error::Result;
 use forge_provider_api::ProviderEvent;
 
 impl HarnessBroker {
@@ -10,7 +10,7 @@ impl HarnessBroker {
         &mut self,
         observation: &HarnessEvent,
     ) -> Result<AppliedProviderEvent> {
-        anyhow::ensure!(
+        crate::error::ensure!(
             observation.scope().owner().session_id().as_str() == self.session.id,
             "provider event crosses original session ownership"
         );

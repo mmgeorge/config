@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::{
     block::{TargetRange, TextPosition, TextRange},
     document::BufferDocument,
@@ -100,7 +100,7 @@ impl StatusService {
         let action = match input.action.as_str() {
             "toggle_visibility" => DiffViewAction::ToggleVisibility,
             "toggle_presentation" => DiffViewAction::TogglePresentation,
-            _ => anyhow::bail!("unknown diff control"),
+            _ => crate::error::bail!("unknown diff control"),
         };
         let parent = self.get(&input.document)?;
         let mut selected = Vec::new();
@@ -127,7 +127,7 @@ impl StatusService {
             let request = document
                 .diff_view
                 .request(action)
-                .map_err(|error| anyhow::anyhow!("diff control failed: {error:?}"))?;
+                .map_err(|error| crate::error::rejected!("diff control failed: {error:?}"))?;
             document.input.insert(input.view.clone(), input.sequence);
             request
         };
@@ -140,12 +140,12 @@ impl StatusService {
             let result = {
                 let mut document = related.lock().await;
                 if document.repository.identity.worktree != repository {
-                    Err(anyhow::anyhow!("linked diff belongs to another worktree"))
+                    Err(crate::error::rejected!("linked diff belongs to another worktree"))
                 } else {
                     document
                         .diff_view
                         .request_options(request.options)
-                        .map_err(|error| anyhow::anyhow!("linked diff control failed: {error:?}"))
+                        .map_err(|error| crate::error::rejected!("linked diff control failed: {error:?}"))
                 }
             };
             match result {
@@ -276,7 +276,7 @@ impl StatusService {
         let expanded = match input.action.as_str() {
             "source_expand" => true,
             "source_collapse" => false,
-            _ => anyhow::bail!("unknown source section action"),
+            _ => crate::error::bail!("unknown source section action"),
         };
         let owner = self.get(&input.document)?;
         let (target, identity) = {
@@ -396,7 +396,7 @@ impl StatusService {
             .analysis_pool()
             .reserve(WorkPriority::Visible, WorkBudget::new(retained, None))
             .map_err(|error| {
-                anyhow::anyhow!("status source presentation admission failed: {error:?}")
+                crate::error::rejected!("status source presentation admission failed: {error:?}")
             })?;
         let ticket = permit.ticket();
         let (sender, receiver) = tokio::sync::oneshot::channel();

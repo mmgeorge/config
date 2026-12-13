@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_buffer::{
     block::BufferBlock,
     document::BufferDocument,

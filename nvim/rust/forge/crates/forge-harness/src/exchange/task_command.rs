@@ -90,7 +90,7 @@ impl TaskCommandRun {
         validated: &crate::broker::ValidatedPlanExecution,
         owner: Option<crate::timeline::TimelineOwner>,
         services: &OwnerServices,
-    ) -> anyhow::Result<Option<crate::timeline::TimelineOwner>> {
+    ) -> crate::error::Result<Option<crate::timeline::TimelineOwner>> {
         let mut store = crate::storage::writer::HistoryWriter::lease_for(&services.root)?;
         let session = services.observer.session_id();
         let id = format!(
@@ -120,7 +120,7 @@ impl TaskCommandRun {
                 session_id: session.into(),
                 owner: owner.clone(),
                 created_at_ms: owner_now_ms()
-                    .map_err(|error| anyhow::anyhow!(error.diagnostic()))?,
+                    .map_err(|error| crate::error::HarnessError::Rejected((error.diagnostic()).to_string()))?,
                 detail: crate::timeline::SessionEventKind::TaskAdvancement {
                     message: message.into(),
                 },
@@ -147,7 +147,7 @@ impl TaskCommandRun {
         &self,
         services: &OwnerServices,
         reason: &str,
-    ) -> anyhow::Result<()> {
+    ) -> crate::error::Result<()> {
         use crate::storage::TerminalDisposition;
         let mut store = crate::storage::writer::HistoryWriter::lease_for(&services.root)?;
         let session_id = services.observer.session_id();
@@ -217,7 +217,7 @@ impl TaskCommandRun {
     /// state the command found, so the failure leaves a task the user can resume or clear.
     /// Returns whether the task was paused; a task that a Stop already paused, or that another
     /// change replaced or revised, is left as it is.
-    pub(super) fn pause_undispatched_task(&self, services: &OwnerServices) -> anyhow::Result<bool> {
+    pub(super) fn pause_undispatched_task(&self, services: &OwnerServices) -> crate::error::Result<bool> {
         let committed = match &self.checkpoint {
             Some(TaskCommandCheckpoint::InputPending { task, .. }) => task,
             Some(TaskCommandCheckpoint::WorkflowInputPending {
@@ -243,7 +243,7 @@ impl TaskCommandRun {
             return Ok(false);
         }
         let mut store = crate::storage::writer::HistoryWriter::lease_for(&services.root)?;
-        let now_ms = owner_now_ms().map_err(|error| anyhow::anyhow!(error.diagnostic()))?;
+        let now_ms = owner_now_ms().map_err(|error| crate::error::HarnessError::Rejected((error.diagnostic()).to_string()))?;
         match services.tasks.change(
             &mut store,
             Some(committed.revision()),
@@ -251,7 +251,7 @@ impl TaskCommandRun {
             now_ms,
         ) {
             Ok(_) => Ok(true),
-            Err(error) if error.is::<crate::task::StaleTask>() => Ok(false),
+            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => Ok(false),
             Err(error) => Err(error),
         }
     }

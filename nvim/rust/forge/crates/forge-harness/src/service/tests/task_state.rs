@@ -1,7 +1,7 @@
 use super::bootstrap::{initialize, service};
 use crate::plan::WorkspaceDesign;
 use crate::storage::SqliteStore;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 
 use std::time::Duration;
 
@@ -156,7 +156,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             .exchange_owner
             .execute_identified(command, accepted_sink)
             .await?;
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), crate::error::HarnessError>(())
     });
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -164,7 +164,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                 store.terminal_disposition(&session_id, terminal_id)?,
                 Some(crate::storage::TerminalDisposition::Pending)
             ) {
-                break Ok::<(), anyhow::Error>(());
+                break Ok::<(), crate::error::HarnessError>(());
             }
             if acceptance.is_finished() {
                 let decision = controller
@@ -173,7 +173,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                         terminal_id.strip_prefix("plan_acceptance:").unwrap(),
                     )?)
                     .await?;
-                anyhow::bail!("acceptance finished before the planning turn: {decision:?}");
+                crate::error::bail!("acceptance finished before the planning turn: {decision:?}");
             }
             tokio::task::yield_now().await;
         }
@@ -272,7 +272,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         .await??;
         let before = controller.task_controller.current()?.unwrap();
         let crate::task::WorkflowSnapshot::Implement { execution } = &before.workflow else {
-            anyhow::bail!("expected implementation");
+            crate::error::bail!("expected implementation");
         };
         std::fs::write(
             files
@@ -331,7 +331,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             // left behind is what the next scan changes.
             let task = controller.task_controller.current()?.unwrap();
             let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow else {
-                anyhow::bail!("the Implement turn has no execution");
+                crate::error::bail!("the Implement turn has no execution");
             };
             let mut stale = execution.record.clone();
             stale
@@ -366,7 +366,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             {
                 let task = controller.task_controller.current()?.unwrap();
                 let crate::task::WorkflowSnapshot::Implement { execution } = &task.workflow else {
-                    anyhow::bail!("phase request lost its execution");
+                    crate::error::bail!("phase request lost its execution");
                 };
                 let progress = &execution.record.progress;
                 if barrier == "implement-requested" {
@@ -403,7 +403,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                 if controller.task_controller.current()?.is_none()
                     && controller.coordinator.execution.available_permits() == 1
                 {
-                    break Ok::<(), anyhow::Error>(());
+                    break Ok::<(), crate::error::HarnessError>(());
                 }
                 tokio::task::yield_now().await;
             }
@@ -432,7 +432,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                     .any(|row| row.contains("◇ Plan complete: Structured plan"))
                     && published_rows(&status_document)?.is_empty()
                 {
-                    break Ok::<_, anyhow::Error>(rows);
+                    break Ok::<_, crate::error::HarnessError>(rows);
                 }
                 tokio::task::yield_now().await;
             }
@@ -440,7 +440,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
         .await;
         let rows = match completed {
             Ok(rows) => rows?,
-            Err(_) => anyhow::bail!(
+            Err(_) => crate::error::bail!(
                 "execution settlement published no completion; transcript: {:#?}; status: {:#?}",
                 published_rows(&transcript)?,
                 published_rows(&status_document)?

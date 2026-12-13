@@ -88,7 +88,7 @@ async fn denied_command(turn: &HeldTurn, index: usize, command: &str) -> Result<
         reason: Some(reason),
     } = response
     else {
-        anyhow::bail!("expected rejection for {command}: {response:?}");
+        forge_harness::bail!("expected rejection for {command}: {response:?}");
     };
     let completion = ToolCompletion {
         outcome: ToolOutcome::Denied {

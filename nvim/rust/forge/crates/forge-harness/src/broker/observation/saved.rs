@@ -96,7 +96,7 @@ pub(crate) fn read(
             .load_session(id)?
             .context("session context does not exist")?;
         if let Some(workspace) = workspace {
-            anyhow::ensure!(
+            crate::error::ensure!(
                 crate::workspace::same(&session.workspace, &workspace.to_string_lossy()),
                 "session uses a different workspace"
             );
@@ -362,7 +362,7 @@ impl SavedReads<'_> {
     /// Read a submitted plan without selecting or resuming its owning task.
     fn plan(&self, plan_id: String, revision: Option<u32>) -> Result<SavedPlan> {
         let plan = self.load_plan(&plan_id)?;
-        anyhow::ensure!(plan.review_digest.is_some(), "plan has no submitted review");
+        crate::error::ensure!(plan.review_digest.is_some(), "plan has no submitted review");
         if let Some(revision) = revision {
             let stranded = plan.state == PlanState::Accepted
                 && !self
@@ -373,7 +373,7 @@ impl SavedReads<'_> {
             if revision != plan.model_revision
                 || (plan.state != PlanState::AwaitingReview && !stranded)
             {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     revision > 0 && revision <= plan.model_revision,
                     "plan revision is unavailable"
                 );
@@ -436,7 +436,7 @@ impl SavedReads<'_> {
             document: overview,
         } = request;
         let plan = self.load_plan(&plan_id)?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             revision > 0 && revision <= plan.model_revision,
             "plan revision is unavailable"
         );
@@ -503,7 +503,7 @@ impl SavedReads<'_> {
             .store
             .load_plan(plan_id)?
             .context("plan artifact not found")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             plan.session_id == self.session.id,
             "plan belongs to another session"
         );
@@ -528,7 +528,7 @@ fn recall_prompt_history(
             let order = value
                 .parse::<i64>()
                 .context("invalid prompt recall cursor")?;
-            anyhow::ensure!(
+            crate::error::ensure!(
                 order > 0 && order.to_string() == value,
                 "invalid prompt recall cursor"
             );

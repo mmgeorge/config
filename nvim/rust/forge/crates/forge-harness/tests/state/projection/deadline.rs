@@ -1,5 +1,5 @@
-use anyhow::Result;
-use forge_plan::resolution_deadline::{LIMIT, ResolutionDeadline, ResolutionTimeout};
+use forge_harness::error::Result;
+use forge_plan::resolution_deadline::{LIMIT, ResolutionDeadline};
 use std::time::Duration;
 
 /// Charge the worker only for the processing budget left after the tool hands off.
@@ -16,7 +16,13 @@ async fn submission_handoff_preserves_the_remaining_budget() -> Result<()> {
         .wait(std::future::pending::<Result<()>>())
         .await
         .unwrap_err();
-    assert!(error.is::<ResolutionTimeout>());
-    assert!(deadline.remaining().unwrap_err().is::<ResolutionTimeout>());
+    assert!(matches!(
+        error.kind(),
+        forge_harness::HarnessError::ResolutionTimeout(_)
+    ));
+    assert!(matches!(
+        deadline.remaining().unwrap_err().kind(),
+        forge_harness::HarnessError::ResolutionTimeout(_)
+    ));
     Ok(())
 }

@@ -1,6 +1,6 @@
 use crate::events::decode::CallbackReply;
+use crate::error::CodexError;
 use crate::transport::protocol::NativeMessage;
-use anyhow::{Context, Result, ensure};
 use forge_provider_api::access::DirectoryOperation;
 use forge_provider_api::permissions::{
     CommandAnalysisError, PermissionRequest, PermissionResponse, PermissionSubject,
@@ -15,6 +15,8 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+type Result<T, E = CodexError> = std::result::Result<T, E>;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct OperationKey {
@@ -45,12 +47,12 @@ impl<'de> Deserialize<'de> for FileProposal {
         // The revision covers native diffs and extension fields, even when paths stay unchanged.
         let native = Value::deserialize(input)?;
         let changes = Vec::<FileChange>::deserialize(&native)
-            .context("file proposal omitted its structured changes");
+            .map_err(CodexError::ProposalChanges);
         Ok(Self {
             revision: digest(native.to_string().as_bytes()),
             targets: changes
                 .and_then(file_targets)
-                .map_err(|error| format!("{error:#}")),
+                .map_err(|error| error.to_string()),
         })
     }
 }
@@ -142,7 +144,8 @@ impl ApprovalContext {
         subject: PermissionSubject,
     ) -> Result<PreparedApproval> {
         let method = message.method.as_str();
-        let params = Proposal::deserialize(&message.params).context("invalid approval request")?;
+        let params = Proposal::deserialize(&message.params)
+            .map_err(CodexError::ApprovalRequest)?;
         let mut request = permission_from_provider(method, message, "", subject)?;
         let mut observation = None;
         if method == "item/fileChange/requestApproval" {
@@ -155,7 +158,7 @@ impl ApprovalContext {
                     request.target_list = proposal
                         .targets
                         .as_ref()
-                        .map_err(|error| anyhow::anyhow!(error.clone()))?
+                        .map_err(|error| CodexError::ProposalTargets(error.clone()))?
                         .clone();
                     observation = Some((self.clone(), key, proposal.revision.clone()));
                 }
@@ -163,7 +166,9 @@ impl ApprovalContext {
             if observation.is_none()
                 && let Some(changes) = params.changes
             {
-                request.target_list = changes.targets.map_err(anyhow::Error::msg)?;
+                request.target_list = changes
+                    .targets
+                    .map_err(CodexError::ProposalTargets)?;
             }
         }
         Ok(PreparedApproval {
@@ -181,12 +186,12 @@ impl PreparedApproval {
                 .proposal
                 .lock()
                 .expect("approval metadata lock poisoned");
-            ensure!(
-                proposal
-                    .get(key)
-                    .is_some_and(|proposal| &proposal.revision == revision),
-                "file proposal changed or retired while approval was pending"
-            );
+            if !proposal
+                .get(key)
+                .is_some_and(|proposal| &proposal.revision == revision)
+            {
+                return Err(CodexError::ProposalChanged);
+            }
         }
         Ok(())
     }
@@ -225,14 +230,16 @@ fn named_change<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Err
 }
 
 fn file_targets(changes: Vec<FileChange<'_>>) -> Result<Vec<PermissionTarget>> {
-    ensure!(!changes.is_empty(), "file proposal has no affected paths");
+    if changes.is_empty() {
+        return Err(CodexError::EmptyProposal);
+    }
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
     for change in changes {
         let path = change
             .path
             .filter(|path| !path.trim().is_empty())
-            .context("file change omitted path")?;
+            .ok_or(CodexError::MissingPath)?;
         let mut paths = vec![path];
         if let Some(ChangeKind::Structured {
             move_path: Some(destination),
@@ -241,7 +248,7 @@ fn file_targets(changes: Vec<FileChange<'_>>) -> Result<Vec<PermissionTarget>> {
             paths.push(
                 Some(destination)
                     .filter(|path| !path.trim().is_empty())
-                    .context("file change has invalid move destination")?,
+                    .ok_or(CodexError::InvalidMovePath)?,
             );
         }
         for path in paths {
@@ -409,6 +416,8 @@ fn digest(content: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    type TestResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
     #[derive(serde::Serialize)]
     #[serde(tag = "method", content = "params", rename_all_fields = "camelCase")]
     enum FileEvent<'a> {
@@ -469,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn correlates_all_paths_and_rename_destinations_without_crossing_turns() -> Result<()> {
+    fn correlates_all_paths_and_rename_destinations_without_crossing_turns() -> TestResult<()> {
         let context = ApprovalContext::default();
         let item = Edit {
             id: "edit",

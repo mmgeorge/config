@@ -2,7 +2,7 @@ use crate::exchange::{Exchange, ExchangeState, NativeTurnStart, PreparedInput};
 use crate::provider::ScopeOwner;
 use crate::provider::submission::{Submission, SubmissionRecord};
 use crate::turn::TurnState;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_provider_api::SubmissionId;
 
 use super::{SqliteStore, pending_messages::PendingInbox};
@@ -189,7 +189,7 @@ mod tests {
         let failure = store
             .save_native_turn_start(&exchange, &start, &pending)
             .unwrap_err();
-        assert!(format!("{failure:#}").contains("pending acceptance refused"));
+        assert!(crate::storage::distinct_cause_message(&failure).contains("pending acceptance refused"));
         assert!(!store.event_native_start_replay(&exchange.session_id, &start.address, 40)?);
         assert_eq!(
             load_for_recipient(&store.connection, &exchange.session_id)?.len(),

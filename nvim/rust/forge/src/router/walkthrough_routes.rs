@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use super::reply;
-use anyhow::Result;
+use crate::error::Result;
 use forge_buffer::{
     identity::{DocumentId, ViewId},
     input::DocumentInput,

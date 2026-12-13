@@ -1,5 +1,5 @@
 use super::{Client, initialize, service};
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::{
     attachment::PromptDraft,
     protocol::{
@@ -138,10 +138,10 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
     let replay = client.rpc(owner, submit(original.clone())?).await?;
     assert_eq!(replay.operation_id.as_deref(), Some("submit-transformed"));
     let [replayed] = replay.upsert.as_slice() else {
-        anyhow::bail!("expected one replayed submission")
+        forge_harness::bail!("expected one replayed submission")
     };
     let [submitted] = receipt.upsert.as_slice() else {
-        anyhow::bail!("expected one original submission")
+        forge_harness::bail!("expected one original submission")
     };
     assert_eq!(replayed.id, submitted.id);
     assert_eq!(replayed.revision, submitted.revision);

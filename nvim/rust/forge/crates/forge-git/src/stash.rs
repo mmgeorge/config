@@ -2,7 +2,7 @@
 
 use std::{collections::HashSet, io::Write, path::Path, sync::Arc};
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use gix::{ObjectId, lock};
 use serde::{Deserialize, Serialize};
 

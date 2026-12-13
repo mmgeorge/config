@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::Result;
+use crate::error::Result;
 use forge_buffer::{block::BufferBlock, identity::FoldId, node::NodeKind, width::WidthProfile};
 
 use crate::{

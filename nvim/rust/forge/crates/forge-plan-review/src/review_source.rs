@@ -1,7 +1,7 @@
 use super::PlanSection;
 use super::review_annotation::AnnotationSession;
 use super::review_cache::PlanReviewRevision;
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_buffer::identity::BlockId;
 use forge_buffer::width::WidthProfile;
 use forge_diff_view::code::MarkdownCodeSource;
@@ -135,14 +135,14 @@ impl ReviewSourceData {
 pub struct EditableReviewSource(pub ReviewSourceData);
 
 impl TryFrom<PlanReviewSource> for EditableReviewSource {
-    type Error = anyhow::Error;
+    type Error = crate::PlanReviewError;
 
     fn try_from(source: PlanReviewSource) -> Result<Self> {
         match source {
             PlanReviewSource::Working(source) => Ok(source),
-            PlanReviewSource::Report(_) => anyhow::bail!("execution reports are immutable"),
+            PlanReviewSource::Report(_) => crate::error::bail!("execution reports are immutable"),
             PlanReviewSource::Historical(_) => {
-                anyhow::bail!("historical plan revisions are read-only")
+                crate::error::bail!("historical plan revisions are read-only")
             }
         }
     }
@@ -270,7 +270,7 @@ pub async fn analyze_review_side(
             deadline: Some(Instant::now() + Duration::from_secs(10)),
         })
         .await
-        .map_err(|error| anyhow::anyhow!("Declaration syntax analysis failed: {error:?}"))?;
+        .map_err(|error| crate::error::rejected!("Declaration syntax analysis failed: {error:?}"))?;
     check()?;
     let algorithm = if let Some(algorithm) = presentation.algorithm_source() {
         Some(
@@ -285,7 +285,7 @@ pub async fn analyze_review_side(
                     deadline: Some(Instant::now() + Duration::from_secs(10)),
                 })
                 .await
-                .map_err(|error| anyhow::anyhow!("Algorithm syntax analysis failed: {error:?}"))?,
+                .map_err(|error| crate::error::rejected!("Algorithm syntax analysis failed: {error:?}"))?,
         )
     } else {
         None

@@ -4,7 +4,8 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use rusqlite::{Connection, OpenFlags, Statement};
 
 use crate::check::history::{decode_saved_record, read_baseline_checkpoint};
@@ -101,7 +102,7 @@ fn reclaim_indexed_objects<Workflow: WorkflowObjects>(
     let mut check = || {
         if !lease.admission_available()? {
             preempted = true;
-            anyhow::bail!("Forge object reclamation yielded to state admission");
+            crate::bail!("Forge object reclamation yielded to state admission");
         }
         check()
     };

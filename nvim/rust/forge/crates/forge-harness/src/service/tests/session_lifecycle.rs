@@ -3,7 +3,7 @@ use super::super::prepare_new_session;
 use super::bootstrap::{initialize, service};
 use super::response_for;
 use crate::protocol::session::{DeleteSession, DeletedSession};
-use anyhow::Result;
+use crate::error::Result;
 use forge_protocol::RpcRequest;
 use std::time::Duration;
 

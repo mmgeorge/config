@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::ReviewSectionKind;
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_github::{
     model::GithubRepositoryId,
     pull_request::{PullRequestEdit, PullRequestTarget},

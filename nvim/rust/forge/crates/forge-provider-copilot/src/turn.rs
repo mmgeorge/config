@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::failure::Result;
 use forge_provider_api::{ObservationFailure, ProviderError, ProviderEventSink};
 use forge_provider_runtime::error::LockUnpoisoned;
 use github_copilot_sdk::SessionEvent;
@@ -82,8 +82,8 @@ impl CopilotTurnEvent {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
-        anyhow::ensure!(
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
+        crate::failure::ensure!(
             !matches!(state.delivery, TurnDelivery::Active(_)) && state.pending_sends == 0,
             "Copilot turn or send is already active"
         );
@@ -100,8 +100,8 @@ impl CopilotTurnEvent {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
-        anyhow::ensure!(
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
+        crate::failure::ensure!(
             !matches!(state.delivery, TurnDelivery::Active(_)) && state.pending_sends == 0,
             "Copilot turn or send is already active"
         );
@@ -165,7 +165,7 @@ impl CopilotTurnEvent {
             Ok(message_id) => pending.complete(Some(message_id)),
             Err(error) => {
                 if matches!(
-                    error.downcast_ref::<forge_provider_api::ProviderError>(),
+                    error.provider(),
                     Some(forge_provider_api::ProviderError::NotConsumed)
                 ) || super::operation::current().is_some_and(|operation| !operation.dispatched())
                 {
@@ -194,15 +194,15 @@ impl CopilotTurnEvent {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
-        anyhow::ensure!(
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
+        crate::failure::ensure!(
             event.agent_id.is_none()
                 && matches!(event.event_type.as_str(), "assistant.idle" | "session.idle")
                 && state.live_events.contains(&event.id),
             "Copilot terminal idle was not observed on the live root stream"
         );
         if let Some(previous) = state.observed_idles.get(&event.id) {
-            anyhow::ensure!(
+            crate::failure::ensure!(
                 *previous == outcome,
                 "Copilot idle replay conflicts with its native outcome"
             );
@@ -231,7 +231,7 @@ impl CopilotTurnEvent {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
         let settles = event.agent_id.is_none()
             && state.live_events.contains(&event.id)
             && state.abort_event.is_some()
@@ -275,11 +275,11 @@ impl CopilotTurnEvent {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
         let TurnDelivery::Active(active) = &state.delivery else {
-            anyhow::bail!("Copilot input has no active turn");
+            crate::failure::bail!("Copilot input has no active turn");
         };
-        anyhow::ensure!(
+        crate::failure::ensure!(
             active.admission == SendAdmission::Open
                 && active
                     .event_sink
@@ -288,7 +288,7 @@ impl CopilotTurnEvent {
             "Copilot input has a different or closed invocation"
         );
         if let Some(attempt) = state.input_attempts.get(input.submission_id()) {
-            anyhow::ensure!(
+            crate::failure::ensure!(
                 attempt == input.attempt_id(),
                 "Copilot input attempt conflicts with retained authority"
             );
@@ -310,11 +310,11 @@ impl CopilotTurnEvent {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
         let TurnDelivery::Active(active) = &state.delivery else {
-            anyhow::bail!("combined input has no active owner");
+            crate::failure::bail!("combined input has no active owner");
         };
-        anyhow::ensure!(
+        crate::failure::ensure!(
             active.admission == SendAdmission::Open
                 && active
                     .event_sink
@@ -324,23 +324,23 @@ impl CopilotTurnEvent {
         );
         let mut observed = HashSet::new();
         for input in &inputs {
-            anyhow::ensure!(
+            crate::failure::ensure!(
                 observed.insert(input.submission_id()),
                 "combined input repeats a journal entry"
             );
             if let Some(attempt) = state.input_attempts.get(input.submission_id()) {
-                anyhow::ensure!(
+                crate::failure::ensure!(
                     attempt == input.attempt_id(),
                     "combined input changed a retained attempt"
                 );
             }
         }
-        anyhow::ensure!(
+        crate::failure::ensure!(
             observed.contains(primary),
             "combined input omitted its primary receipt"
         );
         if let Some(previous) = state.input_groups.get(primary) {
-            anyhow::ensure!(
+            crate::failure::ensure!(
                 previous == &inputs,
                 "combined input changed its original coverage"
             );
@@ -361,7 +361,7 @@ impl CopilotTurnEvent {
         let state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
         terminal_coverage(&state)
     }
 
@@ -370,14 +370,14 @@ impl CopilotTurnEvent {
         let state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
         let mut inputs = Vec::new();
         for submission in terminal_coverage(&state)? {
             if let Some(group) = state.input_groups.get(&submission) {
                 inputs.extend(group.iter().cloned());
             } else {
                 let attempt = state.input_attempts.get(&submission).ok_or_else(|| {
-                    anyhow::anyhow!("Copilot terminal input lacks its registered attempt")
+                    crate::CopilotError::Rejected("Copilot terminal input lacks its registered attempt".into())
                 })?;
                 inputs.push(forge_provider_api::CoveredInput::new(
                     submission,
@@ -403,11 +403,11 @@ impl CopilotTurnEvent {
         let state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
         let idle = state
             .terminal_event
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Copilot idle lacks a terminal event"))?;
+            .ok_or_else(|| crate::CopilotError::Rejected("Copilot idle lacks a terminal event".into()))?;
         let mut groups: Vec<(
             String,
             Vec<forge_provider_api::lifecycle::SubmissionId>,
@@ -422,9 +422,9 @@ impl CopilotTurnEvent {
             let input = state
                 .input_turns
                 .get(message)
-                .ok_or_else(|| anyhow::anyhow!("Copilot input lacks consumed turn identity"))?;
+                .ok_or_else(|| crate::CopilotError::Rejected("Copilot input lacks consumed turn identity".into()))?;
             let root = input_root(&idle.root_turns, input).ok_or_else(|| {
-                anyhow::anyhow!("Copilot input has no correlated foreground start")
+                crate::CopilotError::Rejected("Copilot input has no correlated foreground start".into())
             })?;
             let terminal = match (&root.phase, idle.outcome) {
                 (RootTurnPhase::Finished { .. }, IdleOutcome::Completed) => {
@@ -436,7 +436,7 @@ impl CopilotTurnEvent {
                     forge_provider_api::turn::TurnOutcome::Interrupted
                 }
                 (RootTurnPhase::Running, IdleOutcome::Completed) => {
-                    anyhow::bail!("Copilot input has no completed native turn")
+                    crate::failure::bail!("Copilot input has no completed native turn")
                 }
             };
             let anchor = &root.start_event;
@@ -444,7 +444,7 @@ impl CopilotTurnEvent {
                 .iter_mut()
                 .find(|(existing, _, _)| existing == anchor)
             {
-                anyhow::ensure!(
+                crate::failure::ensure!(
                     *previous == terminal,
                     "Copilot execution has conflicting terminal evidence"
                 );
@@ -473,7 +473,7 @@ impl CopilotTurnEvent {
                 let state = self
                     .state
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
+                    .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
                 if let Some(failure) = &state.send_failure {
                     return Err(failure.clone().into());
                 }
@@ -517,7 +517,7 @@ impl CopilotTurnEvent {
         Ok(self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?
             .accepted_submissions
             .get(message_id)
             .cloned())
@@ -527,22 +527,22 @@ impl CopilotTurnEvent {
     pub fn terminal_outcome(&self) -> Result<IdleOutcome> {
         self.state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?
             .terminal_event
             .as_ref()
             .map(|idle| idle.outcome)
-            .ok_or_else(|| anyhow::anyhow!("Copilot terminal outcome is absent"))
+            .ok_or_else(|| crate::CopilotError::Rejected("Copilot terminal outcome is absent".into()))
     }
 
     /// Get the first native idle timestamp without charging acknowledgement or cleanup waits.
     pub(crate) fn completed_at_ms(&self) -> Result<i64> {
         self.state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?
             .terminal_event
             .as_ref()
             .map(|idle| idle.completed_at_ms)
-            .ok_or_else(|| anyhow::anyhow!("Copilot terminal timestamp is absent"))
+            .ok_or_else(|| crate::CopilotError::Rejected("Copilot terminal timestamp is absent".into()))
     }
 
     /// Register dispatch under a short state lock; native responses never hold admission serialization.
@@ -554,7 +554,7 @@ impl CopilotTurnEvent {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
         let delivery = match &state.delivery {
             TurnDelivery::Active(delivery) | TurnDelivery::Retained(delivery) => delivery,
             TurnDelivery::Idle => {
@@ -600,7 +600,7 @@ impl CopilotTurnEvent {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
         let matches = match &state.delivery {
             TurnDelivery::Active(delivery) | TurnDelivery::Retained(delivery) => delivery
                 .event_sink
@@ -620,7 +620,7 @@ impl CopilotTurnEvent {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
         state.cancelled = true;
         Ok(())
     }
@@ -687,7 +687,7 @@ impl CopilotTurnEvent {
         let state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
         let NativeSubmission::Sent {
             message_id: Some(message_id),
             ..
@@ -707,7 +707,7 @@ impl CopilotTurnEvent {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
         if event.agent_id.is_some()
             || matches!(
                 event.event_type.as_str(),
@@ -736,14 +736,14 @@ impl CopilotTurnEvent {
 
         // Validate immutable identities and ordered root lifecycle before mutation.
         if let Some(parent) = state.event_parents.get(&event.id) {
-            anyhow::ensure!(
+            crate::failure::ensure!(
                 parent == &event.parent_id,
                 "Copilot live event conflicts with retained ancestry"
             );
         }
         if state.live_events.contains(&event.id) {
             if root && event.event_type == "assistant.turn_start" {
-                anyhow::ensure!(
+                crate::failure::ensure!(
                     state
                         .root_turns
                         .iter()
@@ -757,7 +757,7 @@ impl CopilotTurnEvent {
                     Some(&turn.native_id) == native_turn.as_ref()
                         && matches!(&turn.phase, RootTurnPhase::Finished { event_id } if event_id == &event.id)
                 });
-                anyhow::ensure!(
+                crate::failure::ensure!(
                     identical,
                     "Copilot replayed root finish conflicts with its native identity"
                 );
@@ -765,11 +765,11 @@ impl CopilotTurnEvent {
             return Ok(());
         }
         if root && event.event_type == "assistant.turn_start" {
-            anyhow::ensure!(
+            crate::failure::ensure!(
                 native_turn.is_some(),
                 "Copilot root start lacks its native turn identity"
             );
-            anyhow::ensure!(
+            crate::failure::ensure!(
                 state
                     .root_turns
                     .last()
@@ -778,7 +778,7 @@ impl CopilotTurnEvent {
             );
         }
         if root && event.event_type == "assistant.turn_end" {
-            anyhow::ensure!(
+            crate::failure::ensure!(
                 state
                     .root_turns
                     .last()
@@ -876,7 +876,7 @@ impl CopilotTurnEvent {
         let state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
         if state.produced_output
             || state.pending_sends != 0
             || state.send_failure.is_some()
@@ -939,7 +939,7 @@ impl CopilotTurnEvent {
         let state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
         if matches!(state.delivery, TurnDelivery::Active(_))
             || state.pending_sends != 0
             || state.send_failure.is_some()
@@ -1119,7 +1119,7 @@ impl CopilotTurnEventGuard<'_> {
                 .owner
                 .state
                 .lock()
-                .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
+                .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
             state.submission = NativeSubmission::Sent {
                 cursor,
                 prompt,
@@ -1133,7 +1133,7 @@ impl CopilotTurnEventGuard<'_> {
                     .owner
                     .state
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
+                    .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
                 if let NativeSubmission::Sent {
                     message_id: stored, ..
                 } = &mut state.submission
@@ -1145,7 +1145,7 @@ impl CopilotTurnEventGuard<'_> {
             }
             Err(error) => {
                 if matches!(
-                    error.downcast_ref::<forge_provider_api::ProviderError>(),
+                    error.provider(),
                     Some(forge_provider_api::ProviderError::NotConsumed)
                 ) || super::operation::current().is_some_and(|operation| !operation.dispatched())
                 {
@@ -1205,7 +1205,7 @@ impl PendingSend<'_> {
             .owner
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("Copilot turn lock poisoned"))?;
+            .map_err(|_| crate::CopilotError::Rejected("Copilot turn lock poisoned".into()))?;
         if let Some(message_id) = message_id {
             if let Some(submission) = self.submission.take() {
                 state
@@ -1234,9 +1234,9 @@ impl PendingSend<'_> {
         self.owner.sends_changed.notify_waiters();
     }
 
-    fn failed(mut self, error: &anyhow::Error) {
+    fn failed(mut self, error: &crate::CopilotError) {
         let failure = error
-            .downcast_ref::<ProviderError>()
+            .provider()
             .cloned()
             .unwrap_or(ProviderError::Observation(ObservationFailure::Protocol));
         self.release(failure);
@@ -1334,18 +1334,18 @@ fn terminal_coverage(state: &CopilotTurnState) -> Result<Vec<forge_provider_api:
     let idle = state
         .terminal_event
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Copilot idle lacks a terminal event"))?;
+        .ok_or_else(|| crate::CopilotError::Rejected("Copilot idle lacks a terminal event".into()))?;
     let covered = state
         .terminal_inputs
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Copilot idle lacks input coverage"))?;
-    anyhow::ensure!(
+        .ok_or_else(|| crate::CopilotError::Rejected("Copilot idle lacks input coverage".into()))?;
+    crate::failure::ensure!(
         state.pending_sends == 0
             && state.send_failure.is_none()
             && state.accepted_inputs.is_subset(covered),
         "Copilot terminal boundary has unresolved delivery"
     );
-    anyhow::ensure!(
+    crate::failure::ensure!(
         idle.outcome.interrupted()
             || idle
                 .root_turns
@@ -1365,7 +1365,7 @@ fn terminal_coverage(state: &CopilotTurnState) -> Result<Vec<forge_provider_api:
                 IdleOutcome::Aborted => true,
             }) || cancelled_before_start(state, idle, message)
                 || idle.discarded_inputs.contains(message));
-        anyhow::ensure!(
+        crate::failure::ensure!(
             proven,
             "Copilot idle {} does not cover the accepted input's completed turn",
             idle.event_id

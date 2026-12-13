@@ -1,5 +1,5 @@
 use crate::exchange::command::ExchangeContinuationAuthority as _;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
@@ -111,7 +111,7 @@ impl SqliteStore {
         if updated == 0 {
             configuration::ensure_no_pending_effect(connection, session_id)?;
             Self::event_task_payload(connection, session_id)?;
-            anyhow::bail!("task changed during artifact preparation");
+            crate::error::bail!("task changed during artifact preparation");
         }
         Ok(payload)
     }

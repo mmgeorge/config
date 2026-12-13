@@ -36,3 +36,6 @@ pub use preview::CheckPreview;
 pub use selection::{
     CheckNames, CheckRunRequest, CheckSelection, RunRequest, RunRequestWire, SelectedChecks,
 };
+
+pub mod error;
+pub use error::CheckError;

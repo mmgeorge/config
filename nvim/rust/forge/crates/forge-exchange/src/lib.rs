@@ -111,3 +111,6 @@ pub struct ManagedSpawnHistory {
     pub through_exchange_id: i64,
     pub handoff: forge_provider_api::forge::Handoff,
 }
+
+pub mod error;
+pub use error::ExchangeError;

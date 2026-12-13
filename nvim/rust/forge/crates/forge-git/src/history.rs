@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 
 /// Complete message of one reachable commit, in newest-first traversal order.
 pub struct HistoryCommit {

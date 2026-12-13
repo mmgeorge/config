@@ -25,13 +25,13 @@ impl SettingsRequest {
     pub(crate) fn capture(
         method: RuntimeMethod,
         request: &forge_protocol::message::Request,
-    ) -> anyhow::Result<Self> {
+    ) -> crate::error::Result<Self> {
         Ok(match method {
             RuntimeMethod::SettingsUpdate => Self::Update(request.decode_params()?),
             RuntimeMethod::SettingsImportApply => Self::Import(request.decode_params()?),
             RuntimeMethod::SettingsSkillSetEnabled => Self::Skill(request.decode_params()?),
             RuntimeMethod::SettingsMcpSetEnabled => Self::Mcp(request.decode_params()?),
-            _ => anyhow::bail!("settings method has no operation receipt"),
+            _ => crate::error::bail!("settings method has no operation receipt"),
         })
     }
 }

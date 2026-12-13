@@ -5,7 +5,7 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_syntax::source::{Representation, SourceIdentity};
 
 use crate::{
@@ -738,7 +738,7 @@ fn fingerprint(
             );
             Some(hasher.try_finalize()?)
         }
-        _ => anyhow::bail!("mutation requires a file, symlink, or missing path"),
+        _ => crate::error::bail!("mutation requires a file, symlink, or missing path"),
     };
     ensure!(
         stamp == read_worktree_stamp(root, path)?,
@@ -878,6 +878,6 @@ fn validate_content(
         {
             Ok(())
         }
-        unavailable => anyhow::bail!("patch source unavailable: {unavailable:?}"),
+        unavailable => crate::error::bail!("patch source unavailable: {unavailable:?}"),
     }
 }

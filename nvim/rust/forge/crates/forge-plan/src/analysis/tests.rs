@@ -5,9 +5,9 @@ fn proposal_miss_retries_and_behavior_edits_reuse_declarations() -> Result<()> {
     cache.run(|| {
         let path = "lib.rs";
         let text = "pub fn example();\n";
-        assert!(proposal(path, text, || anyhow::bail!("failed parse")).is_err());
+        assert!(proposal(path, text, || crate::error::bail!("failed parse")).is_err());
         let first = crate::calls::parse(path, text)?;
-        let repeated = proposal(path, text, || anyhow::bail!("unexpected miss"))?;
+        let repeated = proposal(path, text, || crate::error::bail!("unexpected miss"))?;
         assert_eq!(first, repeated);
         let edited = crate::calls::parse(path, "pub fn example();\nAlgorithm\n  return 1\n")?;
         assert_eq!(first.0, edited.0);

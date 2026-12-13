@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::exchange::{Exchange, ExchangeState};
@@ -187,7 +187,7 @@ pub(crate) fn task_outcome_apply<'exchange>(
             .context("implementation completion has no task")?;
         let mut draft = current.draft();
         let WorkflowSnapshot::Implement { execution } = &mut draft.workflow else {
-            anyhow::bail!("implementation completion requires an Implement task");
+            crate::error::bail!("implementation completion requires an Implement task");
         };
         super::controller::validate_execution_update(&execution.record, &phase.execution)?;
         let now_ms = exchange
@@ -431,7 +431,7 @@ fn goal_request_apply(
             ContinuationDecision::Blocked
         }
         (WorkflowSnapshot::Plan { .. } | WorkflowSnapshot::Implement { .. }, _) => {
-            anyhow::bail!("terminal request does not match the task workflow");
+            crate::error::bail!("terminal request does not match the task workflow");
         }
     };
     task.record_observation(current, now_ms);
@@ -561,9 +561,9 @@ fn plan_continuation_decide(
         turn_ordinal: exchange.turn.len(),
     };
     let WorkflowSnapshot::Plan { plan } = &mut task.workflow else {
-        anyhow::bail!("planning progress requires a Plan task");
+        crate::error::bail!("planning progress requires a Plan task");
     };
-    anyhow::ensure!(!plan.paused, "planning task is paused");
+    crate::error::ensure!(!plan.paused, "planning task is paused");
     let mut effects = TaskEffects::default();
     let artifact = &mut plan.artifact;
 

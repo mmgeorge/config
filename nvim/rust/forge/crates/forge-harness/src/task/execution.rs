@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 use crate::exchange::Exchange;
 use crate::plan::{
@@ -77,7 +77,7 @@ impl SessionTaskController {
                 execution: previous,
             } = &task.workflow
             else {
-                anyhow::bail!("execution settlement requires the current execution task");
+                crate::error::bail!("execution settlement requires the current execution task");
             };
             // Acceptance policy and its artifact decision must share the revision-fenced commit.
             super::controller::validate_execution_update(&previous.record, &record)?;
@@ -163,7 +163,7 @@ impl TaskSnapshot {
         now_ms: i64,
     ) -> Result<()> {
         let WorkflowSnapshot::Implement { execution } = &mut self.workflow else {
-            anyhow::bail!("revision acceptance requires the current execution task");
+            crate::error::bail!("revision acceptance requires the current execution task");
         };
         let record = &mut execution.record;
         ensure!(

@@ -103,7 +103,7 @@ fn returned_unsupported_cannot_hide_prior_format_events() {
 
 /// Exercise the pinned rustfmt against a module root and an unselected child.
 #[tokio::test]
-async fn scoped_check_and_apply_do_not_walk_child_modules() -> anyhow::Result<()> {
+async fn scoped_check_and_apply_do_not_walk_child_modules() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = tempfile::tempdir()?;
     let workspace = dunce::canonicalize(fixture.path())?;
     fs::write(

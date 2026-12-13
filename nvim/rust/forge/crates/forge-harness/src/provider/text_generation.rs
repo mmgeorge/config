@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 
 mod isolated;
 pub(crate) use isolated::{PreparedGeneration, TextGenerationJobs};
@@ -121,7 +121,7 @@ pub(crate) fn indexed_history(
             Ok(lines.join("\n\n"))
         }
         TextGeneration::CommitMessage => {
-            anyhow::bail!("{} requires repository evidence", purpose.name())
+            crate::error::bail!("{} requires repository evidence", purpose.name())
         }
     }
 }

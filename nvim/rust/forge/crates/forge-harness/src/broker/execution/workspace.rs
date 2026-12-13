@@ -55,7 +55,7 @@ impl AdmissionWorkspaceJob {
                 let checkpoint = (&mut task.0)
                     .await
                     .context("initial checkpoint worker failed")
-                    .and_then(|result| result.map_err(anyhow::Error::new));
+                    .and_then(|result| result.map_err(crate::error::HarnessError::from));
                 (WorkspaceOwner::Initial, checkpoint)
             }
             WorkspaceWork::Task {
@@ -94,7 +94,7 @@ impl HarnessBroker {
             .exchange_runtime
             .as_mut()
             .context("workspace preparation has no runtime")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             runtime.exchange_id == staged.exchange.id,
             "workspace preparation crosses exchange ownership"
         );
@@ -162,7 +162,7 @@ impl HarnessBroker {
             .staged_interaction
             .as_mut()
             .context("workspace completion has no exchange")?;
-        anyhow::ensure!(
+        crate::error::ensure!(
             session_id == self.session.id
                 && workspace == self.session.workspace
                 && exchange_id == staged.exchange.id,
@@ -183,9 +183,9 @@ impl HarnessBroker {
                     })();
                     self.finish_initial_checkpoint(&mut runtime, &mut staged.exchange, checkpoint)
                 } else {
-                    Err(anyhow::anyhow!(
+                    Err(crate::error::HarnessError::Rejected(format!(
                         "initial checkpoint owner changed before commit"
-                    ))
+                    )))
                 };
                 self.exchange_runtime = Some(runtime);
                 result
@@ -202,7 +202,7 @@ impl HarnessBroker {
                         else {
                             return Err(crate::task::StaleTask.into());
                         };
-                        anyhow::ensure!(
+                        crate::error::ensure!(
                             execution.record.id == execution_id
                                 && execution.record.baseline_checkpoint.is_none(),
                             "execution baseline changed during capture"
@@ -210,7 +210,7 @@ impl HarnessBroker {
                         crate::task::TaskEvent::ExecutionBaselineCaptured
                     }
                     WorkspacePurpose::GoalObservation => {
-                        anyhow::ensure!(
+                        crate::error::ensure!(
                             matches!(&task.workflow, crate::task::WorkflowSnapshot::Goal { goal }
                             if goal.observed_checkpoint.is_none()),
                             "goal observation changed during capture"

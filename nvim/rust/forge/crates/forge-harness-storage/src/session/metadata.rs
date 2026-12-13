@@ -1,5 +1,6 @@
 //! Retained session metadata read and written under the caller's ownership checks.
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// Reuse the prepared activity query across all members of the session list.

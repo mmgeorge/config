@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_syntax::source::{Representation, SourceError, SourceIdentity, SourceVersion};
 
 use crate::{
@@ -80,10 +80,10 @@ pub(crate) fn verify_conversion(
         Ok(()) => Ok(true),
         Err(error)
             if matches!(
-                error.to_string().as_str(),
-                "configuration changed during canonical conversion"
-                    | "index changed during canonical conversion"
-                    | "attributes changed during canonical conversion"
+                error.kind(),
+                crate::GitError::ConfigurationChangedDuringCanonicalConversion
+                    | crate::GitError::IndexChangedDuringCanonicalConversion
+                    | crate::GitError::AttributesChangedDuringCanonicalConversion
             ) =>
         {
             Ok(false)
@@ -188,7 +188,7 @@ pub enum ContentResult {
     Binary,
     Missing,
     Unavailable(ContentUnavailable),
-    Failed(anyhow::Error),
+    Failed(crate::GitError),
 }
 
 #[derive(Debug)]
@@ -248,10 +248,9 @@ impl RepositoryState {
                     let started = Instant::now();
                     let mut check = || {
                         cancellation.check()?;
-                        ensure!(
-                            worker.generation() == generation,
-                            "content acquisition was invalidated"
-                        );
+                        if worker.generation() != generation {
+                            return Err(crate::GitError::ContentAcquisitionInvalidated);
+                        }
                         ensure!(
                             started.elapsed() < Duration::from_secs(30),
                             "content acquisition exceeded 30-second deadline"
@@ -430,7 +429,7 @@ fn read_worktree(
         .context("worktree source has no identity")?;
     let stamp = read_worktree_stamp(root, &path)?;
     let bytes = match &stamp {
-        WorktreeStamp::Unobserved => anyhow::bail!("content read requires inspected metadata"),
+        WorktreeStamp::Unobserved => crate::error::bail!("content read requires inspected metadata"),
         WorktreeStamp::Missing => return Ok(ContentResult::Missing),
         WorktreeStamp::Directory(_) => {
             return Ok(ContentResult::Unavailable(ContentUnavailable::Directory));
@@ -460,24 +459,24 @@ fn read_worktree(
                 .open(validate_path(root, &path)?)
                 .context("open worktree content without following a leaf symlink")?;
             let opened = file.metadata()?;
-            ensure!(
-                opened.is_file() && !opened.is_symlink() && *metadata == metadata_stamp(&opened)?,
-                "worktree changed before content acquisition"
-            );
+            if !opened.is_file()
+                || opened.is_symlink()
+                || *metadata != metadata_stamp(&opened)?
+            {
+                return Err(crate::GitError::WorktreeChangedBeforeContentAcquisition);
+            }
             let expected = usize::try_from(metadata.length).context("worktree length overflow")?;
             let bytes = read_exact_content(&mut file, expected, check)?;
-            ensure!(
-                *metadata == metadata_stamp(&file.metadata()?)?,
-                "worktree changed during content acquisition"
-            );
+            if *metadata != metadata_stamp(&file.metadata()?)? {
+                return Err(crate::GitError::WorktreeChangedDuringContentAcquisition);
+            }
             bytes
         }
     };
     check()?;
-    ensure!(
-        stamp == read_worktree_stamp(root, &path)?,
-        "worktree path changed during content acquisition"
-    );
+    if stamp != read_worktree_stamp(root, &path)? {
+        return Err(crate::GitError::WorktreePathChangedDuringContentAcquisition);
+    }
     let (bytes, representation, conversion) = match conversion {
         WorktreeConversion::Raw => (bytes, Representation::Raw, None),
         WorktreeConversion::GitCanonical if matches!(stamp, WorktreeStamp::Symlink { .. }) => {
@@ -497,10 +496,9 @@ fn read_worktree(
         },
     };
     check()?;
-    ensure!(
-        stamp == read_worktree_stamp(root, &path)?,
-        "worktree changed during conversion"
-    );
+    if stamp != read_worktree_stamp(root, &path)? {
+        return Err(crate::GitError::WorktreeChangedDuringConversion);
+    }
     finish_bytes(
         bytes,
         representation,

@@ -1,5 +1,5 @@
 use crate::document::{TranscriptChange, TranscriptDocument};
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_buffer::identity::BlockId;
 use forge_buffer::{
     block::{BlockMetadata, BufferBlock},

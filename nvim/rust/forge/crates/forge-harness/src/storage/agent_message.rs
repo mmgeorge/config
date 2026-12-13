@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use crate::error::Result;
 
 use crate::agent::{Agent, AgentMessage, MessageOutcome};
 

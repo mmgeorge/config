@@ -2,7 +2,7 @@ use super::{
     CheckCategory, CheckConfig, CheckDefinition, CheckInputMap, CheckOperation, CheckRunner,
     CheckScope, CheckTrigger,
 };
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -78,7 +78,7 @@ fn is_root(value: &str) -> bool {
 }
 
 impl TryFrom<BTreeMap<String, Check>> for CheckConfig {
-    type Error = anyhow::Error;
+    type Error = crate::CheckError;
 
     fn try_from(checks: BTreeMap<String, Check>) -> Result<Self> {
         let mut definitions = Vec::new();
@@ -86,7 +86,7 @@ impl TryFrom<BTreeMap<String, Check>> for CheckConfig {
             let action = check.action;
             let category = action
                 .category
-                .ok_or_else(|| anyhow::anyhow!("{id}: action.category is required; choose typecheck, test, format, lint, build, or custom"))?;
+                .ok_or_else(|| crate::error::rejected!("{id}: action.category is required; choose typecheck, test, format, lint, build, or custom"))?;
             ensure!(
                 !action.input,
                 "{id}: input callbacks are removed; use an adapter or a custom command with named argv inputs"

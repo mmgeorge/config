@@ -250,20 +250,20 @@ pub enum RuntimeMethod {
 
 impl RuntimeMethod {
     /// Decode an exact wire name and return a fixed rejection message.
-    pub fn decode(method: &str) -> anyhow::Result<Self> {
+    pub fn decode(method: &str) -> crate::error::Result<Self> {
         if matches!(
             method,
             "session.plan.acceptance.begin" | "session.plan.acceptance.cancel"
         ) {
-            anyhow::bail!("unsupported runtime method: retired plan acceptance lifecycle");
+            crate::error::bail!("unsupported runtime method: retired plan acceptance lifecycle");
         }
         if method == "session.approval.continue" {
-            anyhow::bail!(
+            crate::error::bail!(
                 "unsupported runtime method: approval timeout feedback is owned internally"
             );
         }
         if method == "session.turn.restart" {
-            anyhow::bail!(
+            crate::error::bail!(
                 "unsupported runtime method: restart is owned by configuration transitions"
             );
         }
@@ -271,12 +271,12 @@ impl RuntimeMethod {
             method,
             "session.question.ask" | "session.check.run" | "session.check.cancel"
         ) {
-            anyhow::bail!(
+            crate::error::bail!(
                 "unsupported runtime method: use input submission, check tools, or exchange cancellation"
             );
         }
         Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(method))
-            .map_err(|_| anyhow::anyhow!("unknown runtime method"))
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("unknown runtime method")))
     }
 
     /// Identifies explicit workflow operations whose outcome may settle the selected task.

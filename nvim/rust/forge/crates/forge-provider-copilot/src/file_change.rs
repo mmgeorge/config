@@ -2,7 +2,7 @@ use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use crate::failure::{Context, Result, ensure};
 use forge_diff::{display::RowKind, patch::UnifiedPatch};
 use forge_provider_api::change::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
 

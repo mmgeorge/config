@@ -1,5 +1,6 @@
 //! Read and commit durable question records and interaction receipts.
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use forge_exchange::question::{
@@ -282,7 +283,7 @@ pub fn revise(connection: &Connection, session_id: &str, question: &QuestionReco
 /// Resolve a guarded pending question row after its answer message commits.
 pub fn settle(connection: &Connection, session_id: &str, question: &QuestionRecord) -> Result<()> {
     let resolution = match &question.resolution {
-        QuestionResolution::Pending => anyhow::bail!("question resolution is still pending"),
+        QuestionResolution::Pending => crate::bail!("question resolution is still pending"),
         QuestionResolution::Answered { answer, message_id } => {
             let selected_option_id = match answer {
                 QuestionAnswer::Selected {

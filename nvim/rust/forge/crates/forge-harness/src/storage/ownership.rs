@@ -1,5 +1,5 @@
 use super::SqliteStore;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 /// Freeze the exact history and replacement session for an atomic rollback commit.
 pub(crate) struct PreparedRollback(IndexedRollback);

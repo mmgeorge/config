@@ -62,12 +62,12 @@ impl OwnerServices {
         exchange_ids.sort_unstable();
         exchange_ids.dedup();
         let session_id = self.observer.session_id();
-        let updated = (|| -> anyhow::Result<()> {
+        let updated = (|| -> crate::error::Result<()> {
             let store = crate::storage::HistoryReader::current(&self.root)?;
             let patch = self
                 .presentation
                 .lock()
-                .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("session presentation lock poisoned")))?
                 .refresh_settled_task_notice_exchanges(&store, &exchange_ids)?;
             if !patch.is_empty() {
                 self.publications.publish_batch(vec![

@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_diff::edit::{EditDirection, EditSelection};
 use forge_diff::raw::{RawDiff, RawHunkId, compute_hunks, patch_body};
 use forge_syntax::source::SourcePair;
@@ -512,7 +512,7 @@ impl GitWriteService {
                         crate::command::blocking_worker(|| execute(intent, guard))
                     })
                     .await
-                    .map_err(anyhow::Error::from)
+                    .map_err(crate::GitError::from)
                     .and_then(|result| result)
                     {
                         Ok(outcome) => outcome,
@@ -701,7 +701,7 @@ impl GitWriteIntent {
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |sequence| {
                     sequence.checked_add(1)
                 })
-                .map_err(|_| anyhow::anyhow!("operation progress sequence exhausted"))?;
+                .map_err(|_| crate::error::rejected!("operation progress sequence exhausted"))?;
             progress(chunk)
         }));
     }

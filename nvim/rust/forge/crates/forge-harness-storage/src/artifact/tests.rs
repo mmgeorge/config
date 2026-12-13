@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::Result;
 
 use super::{CheckpointRecord, checkpoint_get, checkpoint_put, record::checkpoint_manifest};
 

@@ -1,4 +1,5 @@
-use anyhow::{Context, Result, ensure};
+use crate::{Context, Result};
+use crate::ensure;
 use rusqlite::{Connection, TransactionBehavior};
 use std::{collections::BTreeMap, sync::OnceLock};
 
@@ -47,7 +48,7 @@ pub fn validate_current(connection: &Connection) -> Result<()> {
     let version = REVISION;
     let (application, existing_version) = database_identity(connection)?;
     if existing_version > i64::from(version) {
-        anyhow::bail!(
+        crate::bail!(
             "Harness database schema version {existing_version} is incompatible with required version {version}. Open history with a newer Forge build"
         );
     }

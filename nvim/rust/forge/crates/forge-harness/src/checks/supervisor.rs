@@ -8,7 +8,7 @@ use crate::{
     buffer::session::SessionPresentation,
     exchange::SessionPublications,
 };
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -227,7 +227,7 @@ struct CheckProcess {
 
 /// Stop a check run when its captured execution deadline expires.
 #[derive(Debug)]
-struct CommandTimeout(std::time::Duration);
+pub(crate) struct CommandTimeout(std::time::Duration);
 
 impl std::fmt::Display for CommandTimeout {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -307,7 +307,7 @@ impl CheckSupervisor {
         let resident = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("check presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check presentation lock poisoned")))?
             .validate_live_check_owner(owner)?;
         if resident {
             return Ok(true);
@@ -439,7 +439,7 @@ impl CheckSupervisor {
         let mut records: Vec<_> = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?
             .records
             .values()
             .map(|run| run.as_ref().clone())
@@ -457,7 +457,7 @@ impl CheckSupervisor {
         let state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?;
         Ok(state.records.values().any(|run| {
             digest.is_none_or(|digest| {
                 run.context
@@ -475,7 +475,7 @@ impl CheckSupervisor {
         Ok(self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?
             .active
             .keys()
             .next()
@@ -487,7 +487,7 @@ impl CheckSupervisor {
         let state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?;
         let mut history: Vec<_> = state
             .records
             .values()
@@ -497,7 +497,7 @@ impl CheckSupervisor {
         let revision = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("check presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check presentation lock poisoned")))?
             .revision();
         Ok(CheckSnapshot {
             history,
@@ -516,7 +516,7 @@ impl CheckSupervisor {
         let read = || {
             self.state
                 .lock()
-                .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?
                 .records
                 .get(id)
                 .cloned()
@@ -559,7 +559,7 @@ impl CheckSupervisor {
         let state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?;
         let runs: Vec<_> = state
             .records
             .values()
@@ -584,7 +584,7 @@ impl CheckSupervisor {
                 let state = self
                     .state
                     .lock()
-                    .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+                    .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?;
                 let run = state.records.get(id).context("unknown check run")?;
                 (
                     super::response::summary(run),
@@ -604,7 +604,7 @@ impl CheckSupervisor {
         let state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?;
         let run = state.records.get(id).context("unknown check run")?;
         Ok(super::response::summary(run))
     }
@@ -620,7 +620,7 @@ impl CheckSupervisor {
         let state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?;
         let Some(active) = state.active.get(id) else {
             return Ok(false);
         };
@@ -638,7 +638,7 @@ impl CheckSupervisor {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?;
         let pending = inbox.pending_check_results(exchange_id);
         commit()?;
         let CheckStateStore {
@@ -672,7 +672,7 @@ impl CheckSupervisor {
         Ok(self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?
             .stopped_runs
             .iter()
             .cloned()
@@ -684,7 +684,7 @@ impl CheckSupervisor {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?;
         let CheckStateStore {
             active,
             owed_checks,
@@ -737,7 +737,7 @@ impl CheckSupervisor {
         let state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?;
         Ok(owed.iter().all(|id| {
             state
                 .active
@@ -751,7 +751,7 @@ impl CheckSupervisor {
         let state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?;
         for active in state.active.values() {
             active.cancellation.cancel();
         }
@@ -764,7 +764,7 @@ impl CheckSupervisor {
         let state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?;
         let run = state.records.get(id).context("unknown check run")?;
         if !matches!(run.state, CheckState::Pending | CheckState::Running) {
             return Ok(());
@@ -1177,7 +1177,7 @@ impl CheckSupervisor {
         completed
             .await
             .context("check worker did not report completion")?
-            .map_err(anyhow::Error::msg)
+            .map_err(crate::error::HarnessError::Rejected)
     }
 
     /// Retain an accepted tool check before its workspace reservation can be acquired.
@@ -1193,7 +1193,7 @@ impl CheckSupervisor {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?;
         ensure!(!state.records.contains_key(&run.id), "duplicate check run");
         ensure!(
             run.owner
@@ -1242,7 +1242,7 @@ impl CheckSupervisor {
         &self,
         run: PreparedCheckRun,
         sink: Option<&SessionUpdateSink>,
-        error: Option<anyhow::Error>,
+        error: Option<crate::error::HarnessError>,
     ) -> Result<()> {
         let mut run = run.into_record();
         run.state = if error.is_some() {
@@ -1275,7 +1275,7 @@ impl CheckSupervisor {
         let cancellation = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?
             .active
             .get(&run.id)
             .map(|active| Arc::clone(&active.cancellation))
@@ -1348,7 +1348,7 @@ impl CheckSupervisor {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?;
         ensure!(
             run.owner
                 .exchange_id()
@@ -1458,7 +1458,7 @@ impl CheckSupervisor {
                 .map(String::as_str)
                 .or_else(|| payload.downcast_ref::<&str>().copied())
                 .unwrap_or("non-text panic payload");
-            Err(anyhow::anyhow!("check worker panicked: {cause}"))
+            Err(crate::error::HarnessError::Rejected(format!("check worker panicked: {cause}")))
         });
         if let Some(planned) = &mut run.planned_tests {
             planned.record_results(&run.commands);
@@ -1563,12 +1563,12 @@ impl CheckSupervisor {
         let resident = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("check presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check presentation lock poisoned")))?
             .owns_live_exchange(exchange_id);
         let _state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?;
         let writer = crate::storage::writer::HistoryWriter::for_root(&self.data_root)?;
         writer.exclusive(|store| {
             // Stop holds the same state lock through commit and retirement.
@@ -1598,7 +1598,7 @@ impl CheckSupervisor {
         let _state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?;
         let writer = crate::storage::writer::HistoryWriter::for_root(&self.data_root)?;
         writer.exclusive(|store| {
             let pending =
@@ -1811,7 +1811,7 @@ impl CheckSupervisor {
                 .context("check finding writer failed")??;
             }
             if let Err(error) = execution_result
-                && error.is::<CommandTimeout>()
+                && matches!(error.kind(), crate::error::HarnessError::CommandTimeout(_))
             {
                 return Err(error);
             }
@@ -2006,7 +2006,7 @@ impl CheckSupervisor {
             let executable = run.executable.as_ref().ok_or_else(|| {
                 super::failure::CheckFailure::classified(
                     CheckState::Blocked,
-                    anyhow::anyhow!("configured check shell is unavailable"),
+                    crate::error::HarnessError::Rejected(format!("configured check shell is unavailable")),
                 )
             })?;
             run.shell
@@ -2148,7 +2148,7 @@ impl CheckSupervisor {
             ExecutionContext, Outcome, execute_with_before,
         };
         let CheckSelection::Explicit { invocation } = &command.selection else {
-            anyhow::bail!("explicit execution requires an explicit invocation");
+            crate::error::bail!("explicit execution requires an explicit invocation");
         };
         let definition = run
             .context
@@ -2164,7 +2164,7 @@ impl CheckSupervisor {
         let backend: Box<dyn CheckAdapter + '_> = match command.invocation.as_ref() {
             Some(argv) => Box::new(CommandAdapter(definition, argv)),
             None if command.operation.is_some() => {
-                anyhow::bail!("command arguments were not resolved")
+                crate::error::bail!("command arguments were not resolved")
             }
             None => match definition.builtin().context("missing builtin adapter")? {
                 Builtin::RustNextest => Box::new(BuiltinAdapter(
@@ -2183,7 +2183,7 @@ impl CheckSupervisor {
                     let forge_check_adapters::CategoryAdapter::Diagnostics(adapter) =
                         forge_check_adapters::build(&config, command.category)?
                     else {
-                        anyhow::bail!("expected a diagnostic adapter for {}", definition.name());
+                        crate::error::bail!("expected a diagnostic adapter for {}", definition.name());
                     };
                     Box::new(DiagnosticCheck(definition, adapter))
                 }
@@ -2331,7 +2331,7 @@ impl CheckSupervisor {
                 if let AdapterError::Command { code, .. } = &error {
                     check.exit_code = *code;
                 }
-                let error: anyhow::Error = error.into();
+                let error: crate::error::HarnessError = error.into();
                 check.state = super::failure::classify(&error, CheckState::Failed);
                 check.error = Some(format!("{error:#}"));
             }
@@ -2469,7 +2469,7 @@ impl CheckSupervisor {
                     CheckSelection::Tests { .. }
                     | CheckSelection::Inputs { .. }
                     | CheckSelection::Explicit { .. } => {
-                        anyhow::bail!("diagnostic adapter requires paths or all")
+                        crate::error::bail!("diagnostic adapter requires paths or all")
                     }
                 };
                 selection.normalize()?;
@@ -2551,7 +2551,7 @@ impl CheckSupervisor {
                     CheckSelection::Tests { .. }
                     | CheckSelection::Inputs { .. }
                     | CheckSelection::Explicit { .. } => {
-                        anyhow::bail!("format adapter requires paths or all")
+                        crate::error::bail!("format adapter requires paths or all")
                     }
                 };
                 selection.normalize()?;
@@ -2654,7 +2654,7 @@ impl CheckSupervisor {
         if let Some(previous) = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?
             .records
             .get(&run.id)
         {
@@ -2682,7 +2682,7 @@ impl CheckSupervisor {
             if let Some(previous) = self
                 .state
                 .lock()
-                .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?
                 .records
                 .get(&run.id)
             {
@@ -2707,7 +2707,7 @@ impl CheckSupervisor {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?;
         if run.state == CheckState::Running
             && state.records.get(&run.id).is_some_and(|previous| {
                 previous.state != CheckState::Running
@@ -2734,7 +2734,7 @@ impl CheckSupervisor {
         let mut presentation = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("check presentation lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check presentation lock poisoned")))?;
         if run.completed_at_ms.is_some() && run.owner.exchange_id().is_some() {
             presentation.remember_check_output(run);
         }
@@ -2787,12 +2787,12 @@ impl CheckSupervisor {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?;
         state.queued = queued;
         let patch = self
             .presentation
             .lock()
-            .map_err(|_| anyhow::anyhow!("check presentation lock poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check presentation lock poisoned")))?
             .update_check_queue(state.check_status())?;
         self.publish_progress(Some(sink), patch);
         Ok(())
@@ -2828,7 +2828,7 @@ impl CheckSupervisor {
                 sender,
                 publications,
             })
-            .map_err(|_| anyhow::anyhow!("check owner already installed"))
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check owner already installed")))
     }
 
     /// Get the installed owner route without allowing unowned check admission.
@@ -2878,7 +2878,7 @@ impl CheckSupervisor {
                             return;
                         }
                         std::future::pending::<()>().await;
-                    } => anyhow::bail!("check cancelled while queued"),
+                    } => crate::error::bail!("check cancelled while queued"),
                     _ = async {
                         if let Some(limit) = deadline {
                             tokio::time::sleep_until(limit.instant()).await;
@@ -2911,7 +2911,7 @@ impl CheckSupervisor {
         if let Err(error) = self.update(&admitted.initial, sink.as_ref()) {
             self.state
                 .lock()
-                .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?
                 .active
                 .remove(&id);
             return Err(error);
@@ -2922,7 +2922,7 @@ impl CheckSupervisor {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| anyhow::anyhow!("check state lock poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("check state lock poisoned")))?;
         state.task.retain(|_, task| !task.is_finished());
         let work = async move {
             let result = supervisor

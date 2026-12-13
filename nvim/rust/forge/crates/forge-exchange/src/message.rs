@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 use forge_provider_api::{ItemEvent, ItemId, ItemStart, MessageItemEvent};
 
 use super::{
@@ -101,7 +101,7 @@ pub(super) fn stage(
                 record.message_entry_position(turn.id(), message.id()),
             ))
         }),
-        ItemEvent::Tool { .. } => anyhow::bail!("item cannot change content family"),
+        ItemEvent::Tool { .. } => crate::error::bail!("item cannot change content family"),
     };
     let submission = match event {
         ItemEvent::Started(ItemStart::UserMessage(start)) => start.submission_id.as_ref(),

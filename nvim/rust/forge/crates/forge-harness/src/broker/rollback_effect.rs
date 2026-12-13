@@ -70,7 +70,7 @@ impl RollbackEffect {
                             RestorePreview::prepare(&objects, &workspace, &expected, &target)?;
                         preview.exchange_ids = exchanges;
                         preview.save(&objects)?;
-                        Ok::<_, anyhow::Error>(preview)
+                        Ok::<_, crate::error::HarnessError>(preview)
                     })
                     .await
                     .map_err(|_| RollbackFailure::PreparationFailed)?
@@ -82,7 +82,7 @@ impl RollbackEffect {
                     let preview = tokio::task::spawn_blocking(move || {
                         let preview = journal.reverse(&objects)?;
                         preview.save(&objects)?;
-                        Ok::<_, anyhow::Error>(preview)
+                        Ok::<_, crate::error::HarnessError>(preview)
                     })
                     .await
                     .map_err(|_| RollbackFailure::PreparationFailed)?
@@ -94,7 +94,7 @@ impl RollbackEffect {
                         .apply_preview(self.repositories, self.objects, preview, resume)
                         .await
                         .map_err(|error| RollbackFailure::RestoreIncomplete {
-                            cause: format!("{error:#}"),
+                            cause: crate::broker::display_error_chain(&error),
                         })?;
                     (None, Some(journal))
                 }
@@ -122,8 +122,9 @@ impl RollbackEffect {
                 // An unsupported rewind target changes nothing, so repeating it cannot succeed.
                 if journal.is_none()
                     && matches!(
-                        error.downcast_ref::<forge_provider_api::ProviderError>(),
-                        Some(forge_provider_api::ProviderError::Unsupported(_))
+                        error.kind(),
+                        crate::error::HarnessError::ProviderError(provider_error)
+                            if matches!(provider_error.as_ref(), forge_provider_api::ProviderError::Unsupported(_))
                     )
                 {
                     RollbackFailure::Unsupported {
@@ -257,7 +258,7 @@ impl HarnessBroker {
                         false,
                     )
                     .map_err(|error| RollbackFailure::Unsupported {
-                        reason: format!("{error:#}"),
+                        reason: crate::broker::display_error_chain(&error),
                     })?,
                 );
                 RollbackWork::Conversation
@@ -398,7 +399,7 @@ impl HarnessBroker {
         self.prepare_conversation_rewind(first, &latest, true)
             .map(Some)
             .map_err(|error| RollbackFailure::Unsupported {
-                reason: format!("{error:#}"),
+                reason: crate::broker::display_error_chain(&error),
             })
     }
 }

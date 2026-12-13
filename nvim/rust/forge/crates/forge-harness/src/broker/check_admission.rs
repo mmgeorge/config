@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 use super::CommandReply;
 use super::{AutomaticCheckStatus, CheckSettlement};
@@ -424,7 +424,7 @@ impl HarnessBroker {
         let interaction = self
             .store
             .load_exchange(&tx.exchange_id)?
-            .ok_or_else(|| anyhow::anyhow!("automatic check exchange disappeared"))?;
+            .ok_or_else(|| crate::error::HarnessError::Rejected(format!("automatic check exchange disappeared")))?;
         let foreground_finalizing = tx.foreground_finalizing;
         if !foreground_finalizing
             && interaction

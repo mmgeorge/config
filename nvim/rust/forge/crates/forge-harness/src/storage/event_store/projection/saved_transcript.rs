@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use forge_buffer::{
     block::BufferBlock,
     identity::{BlockId, FoldId},
@@ -126,7 +126,7 @@ impl SqliteStore {
                     .iter()
                     .any(|block| &block.id == id && block.text.row_count() > 0)
             });
-            anyhow::ensure!(
+            crate::error::ensure!(
                 focus.is_none() || focused.is_some(),
                 "discussion message is no longer visible in the fork's saved timeline"
             );
@@ -176,7 +176,7 @@ impl SqliteStore {
                 prefix,
                 thought_child,
             } => {
-                anyhow::ensure!(
+                crate::error::ensure!(
                     prefix.len() == *next_offset,
                     "saved body offset differs from its prefix"
                 );

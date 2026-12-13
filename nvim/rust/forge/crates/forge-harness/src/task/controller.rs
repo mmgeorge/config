@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 use crate::{
     goal::GoalState,
@@ -166,7 +166,7 @@ impl SessionTaskController {
             }
             super::TaskEvent::PlanArtifactUpdated(artifact) => {
                 let WorkflowSnapshot::Plan { plan } = &mut task.workflow else {
-                    anyhow::bail!("plan update requires the current planning task");
+                    crate::error::bail!("plan update requires the current planning task");
                 };
                 ensure!(plan.artifact.id == artifact.id, "planning task changed");
                 ensure!(
@@ -178,7 +178,7 @@ impl SessionTaskController {
             }
             super::TaskEvent::PlanGenerationFailed => {
                 let WorkflowSnapshot::Plan { plan } = &mut task.workflow else {
-                    anyhow::bail!("planning failure requires a planning task");
+                    crate::error::bail!("planning failure requires a planning task");
                 };
                 if matches!(
                     plan.artifact.state,
@@ -195,7 +195,7 @@ impl SessionTaskController {
             }
             super::TaskEvent::ExecutionUpdated(record) => {
                 let WorkflowSnapshot::Implement { execution } = &mut task.workflow else {
-                    anyhow::bail!("execution update requires an execution task");
+                    crate::error::bail!("execution update requires an execution task");
                 };
                 ensure!(
                     execution.record.state == PlanExecutionState::Active
@@ -212,7 +212,7 @@ impl SessionTaskController {
             }
             super::TaskEvent::ExecutionBaselineCaptured(checkpoint) => {
                 let WorkflowSnapshot::Implement { execution } = &mut task.workflow else {
-                    anyhow::bail!("baseline capture requires an execution task");
+                    crate::error::bail!("baseline capture requires an execution task");
                 };
                 ensure!(
                     execution
@@ -226,7 +226,7 @@ impl SessionTaskController {
             }
             super::TaskEvent::GoalWorkspaceObserved(checkpoint) => {
                 let WorkflowSnapshot::Goal { goal } = &mut task.workflow else {
-                    anyhow::bail!("goal workspace observation requires Goal");
+                    crate::error::bail!("goal workspace observation requires Goal");
                 };
                 goal.observed_checkpoint = Some(checkpoint);
             }
@@ -246,7 +246,7 @@ impl SessionTaskController {
     ) -> Result<()> {
         task.edit(|task| {
             let WorkflowSnapshot::Plan { plan } = &mut task.workflow else {
-                anyhow::bail!("answer no longer belongs to the active planning task");
+                crate::error::bail!("answer no longer belongs to the active planning task");
             };
             ensure!(
                 plan.artifact.id == answered.id,
@@ -709,7 +709,7 @@ impl SessionTaskController {
             })
         });
         match result {
-            Err(error) if error.is::<super::StaleTask>() => Ok(false),
+            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => Ok(false),
             result => result,
         }
     }
@@ -764,18 +764,18 @@ impl SessionTaskController {
                 .map(|acknowledged| acknowledged.unwrap_or(false)),
             // User control rotated the observation fence. The same task keeps the input identity,
             // so the acknowledgement commits under the task revision read above.
-            Err(error) if error.is::<super::StaleTask>() && receipt.names(&current) => store
+            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) && receipt.names(&current) => store
                 .commit_task_change(
                     &self.session_id,
                     Some(&current.revision),
                     now_ms,
                     acknowledge,
                 ),
-            Err(error) if error.is::<super::StaleTask>() => return Ok(false),
+            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => return Ok(false),
             Err(error) => return Err(error),
         };
         match result {
-            Err(error) if error.is::<super::StaleTask>() => Ok(false),
+            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => Ok(false),
             result => result,
         }
     }
@@ -862,7 +862,7 @@ impl SessionTaskController {
                 );
                 if let Some((_, previous_id)) = &workspace {
                     let WorkflowSnapshot::Goal { goal } = &mut task.workflow else {
-                        anyhow::bail!("workspace evidence requires a Goal task");
+                        crate::error::bail!("workspace evidence requires a Goal task");
                     };
                     ensure!(
                         goal.observed_checkpoint == *previous_id,
@@ -916,7 +916,7 @@ impl SessionTaskController {
                             decision
                         }
                         WorkflowSnapshot::Plan { .. } => {
-                            anyhow::bail!("goal evidence requires Goal or Execute")
+                            crate::error::bail!("goal evidence requires Goal or Execute")
                         }
                     }
                 };
@@ -1093,7 +1093,7 @@ impl SessionTaskController {
             })
         });
         match result {
-            Err(error) if error.is::<super::StaleTask>() => Ok(false),
+            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => Ok(false),
             result => result,
         }
     }
@@ -1244,7 +1244,7 @@ impl SessionTaskController {
         });
         committed
             .map_err(|error| {
-                if error.is::<super::StaleTask>() {
+                if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) {
                     return TaskCommandFailure::Changed;
                 }
                 TaskCommandFailure::from_commit_error(error)
@@ -1294,11 +1294,12 @@ impl SessionTaskController {
                 Ok((outcome, effects))
             })
             .map_err(|error| {
-                if error.is::<super::StaleTask>() {
+                if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) {
                     TaskCommandFailure::Changed
                 } else if matches!(
-                    error.downcast_ref::<crate::exchange::journal::CommandJournalError>(),
-                    Some(crate::exchange::journal::CommandJournalError::IdentityConflict)
+                    error.kind(),
+                    crate::error::HarnessError::CommandJournalError(journal)
+                        if matches!(journal.as_ref(), crate::exchange::journal::CommandJournalError::IdentityConflict)
                 ) {
                     TaskCommandFailure::IdentityConflict
                 } else {
@@ -1326,7 +1327,7 @@ impl SessionTaskController {
         } = context;
         use crate::exchange::command::{TaskCommandCheckpoint, TaskCommandFailure, TaskSelection};
         let (task, work, mut effects) = prepared.into_parts();
-        let commit = |active: &mut Option<Task>| -> anyhow::Result<_> {
+        let commit = |active: &mut Option<Task>| -> crate::error::Result<_> {
             if let Some(permit) = permit {
                 permit.validate_observation(active.as_ref())?;
             } else if active.is_some() {
@@ -1404,11 +1405,12 @@ impl SessionTaskController {
         };
         result
             .map_err(|error| {
-                if error.is::<super::StaleTask>() {
+                if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) {
                     TaskCommandFailure::Changed
                 } else if matches!(
-                    error.downcast_ref::<crate::exchange::journal::CommandJournalError>(),
-                    Some(crate::exchange::journal::CommandJournalError::IdentityConflict)
+                    error.kind(),
+                    crate::error::HarnessError::CommandJournalError(journal)
+                        if matches!(journal.as_ref(), crate::exchange::journal::CommandJournalError::IdentityConflict)
                 ) {
                     TaskCommandFailure::IdentityConflict
                 } else {
@@ -1447,7 +1449,7 @@ impl SessionTaskController {
         effects
             .source_plan
             .push(PlanSourceGuard::Working(selection.source().clone()));
-        let commit = |active: &mut Option<Task>| -> anyhow::Result<_> {
+        let commit = |active: &mut Option<Task>| -> crate::error::Result<_> {
             if let Some(permit) = permit {
                 permit.validate_observation(active.as_ref())?;
             } else if active.is_some() {
@@ -1536,11 +1538,12 @@ impl SessionTaskController {
         };
         result
             .map_err(|error| {
-                if error.is::<super::StaleTask>() {
+                if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) {
                     TaskCommandFailure::Changed
                 } else if matches!(
-                    error.downcast_ref::<crate::exchange::journal::CommandJournalError>(),
-                    Some(crate::exchange::journal::CommandJournalError::IdentityConflict)
+                    error.kind(),
+                    crate::error::HarnessError::CommandJournalError(journal)
+                        if matches!(journal.as_ref(), crate::exchange::journal::CommandJournalError::IdentityConflict)
                 ) {
                     TaskCommandFailure::IdentityConflict
                 } else {
@@ -1578,7 +1581,7 @@ impl SessionTaskController {
         if let Some(source) = intent.plan_source() {
             effects.source_plan.push(source);
         }
-        let commit = |active: &mut Option<Task>| -> anyhow::Result<_> {
+        let commit = |active: &mut Option<Task>| -> crate::error::Result<_> {
             match permit {
                 Some(permit) => permit.validate_observation(active.as_ref())?,
                 None if active.is_none() => {}
@@ -1701,7 +1704,7 @@ impl SessionTaskController {
         };
         result
             .map_err(|error| {
-                if error.is::<super::StaleTask>() {
+                if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) {
                     TaskCommandFailure::Changed
                 } else {
                     TaskCommandFailure::from_commit_error(error)
@@ -1733,7 +1736,7 @@ impl SessionTaskController {
             mut effects,
         } = prepared;
         effects.continuation_guard.push(request.clone());
-        let commit = |active: &mut Option<Task>| -> anyhow::Result<_> {
+        let commit = |active: &mut Option<Task>| -> crate::error::Result<_> {
             match permit {
                 Some(permit) => permit.validate_observation(active.as_ref())?,
                 None if active.is_none() => {}
@@ -1800,7 +1803,7 @@ impl SessionTaskController {
         };
         result
             .map_err(|error| {
-                if error.is::<super::StaleTask>() {
+                if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) {
                     TaskCommandFailure::Changed
                 } else {
                     TaskCommandFailure::from_commit_error(error)
@@ -1823,7 +1826,7 @@ impl SessionTaskController {
         crate::exchange::command::TaskCommandFailure,
     > {
         use crate::exchange::command::{TaskCommandFailure, TaskCommandOutcome, TaskSelection};
-        let commit = |active: &mut Option<Task>| -> anyhow::Result<_> {
+        let commit = |active: &mut Option<Task>| -> crate::error::Result<_> {
             let outcome = TaskCommandOutcome::WorkflowAwaitingInput {
                 task: active.as_ref().map(TaskSelection::capture),
                 question_set: questions,
@@ -1878,7 +1881,7 @@ impl SessionTaskController {
         });
         match committed {
             Ok(result) => result.context("foreground failure unexpectedly reused a command"),
-            Err(error) if error.is::<super::StaleTask>() => Ok(None),
+            Err(error) if matches!(error.kind(), crate::error::HarnessError::StaleTask(_)) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -2081,7 +2084,7 @@ impl SessionTaskController {
                         WorkflowSnapshot::Implement { execution },
                     ) = (&previous.workflow, &next.workflow)
                     else {
-                        anyhow::bail!(
+                        crate::error::bail!(
                             "retaining task identity requires the Plan to Execute handoff"
                         );
                     };
@@ -2133,7 +2136,7 @@ impl SessionTaskController {
                             .into(),
                         );
                     }
-                    anyhow::bail!(
+                    crate::error::bail!(
                         "the task is not paused, blocked, or failed, so there is nothing to resume"
                     );
                 }
@@ -2366,7 +2369,7 @@ pub(super) fn goal_view(task: &super::active::TaskSnapshot) -> Result<super::Goa
             observed_checkpoint: execution.record.observed_checkpoint.clone(),
             reported_status: None,
         },
-        WorkflowSnapshot::Plan { .. } => anyhow::bail!("goal evidence requires Goal or Execute"),
+        WorkflowSnapshot::Plan { .. } => crate::error::bail!("goal evidence requires Goal or Execute"),
     })
 }
 
@@ -2405,11 +2408,10 @@ mod tests {
             &original,
             &original,
         );
-        assert!(
-            stale
-                .unwrap_err()
-                .is::<crate::plan::WorkingDocumentChanged>()
-        );
+        assert!(matches!(
+            stale.unwrap_err().kind(),
+            crate::error::HarnessError::WorkingDocumentChanged(_)
+        ));
         let mut observed = artifact.clone();
         observed.model_revision = 1;
         let mut exchange = crate::storage::test::running_exchange("document-exchange");
@@ -2428,7 +2430,10 @@ mod tests {
                 3,
             )
             .unwrap_err();
-        assert!(error.is::<crate::plan::WorkingDocumentChanged>());
+        assert!(matches!(
+            error.kind(),
+            crate::error::HarnessError::WorkingDocumentChanged(_)
+        ));
         assert_eq!(store.load_plan("document-plan")?.unwrap().model_revision, 0);
         assert_eq!(controller.current()?.unwrap().revision, task.revision);
         assert_eq!(

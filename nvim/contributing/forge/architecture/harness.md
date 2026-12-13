@@ -2,6 +2,8 @@
 
 An agent session that loses a prompt, replays a write after a crash, or lets the editor guess its lifecycle state cannot be trusted with a repository. Harness therefore keeps sessions, exchanges, tasks, goals, and recovery state in Rust. Lua presents that state and captures explicit user intent, and it never decides a lifecycle transition itself.
 
+Each operation keeps its own error type until it crosses into Harness orchestration. At that boundary, `HarnessError` records the failure as a typed variant. Callers use `kind()` to inspect the failure through operation descriptions and `into_kind()` when recovery needs the owned payload. Reserve text rejections for failures that share the same recovery and response behavior. Keep causes available for diagnostics.
+
 This chapter covers the session lifecycle, from process ownership through input delivery, cancellation, and recovery. Read the related chapters for neighboring concerns:
 
 | Concern | Chapter |

@@ -22,11 +22,11 @@ fn editor_exit_that_outlives_the_host_reopens_cancelled() -> Result<()> {
         test.client.hold_turn(&test.session).await?;
         let id = tokio::select! {
             result = test.client.service.sessions.shutdown(Duration::from_secs(5)) => {
-                anyhow::bail!("shutdown finished before host loss: {result:?}")
+                forge_harness::bail!("shutdown finished before host loss: {result:?}")
             }
             id = super::pending_cancellation(&test) => id?,
         };
-        Ok::<_, anyhow::Error>((test.session, id))
+        Ok::<_, forge_harness::HarnessError>((test.session, id))
     })?;
 
     runtime()?.block_on(async {
@@ -36,7 +36,7 @@ fn editor_exit_that_outlives_the_host_reopens_cancelled() -> Result<()> {
             .await?;
         let exchanges = test.store.list_exchange(&session)?;
         let [recovered] = exchanges.as_slice() else {
-            anyhow::bail!("expected one recovered exchange, got {}", exchanges.len())
+            forge_harness::bail!("expected one recovered exchange, got {}", exchanges.len())
         };
         assert_eq!(recovered.id, id);
         assert!(

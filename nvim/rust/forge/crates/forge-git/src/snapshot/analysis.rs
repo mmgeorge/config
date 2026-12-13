@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use forge_diff::cache::{AnalysisHandle, AnalysisKey};
 
 use crate::{

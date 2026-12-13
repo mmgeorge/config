@@ -1,5 +1,5 @@
 use super::{Client, initialize, service, settled};
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_buffer::{
     identity::{DocumentId, ViewId},
     width::WidthProfile,

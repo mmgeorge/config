@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use forge_harness::error::{Context, Result};
 use forge_harness::protocol::input::{
     ApplyInput, GetInput, InputAction, InputDelivery, InputIntent, InputMessage, InputPurpose,
     InputSnapshot,
@@ -20,7 +20,7 @@ async fn edit(test: &mut Test, operation: &str, action: InputAction) -> Result<I
         .rpc(Some(&test.session), ApplyInput::new(operation, action))
         .await?;
     if let Some(error) = response.error {
-        anyhow::bail!("{error}")
+        forge_harness::bail!("{error}")
     }
     response.snapshot.context("missing queue snapshot")
 }

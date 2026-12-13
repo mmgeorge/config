@@ -45,7 +45,7 @@ pub(crate) enum RepositoryAccessError {
     #[error("repository_ownership_unavailable: {0}")]
     Unavailable(&'static str),
     #[error("repository state ownership failed: {0:#}")]
-    State(#[source] anyhow::Error),
+    State(#[source] crate::error::HarnessError),
     #[error("repository access I/O failed for {}: {source}", path.display())]
     Io {
         path: PathBuf,
@@ -574,7 +574,7 @@ fn lock(file: &File, workspace: &Path, mode: SourceLock) -> Result<(), Repositor
 }
 
 /// Serialize edits to a resolved check configuration directory across worktrees.
-pub(crate) fn lock_check_config(config_directory: &Path) -> anyhow::Result<File> {
+pub(crate) fn lock_check_config(config_directory: &Path) -> crate::error::Result<File> {
     let identity = config_directory
         .to_str()
         .ok_or(RepositoryAccessError::Unavailable(
@@ -628,12 +628,12 @@ fn reservation_directory() -> Result<PathBuf, RepositoryAccessError> {
 }
 
 /// Check that no live owner holds retired repository storage.
-pub(crate) fn reset_preflight() -> anyhow::Result<Vec<PathBuf>> {
+pub(crate) fn reset_preflight() -> crate::error::Result<Vec<PathBuf>> {
     reset_preflight_at(&reservation_directory()?)
 }
 
 /// Enumerate the retired namespace independently of disposable session history.
-fn reset_preflight_at(directory: &Path) -> anyhow::Result<Vec<PathBuf>> {
+fn reset_preflight_at(directory: &Path) -> crate::error::Result<Vec<PathBuf>> {
     let mut retired = Vec::new();
     if !directory.try_exists()? {
         return Ok(retired);
@@ -646,7 +646,7 @@ fn reset_preflight_at(directory: &Path) -> anyhow::Result<Vec<PathBuf>> {
         {
             continue;
         }
-        anyhow::ensure!(
+        crate::error::ensure!(
             !crate::storage::layout::is_link(&path)?,
             "retired repository storage is a symlink or junction: {}",
             path.display()
@@ -654,20 +654,20 @@ fn reset_preflight_at(directory: &Path) -> anyhow::Result<Vec<PathBuf>> {
         let key = path
             .file_stem()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| anyhow::anyhow!("invalid retired repository identity"))?;
+            .ok_or_else(|| crate::error::HarnessError::Rejected(format!("invalid retired repository identity")))?;
         let gate = lock_file(&directory.join(format!("{key}.admission.lock")))?;
         gate.try_lock().map_err(|error| {
-            anyhow::anyhow!(
+            crate::error::HarnessError::Rejected(format!(
                 "retired repository admission is live at {}: {error}",
                 path.display()
-            )
+            ))
         })?;
         let source = lock_file(&directory.join(format!("{key}.lock")))?;
         source.try_lock().map_err(|error| {
-            anyhow::anyhow!(
+            crate::error::HarnessError::Rejected(format!(
                 "retired repository access is live at {}: {error}",
                 path.display()
-            )
+            ))
         })?;
         super::journal::legacy_inspect(&path)?;
         retired.push(path);
@@ -675,14 +675,14 @@ fn reset_preflight_at(directory: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(retired)
 }
 /// Remove retired repository metadata under exclusive repository access.
-pub(crate) fn clear_retired(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn clear_retired(path: &Path) -> crate::error::Result<()> {
     let directory = path
         .parent()
-        .ok_or_else(|| anyhow::anyhow!("retired journal has no parent"))?;
+        .ok_or_else(|| crate::error::HarnessError::Rejected(format!("retired journal has no parent")))?;
     let key = path
         .file_stem()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| anyhow::anyhow!("invalid retired repository identity"))?;
+        .ok_or_else(|| crate::error::HarnessError::Rejected(format!("invalid retired repository identity")))?;
     let gate = lock_file(&directory.join(format!("{key}.admission.lock")))?;
     gate.try_lock()?;
     let source = lock_file(&directory.join(format!("{key}.lock")))?;
@@ -691,7 +691,7 @@ pub(crate) fn clear_retired(path: &Path) -> anyhow::Result<()> {
 }
 
 /// Reserve exclusive repository access while clearing versioned metadata.
-pub(crate) fn clear_version(version: &Path) -> anyhow::Result<RepositoryCleanup> {
+pub(crate) fn clear_version(version: &Path) -> crate::error::Result<RepositoryCleanup> {
     let operations = version.join("repository-operations");
     if !operations.try_exists()? {
         return Ok(RepositoryCleanup { _gates: Vec::new() });
@@ -703,7 +703,7 @@ pub(crate) fn clear_version(version: &Path) -> anyhow::Result<RepositoryCleanup>
         let key = path
             .file_stem()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| anyhow::anyhow!("invalid repository operation directory"))?;
+            .ok_or_else(|| crate::error::HarnessError::Rejected(format!("invalid repository operation directory")))?;
         let gate = lock_file(&shared.join(format!("{key}.admission.lock")))?;
         gate.try_lock()?;
         let source = lock_file(&shared.join(format!("{key}.lock")))?;
@@ -725,7 +725,7 @@ mod tests {
 
     /// State roots share source exclusion and retained workers protect their complete version.
     #[test]
-    fn separate_roots_share_repository_identity_and_retain_workers() -> anyhow::Result<()> {
+    fn separate_roots_share_repository_identity_and_retain_workers() -> crate::error::Result<()> {
         let directory = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
         let first_root = tempfile::tempdir()?;
@@ -790,7 +790,7 @@ mod tests {
 
     /// Serialize borrowers without upgrading a reader or releasing the parent's OS exclusion.
     #[test]
-    fn borrowing_suspends_parent_and_limits_child_access() -> anyhow::Result<()> {
+    fn borrowing_suspends_parent_and_limits_child_access() -> crate::error::Result<()> {
         let directory = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
         let parent = RepositoryReservation::acquire_in(
@@ -867,7 +867,7 @@ mod tests {
     }
     /// Revoke descendants on ancestor loss while keeping exclusion through the last live execution.
     #[test]
-    fn ancestor_drop_revokes_descendants_but_retains_running_work() -> anyhow::Result<()> {
+    fn ancestor_drop_revokes_descendants_but_retains_running_work() -> crate::error::Result<()> {
         let directory = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
         let parent = RepositoryReservation::acquire_in(
@@ -912,7 +912,7 @@ mod tests {
     }
     /// Keep both kernel locks after terminal publication fails, then retry without losing ownership.
     #[test]
-    fn failed_terminal_record_retains_access_until_publication_recovers() -> anyhow::Result<()> {
+    fn failed_terminal_record_retains_access_until_publication_recovers() -> crate::error::Result<()> {
         let directory = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
         let root = RepositoryReservation::acquire_in(

@@ -5,7 +5,7 @@ use crate::{
     fork_lineage,
     state_code::{OpeningKind, StateCode},
 };
-use anyhow::Result;
+use crate::Result;
 use forge_provider_api::forge::{HandoffEntry, HandoffExchange, HandoffOpening};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::BTreeSet, path::Path};

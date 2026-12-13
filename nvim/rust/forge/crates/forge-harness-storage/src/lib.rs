@@ -15,6 +15,7 @@ pub mod database;
 pub mod delegation;
 pub mod exchange;
 pub mod exchange_summary;
+pub mod error;
 pub mod file_paths;
 pub mod fork;
 pub mod fork_lineage;
@@ -51,11 +52,13 @@ pub mod turn;
 pub mod usage;
 pub mod writer;
 
+pub use error::{Context, Result, StorageError};
+
 #[cfg(test)]
 mod tests {
     use super::state::RetiredJournals;
     use super::{database::HistoryConnection, owner::HistoryOwner, writer::WriterRegistry};
-    use anyhow::Result;
+    use crate::Result;
     use rusqlite::Connection;
     use std::{path::Path, sync::LazyLock};
 

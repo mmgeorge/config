@@ -1,6 +1,6 @@
 use super::super::{ExchangeState, PromptMode, Request};
 use super::test_support::{fixture_broker, repository};
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use std::sync::Arc;
 
 /// Preserve a required tool question's exchange when clarification has released its native waiter.

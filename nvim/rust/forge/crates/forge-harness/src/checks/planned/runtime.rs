@@ -7,7 +7,7 @@ use crate::checks::supervisor::{CheckCancellation, CheckDeadline};
 use crate::checks::{
     CheckSelection, CheckState, CheckSupervisor, ConfigSnapshot, PreparedCheckRun,
 };
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 /// Distinguish cancellation, which already collected owned processes, from a discovery result.
 enum OwnedDiscovery {

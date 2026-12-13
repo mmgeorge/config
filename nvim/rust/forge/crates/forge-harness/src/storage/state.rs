@@ -1,4 +1,4 @@
-use anyhow::Result;
+use crate::error::Result;
 pub(super) use forge_harness_storage::state::version_directory;
 pub use forge_harness_storage::state::{ClearFailure, ClearReport, VERSION, database, directory};
 pub(crate) use forge_harness_storage::state::{StateLease, exclusive_file_lock};

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use forge_git::command::{CommandProgress, CommandStream};
 use forge_git::mutation::OperationId;

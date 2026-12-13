@@ -297,7 +297,7 @@ impl ExchangeDriver {
                 } => DriverWake::AutomaticUpdate(update),
                 repaired = async {
                     match automatic_repair.as_mut() {
-                        Some(response) => response.await.unwrap_or_else(|_| Err(anyhow::anyhow!("automatic repair observation was lost"))),
+                        Some(response) => response.await.unwrap_or_else(|_| Err(crate::error::HarnessError::Rejected(format!("automatic repair observation was lost")))),
                         None => std::future::pending().await,
                     }
                 } => DriverWake::AutomaticRepair(repaired),

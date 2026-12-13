@@ -1,4 +1,4 @@
-use anyhow::Result;
+use forge_harness::error::Result;
 use forge_buffer::width::WidthProfile;
 use forge_plan::implementation_report::{
     Deviation, ExecutionReview, Explanation, ImplementationReport,

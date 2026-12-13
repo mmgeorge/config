@@ -1,5 +1,5 @@
 use crate::storage::event_store::session::SessionProjection as _;
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_harness_storage::session::metadata;
 use rusqlite::{Connection, TransactionBehavior};
 

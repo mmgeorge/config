@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::model::GithubRepositoryId;
@@ -116,7 +116,7 @@ impl GithubService {
             remote
                 .read_commit_detail(request)
                 .await
-                .map_err(anyhow::Error::from)
+                .map_err(GithubError::from)
         })
         .await
     }
@@ -132,7 +132,7 @@ impl GithubService {
             remote
                 .read_source(request)
                 .await
-                .map_err(anyhow::Error::from)
+                .map_err(GithubError::from)
         })
         .await
     }
@@ -148,7 +148,7 @@ impl GithubService {
             remote
                 .read_comparison(request)
                 .await
-                .map_err(anyhow::Error::from)
+                .map_err(GithubError::from)
         })
         .await
     }

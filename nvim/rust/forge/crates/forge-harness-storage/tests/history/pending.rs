@@ -1,4 +1,4 @@
-use anyhow::Result;
+use forge_harness_storage::Result;
 
 use forge_harness_storage::pending_messages::{
     PendingInboxes, PendingMessage, PendingSource, enqueue, ensure_pending, load_for_recipient,

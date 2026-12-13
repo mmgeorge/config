@@ -97,7 +97,7 @@ impl ContentBatch {
                 }
                 Ok(result)
             }
-            _ => anyhow::bail!("statistics require an immutable object or worktree source"),
+            _ => crate::error::bail!("statistics require an immutable object or worktree source"),
         }
     }
 

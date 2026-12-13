@@ -11,7 +11,7 @@ pub struct ProviderTestSession {
 
 impl ProviderTestSession {
     /// Wrap a normalized native provider in the production bridge for isolated tests.
-    pub fn from_native(native: Arc<super::EventFixtureProvider>) -> anyhow::Result<Self> {
+    pub fn from_native(native: Arc<super::EventFixtureProvider>) -> crate::error::Result<Self> {
         Self::from_registered(native.registration())
     }
 
@@ -19,21 +19,21 @@ impl ProviderTestSession {
     pub(crate) fn from_native_in(
         native: Arc<super::EventFixtureProvider>,
         directory: Arc<tempfile::TempDir>,
-    ) -> anyhow::Result<Self> {
+    ) -> crate::error::Result<Self> {
         Self::from_registered_in(native.registration(), directory)
     }
 
     /// Attach an adapter and explicit immutable metadata without reconstructing its descriptor.
     pub fn from_registered(
         registration: forge_provider_api::registry::RegisteredProvider,
-    ) -> anyhow::Result<Self> {
+    ) -> crate::error::Result<Self> {
         Self::from_registered_in(registration, Arc::new(tempfile::tempdir()?))
     }
 
     fn from_registered_in(
         registration: forge_provider_api::registry::RegisteredProvider,
         directory: Arc<tempfile::TempDir>,
-    ) -> anyhow::Result<Self> {
+    ) -> crate::error::Result<Self> {
         harness::storage::layout::prepare(directory.path())?;
         let permission_store = Arc::new(std::sync::RwLock::new(
             harness::permissions::store::PermissionStore::load(
@@ -51,7 +51,7 @@ impl ProviderTestSession {
         registration: forge_provider_api::registry::RegisteredProvider,
         permissions: Arc<harness::provider::approval::PermissionCoordinator>,
         directory: Arc<tempfile::TempDir>,
-    ) -> anyhow::Result<Self> {
+    ) -> crate::error::Result<Self> {
         let provider = Arc::new(harness::provider::Provider::new(
             forge_test::provider::catalog(),
             registration,

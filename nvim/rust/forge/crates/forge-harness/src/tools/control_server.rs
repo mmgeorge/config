@@ -1,7 +1,7 @@
 use super::ControlToolDefinition;
 use super::control_session::{ControlEndpoint, ControlReply};
 use crate::tools::mcp::{CallResult, Empty, Initialization, RequestId, Response};
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_provider_api::control::{ToolCall, ToolCallId, ToolOutcome};
 use forge_tools::ToolRequest;
 use serde::{Deserialize, Serialize};
@@ -147,7 +147,7 @@ impl McpSession {
         let record = self
             .calls
             .lock()
-            .map_err(|_| anyhow::anyhow!("MCP call registry poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("MCP call registry poisoned")))?
             .entry(call.id.clone())
             .or_insert_with(|| {
                 Arc::new(McpCall {
@@ -286,12 +286,12 @@ async fn serve(
     if let Some(identity) = response.opened_session {
         sessions
             .lock()
-            .map_err(|_| anyhow::anyhow!("MCP session registry poisoned"))?
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("MCP session registry poisoned")))?
             .insert(identity, Arc::new(McpSession::default()));
         if let Err(error) = write_response(reader.get_mut(), &response, &stopping).await {
             sessions
                 .lock()
-                .map_err(|_| anyhow::anyhow!("MCP session registry poisoned"))?
+                .map_err(|_| crate::error::HarnessError::Rejected(format!("MCP session registry poisoned")))?
                 .remove(&identity);
             return Err(error);
         }
@@ -454,7 +454,7 @@ async fn respond(
         };
         let mut known = sessions
             .lock()
-            .map_err(|_| anyhow::anyhow!("MCP session registry poisoned"))?;
+            .map_err(|_| crate::error::HarnessError::Rejected(format!("MCP session registry poisoned")))?;
         if matches!(command, HttpCommand::Delete) {
             return Ok(HttpResponse::empty(if known.remove(&identity).is_some() {
                 "200 OK"
@@ -620,7 +620,7 @@ async fn write_response(
     );
     tokio::select! {
         biased;
-        _ = stopping.cancelled() => anyhow::bail!("control endpoint retired"),
+        _ = stopping.cancelled() => crate::error::bail!("control endpoint retired"),
         result = tokio::time::timeout(SOCKET_IO_TIMEOUT, async {
             socket.write_all(header.as_bytes()).await?;
             socket.write_all(&response.body).await

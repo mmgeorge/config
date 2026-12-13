@@ -4,7 +4,7 @@ use super::{
     MessageSender, ProviderForkGate, ProviderForkState, SessionController,
     SessionControllerRegistry, complete_fork_gate, run_provider_fork,
 };
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_protocol::message::SessionEvent;
 
 #[derive(serde::Serialize)]
@@ -213,7 +213,7 @@ async fn wait_for_boundary(
                 turn_id,
                 ..
             } if source_session_id == source && turn_id == turn => return Ok(state),
-            _ => anyhow::bail!("durable fork state changed while awaiting source turn {turn}"),
+            _ => crate::error::bail!("durable fork state changed while awaiting source turn {turn}"),
         }
         tokio::select! {
             () = cancellation.cancelled() => {},

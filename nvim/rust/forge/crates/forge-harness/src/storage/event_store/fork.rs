@@ -1,7 +1,7 @@
 //! Select the Harness task and settings records used for provider forks.
 use super::session::{SessionRow, SessionSettings};
 use crate::task::Task;
-use anyhow::Result;
+use crate::error::Result;
 pub(super) use forge_harness_storage::fork::{Boundary, admit, newest_compaction};
 use rusqlite::Connection;
 

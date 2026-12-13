@@ -21,7 +21,7 @@ impl CoreEventLog {
 
 /// Persist a real host session once before exercising owner command or core-evidence storage.
 #[cfg(test)]
-pub(crate) fn persist_test_session(root: &std::path::Path, id: &str) -> anyhow::Result<()> {
+pub(crate) fn persist_test_session(root: &std::path::Path, id: &str) -> crate::error::Result<()> {
     use crate::session::SessionStore;
     let mut store = crate::storage::writer::HistoryWriter::lease_for(root)?;
     if store.load_session(id)?.is_some() {

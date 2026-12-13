@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use crate::error::{Result, ensure};
 use serde::{Deserialize, Deserializer};
 
 use super::{ApiRequest, GithubClient, diagnostic, remote_result};

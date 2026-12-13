@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context, Result, ensure};
+use crate::error::{Context, Result, ensure};
 use forge_buffer::identity::{BlockId, FoldId};
 use forge_buffer::node::{NodeDisplay, NodeKind, NodeLifecycle, NodeState};
 use forge_buffer::width::WidthProfile;
@@ -246,7 +246,7 @@ impl SavedExchange {
                 match (range, summary.response_at_ms) {
                     (Some(range), Some(at_ms)) => Ok(Some((range, at_ms))),
                     (None, None) => Ok(None),
-                    _ => anyhow::bail!(
+                    _ => crate::error::bail!(
                         "exchange {} has an incomplete response reference",
                         self.id()
                     ),
@@ -1162,7 +1162,7 @@ fn text_range(stream_id: Option<&str>, byte_end: Option<u64>) -> Result<Option<T
             byte_end,
         })),
         (None, None) => Ok(None),
-        _ => anyhow::bail!("incomplete saved text range"),
+        _ => crate::error::bail!("incomplete saved text range"),
     }
 }
 
