@@ -43,7 +43,7 @@ struct Command {
 fn structured_targets_preserve_complete_operations() {
     assert_eq!(
         normalize_permission_payload(
-            &serde_json::to_value(AccessRequest {
+            serde_json::to_value(AccessRequest {
                 permissions: Permissions {
                     file_system: FileSystem {
                         read: vec!["one"],
@@ -63,7 +63,7 @@ fn structured_targets_preserve_complete_operations() {
     );
     assert_eq!(
         normalize_permission_payload(
-            &serde_json::to_value(ToolRequest {
+            serde_json::to_value(ToolRequest {
                 tool_call: ToolCall::Execute {
                     raw_input: Command {
                         command: "echo safe"

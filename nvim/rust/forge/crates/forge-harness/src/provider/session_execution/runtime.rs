@@ -1929,12 +1929,12 @@ impl SessionExecution {
                                 break;
                             }
                             Err(
-                                crate::provider::events::EventDeliveryError::InvalidTransportData
+                                error @ (crate::provider::events::EventDeliveryError::InvalidTransportData
                                 | crate::provider::events::EventDeliveryError::IncompleteTransfer {
                                     ..
-                                },
+                                }),
                             ) => {
-                                driver.fail_observation(ObservationFailure::Protocol);
+                                driver.fail_all(&error.to_string());
                                 break;
                             }
                         }
@@ -2812,7 +2812,13 @@ impl Driver {
                 Ok(())
             }
         }
-        .map_err(|_| ObservationFailure::Protocol)
+        .map_err(|error| {
+            tracing::dispatcher::with_default(&self.trace.dispatch(), || {
+                tracing::error!(target: "forge::provider", event_name = "provider.turn_validation_failed",
+                    session_id = self.owner.session_id().as_str(), %thread_id, %turn_id, %error);
+            });
+            ObservationFailure::Protocol
+        })
     }
     /// Preserve a failed owned task while keeping the first observation cause immutable.
     fn retain_collection_failure(
@@ -4197,8 +4203,8 @@ impl Driver {
                 | TurnEvent::InstructionRead(_)
                 | TurnEvent::TodosChanged => Ok(()),
             };
-            if result.is_err() {
-                self.fail_observation(ObservationFailure::Protocol);
+            if let Err(error) = result {
+                self.fail_all(&error.to_string());
                 return;
             }
         }
@@ -4832,8 +4838,13 @@ impl Driver {
         }
     }
 
-    fn fail_all(&mut self, _message: &str) {
-        self.fail_observation(ObservationFailure::Protocol);
+    #[track_caller]
+    fn fail_all(&mut self, message: &str) {
+        self.fail_observation_detail(
+            ObservationFailure::Protocol,
+            FailureOrigin::Observation,
+            Some(message),
+        );
     }
 
     /// Fence this owner for an event it cannot accept, and release that event's native stream
@@ -4867,11 +4878,23 @@ impl Driver {
         }
     }
 
+    #[track_caller]
     fn fail_observation(&mut self, failure: ObservationFailure) {
         self.fail_observation_with_origin(failure, FailureOrigin::Observation);
     }
 
+    #[track_caller]
     fn fail_observation_with_origin(&mut self, failure: ObservationFailure, origin: FailureOrigin) {
+        self.fail_observation_detail(failure, origin, None);
+    }
+
+    #[track_caller]
+    fn fail_observation_detail(
+        &mut self,
+        failure: ObservationFailure,
+        origin: FailureOrigin,
+        detail: Option<&str>,
+    ) {
         if failure == ObservationFailure::OwnershipConflict {
             self.trace.record(
                 self.owner.session_id().as_str(),
@@ -4891,6 +4914,22 @@ impl Driver {
         if self.failed {
             return;
         }
+        let site = std::panic::Location::caller();
+        let event = self.last_observed.as_ref();
+        let cause = match &origin {
+            FailureOrigin::Observation => None,
+            FailureOrigin::Error(error) => Some(error.to_string()),
+        };
+        tracing::dispatcher::with_default(&self.trace.dispatch(), || {
+            tracing::error!(target: "forge::provider", event_name = "provider.observation_failed",
+                session_id = self.owner.session_id().as_str(), thread_id = %self.owner.thread_id(),
+                provider = %self.provider.descriptor().kind, reason = %failure,
+                error = detail.or(cause.as_deref()), site = %site,
+                last_event = event.map(|event| event.category),
+                binding_id = event.and_then(|event| event.binding_id.as_deref()),
+                sequence = event.and_then(|event| event.sequence),
+                scope = event.map(|event| event.scope.as_str()));
+        });
         self.healthy.store(false, Ordering::Release);
         self.failed = true;
         self.first_failure = Some(failure.clone());

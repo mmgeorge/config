@@ -210,3 +210,33 @@ async fn child_failure_waits_for_provider_collection() -> Result<()> {
     );
     test.shutdown().await
 }
+
+#[tokio::test]
+async fn collected_child_observation_failure_releases_its_execution_slot() -> Result<()> {
+    use forge_provider_api::{ObservationFailure, ProviderError};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut test = open(Test::new(), 1).await?;
+    let (native, _requests) = recording_provider(descriptor());
+    let first = AtomicBool::new(true);
+    test.providers.child(native.with_shutdown(move || {
+        let failed = first.swap(false, Ordering::SeqCst);
+        async move {
+            if failed {
+                return Err(ProviderError::Observation(ObservationFailure::Protocol));
+            }
+            Ok(())
+        }
+    }));
+    test.client
+        .rpc(Some(&test.session), assignment("observe"))
+        .await?;
+    let tasks = wait_for_children(&test.store, &test.session, 1).await?;
+    test.providers.child(recording_provider(descriptor()).0);
+    test.client
+        .rpc(Some(&test.session), assignment("replacement"))
+        .await?;
+    wait_for_children(&test.store, &test.session, 2).await?;
+    assert_eq!(tasks[0].state, ExchangeState::Failed);
+    test.shutdown().await
+}

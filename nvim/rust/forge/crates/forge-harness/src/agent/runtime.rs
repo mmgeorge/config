@@ -32,6 +32,28 @@ pub struct AgentRuntime {
 }
 
 impl AgentRuntime {
+    /// Always join the registry, even when the adapter reports a shutdown error.
+    async fn collect_child(&self) -> Result<(), String> {
+        let fence = self.execution_registry.begin_orderly_shutdown().await;
+        let native = self.provider.shutdown().await;
+        let registry = self.execution_registry.close().await;
+        let mut failures = Vec::new();
+        if let Err(error) = fence {
+            failures.push(format!("execution shutdown fence: {error}"));
+        }
+        if let Err(error) = native {
+            failures.push(format!("shutdown: {error}"));
+        }
+        if let Err(error) = registry {
+            failures.push(format!("execution collection: {error}"));
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures.join("\n"))
+        }
+    }
+
     /// Forward owned observations through shutdown before reporting the child's completion.
     ///
     /// Every admitted task reports exactly one completion. A task that ends before repository
@@ -295,31 +317,46 @@ impl AgentRuntime {
         }
         // Settle native work and publish its final observations before child completion.
         let cleanup = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let (failure, observation_error) = events
+            let (collection, observation_error) = events
                 .forward_until(&self, &owner, async {
-                    let mut failure = Vec::new();
-                    if let Err(error) = self.execution_registry.begin_orderly_shutdown().await {
-                        failure.push(format!("execution shutdown fence: {error:#}"));
-                    }
-                    if let Err(error) = self.provider.shutdown().await {
-                        failure.push(format!("shutdown: {error:#}"));
-                    }
-                    if let Err(error) = self.execution_registry.close().await {
-                        failure.push(format!("execution collection: {error:#}"));
-                    }
-                    failure
+                    let Err(first) = self.collect_child().await else {
+                        return (None, None);
+                    };
+                    tracing::dispatcher::with_default(&self.trace.dispatch(), || {
+                        tracing::warn!(target: "forge::provider", event_name = "agent.cleanup_failed",
+                            session_id = self.assignment_owner.session_id().as_str(),
+                            agent_id = self.assignment_owner.agent_id().as_str(),
+                            task_id = %self.task_id, provider = %self.provider.descriptor().kind,
+                            error = %first);
+                    });
+                    // Closing a joined driver can return its original observation failure once.
+                    // Recheck all owners before deciding that the child still holds a slot.
+                    let retained = self.collect_child().await.err();
+                    tracing::dispatcher::with_default(&self.trace.dispatch(), || {
+                        tracing::warn!(target: "forge::provider", event_name = "agent.cleanup_retry",
+                            session_id = self.assignment_owner.session_id().as_str(),
+                            agent_id = self.assignment_owner.agent_id().as_str(),
+                            task_id = %self.task_id, provider = %self.provider.descriptor().kind,
+                            collected = retained.is_none(), retry_error = retained.as_deref());
+                    });
+                    (Some(first), retained)
                 })
                 .await;
             let observation_error = observation_error.or(events.drain(&self, &owner).await.err());
-            (failure, observation_error)
+            (collection, observation_error)
         })
         .await;
         let cleanup = match cleanup {
-            Ok((failure, observation_error)) => {
+            Ok(((first, retained), observation_error)) => {
                 if let Some(error) = observation_error {
                     preserve_child_failure(&mut output, error);
                 }
-                Ok(failure)
+                if let Some(first) = first
+                    && output.is_ok()
+                {
+                    output = Err(anyhow::Error::msg(first));
+                }
+                Ok(retained.map(|_| "Child shutdown is still unconfirmed after retry. See agent.cleanup_retry in the session log.".to_owned()))
             }
             Err(error) => Err(error),
         };
@@ -330,8 +367,7 @@ impl AgentRuntime {
             output
         });
         let cleanup_error = match cleanup {
-            Ok(failure) if failure.is_empty() => None,
-            Ok(failure) => Some(failure.join("\n")),
+            Ok(retained) => retained,
             Err(_) => Some("child cleanup exceeded 30 seconds".to_owned()),
         };
         let delivered = self
