@@ -92,10 +92,14 @@ async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
         let first = submit("first", json!([root.path().join("missing.txt"), source]));
         let receipt = client.call(Some(&session), APPLY, first).await?;
         assert!(receipt["error"].is_null(), "{receipt}");
-        let warning = client.wait_for_frame(|message| {
-            message["event"] == "provider_event" && message["payload"]["text"]
-                .as_str().is_some_and(|text| text.contains("missing.txt not attached:"))
-        }).await?;
+        let warning = client
+            .wait_for_frame(|message| {
+                message["event"] == "provider_event"
+                    && message["payload"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("missing.txt not attached:"))
+            })
+            .await?;
         assert_eq!(warning["payload"]["data"]["severity"], "warning");
         let receipt = client
             .call(Some(&session), APPLY, submit("second", json!([source])))
@@ -161,8 +165,15 @@ async fn prompt_after_a_failed_exchange_runs_and_leaves_the_failure_to_retry() -
         tokio::task::yield_now().await;
     }
     let next = test.chat("Prompt after the failure").await?;
-    let queue = test.client.call(Some(&test.session), GET, json!({})).await?;
-    assert_eq!(next.state(), forge_harness::exchange::ExchangeState::Complete, "{queue}");
+    let queue = test
+        .client
+        .call(Some(&test.session), GET, json!({}))
+        .await?;
+    assert_eq!(
+        next.state(),
+        forge_harness::exchange::ExchangeState::Complete,
+        "{queue}"
+    );
     assert!(failed_entry(&queue), "{queue}");
     test.shutdown().await
 }

@@ -504,13 +504,11 @@ end
 T["resume_reopens_only_an_unavailable_current_session"] = function()
   local session = require("forge.session")
   local navigation = require("forge.views.harness.session_navigation")
-  local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
   local requests = mock_client.record()
   local activations = {}
   navigation.activate = function(result, options) activations[#activations + 1] = { result = result, options = options } end
   local current = session.new_harness_state()
-  current.transcript_buf = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_win_set_buf(0, current.transcript_buf)
+  current.transcript_buf = vim.api.nvim_get_current_buf()
   current.transcript_win, current.timeline_tab = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_tabpage()
   session.register_harness("current", current)
   session.select_harness(current)

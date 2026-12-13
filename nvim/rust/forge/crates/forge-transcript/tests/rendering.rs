@@ -322,8 +322,7 @@ fn message_preview_trims_blank_response_rows_and_keeps_prompt_rows() -> Result<(
     Ok(())
 }
 
-#[test]
-fn message_preview_clips_annotations_and_retains_node_identity() -> Result<()> {
+fn annotated_message() -> Result<(BufferBlock, NodeState)> {
     use forge_buffer::block::{Gutter, MarkdownSegment, SourceOverlay, TextChunk};
 
     let width = WidthProfile::default();
@@ -334,7 +333,7 @@ fn message_preview_clips_annotations_and_retains_node_identity() -> Result<()> {
         )?
         .block;
     let id = FoldId("annotation-preview".into());
-    let mut node = NodeState::new(id.clone(), NodeKind::Message, NodeDisplay::Preview);
+    let mut node = NodeState::new(id, NodeKind::Message, NodeDisplay::Preview);
     node.generation = 7;
     source.metadata.node = Some(node.clone());
     prepare(&mut source, &width)?;
@@ -347,45 +346,36 @@ fn message_preview_clips_annotations_and_retains_node_identity() -> Result<()> {
         start: point(3, 0),
         end: point(3, 1),
     };
+    let segment = |display, source| MarkdownSegment {
+        display,
+        source,
+        cell: Some(13),
+        join: " ".into(),
+    };
     source.metadata.markdown_segment = vec![
-        MarkdownSegment {
-            display: TextRange {
+        segment(
+            TextRange {
                 start: point(2, 0),
                 end: point(2, 5),
             },
-            source: 13..18,
-            cell: Some(13),
-            join: " ".into(),
-        },
-        MarkdownSegment {
-            display: hidden.clone(),
-            source: 19..20,
-            cell: Some(13),
-            join: " ".into(),
-        },
+            13..18,
+        ),
+        segment(hidden.clone(), 19..20),
     ];
-    source.metadata.target = vec![
-        TargetRange {
-            id: TargetId("crossing".into()),
-            range: crossing.clone(),
-        },
-        TargetRange {
-            id: TargetId("hidden".into()),
-            range: hidden.clone(),
-        },
-    ];
-    source.metadata.visible_decoration = vec![
-        Decoration {
-            range: crossing.clone(),
-            capture: "Visible".into(),
+    for (name, capture, range) in [
+        ("crossing", "Visible", crossing),
+        ("hidden", "Hidden", hidden.clone()),
+    ] {
+        source.metadata.target.push(TargetRange {
+            id: TargetId(name.into()),
+            range: range.clone(),
+        });
+        source.metadata.visible_decoration.push(Decoration {
+            range,
+            capture: capture.into(),
             priority: 10,
-        },
-        Decoration {
-            range: hidden.clone(),
-            capture: "Hidden".into(),
-            priority: 10,
-        },
-    ];
+        });
+    }
     let overlay = |range| SourceOverlay {
         range,
         text: "hint".into(),
@@ -409,17 +399,20 @@ fn message_preview_clips_annotations_and_retains_node_identity() -> Result<()> {
         priority: 10,
     };
     source.metadata.gutter = vec![gutter(point(1, 0)), gutter(point(3, 0))];
+    Ok((source, node))
+}
 
+#[test]
+fn message_preview_clips_annotations_and_retains_node_identity() -> Result<()> {
+    let (source, node) = annotated_message()?;
+    let boundary = TextPosition { row: 3, column: 0 };
     let preview = project(&source, &node, Some(false))?;
     preview.validate()?;
     assert_eq!(preview.metadata.target.len(), 1);
     assert_eq!(preview.metadata.target[0].id, TargetId("crossing".into()));
-    assert_eq!(preview.metadata.target[0].range.end, point(3, 0));
+    assert_eq!(preview.metadata.target[0].range.end, boundary);
     assert_eq!(preview.metadata.visible_decoration.len(), 1);
-    assert_eq!(
-        preview.metadata.visible_decoration[0].range.end,
-        point(3, 0)
-    );
+    assert_eq!(preview.metadata.visible_decoration[0].range.end, boundary);
     assert_eq!(
         preview.metadata.source_overlay,
         source.metadata.source_overlay[..1]
@@ -429,12 +422,20 @@ fn message_preview_clips_annotations_and_retains_node_identity() -> Result<()> {
         preview.metadata.markdown_segment,
         source.metadata.markdown_segment[..1]
     );
-    assert_eq!(preview.metadata.fold[0].end.position, point(3, 0));
+    assert_eq!(preview.metadata.fold[0].end.position, boundary);
     let projected_node = preview.metadata.node.unwrap();
-    assert_eq!(projected_node.id, id);
+    assert_eq!(projected_node.id, node.id);
     assert_eq!(projected_node.generation, 7);
     assert_eq!(projected_node.loaded_rows, 3);
+    Ok(())
+}
 
+#[test]
+fn expanding_a_preview_restores_annotations_without_clipping_the_source() -> Result<()> {
+    let (source, node) = annotated_message()?;
+    let crossing = source.metadata.target[0].range.clone();
+    let preview = project(&source, &node, Some(false))?;
+    assert_ne!(preview.metadata.target[0].range, crossing);
     let expanded = project(&source, &node, Some(true))?;
     expanded.validate()?;
     assert_eq!(expanded.metadata.target, source.metadata.target);

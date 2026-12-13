@@ -3,8 +3,7 @@ use forge_provider_api::{ProviderFailureKind, testing::TestPromptTerminal};
 use forge_test::provider::step;
 
 #[tokio::test]
-async fn idle_interrupt_keeps_input_unchanged() -> Result<()>
-{
+async fn idle_interrupt_keeps_input_unchanged() -> Result<()> {
     let mut test = Test::new().await?;
     let before = test.client.state(&test.session).await?;
     let reply = test
@@ -92,8 +91,11 @@ async fn failed_input(test: &mut Test, id: &str) -> Result<Value> {
     loop {
         let state = test.client.state(&test.session).await?;
         if state["status"]["kind"] == "idle"
-            && let Some(message) = state["input"]["messages"].as_array().unwrap()
-                .iter().find(|m| m["id"] == id && m["delivery"] == "failed")
+            && let Some(message) = state["input"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == id && m["delivery"] == "failed")
         {
             return Ok(message.clone());
         }
@@ -111,7 +113,9 @@ async fn retry_after_pre_dispatch_failure_keeps_one_authored_prompt() -> Result<
             TestPromptTerminal::RejectedBeforeDispatch(ProviderFailureKind::Timeout),
         )
         .await?;
-    test.client.queue(&test.session, "retry-message", "Try once more").await?;
+    test.client
+        .queue(&test.session, "retry-message", "Try once more")
+        .await?;
     test.client.release(&test.session, &hold).await?;
     let failed = failed_input(&mut test, "retry-message").await?;
     assert!(

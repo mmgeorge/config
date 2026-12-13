@@ -34,29 +34,17 @@ async fn tracked_steers_report_consumption_before_their_answer() {
     };
     for answer in [folded, deferred] {
         let directory = tempfile::tempdir().unwrap();
-        let launcher = scripted_peer(vec![
-            |uuids| {
-                let mut frames = vec![
-                    lifecycle(&uuids[0], "queued"),
-                    lifecycle(&uuids[0], "started"),
-                ];
-                frames.extend(text_message("msg-1", &["first"]));
-                frames
-            },
-            answer,
-        ]);
+        let launcher = scripted_peer(vec![first_reply, answer]);
         let (provider, mut opened) = open(launcher, directory.path()).await;
         let binding = opened.binding.id.clone();
         let scope = start_prompt(&provider, &binding, "turn-1").await;
         until_message(&mut opened.events).await;
-        provider
-            .turn_steer(
-                operation_context(),
-                &binding,
-                tracked_steering(scope, "more", "steer"),
-            )
-            .await
-            .unwrap();
+        steer(
+            &provider,
+            &binding,
+            tracked_steering(scope, "more", "steer"),
+        )
+        .await;
         let (events, completed) = until_completed(&mut opened.events).await;
         assert_eq!(
             consumption_trace(&events),
@@ -77,14 +65,7 @@ async fn tracked_steers_report_consumption_before_their_answer() {
 async fn only_started_tracked_steers_report_consumption() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = scripted_peer(vec![
-        |uuids| {
-            let mut frames = vec![
-                lifecycle(&uuids[0], "queued"),
-                lifecycle(&uuids[0], "started"),
-            ];
-            frames.extend(text_message("msg-1", &["first"]));
-            frames
-        },
+        first_reply,
         |uuids| {
             vec![
                 lifecycle(&uuids[1], "queued"),
@@ -147,14 +128,7 @@ async fn only_started_tracked_steers_report_consumption() {
 async fn stale_steer_start_reports_nothing_to_a_successor() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = scripted_peer(vec![
-        |uuids| {
-            let mut frames = vec![
-                lifecycle(&uuids[0], "queued"),
-                lifecycle(&uuids[0], "started"),
-            ];
-            frames.extend(text_message("msg-1", &["partial"]));
-            frames
-        },
+        first_reply,
         |uuids| vec![lifecycle(&uuids[1], "queued")],
         |uuids| {
             let mut frames = vec![
@@ -171,25 +145,13 @@ async fn stale_steer_start_reports_nothing_to_a_successor() {
     let binding = opened.binding.id.clone();
     let scope = start_prompt(&provider, &binding, "turn-1").await;
     until_message(&mut opened.events).await;
-    provider
-        .turn_steer(
-            operation_context(),
-            &binding,
-            tracked_steering(scope.clone(), "late", "late"),
-        )
-        .await
-        .unwrap();
-    provider
-        .turn_interrupt(
-            operation_context(),
-            &binding,
-            forge_provider_api::CancelRequest {
-                scope,
-                input: forge_provider_api::operations::InterruptInput::Retain,
-            },
-        )
-        .await
-        .unwrap();
+    steer(
+        &provider,
+        &binding,
+        tracked_steering(scope.clone(), "late", "late"),
+    )
+    .await;
+    interrupt(&provider, &binding, scope).await;
     let (first, completed) = until_completed(&mut opened.events).await;
     assert_eq!(
         completed.result().outcome(),

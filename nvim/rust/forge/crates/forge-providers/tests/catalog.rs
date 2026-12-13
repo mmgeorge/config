@@ -9,7 +9,7 @@ use forge_provider_api::{
 use forge_providers::catalog;
 
 #[test]
-fn selection_and_creation_share_declared_support() {
+fn catalog_defaults_and_aliases_resolve_to_selectable_adapters() {
     let declarations = catalog().descriptors();
     assert_eq!(
         declarations
@@ -28,6 +28,13 @@ fn selection_and_creation_share_declared_support() {
         catalog().select("antigravity").unwrap()
     );
     assert_eq!(catalog().nonselectable_id().unwrap().as_str(), "mock");
+    for entry in declarations {
+        assert_eq!(entry.selectable, entry.id.as_str() != "mock");
+    }
+}
+
+#[test]
+fn only_antigravity_rejects_legacy_sse() {
     let legacy = McpLaunch {
         name: "legacy".into(),
         transport: McpTransport::Sse {
@@ -38,24 +45,32 @@ fn selection_and_creation_share_declared_support() {
         working_directory: None,
         tools: None,
     };
-    for entry in declarations {
-        assert_eq!(entry.selectable, entry.id.as_str() != "mock");
+    for entry in catalog().descriptors() {
         assert_eq!(
             catalog()
                 .mcp_launch_incompatibility(entry.id.as_str(), &legacy)
                 .is_some(),
             entry.id.as_str() == "antigravity"
         );
+    }
+}
+
+fn launch(entry: &forge_provider_api::registration::ProviderRegistration) -> ProviderLaunch {
+    ProviderLaunch {
+        kind: entry.id.clone(),
+        command: entry.command.iter().map(|arg| (*arg).to_owned()).collect(),
+    }
+}
+
+#[test]
+fn selection_and_creation_share_declared_support() {
+    let root = tempfile::tempdir().unwrap();
+    for entry in catalog().descriptors() {
         for construct in [
             ProviderCatalog::create,
             ProviderCatalog::create_for_generation,
         ] {
-            let launch = ProviderLaunch {
-                kind: entry.id.clone(),
-                command: entry.command.iter().map(|arg| (*arg).to_owned()).collect(),
-            };
-            let root = tempfile::tempdir().unwrap();
-            let owner = construct(catalog(), launch, root.path().to_owned()).unwrap();
+            let owner = construct(catalog(), launch(&entry), root.path().to_owned()).unwrap();
             let descriptor = owner.descriptor();
             assert_eq!(descriptor.kind, entry.id);
             assert_eq!(descriptor.label, entry.label);
@@ -97,13 +112,11 @@ fn harness_fixtures_keep_the_host_catalog_and_use_scripted_owners() {
         fixtures.background_default_id(),
         catalog().background_default_id()
     );
+    let root = tempfile::tempdir().unwrap();
     for entry in fixtures.descriptors() {
-        let launch = ProviderLaunch {
-            kind: entry.id.clone(),
-            command: entry.command.iter().map(|arg| (*arg).to_owned()).collect(),
-        };
-        let root = tempfile::tempdir().unwrap();
-        let owner = fixtures.create(launch, root.path().to_owned()).unwrap();
+        let owner = fixtures
+            .create(launch(&entry), root.path().to_owned())
+            .unwrap();
         assert_eq!(owner.descriptor().kind, entry.id);
         assert_eq!(owner.descriptor().capability, entry.capability);
         assert!(owner.test_control().is_some());

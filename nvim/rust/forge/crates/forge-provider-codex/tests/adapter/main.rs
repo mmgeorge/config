@@ -43,6 +43,19 @@ struct Session {
 }
 
 /// Open a conversation through the adapter's ordinary handshake and resource setup.
+async fn open_durable() -> (impl Provider + Clone, Session, ProviderEventStream, Socket) {
+    open(forge_provider_api::SessionHistory::Durable { resume: None }).await
+}
+
+async fn no_background_terminals(socket: &mut Socket) {
+    answer_native_request(
+        socket,
+        "thread/backgroundTerminals/list",
+        json!({"result":{"data":[]}}),
+    )
+    .await;
+}
+
 async fn open(
     history: forge_provider_api::SessionHistory,
 ) -> (impl Provider + Clone, Session, ProviderEventStream, Socket) {
@@ -112,12 +125,7 @@ async fn open_version(
                 json!({"result":{"thread":{"id":"compaction-thread"}}}),
             )
             .await;
-            answer_native_request(
-                &mut socket,
-                "thread/backgroundTerminals/list",
-                json!({"result":{"data":[]}}),
-            )
-            .await;
+            no_background_terminals(&mut socket).await;
         }
         socket
     };
@@ -169,20 +177,37 @@ async fn initialization_accepts_newer_versions_and_reports_invalid_versions() {
 
 /// Simulate a runtime that predates developer item injection.
 async fn reject_context(provider: &impl Provider, session: &Session, socket: &mut Socket) {
+    reject_start(provider, session, socket, request(session), true).await;
+}
+
+/// Reject before admission so a later turn can reuse the idle binding.
+async fn reject_start(
+    provider: &impl Provider,
+    session: &Session,
+    socket: &mut Socket,
+    input: PromptRequest,
+    first: bool,
+) -> Value {
     let peer = async {
-        answer_unsupported(socket).await;
+        if first {
+            answer_unsupported(socket).await;
+        }
         answer_native_request(
             socket,
             "turn/start",
             json!({"error":{"code":-32602,"message":"test reply"}}),
         )
-        .await;
+        .await
     };
-    let (result, ()) = tokio::join!(
-        provider.turn_start(context(), &session.binding.id, request(session)),
+    let (result, frame) = tokio::join!(
+        provider.turn_start(context(), &session.binding.id, input),
         peer
     );
-    assert!(matches!(result, Err(ProviderError::PreparationFailed(_))));
+    assert!(
+        matches!(result, Err(ProviderError::PreparationFailed(_))),
+        "{result:?}"
+    );
+    frame["params"].clone()
 }
 
 /// Reject the first injection with the app-server's unknown-method shape.
@@ -402,11 +427,13 @@ impl InputReceipt for FixtureReceipt {
 }
 
 fn request(session: &Session) -> PromptRequest {
+    request_for(session, "invocation")
+}
+
+fn request_for(session: &Session, invocation: &'static str) -> PromptRequest {
     let authority = Arc::new(FixtureAuthority);
-    let scope = forge_provider_api::InvocationScope::new(
-        forge_provider_api::testing::root_thread("continuation-test"),
-        "invocation",
-    );
+    let scope =
+        forge_provider_api::InvocationScope::new(session.binding.thread_id.clone(), invocation);
     let (dispatch, _) = forge_provider_api::submission::DispatchReporter::channel(
         session.binding.id.clone(),
         scope.clone(),

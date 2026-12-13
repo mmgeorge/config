@@ -180,34 +180,13 @@ async fn rewind_keeps_the_live_cli_when_the_cut_is_known() {
     });
     let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
     let binding = opened.binding.id.clone();
-    let kept = run_turn(&provider, &mut opened, "keep", false)
-        .await
-        .result()
-        .checkpoint_id()
-        .cloned()
-        .unwrap();
+    let kept = checkpoint(&provider, &mut opened, "keep").await;
     run_turn(&provider, &mut opened, "discard", false).await;
     run_turn(&provider, &mut opened, "discard later", false).await;
     let prompts = launcher.frames("user");
 
-    provider
-        .thread_rewind(
-            operation_context(),
-            &binding,
-            forge_provider_api::ThreadRewindRequest {
-                after: Some(kept.clone()),
-            },
-        )
-        .await
-        .unwrap();
-    provider
-        .thread_rewind(
-            operation_context(),
-            &binding,
-            forge_provider_api::ThreadRewindRequest { after: Some(kept) },
-        )
-        .await
-        .unwrap();
+    rewind(&provider, &binding, &kept).await;
+    rewind(&provider, &binding, &kept).await;
     run_turn(&provider, &mut opened, "after rewind", false).await;
 
     assert_eq!(launcher.record.lock().unwrap().launches.len(), 1);
@@ -256,12 +235,7 @@ async fn provider_error_message_claude_rewind() {
         });
         let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
         let binding = opened.binding.id.clone();
-        let kept = run_turn(&provider, &mut opened, "keep", false)
-            .await
-            .result()
-            .checkpoint_id()
-            .cloned()
-            .unwrap();
+        let kept = checkpoint(&provider, &mut opened, "keep").await;
         run_turn(&provider, &mut opened, "discard", false).await;
 
         let error = provider
@@ -291,72 +265,19 @@ async fn provider_error_message_claude_rewind() {
 #[tokio::test]
 async fn prompts_run_after_a_rewind_restart() {
     let directory = tempfile::tempdir().unwrap();
-    let launcher = PeerLauncher::new(|| {
-        Box::new(|frame| {
-            let uuid = user_uuid(frame)?;
-            if frame["shouldQuery"] == false {
-                return Some(vec![
-                    lifecycle(&uuid, "queued"),
-                    lifecycle(&uuid, "completed"),
-                ]);
-            }
-            let mut frames = vec![lifecycle(&uuid, "queued"), lifecycle(&uuid, "started")];
-            frames.extend(text_message("msg-1", &["ok"]));
-            frames.push(lifecycle(&uuid, "completed"));
-            frames.push(result_success());
-            Some(frames)
-        })
-    });
+    let launcher = PeerLauncher::new(noting_peer);
     let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
     let binding = opened.binding.id.clone();
-    let mut checkpoints = Vec::new();
-    for turn in ["turn-1", "turn-2"] {
-        provider
-            .turn_start(
-                operation_context(),
-                &binding,
-                prompt_request(
-                    &binding,
-                    turn,
-                    receipt(turn),
-                    forge_provider_api::permissions::PermissionResponse::Allow,
-                ),
-            )
-            .await
-            .unwrap();
-        let (_, completed) = until_completed(&mut opened.events).await;
-        checkpoints.push(completed.result().checkpoint_id().cloned().unwrap());
-    }
-    provider
-        .thread_rewind(
-            operation_context(),
-            &binding,
-            forge_provider_api::ThreadRewindRequest {
-                after: Some(checkpoints[0].clone()),
-            },
-        )
-        .await
-        .unwrap();
-    provider
-        .turn_start(
-            operation_context(),
-            &binding,
-            prompt_request(
-                &binding,
-                "turn-3",
-                receipt("turn-3"),
-                forge_provider_api::permissions::PermissionResponse::Allow,
-            ),
-        )
-        .await
-        .unwrap();
-    until_completed(&mut opened.events).await;
+    let kept = checkpoint(&provider, &mut opened, "turn-1").await;
+    run_turn(&provider, &mut opened, "turn-2", false).await;
+    rewind(&provider, &binding, &kept).await;
+    run_turn(&provider, &mut opened, "turn-3", false).await;
 
     let launches = launcher.record.lock().unwrap().launches.clone();
     assert_eq!(launches.len(), 3);
     assert_eq!(
         argument_value(&launches[1], "--resume-session-at"),
-        Some(checkpoints[0].as_str())
+        Some(kept.as_str())
     );
     assert_eq!(
         argument_value(&launches[2], "--resume"),
@@ -429,114 +350,10 @@ fn resume_native_chain(chain: &mut Vec<NativeEntry>, arguments: &[String]) -> bo
     true
 }
 
-/// A rewind succeeds however many rewinds came before it in the session, because each rewind
-/// appends a note to the native chain that a later guarded resume must not count as content of
-/// the dropped turn: neither the note before a dropped turn's prompt nor the note after it.
-#[tokio::test]
-async fn rewinds_after_earlier_rewinds_resume_past_their_notes() {
-    let directory = tempfile::tempdir().unwrap();
-    let chain: Arc<Mutex<Vec<NativeEntry>>> = Arc::default();
-    let peer_chain = chain.clone();
-    let launcher = PeerLauncher::with_arguments(move |arguments| {
-        if !resume_native_chain(&mut peer_chain.lock().unwrap(), arguments) {
-            return None;
-        }
-        let chain = peer_chain.clone();
-        let handler: PeerHandler = Box::new(move |frame: &Value| {
-            let uuid = user_uuid(frame)?;
-            let entry_uuid = uuid.as_str().unwrap().to_owned();
-            if frame["shouldQuery"] == false {
-                chain.lock().unwrap().push(NativeEntry::Note(entry_uuid));
-                return Some(vec![
-                    lifecycle(&uuid, "queued"),
-                    lifecycle(&uuid, "completed"),
-                ]);
-            }
-            let answer = text_message("msg-1", &["ok"]);
-            let answer_uuid = answer
-                .iter()
-                .find(|frame| frame["type"] == "assistant")
-                .and_then(|frame| frame["uuid"].as_str())
-                .unwrap()
-                .to_owned();
-            chain.lock().unwrap().extend([
-                NativeEntry::Prompt(entry_uuid),
-                NativeEntry::Answer(answer_uuid),
-            ]);
-            let mut frames = vec![lifecycle(&uuid, "queued"), lifecycle(&uuid, "started")];
-            frames.extend(answer);
-            frames.push(lifecycle(&uuid, "completed"));
-            frames.push(result_success());
-            Some(frames)
-        });
-        Some(handler)
-    });
-    let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
-    let binding = opened.binding.id.clone();
-    let mut checkpoint_of_turn =
-        std::collections::HashMap::<&str, forge_provider_api::CheckpointId>::new();
-    let mut rewind_count = 0;
-    for step in [
-        "turn-1",
-        "turn-2",
-        "rewind:turn-1",
-        "turn-3",
-        "rewind:turn-1",
-        "turn-4",
-        "turn-5",
-        "rewind:turn-4",
-        "rewind:turn-1",
-    ] {
-        if let Some(target) = step.strip_prefix("rewind:") {
-            rewind_count += 1;
-            let rewound = provider
-                .thread_rewind(
-                    operation_context(),
-                    &binding,
-                    forge_provider_api::ThreadRewindRequest {
-                        after: Some(checkpoint_of_turn[target].clone()),
-                    },
-                )
-                .await;
-            assert!(
-                rewound.is_ok(),
-                "rewind {rewind_count} to {target} failed: {rewound:?}"
-            );
-            continue;
-        }
-        provider
-            .turn_start(
-                operation_context(),
-                &binding,
-                prompt_request(
-                    &binding,
-                    step,
-                    receipt(step),
-                    forge_provider_api::permissions::PermissionResponse::Allow,
-                ),
-            )
-            .await
-            .unwrap();
-        let (_, completed) = until_completed(&mut opened.events).await;
-        checkpoint_of_turn.insert(step, completed.result().checkpoint_id().cloned().unwrap());
-    }
+type NativeChain = Arc<Mutex<Vec<NativeEntry>>>;
 
-    let kept_turns = chain
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|entry| !matches!(entry, NativeEntry::Note(_)))
-        .count();
-    assert_eq!(kept_turns, 2, "only turn-1 remains in the native chain");
-    provider.shutdown(operation_context()).await.unwrap();
-}
-
-/// A rewind that drops a turn which absorbed a steer succeeds, because the CLI records the
-/// absorbed steer as queued content that its `--resume-drops-turn` guard refuses to discard, so
-/// the adapter resumes such a range unguarded.
-#[tokio::test]
-async fn rewinds_drop_a_turn_that_absorbed_a_steer() {
-    let directory = tempfile::tempdir().unwrap();
+/// Keep the transcript across CLI restarts. Optionally leave turn two open for steering.
+fn transcript_peer(hold_second: bool) -> (Arc<PeerLauncher>, NativeChain) {
     let chain: Arc<Mutex<Vec<NativeEntry>>> = Arc::default();
     let peer_chain = chain.clone();
     let launcher = PeerLauncher::with_arguments(move |arguments| {
@@ -562,7 +379,7 @@ async fn rewinds_drop_a_turn_that_absorbed_a_steer() {
                 .and_then(|frame| frame["uuid"].as_str())
                 .unwrap()
                 .to_owned();
-            let steered = chain.lock().unwrap().len() == 2;
+            let steered = hold_second && chain.lock().unwrap().len() == 2;
             if let Some(original) = held_prompt.take() {
                 chain.lock().unwrap().extend([
                     NativeEntry::Queued(entry_uuid),
@@ -591,66 +408,92 @@ async fn rewinds_drop_a_turn_that_absorbed_a_steer() {
         });
         Some(handler)
     });
-    let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
-    let binding = opened.binding.id.clone();
-    provider
-        .turn_start(
-            operation_context(),
-            &binding,
-            prompt_request(
-                &binding,
-                "turn-1",
-                receipt("turn-1"),
-                forge_provider_api::permissions::PermissionResponse::Allow,
-            ),
-        )
-        .await
-        .unwrap();
-    let (_, kept) = until_completed(&mut opened.events).await;
-    let kept_checkpoint = kept.result().checkpoint_id().cloned().unwrap();
-    let steered = prompt_request(
-        &binding,
-        "steered-turn",
-        receipt("steered-turn"),
-        forge_provider_api::permissions::PermissionResponse::Allow,
-    );
-    let scope = steered.scope.clone();
-    provider
-        .turn_start(operation_context(), &binding, steered)
-        .await
-        .unwrap();
-    until_message(&mut opened.events).await;
-    provider
-        .turn_steer(
-            operation_context(),
-            &binding,
-            steering_request(scope, "check results arrived"),
-        )
-        .await
-        .unwrap();
-    until_completed(&mut opened.events).await;
+    (launcher, chain)
+}
 
-    let rewound = provider
+async fn checkpoint(
+    provider: &ClaudeProvider,
+    opened: &mut forge_provider_api::OpenedSession,
+    turn: &str,
+) -> forge_provider_api::CheckpointId {
+    run_turn(provider, opened, turn, false)
+        .await
+        .result()
+        .checkpoint_id()
+        .cloned()
+        .unwrap()
+}
+
+async fn rewind(
+    provider: &ClaudeProvider,
+    binding: &forge_provider_api::BindingId,
+    after: &forge_provider_api::CheckpointId,
+) {
+    provider
         .thread_rewind(
             operation_context(),
-            &binding,
+            binding,
             forge_provider_api::ThreadRewindRequest {
-                after: Some(kept_checkpoint),
+                after: Some(after.clone()),
             },
         )
-        .await;
+        .await
+        .unwrap();
+}
 
-    assert!(
-        rewound.is_ok(),
-        "rewind past the steered turn failed: {rewound:?}"
-    );
-    let remaining = chain
-        .lock()
-        .unwrap()
+fn assert_only_first_turn_remains(chain: &NativeChain) {
+    let entries = chain.lock().unwrap();
+    let conversation = entries
         .iter()
         .filter(|entry| !matches!(entry, NativeEntry::Note(_)))
-        .count();
-    assert_eq!(remaining, 2, "only turn-1 remains in the native chain");
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(
+            conversation.as_slice(),
+            [NativeEntry::Prompt(_), NativeEntry::Answer(_)]
+        ),
+        "{entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn rewinds_after_earlier_rewinds_resume_past_their_notes() {
+    let directory = tempfile::tempdir().unwrap();
+    let (launcher, chain) = transcript_peer(false);
+    let (provider, mut opened) = open(launcher, directory.path()).await;
+    let binding = opened.binding.id.clone();
+    let first = checkpoint(&provider, &mut opened, "turn-1").await;
+    for turn in ["turn-2", "turn-3"] {
+        run_turn(&provider, &mut opened, turn, false).await;
+        rewind(&provider, &binding, &first).await;
+    }
+    let fourth = checkpoint(&provider, &mut opened, "turn-4").await;
+    run_turn(&provider, &mut opened, "turn-5", false).await;
+    rewind(&provider, &binding, &fourth).await;
+    rewind(&provider, &binding, &first).await;
+    assert_only_first_turn_remains(&chain);
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+#[tokio::test]
+async fn rewinds_drop_a_turn_that_absorbed_a_steer() {
+    let directory = tempfile::tempdir().unwrap();
+    let (launcher, chain) = transcript_peer(true);
+    let (provider, mut opened) = open(launcher, directory.path()).await;
+    let binding = opened.binding.id.clone();
+    let first = checkpoint(&provider, &mut opened, "turn-1").await;
+    let scope = start_prompt(&provider, &binding, "steered-turn").await;
+    until_message(&mut opened.events).await;
+    steer(
+        &provider,
+        &binding,
+        steering_request(scope, "check results arrived"),
+    )
+    .await;
+    until_completed(&mut opened.events).await;
+
+    rewind(&provider, &binding, &first).await;
+    assert_only_first_turn_remains(&chain);
     provider.shutdown(operation_context()).await.unwrap();
 }
 
@@ -693,35 +536,9 @@ async fn forks_after_a_rewind_copy_the_kept_history() {
     let launcher = PeerLauncher::new(noting_peer);
     let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
     let binding = opened.binding.id.clone();
-    let mut checkpoints = Vec::new();
-    for turn in ["turn-1", "turn-2"] {
-        provider
-            .turn_start(
-                operation_context(),
-                &binding,
-                prompt_request(
-                    &binding,
-                    turn,
-                    receipt(turn),
-                    forge_provider_api::permissions::PermissionResponse::Allow,
-                ),
-            )
-            .await
-            .unwrap();
-        let (_, completed) = until_completed(&mut opened.events).await;
-        checkpoints.push(completed.result().checkpoint_id().cloned().unwrap());
-    }
-    provider
-        .thread_rewind(
-            operation_context(),
-            &binding,
-            forge_provider_api::ThreadRewindRequest {
-                after: Some(checkpoints[0].clone()),
-            },
-        )
-        .await
-        .unwrap();
-
+    let kept = checkpoint(&provider, &mut opened, "turn-1").await;
+    run_turn(&provider, &mut opened, "turn-2", false).await;
+    rewind(&provider, &binding, &kept).await;
     let target = fork_binding(&provider, &binding, directory.path()).await;
     let mut target_request = session_request(directory.path());
     target_request.thread_id = forge_provider_api::testing::root_thread("claude-fork-owner");
@@ -744,7 +561,7 @@ async fn forks_after_a_rewind_copy_the_kept_history() {
         .expect("the fork launched a process");
     assert_eq!(
         argument_value(fork, "--resume-session-at"),
-        Some(checkpoints[0].as_str()),
+        Some(kept.as_str()),
         "the fork copies the kept history, not the discarded turn"
     );
     let target_open = launches.last().unwrap();
@@ -754,7 +571,7 @@ async fn forks_after_a_rewind_copy_the_kept_history() {
     );
     assert_eq!(
         argument_value(target_open, "--resume-session-at"),
-        Some(checkpoints[0].as_str()),
+        Some(kept.as_str()),
         "the target resumes before the note that materialized it"
     );
     provider.shutdown(operation_context()).await.unwrap();
@@ -1187,26 +1004,14 @@ async fn stop_a_follow_up_steer(directory: &std::path::Path) -> StoppedFollowUp 
     run_turn(&provider, &mut opened, "turn-1", false).await;
     let scope = start_prompt(&provider, &binding, "steered").await;
     until_message(&mut opened.events).await;
-    provider
-        .turn_steer(
-            operation_context(),
-            &binding,
-            tracked_steering(scope.clone(), "mention anchor", "steer"),
-        )
-        .await
-        .unwrap();
+    steer(
+        &provider,
+        &binding,
+        tracked_steering(scope.clone(), "mention anchor", "steer"),
+    )
+    .await;
     let mut events = until_notice(&mut opened.events).await;
-    provider
-        .turn_interrupt(
-            operation_context(),
-            &binding,
-            forge_provider_api::CancelRequest {
-                scope,
-                input: forge_provider_api::operations::InterruptInput::Retain,
-            },
-        )
-        .await
-        .unwrap();
+    interrupt(&provider, &binding, scope).await;
     let (rest, completed) = until_completed(&mut opened.events).await;
     events.extend(rest);
     assert_eq!(
@@ -1281,12 +1086,7 @@ async fn a_steer_turn_stopped_before_any_answer_is_withdrawn() {
     ]);
     let (provider, mut opened) = open(launcher, directory.path()).await;
     let binding = opened.binding.id.clone();
-    let kept = run_turn(&provider, &mut opened, "turn-1", false)
-        .await
-        .result()
-        .checkpoint_id()
-        .cloned()
-        .unwrap();
+    let kept = checkpoint(&provider, &mut opened, "turn-1").await;
     let request = prompt_request(
         &binding,
         "steer-turn",
@@ -1295,27 +1095,9 @@ async fn a_steer_turn_stopped_before_any_answer_is_withdrawn() {
     );
     let scope = request.scope.clone();
     // `turn_start` returns once the turn starts natively, which this input never does.
-    let start = tokio::spawn({
-        let provider = provider.clone();
-        let binding = binding.clone();
-        async move {
-            provider
-                .turn_start(operation_context(), &binding, request)
-                .await
-        }
-    });
+    let start = pending_start(&provider, &binding, operation_context(), request);
     until_notice(&mut opened.events).await;
-    provider
-        .turn_interrupt(
-            operation_context(),
-            &binding,
-            forge_provider_api::CancelRequest {
-                scope,
-                input: forge_provider_api::operations::InterruptInput::Retain,
-            },
-        )
-        .await
-        .unwrap();
+    interrupt(&provider, &binding, scope).await;
     assert!(matches!(
         start.await.unwrap(),
         Err(ProviderError::Cancelled)
@@ -1357,12 +1139,7 @@ async fn a_refused_rewind_logs_the_cli_reason() {
     });
     let (provider, mut opened) = open(launcher, directory.path()).await;
     let binding = opened.binding.id.clone();
-    let kept = run_turn(&provider, &mut opened, "turn-1", false)
-        .await
-        .result()
-        .checkpoint_id()
-        .cloned()
-        .unwrap();
+    let kept = checkpoint(&provider, &mut opened, "turn-1").await;
     run_turn(&provider, &mut opened, "turn-2", false).await;
     let captured = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::Registry::default().with(CapturedFields(captured.clone()));

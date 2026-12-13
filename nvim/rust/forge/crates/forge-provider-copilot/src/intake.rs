@@ -448,12 +448,7 @@ mod tests {
     }
 
     /// Create an independent retained decoder on the same host binding.
-    async fn context(
-        label: &str,
-    ) -> (
-        Arc<Mutex<TurnContext>>,
-        forge_provider_api::ProviderEventStream,
-    ) {
+    async fn context(label: &str) -> (TurnContext, forge_provider_api::ProviderEventStream) {
         let scope =
             InvocationScope::new(forge_provider_api::testing::root_thread("session"), label);
         let (sink, stream) =
@@ -477,13 +472,21 @@ mod tests {
             .await
             .unwrap();
         (
-            Arc::new(Mutex::new(TurnContext {
+            TurnContext {
                 decoder,
                 output,
                 sink,
-            })),
+            },
             stream,
         )
+    }
+
+    async fn decode(context: &mut TurnContext, event: SessionEvent) -> anyhow::Result<()> {
+        context
+            .decoder
+            .decode(&event, &mut context.output, &context.sink)
+            .await?;
+        Ok(())
     }
 
     /// Report each idle diagnostic once, without assigning it to a turn.
@@ -526,27 +529,20 @@ mod tests {
     /// Publish root occupancy on the Harness thread, not Copilot's native session ID.
     #[tokio::test]
     async fn root_context_usage_reaches_harness() -> anyhow::Result<()> {
-        let (context, mut stream) = context("occupancy").await;
-        let mut context = context.lock().await;
-        let TurnContext {
-            decoder,
-            output,
-            sink,
-        } = &mut *context;
-        decoder
-            .decode(
-                &event(
-                    "usage",
-                    "session.usage_info",
-                    json!({
-                        "currentTokens": 68000, "tokenLimit": 272000
-                    }),
-                ),
-                output,
-                sink,
-            )
-            .await?;
-        let usage = output
+        let (mut context, mut stream) = context("occupancy").await;
+        decode(
+            &mut context,
+            event(
+                "usage",
+                "session.usage_info",
+                json!({
+                    "currentTokens": 68000, "tokenLimit": 272000
+                }),
+            ),
+        )
+        .await?;
+        let usage = context
+            .output
             .metrics
             .context_usage
             .as_ref()
@@ -558,7 +554,7 @@ mod tests {
                 event: forge_provider_api::ThreadEvent::ContextUsage(reported),
             } = envelope.event
             {
-                assert_eq!(thread_id, sink.scope().thread_id().clone());
+                assert_eq!(&thread_id, context.sink.scope().thread_id());
                 assert_eq!(&reported, usage);
                 return Ok(());
             }
@@ -569,22 +565,29 @@ mod tests {
     /// Runtime discovery requires a successful original tool and deduplicates repeated load reports.
     #[tokio::test]
     async fn instruction_discovery_requires_native_provenance_and_success() -> anyhow::Result<()> {
-        let (context, mut stream) = context("instructions").await;
-        let mut context = context.lock().await;
-        let TurnContext {
-            decoder,
-            output,
-            sink,
-        } = &mut *context;
+        let (mut context, mut stream) = context("instructions").await;
         let instruction = "\n<system_reminder>\nCustom instructions from nested/AGENTS.md. Apply these to any code you write here:\n\nRules\n</system_reminder>";
-        decoder.decode(&event("tool-start", "tool.execution_start", json!({"toolCallId":"read","toolName":"view","arguments":{"path":"nested/sample.txt"}})), output, sink).await?;
+        decode(
+            &mut context,
+            event(
+                "tool-start",
+                "tool.execution_start",
+                json!({
+                    "toolCallId":"read","toolName":"view","arguments":{"path":"nested/sample.txt"}
+                }),
+            ),
+        )
+        .await?;
         for (id, result, source) in [
             ("denied", "denied", "instruction-discovery"),
             ("untrusted", "success", "other"),
             ("loaded", "success", "instruction-discovery"),
             ("duplicate", "success", "instruction-discovery"),
         ] {
-            decoder.decode(&event(id, "model.tool_execution", json!({"toolCallId":"read","toolResult":{"resultType":result,"newMessages":[{"source":source,"content":instruction}]}})), output, sink).await?;
+            decode(&mut context, event(id, "model.tool_execution", json!({
+                "toolCallId":"read",
+                "toolResult":{"resultType":result,"newMessages":[{"source":source,"content":instruction}]}
+            }))).await?;
         }
         let mut reads = Vec::new();
         while let Ok(envelope) = stream.try_recv() {
@@ -604,26 +607,18 @@ mod tests {
     /// The retraction request owns its truncation result, so the echoed notification is silent.
     #[tokio::test]
     async fn history_truncation_echo_is_not_reported_as_unsupported() -> anyhow::Result<()> {
-        let (context, mut stream) = context("rewind").await;
-        {
-            let mut context = context.lock().await;
-            let TurnContext {
-                decoder,
-                output,
-                sink,
-            } = &mut *context;
-            decoder
-                .decode(
-                    &event(
-                        "rewind",
-                        "session.snapshot_rewind",
-                        json!({"upToEventId":"input","eventsRemoved":2,"eventIds":["input","answer"]}),
-                    ),
-                    output,
-                    sink,
-                )
-                .await?;
-        }
+        let (mut context, mut stream) = context("rewind").await;
+        decode(
+            &mut context,
+            event(
+                "rewind",
+                "session.snapshot_rewind",
+                json!({
+                    "upToEventId":"input","eventsRemoved":2,"eventIds":["input","answer"]
+                }),
+            ),
+        )
+        .await?;
         while let Some(envelope) = stream.try_next()? {
             assert!(
                 !matches!(
@@ -664,7 +659,7 @@ mod tests {
                 .send(event(id, "assistant.streaming_delta", json!({})))
                 .await?;
         }
-        let mut receiver = intake.attach(context).await?;
+        let mut receiver = intake.attach(Arc::new(Mutex::new(context))).await?;
         sender
             .send(event("third", "assistant.streaming_delta", json!({})))
             .await?;
@@ -683,33 +678,31 @@ mod tests {
         };
 
         for streamed in [false, true] {
-            let (context, mut events) = context("reasoning").await;
-            {
-                let mut context = context.lock().await;
-                let TurnContext {
-                    decoder,
-                    output,
-                    sink,
-                } = &mut *context;
-                if streamed {
-                    decoder
-                        .decode(
-                            &event(
-                                "reasoning-delta",
-                                "assistant.reasoning_delta",
-                                json!({"reasoningId":"summary","deltaContent":"Inspecting"}),
-                            ),
-                            output,
-                            sink,
-                        )
-                        .await?;
-                }
-                decoder.decode(
-                    &event("reasoning-complete", "assistant.reasoning",
-                        json!({"reasoningId":"summary","content":"Inspecting the status adapter."})),
-                    output, sink,
-                ).await?;
+            let (mut context, mut events) = context("reasoning").await;
+            if streamed {
+                decode(
+                    &mut context,
+                    event(
+                        "reasoning-delta",
+                        "assistant.reasoning_delta",
+                        json!({
+                            "reasoningId":"summary","deltaContent":"Inspecting"
+                        }),
+                    ),
+                )
+                .await?;
             }
+            decode(
+                &mut context,
+                event(
+                    "reasoning-complete",
+                    "assistant.reasoning",
+                    json!({
+                        "reasoningId":"summary","content":"Inspecting the status adapter."
+                    }),
+                ),
+            )
+            .await?;
             let mut reasoning = Vec::new();
             while let Some(event) = events.try_next()? {
                 if let ProviderEvent::Item { item_id, event, .. } = event.event {

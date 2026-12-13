@@ -1,6 +1,9 @@
 use super::{Client, initialize, service, settled};
 use anyhow::{Context, Result};
-use forge_buffer::{identity::{DocumentId, ViewId}, width::WidthProfile};
+use forge_buffer::{
+    identity::{DocumentId, ViewId},
+    width::WidthProfile,
+};
 use forge_harness::buffer::session::PresentationRequest;
 use forge_harness::{exchange::ExchangeState, session::SessionStore, storage::SqliteStore};
 use forge_test::Test;
@@ -35,6 +38,14 @@ async fn open_transcript(test: &Test) -> Result<DocumentId> {
 }
 
 async fn transcript_snapshot(test: &Test, document: &DocumentId) -> Result<Value> {
-    test.client.service.document(Some(test.session.clone()),
-        PresentationRequest::Snapshot { document: document.clone() }, &test.client.sink).await
+    test.client
+        .service
+        .document(
+            Some(test.session.clone()),
+            PresentationRequest::Snapshot {
+                document: document.clone(),
+            },
+            &test.client.sink,
+        )
+        .await
 }

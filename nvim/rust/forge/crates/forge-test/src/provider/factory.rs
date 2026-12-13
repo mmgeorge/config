@@ -50,6 +50,19 @@ pub fn scripted(
 }
 
 impl MockProvider {
+    /// Observe the scripted controls for each newly opened session in launch order.
+    pub fn session_controls(&self) -> mpsc::UnboundedReceiver<Arc<dyn ProviderTestControl>> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.sessions(move |launch, path, purpose| {
+            let instance = scripted(launch, path, purpose)?;
+            if let Some(control) = &instance.test_control {
+                let _ = sender.send(control.clone());
+            }
+            Ok(instance)
+        });
+        receiver
+    }
+
     /// Bind this scenario's routes to a new service without publishing global state.
     pub fn source(&self) -> ProviderSource {
         let routes = self.routes.clone();

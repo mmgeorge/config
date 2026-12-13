@@ -2247,12 +2247,8 @@ pub(super) fn test_inventory(
                 super::PlanTestChange::Modified => {
                     forge_diff_view::presentation::RowChange::Modified
                 }
-                super::PlanTestChange::Removed => {
-                    forge_diff_view::presentation::RowChange::Removed
-                }
-                super::PlanTestChange::Reused => {
-                    forge_diff_view::presentation::RowChange::Context
-                }
+                super::PlanTestChange::Removed => forge_diff_view::presentation::RowChange::Removed,
+                super::PlanTestChange::Reused => forge_diff_view::presentation::RowChange::Context,
             };
             let name = if file.file.ends_with(".rs") {
                 case.name.rsplit("::").next().unwrap()
@@ -3008,6 +3004,27 @@ mod tests {
         assert_eq!(positions.documentation[&heading], *signature.start());
         assert_eq!(diff.hunk.len(), 2);
 
+        diff.hunk.remove(0);
+        let (locations, _) = anchors()?;
+        let positions =
+            super::walkthrough_positions(&mut diff, SourceSide::New, &source, locations);
+        assert_eq!(positions.steps[signature.end()], [0]);
+        assert_eq!(positions.documentation[&heading], *signature.start());
+        let supplemental = &diff.hunk[1];
+        assert!(supplemental.contextual);
+        let visible: Vec<_> = supplemental
+            .row
+            .iter()
+            .filter_map(DisplayRow::new_coordinate)
+            .map(|coordinate| coordinate.line)
+            .collect();
+        assert!(signature.into_iter().all(|row| visible.contains(&row)));
+        Ok(())
+    }
+
+    #[test]
+    fn detached_documentation_moves_above_the_signature_and_hides_its_empty_hunk()
+    -> anyhow::Result<()> {
         let block = |id: &str, text: &str| -> anyhow::Result<_> {
             Ok(super::BufferBlock {
                 id: super::BlockId(id.into()),
@@ -3059,21 +3076,6 @@ mod tests {
             ],
         );
 
-        diff.hunk.remove(0);
-        let (locations, _) = anchors()?;
-        let positions =
-            super::walkthrough_positions(&mut diff, SourceSide::New, &source, locations);
-        assert_eq!(positions.steps[signature.end()], [0]);
-        assert_eq!(positions.documentation[&heading], *signature.start());
-        let supplemental = &diff.hunk[1];
-        assert!(supplemental.contextual);
-        let visible: Vec<_> = supplemental
-            .row
-            .iter()
-            .filter_map(DisplayRow::new_coordinate)
-            .map(|coordinate| coordinate.line)
-            .collect();
-        assert!(signature.into_iter().all(|row| visible.contains(&row)));
         Ok(())
     }
 

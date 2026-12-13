@@ -296,9 +296,16 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
 /// The old turn confirms the pending steer during cancellation, leaving nothing to resend.
 #[tokio::test(start_paused = true)]
 async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Result<()> {
-    let super::EchoOnInterrupt { mut test, opening, mut starts, .. } = super::echo_on_interrupt(descriptor()).await?;
+    let super::EchoOnInterrupt {
+        mut test,
+        opening,
+        mut starts,
+        ..
+    } = super::echo_on_interrupt(descriptor()).await?;
     let session = &test.session;
-    test.client.call(Some(session), "session.active.turn.interrupt", json!({})).await?;
+    test.client
+        .call(Some(session), "session.active.turn.interrupt", json!({}))
+        .await?;
     let replacement = starts
         .recv()
         .await

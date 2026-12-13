@@ -38,7 +38,9 @@ impl Transcript {
     }
 
     async fn call(&self, request: PresentationRequest) -> Result<Value> {
-        self.host.document(Some(self.session.clone()), request, &self.sink).await
+        self.host
+            .document(Some(self.session.clone()), request, &self.sink)
+            .await
     }
 
     async fn attach(&self) -> Result<Value> {
@@ -46,25 +48,43 @@ impl Transcript {
             document: self.document.clone(),
             view: self.view.clone(),
             width: self.width.clone(),
-        }).await
+        })
+        .await
     }
 
     pub async fn reopen(&self) -> Result<Value> {
-        self.call(PresentationRequest::Close { document: self.document.clone() }).await?;
+        self.call(PresentationRequest::Close {
+            document: self.document.clone(),
+        })
+        .await?;
         self.attach().await
     }
 
     pub async fn snapshot(&self) -> Result<BufferSnapshot> {
-        let value = self.call(PresentationRequest::Snapshot { document: self.document.clone() }).await?;
+        let value = self
+            .call(PresentationRequest::Snapshot {
+                document: self.document.clone(),
+            })
+            .await?;
         Ok(serde_json::from_value(value)?)
     }
 
     pub async fn sync(&self, revision: DocumentRevision) -> Result<Value> {
-        self.call(PresentationRequest::Sync { document: self.document.clone(), revision }).await
+        self.call(PresentationRequest::Sync {
+            document: self.document.clone(),
+            revision,
+        })
+        .await
     }
 
-    pub async fn expand(&self, frame: &BufferSnapshot, matches: impl Fn(&NodeState) -> bool) -> Result<()> {
-        let node = frame.block.iter()
+    pub async fn expand(
+        &self,
+        frame: &BufferSnapshot,
+        matches: impl Fn(&NodeState) -> bool,
+    ) -> Result<()> {
+        let node = frame
+            .block
+            .iter()
             .filter_map(|block| block.metadata.node.as_ref())
             .find(|node| matches(node))
             .context("missing transcript heading")?;
@@ -72,7 +92,8 @@ impl Transcript {
             "operation":"node", "document":self.document, "view":self.view,
             "sequence":1, "node":node.id, "generation":node.generation,
             "action":"set_expansion", "expanded":true, "rows":80, "width":self.width,
-        }))?).await?;
+        }))?)
+        .await?;
         Ok(())
     }
 
@@ -81,14 +102,22 @@ impl Transcript {
             "operation":"node", "document":self.document, "view":self.view,
             "sequence":sequence, "node":section, "generation":generation,
             "action":"load_more", "rows":40, "width":self.width,
-        }))?).await?;
+        }))?)
+        .await?;
         Ok(())
     }
 
     pub async fn activate(&self, frame: &BufferSnapshot, block: &str) -> Result<Value> {
-        let leaf = frame.block.iter().find(|item| item.id.0 == block)
+        let leaf = frame
+            .block
+            .iter()
+            .find(|item| item.id.0 == block)
             .with_context(|| format!("missing transcript block {block}"))?;
-        let target = leaf.metadata.target.first().context("missing transcript link")?;
+        let target = leaf
+            .metadata
+            .target
+            .first()
+            .context("missing transcript link")?;
         self.call(PresentationRequest::Input {
             input: DocumentInput {
                 document: self.document.clone(),
@@ -100,20 +129,31 @@ impl Transcript {
                 position: target.range.start,
                 target: Some(target.id.clone()),
             },
-        }).await
+        })
+        .await
     }
 
-    pub async fn select_agent(&self, sequence: u64, child: Option<&forge_harness::agent::AgentTask>) -> Result<BufferSnapshot> {
+    pub async fn select_agent(
+        &self,
+        sequence: u64,
+        child: Option<&forge_harness::agent::AgentTask>,
+    ) -> Result<BufferSnapshot> {
         self.call(PresentationRequest::SelectAgent {
             document: self.document.clone(),
             sequence,
             run_id: child.map(|task| task.agent_id.clone()),
             exchange_id: child.map(|task| task.id.clone()),
-        }).await?;
+        })
+        .await?;
         self.snapshot().await
     }
 }
 
 pub(crate) fn text(snapshot: &BufferSnapshot) -> String {
-    snapshot.block.iter().flat_map(|block| block.text.rows()).collect::<Vec<_>>().join("\n")
+    snapshot
+        .block
+        .iter()
+        .flat_map(|block| block.text.rows())
+        .collect::<Vec<_>>()
+        .join("\n")
 }

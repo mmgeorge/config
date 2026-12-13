@@ -49,31 +49,23 @@ async fn automatic_compaction_waits_for_fresh_context_usage() -> Result<()> {
         .await?;
     let report = forge_provider_api::context::ContextUsage::reported(50_000, 100_000)
         .context("missing usage")?;
-    for (index, prompt) in ["first", "no-report", "fresh", "last"]
-        .into_iter()
-        .enumerate()
-    {
-        if index % 2 == 0 {
-            test.client
-                .provider(&test.session)
-                .turn([TestPromptStep::ContextUsage {
-                    report: report.clone(),
-                }])
-                .await?;
-        }
-        test.client.submit(&test.session, prompt, prompt).await?;
-        settled(&test.store, &test.session, index + 1).await?;
-        if index % 2 == 1 {
-            let completed = test
-                .store
-                .list_compaction(&test.session)?
-                .into_iter()
-                .filter(|row| {
-                    !row.manual && row.state == forge_provider_api::CompactionState::Completed
-                })
-                .count();
-            assert_eq!(completed, index.div_ceil(2));
-        }
+    for expected in 1..=2 {
+        test.provider()
+            .turn([TestPromptStep::ContextUsage {
+                report: report.clone(),
+            }])
+            .await?;
+        test.chat("Report usage above the threshold").await?;
+        test.chat("Continue without fresh usage").await?;
+        let completed = test
+            .store
+            .list_compaction(&test.session)?
+            .into_iter()
+            .filter(|row| {
+                !row.manual && row.state == forge_provider_api::CompactionState::Completed
+            })
+            .count();
+        assert_eq!(completed, expected);
     }
     test.shutdown().await
 }
@@ -91,14 +83,7 @@ fn workspace() -> Result<tempfile::TempDir> {
 #[tokio::test]
 async fn failed_goal_keeps_edits_and_includes_paused_context_on_the_next_prompt() -> Result<()> {
     let providers = crate::MockProvider::default();
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-    providers.sessions(move |launch, path, generation| {
-        let instance = forge_test::provider::scripted(launch, path, generation)?;
-        if let Some(control) = &instance.test_control {
-            let _ = sender.send(control.clone());
-        }
-        Ok(instance)
-    });
+    let mut receiver = providers.session_controls();
     let mut test = Test::new()
         .provider(providers)
         .state(TestState::from(workspace()?))
@@ -157,10 +142,7 @@ async fn failed_goal_keeps_edits_and_includes_paused_context_on_the_next_prompt(
         }
         tokio::task::yield_now().await;
     }
-    test.client
-        .submit(&test.session, "next", "What happened?")
-        .await?;
-    settled(&test.store, &test.session, 2).await?;
+    test.chat("What happened?").await?;
     let inputs = control.submitted_inputs(&root_thread(&test.session));
     let context = &inputs
         .last()
@@ -329,7 +311,7 @@ async fn replayed_cumulative_usage_charges_only_its_first_exchange() -> Result<(
     };
 
     let mut session = None;
-    for (index, (reports, expected)) in [
+    for (reports, expected) in [
         (
             vec![report(100, &first_call, &first_call, 1_290)?],
             first_call.clone(),
@@ -345,10 +327,7 @@ async fn replayed_cumulative_usage_charges_only_its_first_exchange() -> Result<(
             ],
             second_call,
         ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ] {
         let mut test = Test::new().state(state.clone()).await?;
         assert_eq!(
             &test.session,
@@ -358,11 +337,7 @@ async fn replayed_cumulative_usage_charges_only_its_first_exchange() -> Result<(
             .into_iter()
             .map(|report| TestPromptStep::Usage { report });
         test.provider().turn(steps).await?;
-        test.client
-            .submit(&test.session, &format!("prompt-{index}"), "Report usage")
-            .await?;
-        let exchanges = settled(&test.store, &test.session, index + 1).await?;
-        assert_eq!(exchanges[index].usage(), expected);
+        assert_eq!(test.chat("Report usage").await?.usage(), expected);
         test.shutdown().await?;
     }
     Ok(())

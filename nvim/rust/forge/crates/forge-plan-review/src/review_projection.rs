@@ -1530,8 +1530,14 @@ mod tests {
     use forge_buffer::identity::DocumentId;
     use forge_plan::PlanAnnotationInput;
 
-    #[test]
-    fn projected_annotations_keep_literal_text_and_exact_canonical_source_rows() {
+    struct Projection {
+        markdown: String,
+        overview: u32,
+        block: Vec<BufferBlock>,
+        target: HashMap<TargetId, PlanNavigationAnchor>,
+    }
+
+    fn annotated_review() -> Projection {
         let mut canonical = forge_plan::document::test_fixture(
             "plan",
             "A **bold** overview with [several words](src/lib.rs)",
@@ -1571,15 +1577,26 @@ mod tests {
             Some("note"),
         )
         .unwrap();
+        Projection {
+            markdown: source.rendered.markdown.clone(),
+            overview: anchor.line,
+            block,
+            target,
+        }
+    }
+
+    #[test]
+    fn projected_rows_preserve_canonical_lines_and_right_align_owners() {
+        let Projection {
+            markdown, block, ..
+        } = annotated_review();
         let projected_source: Vec<_> = block
             .iter()
             .filter(|block| block.id.0.starts_with("plan:row:"))
             .collect();
-        let canonical_rows = source
-            .rendered
-            .markdown
+        let canonical_rows = markdown
             .strip_suffix('\n')
-            .unwrap_or(&source.rendered.markdown)
+            .unwrap_or(&markdown)
             .split('\n')
             .collect::<Vec<_>>();
         assert_eq!(projected_source.len(), canonical_rows.len());
@@ -1610,47 +1627,49 @@ mod tests {
             }
         }
         assert!(owner_count > 0);
-        let stage = block
+    }
+
+    #[test]
+    fn stages_open_with_tasks_folded_below_their_headings() {
+        let block = annotated_review().block;
+        let (owner, task) = block
             .iter()
-            .flat_map(|block| &block.metadata.fold)
-            .find(|fold| fold.id.0.starts_with("plan:stage:"))
-            .unwrap();
-        assert!(!stage.closed);
-        let task_owner = block
-            .iter()
-            .find(|block| {
+            .find_map(|block| {
                 block
                     .metadata
                     .fold
                     .iter()
-                    .any(|fold| fold.id.0.starts_with("plan:task:"))
+                    .find(|fold| fold.id.0.starts_with("plan:task:"))
+                    .map(|fold| (block, fold))
             })
-            .unwrap();
-        let task = task_owner
-            .metadata
-            .fold
-            .iter()
-            .find(|fold| fold.id.0.starts_with("plan:task:"))
             .unwrap();
         assert!(task.closed);
         assert_eq!(task.start.row, 0);
-        assert_ne!(task.heading_start.as_ref().unwrap().block, task_owner.id);
-        for fold in block.iter().flat_map(|block| &block.metadata.fold) {
-            if fold.id.0.starts_with("plan:task:") {
-                let endpoint = block
-                    .iter()
-                    .find(|block| block.id == fold.end.block)
-                    .unwrap();
-                assert!(
-                    endpoint
-                        .text
-                        .row(fold.end.position.row - 1)
-                        .unwrap()
-                        .trim()
-                        .is_empty()
-                );
-            }
+        assert_ne!(task.heading_start.as_ref().unwrap().block, owner.id);
+        let folds = || block.iter().flat_map(|block| &block.metadata.fold);
+        let stage = folds()
+            .find(|fold| fold.id.0.starts_with("plan:stage:"))
+            .unwrap();
+        assert!(!stage.closed);
+        for task in folds().filter(|fold| fold.id.0.starts_with("plan:task:")) {
+            let endpoint = block
+                .iter()
+                .find(|block| block.id == task.end.block)
+                .unwrap();
+            assert!(
+                endpoint
+                    .text
+                    .row(task.end.position.row - 1)
+                    .unwrap()
+                    .trim()
+                    .is_empty()
+            );
         }
+    }
+
+    #[test]
+    fn focused_annotation_preserves_literal_text_and_edit_identity() {
+        let block = annotated_review().block;
         let document = BufferDocument::new(DocumentId("review".into()), block).unwrap();
         let annotation = document
             .block(&BlockId("plan:annotation:note".into()))
@@ -1668,28 +1687,32 @@ mod tests {
             annotation.metadata.editable_region[0].revision,
             RegionRevision(7)
         );
+    }
+
+    #[test]
+    fn rendered_overview_links_resolve_to_the_canonical_source_line() {
+        let Projection {
+            overview: line,
+            block,
+            target,
+            ..
+        } = annotated_review();
+        let document = BufferDocument::new(DocumentId("review".into()), block).unwrap();
         assert!(
             target
                 .values()
                 .any(|target| target.json_path == "/overview")
         );
         let overview = document
-            .block(&BlockId(format!("plan:row:{}", anchor.line - 1)))
+            .block(&BlockId(format!("plan:row:{}", line - 1)))
             .unwrap();
         let column = overview.text.row(0).unwrap().find("several words").unwrap();
         let link = overview.target_at(TextPosition { row: 0, column }).unwrap();
-        assert_eq!(target[link].line, anchor.line);
+        assert_eq!(target[link].line, line);
         assert!(matches!(
             &target[link].target,
             PlanReviewTarget::MarkdownLink { destination } if destination == "src/lib.rs"
         ));
-        assert!(
-            document
-                .snapshot()
-                .block
-                .iter()
-                .any(|block| !block.metadata.fold.is_empty())
-        );
         assert!(
             document
                 .snapshot()

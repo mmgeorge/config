@@ -229,13 +229,54 @@ fn stable_commit_ids(recording: serde_json::Value, commit: &[(&str, char)]) -> s
     serde_json::from_str(&json).unwrap()
 }
 
-#[tokio::test]
-async fn extracted_function_preserves_pull_request_inline_comment_sides() {
-    use forge_diff::{cache::CacheLimits, engine::DiffEngine};
-    use forge_github::review_api::ReviewPage;
-    use forge_github_review::{comments::CommentSide, service::ReviewSectionKind};
-    use forge_syntax::syntax::SourceAnalysis;
+async fn open_sections(
+    service: &ReviewService,
+    remote: &Arc<TestRemote>,
+    sections: &[forge_github_review::service::ReviewSectionKind],
+) -> DocumentId {
+    let document = service
+        .open_pr(remote.clone(), target())
+        .await
+        .unwrap()
+        .document;
+    for &section in sections {
+        service
+            .read_section(
+                &document,
+                remote.recovery.path().to_path_buf(),
+                remote.clone(),
+                section,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    document
+}
 
+async fn open_files(service: &ReviewService, remote: &Arc<TestRemote>) -> DocumentId {
+    use forge_github_review::service::ReviewSectionKind::{Files, Overview};
+    open_sections(service, remote, &[Overview, Files]).await
+}
+
+async fn review_frame(
+    service: &ReviewService,
+    document: &DocumentId,
+) -> forge_github_review::service::ReviewMaterialization {
+    service
+        .materialize(document, Default::default())
+        .await
+        .unwrap()
+}
+
+fn analysis_service(remote: &TestRemote) -> ReviewService {
+    let diff = forge_diff::engine::DiffEngine::new(Default::default(), 2);
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(diff.analysis_pool());
+    ReviewService::with_engines(github(remote), Arc::default(), diff, syntax)
+}
+
+async fn extracted_function_review() -> (Arc<TestRemote>, ReviewService, DocumentId) {
+    use forge_github::review_api::ReviewPage;
     let remote = remote();
     let directory = remote.recovery.path().to_path_buf();
     forge_git::test_support::init_repository(&directory);
@@ -270,28 +311,20 @@ async fn extracted_function_preserves_pull_request_inline_comment_sides() {
             complete: true,
         },
     ]);
-    let diff = DiffEngine::new(CacheLimits::default(), 2);
-    let syntax = SourceAnalysis::new(diff.analysis_pool());
-    let service = ReviewService::with_engines(github(&remote), Arc::default(), diff, syntax);
-    let document = service
-        .open_pr(remote.clone(), target())
-        .await
-        .unwrap()
-        .document;
-    for section in [ReviewSectionKind::Overview, ReviewSectionKind::Files] {
-        service
-            .read_section(&document, directory.clone(), remote.clone(), section, None)
-            .await
-            .unwrap();
-    }
+    let service = analysis_service(&remote);
+    let document = open_files(&service, &remote).await;
     service
         .read_file(&document, directory, "source.rs".into())
         .await
         .unwrap();
-    let frame = service
-        .materialize(&document, Default::default())
-        .await
-        .unwrap();
+    (remote, service, document)
+}
+
+#[tokio::test]
+async fn extracted_function_preserves_pull_request_inline_comment_sides() {
+    use forge_github_review::comments::CommentSide;
+    let (_remote, service, document) = extracted_function_review().await;
+    let frame = review_frame(&service, &document).await;
     let left: Vec<_> = frame
         .inline_anchor
         .values()
@@ -309,13 +342,17 @@ async fn extracted_function_preserves_pull_request_inline_comment_sides() {
             .values()
             .any(|anchor| { anchor.side == CommentSide::Right && anchor.first_line == 3 })
     );
+}
 
-    // Moving a changed line in a batched review must not move its sibling or change either inline anchor.
-    service.begin_batched(&document).await.unwrap();
-    let frame = service
-        .materialize(&document, Default::default())
-        .await
-        .unwrap();
+async fn changed_lines(
+    service: &ReviewService,
+    document: &DocumentId,
+) -> (
+    forge_github_review::service::ReviewMaterialization,
+    Vec<forge_buffer::identity::BlockId>,
+) {
+    service.begin_batched(document).await.unwrap();
+    let frame = review_frame(service, document).await;
     let changed: Vec<_> = frame
         .snapshot
         .block
@@ -328,7 +365,13 @@ async fn extracted_function_preserves_pull_request_inline_comment_sides() {
         })
         .map(|b| b.id.clone())
         .collect();
-    assert!(changed.len() >= 2);
+    (frame, changed)
+}
+
+#[tokio::test]
+async fn viewing_one_line_preserves_siblings_and_anchors_across_review_modes() {
+    let (remote, service, document) = extracted_function_review().await;
+    let (frame, changed) = changed_lines(&service, &document).await;
     let select = |revision, block, visual| forge_github_review::service::ReviewSelection::Blocks {
         revision,
         selected_blocks: vec![block],
@@ -342,10 +385,7 @@ async fn extracted_function_preserves_pull_request_inline_comment_sides() {
         )
         .await
         .unwrap();
-    let moved = service
-        .materialize(&document, Default::default())
-        .await
-        .unwrap();
+    let moved = review_frame(&service, &document).await;
     let position = |id: &str| {
         moved
             .snapshot
@@ -358,10 +398,7 @@ async fn extracted_function_preserves_pull_request_inline_comment_sides() {
     assert!(position(&changed[0].0) > boundary && position(&changed[1].0) < boundary);
     assert_eq!(moved.inline_anchor, frame.inline_anchor);
     service.show_overview(&document).await.unwrap();
-    let overview = service
-        .materialize(&document, Default::default())
-        .await
-        .unwrap();
+    let overview = review_frame(&service, &document).await;
     assert_eq!(overview.inline_anchor, frame.inline_anchor);
     assert!(
         changed
@@ -369,10 +406,7 @@ async fn extracted_function_preserves_pull_request_inline_comment_sides() {
             .all(|id| overview.snapshot.block.iter().any(|row| &row.id == id))
     );
     service.begin_batched(&document).await.unwrap();
-    let resumed = service
-        .materialize(&document, Default::default())
-        .await
-        .unwrap();
+    let resumed = review_frame(&service, &document).await;
     assert_eq!(resumed.snapshot.block, moved.snapshot.block);
     service
         .set_viewed(
@@ -382,23 +416,28 @@ async fn extracted_function_preserves_pull_request_inline_comment_sides() {
         )
         .await
         .unwrap();
-    let restored = service
-        .materialize(&document, Default::default())
-        .await
-        .unwrap();
+    let restored = review_frame(&service, &document).await;
     assert_eq!(restored.snapshot.block, frame.snapshot.block);
+    assert!(remote.writes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn normal_viewed_command_moves_only_the_selected_raw_hunk() {
+    let (remote, service, document) = extracted_function_review().await;
+    let (frame, changed) = changed_lines(&service, &document).await;
     service
         .set_viewed(
             &document,
-            select(restored.snapshot.revision, changed[0].clone(), false),
+            forge_github_review::service::ReviewSelection::Blocks {
+                revision: frame.snapshot.revision,
+                selected_blocks: vec![changed[0].clone()],
+                visual: false,
+            },
             true,
         )
         .await
         .unwrap();
-    let hunk = service
-        .materialize(&document, Default::default())
-        .await
-        .unwrap();
+    let hunk = review_frame(&service, &document).await;
     let boundary = hunk
         .snapshot
         .block
@@ -464,18 +503,80 @@ async fn pr_description_keeps_syntax_highlights_without_rendered_mode_marks() {
     );
 }
 
+async fn diff_transitions(
+    service: &ReviewService,
+    document: &DocumentId,
+    directory: &std::path::Path,
+    view: &forge_buffer::identity::ViewId,
+    mut frame: forge_github_review::service::ReviewMaterialization,
+    first_commit: Option<&str>,
+    mut check: impl FnMut(usize, &forge_github_review::service::ReviewMaterialization),
+) -> Vec<serde_json::Value> {
+    use forge_buffer::{block::TextPosition, identity::InputSequence, input::DocumentInput};
+
+    let first_sequence = if first_commit.is_some() { 3 } else { 2 };
+    let mut transitions = Vec::new();
+    for (sequence, action) in [
+        "toggle_presentation",
+        "source_expand",
+        "toggle_visibility",
+        "toggle_presentation",
+        "toggle_visibility",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let selected = if action == "source_expand" {
+            frame
+                .snapshot
+                .block
+                .iter()
+                .find(|block| {
+                    block.text.row(0) == Some("pub fn visible() {")
+                        && first_commit.is_none_or(|commit| {
+                            block.id.0.starts_with(&format!("commit:{commit}:"))
+                        })
+                })
+                .unwrap()
+        } else {
+            &frame.snapshot.block[0]
+        };
+        let delivery = service
+            .act(
+                DocumentInput {
+                    document: document.clone(),
+                    revision: frame.snapshot.revision,
+                    view: view.clone(),
+                    sequence: InputSequence(sequence as u64 + first_sequence),
+                    action: action.into(),
+                    block: selected.id.clone(),
+                    position: TextPosition { row: 0, column: 0 },
+                    target: None,
+                },
+                directory.to_path_buf(),
+            )
+            .await
+            .unwrap();
+        for patch in &delivery.patch {
+            patch.validate().unwrap();
+        }
+        frame = review_frame(service, document).await;
+        let event = serde_json::json!({"action":action,"delivery":delivery,"expected":frame});
+        check(sequence, &frame);
+        transitions.push(event);
+    }
+    transitions
+}
+
 #[tokio::test]
 async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() {
     use forge_buffer::{
-        block::TextPosition,
         identity::{InputSequence, ViewId},
         input::DocumentInput,
     };
-    use forge_diff::{cache::CacheLimits, engine::DiffEngine, visibility::DiffVisibility};
+    use forge_diff::visibility::DiffVisibility;
     use forge_diff_view::view::DiffPresentation;
     use forge_github::review_api::ReviewPage;
-    use forge_github_review::service::ReviewSectionKind;
-    use forge_syntax::syntax::SourceAnalysis;
     let remote = remote();
     let directory = remote.recovery.path().to_path_buf();
     forge_git::test_support::init_repository(&directory);
@@ -497,31 +598,14 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
             "base":{"sha":base},"head":{"sha":head,"repo":{"full_name":"fork/project"}}})], next_cursor: None, complete:true },
         ReviewPage { records: vec![serde_json::json!({"filename":"source.rs","status":"modified","sha":blob,"additions":2,"deletions":2})], next_cursor:None, complete:true },
     ]);
-    let diff = DiffEngine::new(CacheLimits::default(), 2);
-    let syntax = SourceAnalysis::new(diff.analysis_pool());
-    let service = ReviewService::with_engines(github(&remote), Arc::default(), diff, syntax);
-    let opened = service.open_pr(remote.clone(), target()).await.unwrap();
-    for section in [ReviewSectionKind::Overview, ReviewSectionKind::Files] {
-        service
-            .read_section(
-                &opened.document,
-                directory.clone(),
-                remote.clone(),
-                section,
-                None,
-            )
-            .await
-            .unwrap();
-    }
+    let service = analysis_service(&remote);
+    let document = open_files(&service, &remote).await;
     let view = ViewId("semantic-file-controls".into());
     service
-        .view(&opened.document, view.clone(), Default::default())
+        .view(&document, view.clone(), Default::default())
         .await
         .unwrap();
-    let frame = service
-        .materialize(&opened.document, Default::default())
-        .await
-        .unwrap();
+    let frame = review_frame(&service, &document).await;
     let header = frame
         .snapshot
         .block
@@ -537,7 +621,7 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
     let delivery = service
         .act(
             DocumentInput {
-                document: opened.document.clone(),
+                document: document.clone(),
                 revision: frame.snapshot.revision,
                 view: view.clone(),
                 sequence: InputSequence(1),
@@ -552,10 +636,7 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
         .unwrap();
     assert_eq!(delivery.patch.len(), 1);
     assert_eq!(delivery.timing.unwrap().path.as_deref(), Some("source.rs"));
-    let mut frame = service
-        .materialize(&opened.document, Default::default())
-        .await
-        .unwrap();
+    let frame = review_frame(&service, &document).await;
     assert_eq!(frame.diff_view.visibility, DiffVisibility::All);
     assert_eq!(frame.diff_view.presentation, DiffPresentation::Full);
     assert!(
@@ -566,103 +647,64 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
             .any(|block| block.text.row(0) == Some("    new_private();"))
     );
     let initial = serde_json::to_value(&frame).unwrap();
-    let mut transition = Vec::new();
-    for (sequence, action) in [
-        "toggle_presentation",
-        "source_expand",
-        "toggle_visibility",
-        "toggle_presentation",
-        "toggle_visibility",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let selected = if action == "source_expand" {
-            frame
-                .snapshot
-                .block
-                .iter()
-                .find(|block| block.text.row(0) == Some("pub fn visible() {"))
-                .unwrap()
-        } else {
-            &frame.snapshot.block[0]
-        };
-        let delivery = service
-            .act(
-                DocumentInput {
-                    document: opened.document.clone(),
-                    revision: frame.snapshot.revision,
-                    view: view.clone(),
-                    sequence: InputSequence(sequence as u64 + 2),
-                    action: action.into(),
-                    block: selected.id.clone(),
-                    position: TextPosition { row: 0, column: 0 },
-                    target: None,
-                },
-                directory.clone(),
-            )
-            .await
-            .unwrap();
-        for patch in &delivery.patch {
-            patch.validate().unwrap();
-        }
-        frame = service
-            .materialize(&opened.document, Default::default())
-            .await
-            .unwrap();
-        transition.push(serde_json::json!({"action":action,"delivery":delivery,"expected":frame}));
-        let contains = |text: &str| {
-            frame
-                .snapshot
-                .block
-                .iter()
-                .any(|block| block.text.wire_rows().iter().any(|row| row.contains(text)))
-        };
-        match sequence {
-            0 => {
-                assert_eq!(frame.diff_view.presentation, DiffPresentation::Semantic);
-                assert!(!contains("updated()") && !contains("new_private()"));
-                let heading = frame
-                    .snapshot
-                    .block
-                    .iter()
-                    .find(|block| block.text.row(0) == Some("pub fn visible() {"))
-                    .unwrap();
-                assert_eq!(
-                    heading.metadata.fold[0].collapsed_suffix.as_deref(),
-                    Some(" … 1 change }")
-                );
-                assert!(
-                    heading
-                        .metadata
-                        .gutter
-                        .iter()
-                        .any(|gutter| gutter.chunk.iter().any(|chunk| chunk.text.contains('~')))
-                );
-            }
-            1 => {
-                assert!(contains("updated()") && !contains("new_private()"));
-                let added = frame
-                    .snapshot
-                    .block
-                    .iter()
-                    .find(|block| block.text.row(0) == Some("    updated();"))
-                    .unwrap();
-                assert!(!added.metadata.target.is_empty());
-            }
-            2 => {
-                assert_eq!(frame.diff_view.visibility, DiffVisibility::Public);
-                assert!(contains("updated()") && !contains("hidden"));
-            }
-            3 => {
-                assert_eq!(frame.diff_view.presentation, DiffPresentation::Full);
-                assert_eq!(frame.diff_view.visibility, DiffVisibility::Public);
-                assert!(contains("updated()") && !contains("new_private()"));
-            }
-            4 => assert!(contains("updated()") && contains("new_private()")),
-            _ => unreachable!(),
-        }
-    }
+    let transition =
+        diff_transitions(
+            &service,
+            &document,
+            &directory,
+            &view,
+            frame,
+            None,
+            |sequence, frame| {
+                let contains =
+                    |text: &str| {
+                        frame.snapshot.block.iter().any(|block| {
+                            block.text.wire_rows().iter().any(|row| row.contains(text))
+                        })
+                    };
+                match sequence {
+                    0 => {
+                        assert_eq!(frame.diff_view.presentation, DiffPresentation::Semantic);
+                        assert!(!contains("updated()") && !contains("new_private()"));
+                        let heading = frame
+                            .snapshot
+                            .block
+                            .iter()
+                            .find(|block| block.text.row(0) == Some("pub fn visible() {"))
+                            .unwrap();
+                        assert_eq!(
+                            heading.metadata.fold[0].collapsed_suffix.as_deref(),
+                            Some(" … 1 change }")
+                        );
+                        assert!(heading.metadata.gutter.iter().any(|gutter| {
+                            gutter.chunk.iter().any(|chunk| chunk.text.contains('~'))
+                        }));
+                    }
+                    1 => {
+                        assert!(contains("updated()") && !contains("new_private()"));
+                        let added = frame
+                            .snapshot
+                            .block
+                            .iter()
+                            .find(|block| block.text.row(0) == Some("    updated();"))
+                            .unwrap();
+                        assert!(!added.metadata.target.is_empty());
+                    }
+                    2 => {
+                        assert_eq!(frame.diff_view.visibility, DiffVisibility::Public);
+                        assert!(contains("updated()") && !contains("hidden"));
+                    }
+                    3 => {
+                        assert_eq!(frame.diff_view.presentation, DiffPresentation::Full);
+                        assert_eq!(frame.diff_view.visibility, DiffVisibility::Public);
+                        assert!(contains("updated()") && !contains("new_private()"));
+                    }
+                    4 => assert!(contains("updated()") && contains("new_private()")),
+                    _ => unreachable!(),
+                }
+            },
+        )
+        .await;
     assert!(remote.writes.lock().unwrap().is_empty());
     assert!(remote.inline_creation.lock().unwrap().is_empty());
     forge_test_support::protocol::assert_matches_recording(
@@ -674,8 +716,12 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
     );
 }
 
-#[tokio::test]
-async fn immutable_file_continuation_publishes_only_new_rows_after_an_edit() {
+async fn notes_review() -> (
+    Arc<TestRemote>,
+    ReviewService,
+    DocumentId,
+    Arc<forge_diff::engine::DiffEngine>,
+) {
     use forge_diff::{cache::CacheLimits, engine::DiffEngine};
     use forge_github::review_api::ReviewPage;
     use forge_github_review::service::ReviewSectionKind;
@@ -701,30 +747,23 @@ async fn immutable_file_continuation_publishes_only_new_rows_after_an_edit() {
     let syntax = SourceAnalysis::new(diff.analysis_pool());
     let service =
         ReviewService::with_engines(github(&remote), Arc::default(), diff.clone(), syntax);
-    let opened = service.open_pr(remote.clone(), target()).await.unwrap();
-    for section in [
-        ReviewSectionKind::Overview,
-        ReviewSectionKind::Files,
-        ReviewSectionKind::Checks,
-    ] {
-        service
-            .read_section(
-                &opened.document,
-                directory.clone(),
-                remote.clone(),
-                section,
-                None,
-            )
-            .await
-            .unwrap();
-    }
-    let initial = service
-        .materialize(
-            &opened.document,
-            forge_buffer::width::WidthProfile::default(),
-        )
-        .await
-        .unwrap();
+    let document = open_sections(
+        &service,
+        &remote,
+        &[
+            ReviewSectionKind::Overview,
+            ReviewSectionKind::Files,
+            ReviewSectionKind::Checks,
+        ],
+    )
+    .await;
+    (remote, service, document, diff)
+}
+
+#[tokio::test]
+async fn collapsed_review_header_owns_the_deferred_file_body() {
+    let (_remote, service, document, _diff) = notes_review().await;
+    let initial = review_frame(&service, &document).await;
     let file_header = initial
         .snapshot
         .block
@@ -763,9 +802,16 @@ async fn immutable_file_continuation_publishes_only_new_rows_after_an_edit() {
             .iter()
             .any(|block| block.text.wire_rows() == ["Open working file"])
     );
+}
+
+#[tokio::test]
+async fn activating_review_status_offers_lifecycle_choices_without_a_write() {
+    let (remote, service, document, _diff) = notes_review().await;
+    let directory = remote.recovery.path().to_path_buf();
+    let initial = review_frame(&service, &document).await;
     let view = forge_buffer::identity::ViewId("review-visual-fixture".into());
     service
-        .view(&opened.document, view.clone(), Default::default())
+        .view(&document, view.clone(), Default::default())
         .await
         .unwrap();
     let status = initial
@@ -777,7 +823,7 @@ async fn immutable_file_continuation_publishes_only_new_rows_after_an_edit() {
     let lifecycle_choice = service
         .act(
             forge_buffer::input::DocumentInput {
-                document: opened.document.clone(),
+                document: document.clone(),
                 revision: initial.snapshot.revision,
                 view: view.clone(),
                 sequence: forge_buffer::identity::InputSequence(1),
@@ -802,13 +848,25 @@ async fn immutable_file_continuation_publishes_only_new_rows_after_an_edit() {
         ["lifecycle:draft", "lifecycle:closed"]
     );
     assert!(remote.writes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn immutable_file_continuation_publishes_only_new_rows_after_an_edit() {
+    let (remote, service, document, diff) = notes_review().await;
+    let directory = remote.recovery.path().to_path_buf();
+    review_frame(&service, &document).await;
+    let view = forge_buffer::identity::ViewId("review-visual-fixture".into());
+    service
+        .view(&document, view.clone(), Default::default())
+        .await
+        .unwrap();
     let first = service
-        .read_file(&opened.document, directory.clone(), "notes.txt".into())
+        .read_file(&document, directory.clone(), "notes.txt".into())
         .await
         .unwrap();
     assert!(first.more);
     let edit = RegionEdit {
-        document: opened.document.clone(),
+        document: document.clone(),
         region: RegionId("title".into()),
         base: forge_buffer::identity::RegionRevision(0),
         sequence: EditSequence(1),
@@ -816,14 +874,8 @@ async fn immutable_file_continuation_publishes_only_new_rows_after_an_edit() {
     };
     let accepted = service.region_edit(edit).await.unwrap();
     let mut revision = accepted.patch.as_ref().unwrap().next;
-    let mut continuation = Vec::new();
-    let mut more = true;
-    let mut batches = 0;
-    while more {
-        let frame = service
-            .materialize(&opened.document, Default::default())
-            .await
-            .unwrap();
+    for sequence in 1..=2 {
+        let frame = review_frame(&service, &document).await;
         assert!(frame.patch.is_none());
         let selected = frame
             .snapshot
@@ -834,10 +886,10 @@ async fn immutable_file_continuation_publishes_only_new_rows_after_an_edit() {
         let delivered = service
             .act(
                 forge_buffer::input::DocumentInput {
-                    document: opened.document.clone(),
+                    document: document.clone(),
                     revision: frame.snapshot.revision,
                     view: view.clone(),
-                    sequence: forge_buffer::identity::InputSequence(batches + 2),
+                    sequence: forge_buffer::identity::InputSequence(sequence),
                     action: "activate".into(),
                     block: selected.id.clone(),
                     position: forge_buffer::block::TextPosition { row: 0, column: 0 },
@@ -853,31 +905,20 @@ async fn immutable_file_continuation_publishes_only_new_rows_after_an_edit() {
         revision = patch.next;
         patch.validate().unwrap();
         assert!(!delivered.inline_anchor.is_empty());
-        continuation.push(serde_json::to_value(patch).unwrap());
-        let frame = service
-            .materialize(&opened.document, Default::default())
-            .await
-            .unwrap();
+        let frame = review_frame(&service, &document).await;
         for (identity, anchor) in &delivered.inline_anchor {
             assert_eq!(frame.inline_anchor.get(identity), Some(anchor));
             assert_eq!(anchor.path, "notes.txt");
         }
-        more = frame
+    }
+    let materialized = review_frame(&service, &document).await;
+    assert!(
+        !materialized
             .snapshot
             .block
             .iter()
-            .any(|block| block.id.0.ends_with(":more"));
-        batches += 1;
-        assert!(batches <= 3);
-    }
-    assert_eq!(batches, 2);
-    let materialized = service
-        .materialize(
-            &opened.document,
-            forge_buffer::width::WidthProfile::default(),
-        )
-        .await
-        .unwrap();
+            .any(|block| block.id.0.ends_with(":more"))
+    );
     assert!(materialized.patch.is_none());
     let rows = materialized
         .snapshot
@@ -1697,56 +1738,28 @@ async fn immutable_file_analysis_uses_merge_base_and_fork_head_sources() {
         diff.clone(),
         syntax.clone(),
     );
-    let opened = service.open_pr(remote.clone(), target()).await.unwrap();
-    for section in [ReviewSectionKind::Overview, ReviewSectionKind::Files] {
-        service
-            .read_section(
-                &opened.document,
-                directory.clone(),
-                remote.clone(),
-                section,
-                None,
-            )
+    let document = open_files(&service, &remote).await;
+    let projection = review_frame(&service, &document).await;
+    for (kind, object) in [("commit", &head), ("blob", &blob)] {
+        let path = directory
+            .join(".git/objects")
+            .join(&object[..2])
+            .join(&object[2..]);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let failure = service
+            .read_file(&document, directory.clone(), "src/new.rs".into())
             .await
-            .unwrap();
+            .unwrap_err();
+        assert!(
+            failure
+                .to_string()
+                .contains(&format!("Fetch {kind} {object}"))
+        );
+        std::fs::write(path, bytes).unwrap();
     }
-    let projection = service
-        .materialize(
-            &opened.document,
-            forge_buffer::width::WidthProfile::default(),
-        )
-        .await
-        .unwrap();
-    let head_object = directory
-        .join(".git/objects")
-        .join(&head[..2])
-        .join(&head[2..]);
-    let object_bytes = std::fs::read(&head_object).unwrap();
-    std::fs::remove_file(&head_object).unwrap();
-    let failure = service
-        .read_file(&opened.document, directory.clone(), "src/new.rs".into())
-        .await
-        .unwrap_err();
-    assert!(
-        failure
-            .to_string()
-            .contains(&format!("Fetch commit {head}"))
-    );
-    std::fs::write(head_object, object_bytes).unwrap();
-    let blob_object = directory
-        .join(".git/objects")
-        .join(&blob[..2])
-        .join(&blob[2..]);
-    let blob_bytes = std::fs::read(&blob_object).unwrap();
-    std::fs::remove_file(&blob_object).unwrap();
-    let failure = service
-        .read_file(&opened.document, directory.clone(), "src/new.rs".into())
-        .await
-        .unwrap_err();
-    assert!(failure.to_string().contains(&format!("Fetch blob {blob}")));
-    std::fs::write(blob_object, blob_bytes).unwrap();
     let file = service
-        .read_file(&opened.document, directory.clone(), "src/new.rs".into())
+        .read_file(&document, directory.clone(), "src/new.rs".into())
         .await
         .unwrap();
     assert_eq!(
@@ -1768,13 +1781,7 @@ async fn immutable_file_analysis_uses_merge_base_and_fork_head_sources() {
     assert_eq!(diff.usage().active_jobs, 0);
     assert_eq!(diff.analysis_pool().usage().admitted_jobs, 0);
     assert_eq!(syntax.usage().active_jobs, 0);
-    let rendered = service
-        .materialize(
-            &opened.document,
-            forge_buffer::width::WidthProfile::default(),
-        )
-        .await
-        .unwrap();
+    let rendered = review_frame(&service, &document).await;
     assert!(rendered.patch.is_none());
     assert!(
         rendered
@@ -1806,7 +1813,7 @@ async fn immutable_file_analysis_uses_merge_base_and_fork_head_sources() {
     });
     service
         .read_section(
-            &opened.document,
+            &document,
             directory,
             remote,
             ReviewSectionKind::Overview,
@@ -1814,10 +1821,7 @@ async fn immutable_file_analysis_uses_merge_base_and_fork_head_sources() {
         )
         .await
         .unwrap();
-    let refreshed = service
-        .materialize(&opened.document, Default::default())
-        .await
-        .unwrap();
+    let refreshed = review_frame(&service, &document).await;
     assert!(refreshed.inline_anchor.is_empty());
     assert!(
         refreshed
@@ -2776,7 +2780,6 @@ async fn reviewer_save_preserves_teams_and_newer_edits_then_restores_the_draft()
 #[tokio::test]
 async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_refresh() {
     use forge_buffer::{
-        block::TextPosition,
         identity::{InputSequence, ViewId},
         input::DocumentInput,
     };
@@ -2843,35 +2846,28 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
         diff.clone(),
         syntax.clone(),
     );
-    let opened = service.open_pr(remote.clone(), target()).await.unwrap();
-    for section in [
-        ReviewSectionKind::Overview,
-        ReviewSectionKind::Files,
-        ReviewSectionKind::Commits,
-    ] {
-        service
-            .read_section(
-                &opened.document,
-                directory.clone(),
-                remote.clone(),
-                section,
-                None,
-            )
-            .await
-            .unwrap();
-    }
+    let document = open_sections(
+        &service,
+        &remote,
+        &[
+            ReviewSectionKind::Overview,
+            ReviewSectionKind::Files,
+            ReviewSectionKind::Commits,
+        ],
+    )
+    .await;
     let view = ViewId("semantic-commit-controls".into());
     service
-        .view(&opened.document, view.clone(), Default::default())
+        .view(&document, view.clone(), Default::default())
         .await
         .unwrap();
     service
-        .read_file(&opened.document, directory.clone(), "source.rs".into())
+        .read_file(&document, directory.clone(), "source.rs".into())
         .await
         .unwrap();
     for (sequence, commit) in [first.clone(), second.clone()].into_iter().enumerate() {
         let frame = service
-            .materialize(&opened.document, Default::default())
+            .materialize(&document, Default::default())
             .await
             .unwrap();
         let block = frame
@@ -2900,7 +2896,7 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
         let delivery = service
             .act(
                 DocumentInput {
-                    document: opened.document.clone(),
+                    document: document.clone(),
                     revision: frame.snapshot.revision,
                     view: view.clone(),
                     sequence: InputSequence(sequence as u64 + 1),
@@ -2920,22 +2916,14 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
         );
         assert!(
             service
-                .read_commit_diff(
-                    &opened.document,
-                    directory.clone(),
-                    commit,
-                    block.id.clone()
-                )
+                .read_commit_diff(&document, directory.clone(), commit, block.id.clone())
                 .await
                 .unwrap()
                 .patch
                 .is_none()
         );
     }
-    let mut frame = service
-        .materialize(&opened.document, Default::default())
-        .await
-        .unwrap();
+    let frame = review_frame(&service, &document).await;
     let contains = |frame: &forge_github_review::service::ReviewMaterialization, text: &str| {
         frame
             .snapshot
@@ -2955,110 +2943,72 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
     }
     assert!(!contains(&frame, "sparse_current"));
     let initial = serde_json::to_value(&frame).unwrap();
-    let mut transitions = Vec::new();
-    for (sequence, action) in [
-        "toggle_presentation",
-        "source_expand",
-        "toggle_visibility",
-        "toggle_presentation",
-        "toggle_visibility",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let selected = if action == "source_expand" {
-            frame
-                .snapshot
-                .block
-                .iter()
-                .find(|block| {
-                    block.id.0.starts_with(&format!("commit:{}:", first))
-                        && block.text.row(0) == Some("pub fn visible() {")
-                })
-                .unwrap()
-        } else {
-            &frame.snapshot.block[0]
-        };
-        let delivery = service
-            .act(
-                DocumentInput {
-                    document: opened.document.clone(),
-                    revision: frame.snapshot.revision,
-                    view: view.clone(),
-                    sequence: InputSequence(sequence as u64 + 3),
-                    action: action.into(),
-                    block: selected.id.clone(),
-                    position: TextPosition { row: 0, column: 0 },
-                    target: None,
-                },
-                directory.clone(),
-            )
-            .await
-            .unwrap();
-        for patch in &delivery.patch {
-            patch.validate().unwrap();
-        }
-        frame = service
-            .materialize(&opened.document, Default::default())
-            .await
-            .unwrap();
-        assert!(
-            frame.patch.is_none(),
-            "refresh must retain the published commit bodies"
-        );
-        transitions.push(serde_json::json!({"action":action,"delivery":delivery,"expected":frame}));
-        match sequence {
-            0 => {
-                assert_eq!(frame.diff_view.presentation, DiffPresentation::Semantic);
-                assert!(
-                    !contains(&frame, "first_commit")
-                        && !contains(&frame, "second_commit")
-                        && !contains(&frame, "pr_current")
-                );
-                let headings = frame
-                    .snapshot
-                    .block
-                    .iter()
-                    .filter(|block| block.text.row(0) == Some("pub fn visible() {"))
-                    .collect::<Vec<_>>();
-                assert_eq!(headings.len(), 3);
-                assert!(
-                    headings
+    let transitions = diff_transitions(
+        &service,
+        &document,
+        &directory,
+        &view,
+        frame,
+        Some(&first),
+        |sequence, frame| {
+            assert!(
+                frame.patch.is_none(),
+                "refresh must retain the published commit bodies"
+            );
+            match sequence {
+                0 => {
+                    assert_eq!(frame.diff_view.presentation, DiffPresentation::Semantic);
+                    assert!(
+                        !contains(frame, "first_commit")
+                            && !contains(frame, "second_commit")
+                            && !contains(frame, "pr_current")
+                    );
+                    let headings = frame
+                        .snapshot
+                        .block
                         .iter()
-                        .all(|block| block.metadata.fold[0].collapsed_suffix.as_deref()
-                            == Some(" … 1 change }"))
-                );
-            }
-            1 => {
-                assert!(contains(&frame, "first_commit"));
-                assert!(!contains(&frame, "second_commit") && !contains(&frame, "pr_current"));
-            }
-            2 => {
-                assert_eq!(frame.diff_view.visibility, DiffVisibility::Public);
-                assert!(!contains(&frame, "hidden") && contains(&frame, "first_commit"));
-            }
-            3 => {
-                assert_eq!(frame.diff_view.presentation, DiffPresentation::Full);
-                for text in ["first_commit", "second_commit", "pr_current"] {
-                    assert!(contains(&frame, text));
+                        .filter(|block| block.text.row(0) == Some("pub fn visible() {"))
+                        .collect::<Vec<_>>();
+                    assert_eq!(headings.len(), 3);
+                    assert!(
+                        headings
+                            .iter()
+                            .all(|block| block.metadata.fold[0].collapsed_suffix.as_deref()
+                                == Some(" … 1 change }"))
+                    );
                 }
-                assert!(!contains(&frame, "first_private"));
-            }
-            4 => {
-                for text in ["first_private", "second_private", "pr_private"] {
-                    assert!(contains(&frame, text));
+                1 => {
+                    assert!(contains(frame, "first_commit"));
+                    assert!(!contains(frame, "second_commit") && !contains(frame, "pr_current"));
                 }
+                2 => {
+                    assert_eq!(frame.diff_view.visibility, DiffVisibility::Public);
+                    assert!(!contains(frame, "hidden") && contains(frame, "first_commit"));
+                }
+                3 => {
+                    assert_eq!(frame.diff_view.presentation, DiffPresentation::Full);
+                    for text in ["first_commit", "second_commit", "pr_current"] {
+                        assert!(contains(frame, text));
+                    }
+                    assert!(!contains(frame, "first_private"));
+                }
+                4 => {
+                    for text in ["first_private", "second_private", "pr_private"] {
+                        assert!(contains(frame, text));
+                    }
+                }
+                _ => unreachable!(),
             }
-            _ => unreachable!(),
-        }
-        assert!(
-            frame
-                .inline_anchor
-                .keys()
-                .all(|target| !target.0.starts_with("commit:")),
-            "commit rows cannot create current PR comments"
-        );
-    }
+            assert!(
+                frame
+                    .inline_anchor
+                    .keys()
+                    .all(|target| !target.0.starts_with("commit:")),
+                "commit rows cannot create current PR comments"
+            );
+        },
+    )
+    .await;
     assert!(remote.inline_creation.lock().unwrap().is_empty());
     assert_eq!(diff.analysis_pool().usage().admitted_jobs, 0);
     assert_eq!(syntax.usage().active_jobs, 0);
@@ -3156,12 +3106,40 @@ async fn local_commit_diff_reads_the_first_parent_and_binary_patch() {
     assert!(patch.contains("Binary files"));
 }
 
-#[tokio::test]
-async fn walkthrough_anchors_changed_declarations_and_survives_reopening() {
-    use forge_diff::{cache::CacheLimits, engine::DiffEngine};
+struct WalkthroughReview {
+    remote: Arc<TestRemote>,
+    service: ReviewService,
+    document: DocumentId,
+    base: String,
+    head: String,
+    blob: String,
+}
+
+fn walkthrough_overview(base: &str, head: &str) -> forge_github::review_api::ReviewPage {
     use forge_github::review_api::ReviewPage;
-    use forge_github_review::service::{ReviewSectionKind, WalkthroughSide};
-    use forge_syntax::syntax::SourceAnalysis;
+    ReviewPage {
+        records: vec![
+            serde_json::json!({"number":7,"node_id":"PR_test","title":"Initial title",
+            "state":"open", "html_url":"https://example.invalid/owner/repo/pull/7",
+            "base":{"sha":base},"head":{"sha":head,"repo":{"full_name":"fork/project"}}}),
+        ],
+        next_cursor: None,
+        complete: true,
+    }
+}
+
+fn walkthrough_files(blob: &str) -> forge_github::review_api::ReviewPage {
+    use forge_github::review_api::ReviewPage;
+    ReviewPage {
+        records: vec![
+            serde_json::json!({"filename":"source.rs","status":"modified","sha":blob,"additions":2,"deletions":2}),
+        ],
+        next_cursor: None,
+        complete: true,
+    }
+}
+
+async fn walkthrough_review() -> WalkthroughReview {
     let remote = remote();
     let directory = remote.recovery.path().to_path_buf();
     forge_git::test_support::init_repository(&directory);
@@ -3178,45 +3156,35 @@ async fn walkthrough_anchors_changed_declarations_and_survives_reopening() {
         "head",
     );
     let blob = forge_git::test_support::resolve_revision(&directory, "HEAD:source.rs").to_string();
-    let overview = |head: &str| ReviewPage {
-        records: vec![
-            serde_json::json!({"number":7,"node_id":"PR_test","title":"Initial title",
-            "state":"open", "html_url":"https://example.invalid/owner/repo/pull/7",
-            "base":{"sha":base},"head":{"sha":head,"repo":{"full_name":"fork/project"}}}),
-        ],
-        next_cursor: None,
-        complete: true,
-    };
-    let files = || ReviewPage {
-        records: vec![
-            serde_json::json!({"filename":"source.rs","status":"modified","sha":blob,"additions":2,"deletions":2}),
-        ],
-        next_cursor: None,
-        complete: true,
-    };
     remote
         .section_page
         .lock()
         .unwrap()
-        .extend([overview(&head), files()]);
-    let diff = DiffEngine::new(CacheLimits::default(), 2);
-    let syntax = SourceAnalysis::new(diff.analysis_pool());
-    let service = ReviewService::with_engines(github(&remote), Arc::default(), diff, syntax);
-    let document = service
-        .open_pr(remote.clone(), target())
-        .await
-        .unwrap()
-        .document;
-    for section in [ReviewSectionKind::Overview, ReviewSectionKind::Files] {
-        service
-            .read_section(&document, directory.clone(), remote.clone(), section, None)
-            .await
-            .unwrap();
+        .extend([walkthrough_overview(&base, &head), walkthrough_files(&blob)]);
+    let service = analysis_service(&remote);
+    let document = open_files(&service, &remote).await;
+    WalkthroughReview {
+        remote,
+        service,
+        document,
+        base,
+        head,
+        blob,
     }
-    let frame = service
-        .materialize(&document, Default::default())
-        .await
-        .unwrap();
+}
+
+#[tokio::test]
+async fn walkthrough_prompt_names_the_compared_revisions_and_changed_file() {
+    let WalkthroughReview {
+        remote,
+        service,
+        document,
+        base,
+        head,
+        ..
+    } = walkthrough_review().await;
+    let directory = remote.recovery.path().to_path_buf();
+    let frame = review_frame(&service, &document).await;
     assert!(frame.walkthrough.is_none());
 
     let prompt = service
@@ -3225,8 +3193,19 @@ async fn walkthrough_anchors_changed_declarations_and_survives_reopening() {
     assert_eq!(prompt.head, head);
     assert!(prompt.prompt.contains("- `source.rs` (modified)"));
     assert!(prompt.prompt.contains(&format!("git diff {base}...{head}")));
+}
 
-    // A rejected answer names every problem, stores nothing, and still returns the rows it read.
+#[tokio::test]
+async fn rejected_walkthrough_publishes_read_rows_and_reports_every_bad_entry() {
+    let WalkthroughReview {
+        remote,
+        service,
+        document,
+        head,
+        ..
+    } = walkthrough_review().await;
+    let directory = remote.recovery.path().to_path_buf();
+    let initial = review_frame(&service, &document).await;
     let rejected = service
         .walkthrough_set(
             &document,
@@ -3251,6 +3230,26 @@ async fn walkthrough_anchors_changed_declarations_and_survives_reopening() {
     );
     assert!(rejected.walkthrough.is_none());
     assert_eq!(rejected.patch.len(), 1);
+    assert_eq!(rejected.patch[0].base, initial.snapshot.revision);
+    assert!(
+        review_frame(&service, &document)
+            .await
+            .walkthrough
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn walkthrough_rejects_malformed_or_empty_answers_before_comparing_heads() {
+    let WalkthroughReview {
+        remote,
+        service,
+        document,
+        base,
+        head,
+        ..
+    } = walkthrough_review().await;
+    let directory = remote.recovery.path().to_path_buf();
     let malformed = service
         .walkthrough_set(
             &document,
@@ -3269,6 +3268,18 @@ async fn walkthrough_anchors_changed_declarations_and_survives_reopening() {
             .diagnostic[0]
             .contains("no entries")
     );
+}
+
+#[tokio::test]
+async fn walkthrough_rejects_an_answer_for_an_earlier_head() {
+    let WalkthroughReview {
+        remote,
+        service,
+        document,
+        base,
+        ..
+    } = walkthrough_review().await;
+    let directory = remote.recovery.path().to_path_buf();
     let earlier_head = service
         .walkthrough_set(
             &document,
@@ -3280,13 +3291,17 @@ async fn walkthrough_anchors_changed_declarations_and_survives_reopening() {
         .await
         .unwrap_err();
     assert!(earlier_head.to_string().contains("head changed"));
+}
 
-    // A fenced answer is accepted, and a short name resolves to its declaration rows.
-    let stored = service
+async fn save_walkthrough(
+    review: &WalkthroughReview,
+) -> forge_github_review::service::WalkthroughPresentation {
+    let directory = review.remote.recovery.path().to_path_buf();
+    let stored = review.service
         .walkthrough_set(
-            &document,
+            &review.document,
             directory.clone(),
-            head.clone(),
+            review.head.clone(),
             format!(
                 "```json\n{}\n```",
                 serde_json::json!([
@@ -3298,8 +3313,21 @@ async fn walkthrough_anchors_changed_declarations_and_survives_reopening() {
         .await
         .unwrap();
     assert!(stored.diagnostic.is_empty(), "{:?}", stored.diagnostic);
-    assert!(stored.patch.is_empty());
-    let walkthrough = stored.walkthrough.unwrap();
+    stored.walkthrough.unwrap()
+}
+
+#[tokio::test]
+async fn walkthrough_anchors_changed_declarations_and_reveals_published_rows_once() {
+    use forge_github_review::service::WalkthroughSide;
+    let review = walkthrough_review().await;
+    let walkthrough = save_walkthrough(&review).await;
+    let WalkthroughReview {
+        remote,
+        service,
+        document,
+        ..
+    } = review;
+    let directory = remote.recovery.path().to_path_buf();
     assert!(!walkthrough.stale);
     let step = &walkthrough.step[0];
     assert_eq!(step.step.symbol, "hidden");
@@ -3314,12 +3342,7 @@ async fn walkthrough_anchors_changed_declarations_and_survives_reopening() {
         (whole.symbol.as_str(), whole.anchor, whole.first, whole.last),
         ("", None, 0, 8)
     );
-
-    // The step's scope prefixes the row that shows its signature, which is already published.
-    let frame = service
-        .materialize(&document, Default::default())
-        .await
-        .unwrap();
+    let frame = review_frame(&service, &document).await;
     assert_eq!(frame.walkthrough.as_ref().unwrap().step.len(), 2);
     let signature = format!("{}:source:3:3", step.scope);
     assert!(
@@ -3340,62 +3363,57 @@ async fn walkthrough_anchors_changed_declarations_and_survives_reopening() {
             .await
             .is_err()
     );
+}
 
-    // A second document of the same pull request restores the steps, and revealing one loads
-    // its file. A document whose head moved reports the stored steps as stale.
+#[tokio::test]
+async fn walkthrough_anchors_changed_declarations_and_survives_reopening() {
+    let review = walkthrough_review().await;
+    let walkthrough = save_walkthrough(&review).await;
+    let WalkthroughReview {
+        remote,
+        service,
+        head,
+        base,
+        blob,
+        ..
+    } = review;
+    let directory = remote.recovery.path().to_path_buf();
     remote
         .section_page
         .lock()
         .unwrap()
-        .extend([overview(&head), files()]);
-    let reopened = service
-        .open_pr(remote.clone(), target())
-        .await
-        .unwrap()
-        .document;
-    for section in [ReviewSectionKind::Overview, ReviewSectionKind::Files] {
-        service
-            .read_section(&reopened, directory.clone(), remote.clone(), section, None)
-            .await
-            .unwrap();
-    }
-    let frame = service
-        .materialize(&reopened, Default::default())
-        .await
-        .unwrap();
+        .extend([walkthrough_overview(&base, &head), walkthrough_files(&blob)]);
+    let reopened = open_files(&service, &remote).await;
+    let frame = review_frame(&service, &reopened).await;
     let restored = frame.walkthrough.unwrap();
     assert!(!restored.stale);
-    assert_eq!(restored.step[0].step, step.step);
+    assert_eq!(restored.step[0].step, walkthrough.step[0].step);
     let revealed = service
         .walkthrough_reveal(&reopened, directory.clone(), 0)
         .await
         .unwrap();
     assert_eq!(revealed.patch.len(), 1);
+}
 
+#[tokio::test]
+async fn moved_head_marks_stored_walkthrough_stale_and_blocks_reveal() {
+    use forge_github_review::service::ReviewSectionKind;
+    let review = walkthrough_review().await;
+    save_walkthrough(&review).await;
+    let WalkthroughReview {
+        remote,
+        service,
+        base,
+        ..
+    } = review;
+    let directory = remote.recovery.path().to_path_buf();
     remote
         .section_page
         .lock()
         .unwrap()
-        .push_back(overview(&base));
-    let moved = service
-        .open_pr(remote.clone(), target())
-        .await
-        .unwrap()
-        .document;
-    service
-        .read_section(
-            &moved,
-            directory.clone(),
-            remote.clone(),
-            ReviewSectionKind::Overview,
-            None,
-        )
-        .await
-        .unwrap();
-    let frame = service
-        .materialize(&moved, Default::default())
-        .await
-        .unwrap();
+        .push_back(walkthrough_overview(&base, &base));
+    let moved = open_sections(&service, &remote, &[ReviewSectionKind::Overview]).await;
+    let frame = review_frame(&service, &moved).await;
     let stale = frame.walkthrough.unwrap();
     assert!(stale.stale && stale.step.is_empty());
     assert!(

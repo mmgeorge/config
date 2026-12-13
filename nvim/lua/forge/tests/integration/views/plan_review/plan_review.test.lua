@@ -551,7 +551,7 @@ T["recovery"] = function()
   assert(submission_owner.close(), "invalid review buffer prevented owner cleanup")
 end
 
-T["plan_test_delete"] = function()
+local function test_plan(version)
   local client = require("forge.client")
   client.host_get_generation = function() return 1 end
   client.host_is_accepting = function() return true end
@@ -561,13 +561,14 @@ T["plan_test_delete"] = function()
   state.transcript_win = vim.api.nvim_get_current_win()
   local notices = notify.capture()
   local path = temp.file("plan.md", { "canonical fixture" })
-  local version, pending = 1, nil
+  local plan = { state = state, notices = notices }
   local heading = "Tests"
   local tests = {
     { file = "src/game.rs", name = "first" }, { file = "src/game.rs", name = "second" },
     { file = "tests/game.rs", name = "first" }, { file = "tests/game.rs", name = "fourth" },
     { file = "tests/game.rs", name = "keep" },
   }
+  if version == 2 then tests = { tests[5] } end
   package.loaded["forge.views.harness.controller"] = { refresh_winbar = function() end }
   local opened, closed = 0, 0
   local function presentation(document)
@@ -593,7 +594,7 @@ T["plan_test_delete"] = function()
       snapshot = { document = document, revision = version - 1, block = blocks } }
   end
   local function hold(request_specification, callback)
-    pending = { method = request_specification.method, params = request_specification.params or {},
+    plan.pending = { method = request_specification.method, params = request_specification.params or {},
       callback = encode_delivery(callback) }
   end
   local function document(request_specification, callback)
@@ -616,13 +617,11 @@ T["plan_test_delete"] = function()
   respond({ ["session.active.plan.test.delete"] = hold, ["session.active.plan.entity.rename"] = hold,
     ["session.active.document"] = document })
   local native = require("forge.views.plan_review.native_controller")
-  local function open()
-    native.open({ id = "plan", state = "awaiting_review", document_version = version,
-      working_path = path, review_digest = "digest:" .. version })
-    assert(state.plan_review, table.concat(notices:messages(), "\n"))
-    return state.plan_review
-  end
-  local function select(review)
+  native.open({ id = "plan", state = "awaiting_review", document_version = version,
+    working_path = path, review_digest = "digest:" .. version })
+  assert(state.plan_review, table.concat(notices:messages(), "\n"))
+  local review = state.plan_review
+  function plan.select()
     vim.api.nvim_win_set_cursor(review.win, { 3, 0 })
     vim.cmd("normal! V8j")
     assert(vim.fn.mode() == "V")
@@ -630,22 +629,48 @@ T["plan_test_delete"] = function()
     assert(vim.bo.filetype == "ForgeConfirm", "selection did not open confirmation")
     local text = buffer.text(0)
     assert(text:find("Delete 4 planned tests?", 1, true), text)
-    assert(pending == nil, "deletion started before confirmation")
+    assert(plan.pending == nil, "deletion started before confirmation")
   end
-  local review = open()
+  function plan.kept_document()
+    return opened == 1 and closed == 0
+  end
+  function plan.commit(next_version, next_heading)
+    version = next_version
+    if next_heading then
+      heading = next_heading
+    else
+      tests = vim.list_slice(tests, #plan.pending.params.tests + 1)
+    end
+    local request = plan.pending
+    plan.pending = nil
+    request.callback({
+      plan = { id = "plan", state = "awaiting_review", document_version = version,
+        working_path = path, review_digest = "digest:" .. version },
+      review = presentation(review.owner.document),
+    })
+  end
+  return review, plan
+end
+
+T["plan_test_delete"] = function()
+  local review, plan = test_plan(1)
   assert(vim.fn.maparg("j", "n", false, true).buffer ~= 1, "normal navigation was replaced")
-  select(review)
+  plan.select()
   keymap.invoke("n")
-  assert(pending == nil and #tests == 5, "cancel mutated the inventory")
-  select(review)
+  assert(plan.pending == nil, "cancel requested deletion")
+  plan.select()
   review.owner.view.sequence = review.owner.view.sequence + 1
   keymap.invoke("y")
-  assert(pending == nil and notices[#notices].message:find("Plan changed", 1, true), "stale confirmation was accepted")
-  select(review)
+  assert(plan.pending == nil and plan.notices[#plan.notices].message:find("Plan changed", 1, true), "stale confirmation was accepted")
+end
+
+T["failed_deletion_restores_tests_and_preserves_new_feedback"] = function()
+  local review, plan = test_plan(1)
+  plan.select()
   keymap.invoke("y")
-  assert(pending and #pending.params.tests == 4)
-  assert(pending.params.expected_version == 1 and pending.params.draft_source_digest == "saved:1")
-  assert(pending.params.tests[1].file == "src/game.rs" and pending.params.tests[3].file == "tests/game.rs",
+  assert(plan.pending and #plan.pending.params.tests == 4)
+  assert(plan.pending.params.expected_version == 1 and plan.pending.params.draft_source_digest == "saved:1")
+  assert(plan.pending.params.tests[1].file == "src/game.rs" and plan.pending.params.tests[3].file == "tests/game.rs",
     "same-name tests from separate files were conflated")
   local original_source = review.owner.source
   local optimistic = buffer.text(review.buf)
@@ -656,77 +681,85 @@ T["plan_test_delete"] = function()
   comments.add(review.buf, { id = "rollback-feedback", source_line = 1, body = "Feedback typed while deleting" }, false)
   vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, "Feedback typed while deleting")), 0 })
   local comment_line = vim.api.nvim_get_current_line()
-  pending.callback(nil, "test deletion failed")
-  pending = nil
-  assert(not require("forge.views.harness.activity").busy(state) and review.owner.attached(), "failed deletion stranded the review")
+  plan.pending.callback(nil, "test deletion failed")
+  assert(not require("forge.views.harness.activity").busy(plan.state) and review.owner.attached(), "failed deletion stranded the review")
   assert(comments.capture(review.buf)[1].source.body == "Feedback typed while deleting", "rollback lost newer feedback")
   assert(vim.api.nvim_get_current_line() == comment_line, "rollback moved the current comment cursor")
   comments.delete_at_cursor(review.buf)
   assert(vim.deep_equal(buffer.lines(review.buf),
     vim.tbl_map(function(row) return row.text end, review.owner.source)), "failed deletion did not roll back")
-  select(review)
+end
+
+T["deletion_commits_without_reopening_or_redrawing_the_review"] = function()
+  local review, plan = test_plan(1)
+  plan.select()
   keymap.invoke("y")
-  tests = { tests[5] }
-  version = 2
   local owner, window, tab = review.owner, review.win, review.tab
   local writes = {}
   vim.api.nvim_buf_attach(review.buf, false, { on_lines = function(_, _, _, first, last, next_last)
     writes[#writes + 1] = { first, last, next_last }
   end })
   vim.api.nvim_win_set_cursor(window, { 3, 2 })
-  pending.callback({ plan = { id = "plan", state = "awaiting_review", document_version = version,
-    working_path = path, review_digest = "digest:2" }, review = presentation(owner.document) })
-  assert(owner.version == 2, table.concat(notices:messages(), "\n"))
-  assert(not require("forge.views.harness.activity").busy(state))
-  assert(state.plan_review == review and review.owner == owner and owner.attached(), "deletion replaced the document owner")
+  plan.commit(2)
+  assert(owner.version == 2, table.concat(plan.notices:messages(), "\n"))
+  assert(not require("forge.views.harness.activity").busy(plan.state))
+  assert(plan.state.plan_review == review and review.owner == owner and owner.attached(), "deletion replaced the document owner")
   assert(review.win == window and review.tab == tab and vim.api.nvim_get_current_win() == window, "deletion reopened the view")
-  assert(opened == 1 and closed == 0, "deletion reopened the native document")
+  assert(plan.kept_document(), "deletion reopened the native document")
   assert(#writes == 0, "success rewrote an already correct optimistic deletion")
   assert(vim.api.nvim_get_current_line():find("keep", 1, true), "cursor must follow the retained test")
-  local rendered = buffer.text(state.plan_review.buf)
+  local rendered = buffer.text(plan.state.plan_review.buf)
   assert(rendered:find("keep", 1, true) and not rendered:find("fourth", 1, true), rendered)
+end
 
-  pending = nil
+local function rename_tests(review)
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   local popup = require("forge.infra.popup_window")
-  -- The reviewer confirms each rename as soon as the confirmation opens; the later test
-  -- deletion answers the real confirmation.
   local confirm = require("forge.infra.confirm")
-  local open_confirmation = confirm.open
-  confirm.open = function(_, on_yes) on_yes() end
-  popup.incremental_input = function(options, callback)
+  local original = stub(confirm, "open", function(_, on_yes) on_yes() end)
+  stub(popup, "incremental_input", function(options, callback)
     options.on_change("ReviewedTests")
     callback("ReviewedTests")
-  end
+  end)
   review.command_set.action_by_id.rename_entity.run({})
-  assert(pending and pending.method == "session.active.plan.entity.rename" and pending.params.name == "ReviewedTests")
+  confirm.open = original
+end
+
+T["rename_retries_without_replacing_the_review"] = function()
+  local review, plan = test_plan(2)
+  local owner = review.owner
+  rename_tests(review)
+  assert(plan.pending and plan.pending.method == "session.active.plan.entity.rename" and plan.pending.params.name == "ReviewedTests")
   local namespace = vim.api.nvim_create_namespace("ForgePlanRename")
   local function rename_marks() return vim.api.nvim_buf_get_extmarks(review.buf, namespace, 0, -1, { details = true }) end
   assert(#rename_marks() == 1 and rename_marks()[1][4].virt_text[1][1] == "ReviewedTests",
     "confirmed rename lost its optimistic preview")
   assert(buffer.line(review.buf, 1) == "Tests", "preview mutated canonical rename text")
-  pending.callback(nil, "rename failed")
-  assert(#rename_marks() == 0 and not require("forge.views.harness.activity").busy(state), "failed rename did not roll back")
+  plan.pending.callback(nil, "rename failed")
+  assert(#rename_marks() == 0 and not require("forge.views.harness.activity").busy(plan.state), "failed rename did not roll back")
   assert(buffer.line(review.buf, 1) == "Tests")
-  popup.incremental_input = function(options, callback) options.on_change("ReviewedTests") callback("ReviewedTests") end
-  review.command_set.action_by_id.rename_entity.run({})
+  rename_tests(review)
   assert(#rename_marks() == 1, "retry did not preview rename")
-  heading, version = "ReviewedTests", 3
-  pending.callback({ plan = { id = "plan", state = "awaiting_review", document_version = version,
-    working_path = path, review_digest = "digest:3" }, review = presentation(owner.document) })
-  assert(state.plan_review == review and review.owner == owner and owner.version == 3,
+  plan.commit(3, "ReviewedTests")
+  assert(plan.state.plan_review == review and review.owner == owner and owner.version == 3,
     "rename replaced the review instead of updating it")
-  assert(buffer.line(review.buf, 1) == heading)
+  assert(buffer.line(review.buf, 1) == "ReviewedTests")
   assert(#rename_marks() == 0, "successful rename retained its overlay")
-  assert(opened == 1 and closed == 0, "rename reopened the native document")
-  assert(state.active_plan.id == "unrelated-current-plan", "editing a review changed the current plan")
-  confirm.open = open_confirmation
+  assert(plan.kept_document(), "rename reopened the native document")
+  assert(plan.state.active_plan.id == "unrelated-current-plan", "editing a review changed the current plan")
+end
 
-  pending = nil
+T["deleting_last_test_after_rename_queues_feedback_against_latest_revision"] = function()
+  local review, plan = test_plan(2)
+  local owner, window = review.owner, review.win
+  local comments = require("forge.draft_comments")
+  rename_tests(review)
+  plan.commit(3, "ReviewedTests")
   vim.api.nvim_win_set_cursor(window, { 3, 0 })
   vim.cmd("normal! V")
   keymap.invoke("j", { mode = "x" })
   keymap.invoke("y")
-  assert(pending and pending.params.expected_version == 3 and pending.params.draft_source_digest == "saved:3",
+  assert(plan.pending and plan.pending.params.expected_version == 3 and plan.pending.params.draft_source_digest == "saved:3",
     "the next deletion used the previous plan revision")
   assert(not buffer.text(review.buf):find("tests/game.rs", 1, true),
     "last test deletion retained its file heading while waiting")
@@ -737,10 +770,8 @@ T["plan_test_delete"] = function()
   local card = owner.comment_state.range_list[1]
   assert(card.compact and vim.api.nvim_win_get_cursor(window)[1] == card.first_row + 1,
     "comment fixture did not select the boxed feedback")
-  tests, version = {}, 4
-  pending.callback({ plan = { id = "plan", state = "awaiting_review", document_version = version,
-    working_path = path, review_digest = "digest:4" }, review = presentation(owner.document) })
-  assert(owner.version == 4 and owner.attached(), table.concat(notices:messages(), "\n"))
+  plan.commit(4)
+  assert(owner.version == 4 and owner.attached(), table.concat(plan.notices:messages(), "\n"))
   assert(comments.capture(review.buf)[1].source.body == "Keep this new feedback", "deletion lost newer typing")
   assert(vim.iter(owner.comment_state.range_list):any(function(range)
     return tostring(range.annotation.id) == "late" and range.compact
@@ -748,7 +779,7 @@ T["plan_test_delete"] = function()
   MiniTest.expect.equality(comments.source_line_at_cursor(review.buf), 1,
     { fail_reason = "the queued save moved the cursor away from the comment's source line" })
   assert(not vim.bo[review.buf].modified, "the queued save did not settle")
-  assert(opened == 1 and closed == 0, "subsequent deletion reopened the native document")
+  assert(plan.kept_document(), "subsequent deletion reopened the native document")
 end
 
 T["walkthrough head supports a local discussion and plan feedback"] = function()

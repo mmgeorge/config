@@ -1,21 +1,8 @@
+use super::{command_request, target_request};
 use forge_permissions::document::PermissionDecision;
 use forge_permissions::document::parse_permission_document;
-use forge_permissions::matcher::{CompiledPermissionDocument, PermissionRequest, PermissionTarget};
+use forge_permissions::matcher::{CompiledPermissionDocument, PermissionTarget};
 use forge_shell::shell::CommandShell;
-
-/// Evaluate one command with the same request shape used for provider approvals.
-fn command_request(command: &str, shell: CommandShell) -> PermissionRequest {
-    PermissionRequest {
-        id: "policy".into(),
-        provider: forge_provider_api::ProviderId::new("test").unwrap(),
-        subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-        reason: None,
-        target_list: vec![PermissionTarget::Command {
-            command: command.into(),
-            shell: Some(shell),
-        }],
-    }
-}
 
 fn compiled(source: &str) -> CompiledPermissionDocument {
     CompiledPermissionDocument::compile(parse_permission_document(source).unwrap(), "D:/repo")
@@ -174,16 +161,8 @@ fn git_adapter_preserves_explicit_context_rules() {
     }
 }
 
-/// Allow built-in tools by default while retaining explicit policy and resource checks.
 #[test]
-fn built_in_tools_default_to_allow_without_bypassing_saved_rules() {
-    let request = |target| PermissionRequest {
-        id: "built-in".into(),
-        provider: forge_provider_api::ProviderId::new("fixture").unwrap(),
-        subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-        reason: None,
-        target_list: vec![target],
-    };
+fn built_in_tools_default_to_allow_without_prompting() {
     let defaults = compiled(r#"{"permission":{}}"#);
     for name in [
         "lsp_status",
@@ -192,11 +171,18 @@ fn built_in_tools_default_to_allow_without_bypassing_saved_rules() {
         "goal_status",
     ] {
         let evaluation = defaults
-            .evaluate(&request(PermissionTarget::HostTool { name: name.into() }))
+            .evaluate(&target_request(PermissionTarget::HostTool {
+                name: name.into(),
+            }))
             .unwrap();
         assert_eq!(evaluation.decision, PermissionDecision::Allow);
         assert!(evaluation.pending_target_list.is_empty());
     }
+}
+
+#[test]
+fn built_in_defaults_do_not_grant_external_or_file_access() {
+    let defaults = compiled(r#"{"permission":{}}"#);
     for target in [
         PermissionTarget::Tool {
             target: "external_tool".into(),
@@ -209,10 +195,14 @@ fn built_in_tools_default_to_allow_without_bypassing_saved_rules() {
         },
     ] {
         assert_eq!(
-            defaults.evaluate(&request(target)).unwrap().decision,
+            defaults.evaluate(&target_request(target)).unwrap().decision,
             PermissionDecision::Ask
         );
     }
+}
+
+#[test]
+fn explicit_rules_override_built_in_tool_defaults() {
     let explicit = compiled(r#"{"permission":{"tool":{"lsp_*":"deny","harness_config":"ask"}}}"#);
     for (name, decision) in [
         ("lsp_status", PermissionDecision::Deny),
@@ -220,7 +210,9 @@ fn built_in_tools_default_to_allow_without_bypassing_saved_rules() {
     ] {
         assert_eq!(
             explicit
-                .evaluate(&request(PermissionTarget::HostTool { name: name.into() }))
+                .evaluate(&target_request(PermissionTarget::HostTool {
+                    name: name.into()
+                }))
                 .unwrap()
                 .decision,
             decision
@@ -234,13 +226,7 @@ fn unknown_operations_cannot_match_a_wildcard_allow() {
     let permission = compiled(
         r#"{"permission":{"tool":{"*":"allow"},"mcp":{"*":"allow"},"bash":{"*":"allow"}}}"#,
     );
-    let request = PermissionRequest {
-        id: "unknown".into(),
-        provider: forge_provider_api::ProviderId::new("fixture").unwrap(),
-        subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-        reason: None,
-        target_list: vec![PermissionTarget::Unknown],
-    };
+    let request = target_request(PermissionTarget::Unknown);
     assert_eq!(
         permission.evaluate(&request).unwrap().decision,
         PermissionDecision::Deny
@@ -273,16 +259,11 @@ fn nushell_script_files_retain_exact_rules_and_pipeline_denials() {
 fn specific_command_rules_override_catch_all_and_compounds_keep_denials() {
     let permission =
         compiled(r#"{"permission":{"bash":{"*":"deny","git":"allow","git push":"ask"}}}"#);
-    let mut request = PermissionRequest {
-        id: "1".into(),
-        provider: forge_provider_api::ProviderId::new("test")
-            .expect("static provider identity is valid"),
-        subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-        reason: None,
-        target_list: vec![PermissionTarget::Command {
-            command: String::new(),
+    let command_request = |command: &str| {
+        target_request(PermissionTarget::Command {
+            command: command.into(),
             shell: None,
-        }],
+        })
     };
     for (command, expected) in [
         ("git status", PermissionDecision::Allow),
@@ -290,20 +271,14 @@ fn specific_command_rules_override_catch_all_and_compounds_keep_denials() {
         ("git status && cargo test", PermissionDecision::Deny),
         ("git $(echo status)", PermissionDecision::Deny),
     ] {
-        request.target_list = vec![PermissionTarget::Command {
-            command: command.into(),
-            shell: None,
-        }];
+        let request = command_request(command);
         assert_eq!(
             permission.evaluate(&request).unwrap().decision,
             expected,
             "command: {command}"
         );
     }
-    request.target_list = vec![PermissionTarget::Command {
-        command: "git status".into(),
-        shell: None,
-    }];
+    let request = command_request("git status");
     assert_eq!(
         compiled(r#"{"permission":{"bash":{"*":"allow","git status":"deny"}}}"#)
             .evaluate(&request)

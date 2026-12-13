@@ -173,10 +173,20 @@ fn page(number: u64, updated: &str, cursor: Option<&str>) -> IssuePage {
     }
 }
 
+async fn assert_drained(service: &GithubService) {
+    assert_eq!(
+        service
+            .shutdown(Duration::from_secs(2))
+            .await
+            .unfinished_jobs,
+        0
+    );
+}
+
 #[tokio::test]
 async fn history_publishes_each_page_and_incremental_refresh_stops_at_high_water() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let (store, mut request) = request(root.path())?;
+    let (store, request) = request(root.path())?;
     let remote = Arc::new(RemoteFixture {
         page: Mutex::new(VecDeque::from([
             Ok(page(2, "2026-09-07T02:00:00Z", Some("second"))),
@@ -219,35 +229,41 @@ async fn history_publishes_each_page_and_incremental_refresh_stops_at_high_water
     assert!(remote.request.lock().unwrap()[2].incremental);
     assert!(remote.request.lock().unwrap()[2].cursor.is_none());
     assert_eq!(store.snapshot(SnapshotState::Open)?.issue_count, 1);
+    assert_drained(&service).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn automatic_refresh_restores_missing_snapshot_without_network_access() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (store, mut request) = request(root.path())?;
+    let remote = Arc::new(RemoteFixture::default());
+    remote
+        .page
+        .lock()
+        .unwrap()
+        .push_back(Ok(page(1, "2026-09-07T01:00:00Z", None)));
+    let service = GithubService::default();
+    service
+        .sync(remote.clone(), store.clone(), request.clone(), None)
+        .await?;
     request.manual = false;
-    assert!(
-        !service
+    for missing in [false, true] {
+        if missing {
+            std::fs::remove_file(&request.snapshot)?;
+        }
+        let outcome = service
             .sync(remote.clone(), store.clone(), request.clone(), None)
-            .await?
-            .refreshed
-    );
-    assert_eq!(remote.request.lock().unwrap().len(), 3);
-    std::fs::remove_file(&request.snapshot)?;
-    assert!(
-        !service
-            .sync(remote.clone(), store.clone(), request.clone(), None)
-            .await?
-            .refreshed
-    );
-    assert!(request.snapshot.exists());
-    assert_eq!(remote.request.lock().unwrap().len(), 3);
+            .await?;
+        assert!(!outcome.refreshed);
+        assert_eq!(remote.request.lock().unwrap().len(), 1);
+    }
     let published: serde_json::Value = serde_json::from_slice(&std::fs::read(&request.snapshot)?)?;
     assert_eq!(
         published["revision"].as_u64(),
         Some(store.read_state()?.revision)
     );
-    assert_eq!(
-        service
-            .shutdown(Duration::from_secs(2))
-            .await
-            .unfinished_jobs,
-        0
-    );
+    assert_drained(&service).await;
     Ok(())
 }
 
@@ -308,13 +324,7 @@ async fn failed_history_resumes_committed_cursor_and_repeated_cursor_does_not_co
         Some("resume")
     );
     assert!(store.read_state()?.open_historical_complete);
-    assert_eq!(
-        service
-            .shutdown(Duration::from_secs(2))
-            .await
-            .unfinished_jobs,
-        0
-    );
+    assert_drained(&service).await;
     Ok(())
 }
 
@@ -360,21 +370,9 @@ async fn remote_wait_and_abandoned_caller_retain_deletion_and_sync_exclusion() -
             .is_err()
     );
     service.close();
-    assert_eq!(
-        service
-            .shutdown(Duration::from_secs(2))
-            .await
-            .unfinished_jobs,
-        0
-    );
+    assert_drained(&service).await;
     assert!(RepositoryLease::deletion(&directory).is_ok());
-    assert_eq!(
-        independent
-            .shutdown(Duration::from_secs(2))
-            .await
-            .unfinished_jobs,
-        0
-    );
+    assert_drained(&independent).await;
     Ok(())
 }
 

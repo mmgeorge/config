@@ -142,7 +142,7 @@ T["stop_targets_only_the_highlighted_host_active_session"] = function()
   eq(#requests, 4)
 end
 
-T["session_picker"] = function()
+local function session_browser()
   local forge = require("forge")
   local controller = require("forge.views.harness.controller")
   local layout = require("forge.views.harness.layout")
@@ -228,7 +228,6 @@ T["session_picker"] = function()
   state.interaction = {}
   state.timeline = {}
   state.agent = { definition = {}, run = {}, turn = {} }
-  local original_transcript_buf = state.transcript_buf
   local input_host = dofile("nvim/lua/forge/tests/support/input.lua").new(state)
   local request_list
   local deleted_session_id = nil
@@ -295,12 +294,39 @@ T["session_picker"] = function()
     window_list = { state.transcript_win, state.composer_win },
     control_win = state.composer_win,
   })
-  assert(picker.is_open("sessions"), "session search picker should open")
-  eq(request_list[1].spec.params.scope, "repo", { fail_reason = "session search should default to the current workspace" })
   local active_picker = picker._state_for_test()
   local picker_bounds = require("forge.views.picker.layout").host_bounds(active_picker.spec.host.window_list)
   local expected_height = math.max(1, math.floor(picker_bounds.height * 0.35) - 2)
-  eq(vim.api.nvim_win_get_height(active_picker.win), expected_height)
+  ---@return string text of the float that previews the highlighted session, empty when none shows
+  local function preview_text()
+    for _, window in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      local window_config = vim.api.nvim_win_get_config(window)
+      if window_config.relative ~= "" and window_config.focusable == false and window ~= active_picker.win then
+        return buffer.text(vim.api.nvim_win_get_buf(window))
+      end
+    end
+    return ""
+  end
+  local function search(text)
+    if not active_picker.search_win then keymap.invoke("/", { buffer = active_picker.buf }) end
+    buffer.set(active_picker.search_buf, { text })
+    vim.api.nvim_exec_autocmds("TextChangedI", { buffer = active_picker.search_buf })
+  end
+  MiniTest.finally(function() pcall(picker.close, false) end)
+  return {
+    picker = picker, instance = active_picker, state = state, controller = controller,
+    entries = entry_list, interaction = interaction, expected_height = expected_height,
+    last_request = last_request, search = search, preview = preview_text,
+    defer = function() defer_preview = true return preview_callback_by_session end,
+    deleted = function() return deleted_session_id end,
+  }
+end
+
+T["session_tabs_share_a_fixed_session_column"] = function()
+  local browser = session_browser()
+  local active_picker = browser.instance
+  eq(browser.last_request("session.list").params.scope, "repo")
+  eq(vim.api.nvim_win_get_height(active_picker.win), browser.expected_height)
   eq(active_picker.spec.page_list[1].wrap_selection, false,
     { fail_reason = "session selection should stop at either end" })
   eq(vim.api.nvim_win_get_config(active_picker.win).title_pos, "left")
@@ -313,6 +339,12 @@ T["session_picker"] = function()
   end
   eq(vim.tbl_map(function(entry) return entry.columns[5] end, active_picker.spec.page_list[1].option_list),
     { "", "", "2" })
+  assert(buffer.line(active_picker.buf, 1):find("[Workspace]  All", 1, true))
+  eq(active_picker.spec.page_list[1].header_right, nil)
+end
+
+T["search_keeps_active_sessions_above_inactive_matches"] = function()
+  local active_picker = session_browser().instance
   local frame = require("forge.views.picker.layout").build(active_picker.spec.page_list[1], 1, 100)
   local activity_column, active_column, inactive_column
   for _, line in ipairs(frame.lines) do
@@ -322,8 +354,6 @@ T["session_picker"] = function()
   end
   assert(activity_column and active_column and inactive_column)
   eq({ active_column, inactive_column }, { activity_column, activity_column })
-  assert(buffer.line(active_picker.buf, 1):find("[Workspace]  All", 1, true))
-  eq(active_picker.spec.page_list[1].header_right, nil)
   assert(active_picker.spec.page_list[1].option_list[1].label:find("2 days ago", 1, true) == 1)
   assert(active_picker.spec.page_list[1].option_list[3].label:find("2 hours ago", 1, true) == 1)
   eq(active_picker.spec.page_list[1].option_list[3].columns[2], "2 hours ago")
@@ -335,7 +365,11 @@ T["session_picker"] = function()
   local matched = picker_state.page(active_picker.state, active_picker.spec).option_list
   eq(vim.tbl_map(function(entry) return entry.section end, matched), { "Active", "Active", "Inactive" },
     { fail_reason = "fuzzy scores must not move inactive matches above active matches" })
-  picker_state.set_query(active_picker.state, active_picker.spec, "")
+end
+
+T["empty_search_returns_focus_to_the_session_list"] = function()
+  local browser = session_browser()
+  local active_picker = browser.instance
   eq(vim.api.nvim_get_current_win(), active_picker.win, { fail_reason = "session picker should start on options" })
   eq(vim.api.nvim_get_mode().mode, "n", { fail_reason = "session picker should start in normal mode" })
   eq(active_picker.frame.search_start, nil, { fail_reason = "normal-mode session picker should hide the search row" })
@@ -344,7 +378,7 @@ T["session_picker"] = function()
   assert(search_mapping.callback ~= nil, "session picker should retain search access")
   search_mapping.callback()
   assert(active_picker.frame.search_start ~= nil, "entering search should reveal its row")
-  eq(vim.api.nvim_win_get_height(active_picker.win), expected_height)
+  eq(vim.api.nvim_win_get_height(active_picker.win), browser.expected_height)
   eq(vim.api.nvim_get_current_win(), active_picker.search_win, { fail_reason = "/ should focus session search" })
   vim.cmd("stopinsert")
   vim.api.nvim_exec_autocmds("InsertLeave", { buffer = active_picker.search_buf })
@@ -353,80 +387,101 @@ T["session_picker"] = function()
   eq(vim.api.nvim_get_current_win(), active_picker.win, { fail_reason = "empty search should return focus to options" })
   search_mapping.callback()
   assert(active_picker.search_win ~= nil, "search should reopen after the empty row disappears")
-  ---@return string text of the float that previews the highlighted session, empty when none shows
-  local function preview_text()
-    for _, window in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-      local window_config = vim.api.nvim_win_get_config(window)
-      if window_config.relative ~= "" and window_config.focusable == false and window ~= active_picker.win then
-        return buffer.text(vim.api.nvim_win_get_buf(window))
-      end
-    end
-    return ""
-  end
-  eq(vim.api.nvim_win_get_buf(state.transcript_win), original_transcript_buf,
-    { fail_reason = "session search must draw its preview over the transcript, not in its window" })
-  eq(preview_text(), "", { fail_reason = "the current session's own transcript needs no preview" })
-  buffer.set(active_picker.search_buf, { "gamma" })
-  vim.api.nvim_exec_autocmds("TextChangedI", { buffer = active_picker.search_buf })
+end
+
+T["live_updates_preserve_the_selected_preview_and_original_transcript"] = function()
+  local browser = session_browser()
+  local state, preview_text = browser.state, browser.preview
+  local original_transcript_buf = state.transcript_buf
+  eq(preview_text(), "")
+  browser.search("gamma")
   assert(preview_text():find("Preview Gamma migration", 1, true) ~= nil,
     "the highlighted session should be previewed over the transcript")
-  local live_record = interaction("active", "Live update while preview is open")
+  local live_record = browser.interaction("active", "Live update while preview is open")
   state.interaction = { live_record }
   state.timeline = { { kind = "exchange", id = live_record.id, created_at_ms = 1, exchange = live_record } }
-  controller.render(true)
+  browser.controller.render(true)
   eq(vim.api.nvim_win_get_buf(state.transcript_win), original_transcript_buf,
     { fail_reason = "background Harness renders keep the transcript in its window" })
   assert(preview_text():find("Preview Gamma migration", 1, true) ~= nil,
     "background Harness renders must not overwrite the visible session preview")
-  buffer.set(active_picker.search_buf, { "" })
-  vim.api.nvim_exec_autocmds("TextChangedI", { buffer = active_picker.search_buf })
-  keymap.invoke("J", { buffer = active_picker.search_buf })
-  eq(deleted_session_id, nil, { fail_reason = "J should refuse to delete the active session" })
-  assert(picker.is_open("sessions"), "refusing active-session deletion should keep search open")
+end
 
-  buffer.set(active_picker.search_buf, { "gamma" })
-  vim.api.nvim_exec_autocmds("TextChangedI", { buffer = active_picker.search_buf })
-  eq(vim.api.nvim_win_get_height(active_picker.win), expected_height,
-    { fail_reason = "filtering sessions should preserve the fixed picker height" })
-  assert(preview_text():find("Preview Gamma migration", 1, true) ~= nil,
-    "fuzzy filtering should preview the selected matching session")
-  eq(last_request("session.preview").params.session_id, "gamma",
-    { fail_reason = "same-provider preview must keep the candidate identity in params" })
-  eq(state.session.id, "active", { fail_reason = "preview must not resume its candidate" })
+T["a_nonempty_filter_survives_leaving_insert_mode_without_resuming"] = function()
+  local browser = session_browser()
+  local active_picker = browser.instance
+  browser.search("gamma")
+  eq(vim.api.nvim_win_get_height(active_picker.win), browser.expected_height)
+  eq(browser.last_request("session.preview").params.session_id, "gamma")
+  eq(browser.state.session.id, "active")
   vim.api.nvim_exec_autocmds("InsertLeave", { buffer = active_picker.search_buf })
-  vim.wait(20, function() return false end, 5)
+  local drained = false
+  vim.schedule(function() drained = true end)
+  wait_until(function() return drained end, "InsertLeave did not settle")
   assert(active_picker.search_win ~= nil and active_picker.frame.search_start ~= nil,
     "leaving a nonempty search should preserve the filter and input")
+end
 
-  defer_preview = true
-  local preview_owner = state.session
-  state.session = vim.tbl_extend("force", preview_owner, { id = "another-active-view" })
-  buffer.set(active_picker.search_buf, { "beta" })
-  vim.api.nvim_exec_autocmds("TextChangedI", { buffer = active_picker.search_buf })
-  state.session = preview_owner
-  buffer.set(active_picker.search_buf, { "gamma" })
-  vim.api.nvim_exec_autocmds("TextChangedI", { buffer = active_picker.search_buf })
-  preview_callback_by_session.gamma()
-  preview_callback_by_session.beta()
-  assert(preview_text():find("Preview Gamma migration", 1, true) ~= nil,
-    "an older asynchronous preview must not replace the latest selection")
-  defer_preview = false
+T["stale_preview_cannot_replace_the_latest_selection"] = function()
+  local browser = session_browser()
+  local state = browser.state
+  local pending = browser.defer()
+  local owner = state.session
+  state.session = vim.tbl_extend("force", owner, { id = "another-active-view" })
+  browser.search("beta")
+  state.session = owner
+  browser.search("gamma")
+  pending.gamma()
+  pending.beta()
+  assert(browser.preview():find("Preview Gamma migration", 1, true))
+end
 
+local function all_sessions()
+  local browser = session_browser()
+  browser.search("gamma")
   keymap.invoke("<Tab>", { mode = "i" })
+  local instance = browser.picker._state_for_test()
+  return browser, instance
+end
+
+T["session_tabs_preserve_independent_filters_and_preview_remote_history"] = function()
+  local browser, active_picker = all_sessions()
+  local last_request, picker, state = browser.last_request, browser.picker, browser.state
   eq(last_request("session.list").params.scope, "all", { fail_reason = "Tab should switch to all workspaces" })
-  active_picker = picker._state_for_test()
   eq(active_picker.state.page_index, 2)
   assert(buffer.line(active_picker.buf, 1):find("Workspace  [All]", 1, true))
   eq(#active_picker.spec.page_list[2].option_list, 4)
   eq(vim.tbl_map(function(entry) return entry.columns[5] end, active_picker.spec.page_list[2].option_list),
     { "", "", "", "2" })
+  local all_options = active_picker.spec.page_list[2].option_list
+  eq(vim.tbl_map(function(entry) return entry.columns[1] end, all_options), { "", "", "", "" })
+  eq(all_options[3].columns[3], "Remote review")
+  eq(active_picker.state.query_by_page.all, "",
+    { fail_reason = "All should have its own search query" })
+  vim.api.nvim_set_current_win(active_picker.win)
+  keymap.invoke("<Tab>")
+  eq(last_request("session.list").params.scope, "repo")
+  eq(active_picker.state.page_index, 1)
+  eq(active_picker.state.query_by_page.repo, "gamma",
+    { fail_reason = "returning to Workspace should restore its query" })
+  keymap.invoke("<Right>")
+  eq(active_picker.state.page_index, 2)
+  keymap.invoke("/")
+  buffer.set(active_picker.search_buf, { "remote" })
+  vim.api.nvim_exec_autocmds("TextChangedI", { buffer = active_picker.search_buf })
+  keymap.invoke("<CR>", { mode = "i" })
+  assert(picker.is_open("sessions"), "cross-repository history should preview without resuming")
+  eq(state.session.id, "active", { fail_reason = "cross-repository Enter should preserve the active session" })
+end
+
+T["pinning_advances_to_the_next_session_in_the_original_browse_order"] = function()
+  local browser, active_picker = all_sessions()
+  local last_request = browser.last_request
+  local picker_state = require("forge.views.picker.state")
   local function session_ids()
     return vim.tbl_map(function(entry) return entry.id end, active_picker.spec.page_list[2].option_list)
   end
   eq(session_ids(), { "active", "gamma", "remote", "beta" })
-  local all_options = active_picker.spec.page_list[2].option_list
-  eq(vim.tbl_map(function(entry) return entry.columns[1] end, all_options), { "", "", "", "" })
-  eq(all_options[3].columns[3], "Remote review")
   vim.api.nvim_set_current_win(active_picker.win)
   -- Pinning advances past the selected row in the order the user was browsing.
   keymap.invoke("<Down>", { buffer = active_picker.buf })
@@ -447,36 +502,31 @@ T["session_picker"] = function()
   eq(last_request("session.pin.set").params, { session_id = "beta", pinned = true })
   eq(session_ids(), { "active", "gamma", "beta", "remote" })
   eq(picker_state.selected_option(active_picker.state, active_picker.spec).id, "remote")
-  eq(active_picker.state.query_by_page.all, "",
-    { fail_reason = "All should have its own search query" })
-  vim.api.nvim_set_current_win(active_picker.win)
-  keymap.invoke("<Tab>")
-  eq(last_request("session.list").params.scope, "repo")
-  eq(active_picker.state.page_index, 1)
-  eq(active_picker.state.query_by_page.repo, "gamma",
-    { fail_reason = "returning to Workspace should restore its query" })
-  keymap.invoke("<Right>")
-  eq(active_picker.state.page_index, 2)
-  keymap.invoke("/")
-  buffer.set(active_picker.search_buf, { "remote" })
-  vim.api.nvim_exec_autocmds("TextChangedI", { buffer = active_picker.search_buf })
-  keymap.invoke("<CR>", { mode = "i" })
-  assert(picker.is_open("sessions"), "cross-repository history should preview without resuming")
-  eq(state.session.id, "active", { fail_reason = "cross-repository Enter should preserve the active session" })
-  buffer.set(active_picker.search_buf, { "gamma" })
-  vim.api.nvim_exec_autocmds("TextChangedI", { buffer = active_picker.search_buf })
+end
+
+T["deletion_refuses_the_active_session_and_keeps_the_original_owner"] = function()
+  local browser = session_browser()
+  local active_picker, state = browser.instance, browser.state
+  browser.search("")
+  keymap.invoke("J", { buffer = active_picker.search_buf })
+  eq(browser.deleted(), nil)
+  eq(browser.picker.is_open("sessions"), true)
+  browser.search("gamma")
   local picker_owner = state.session
   state.session = vim.tbl_extend("force", picker_owner, { id = "another-active-view" })
   keymap.invoke("J", { buffer = active_picker.search_buf })
   state.session = picker_owner
-  eq(deleted_session_id, "gamma", { fail_reason = "J should delete the filtered session" })
-  eq(last_request("session.delete").session_id, "active",
+  eq(browser.deleted(), "gamma", { fail_reason = "J should delete the filtered session" })
+  eq(browser.last_request("session.delete").session_id, "active",
     { fail_reason = "deletion must retain the picker owner's context instead of the deletion target" })
-  assert(picker.is_open("sessions"), "deletion should keep the session search open")
+  assert(browser.picker.is_open("sessions"), "deletion should keep the session search open")
+end
 
-  active_picker = picker._state_for_test()
-  buffer.set(active_picker.search_buf, { "beta" })
-  vim.api.nvim_exec_autocmds("TextChangedI", { buffer = active_picker.search_buf })
+T["resuming_here_then_opening_a_new_tab_preserves_the_original_draft"] = function()
+  local browser = session_browser()
+  local original_transcript_buf = browser.state.transcript_buf
+  local picker, session = browser.picker, require("forge.session")
+  browser.search("beta")
   local original_tab = vim.api.nvim_get_current_tabpage()
   local original_tab_count = #vim.api.nvim_list_tabpages()
   keymap.invoke("<CR>", { mode = "i" })
@@ -491,11 +541,11 @@ T["session_picker"] = function()
   eq(vim.api.nvim_buf_is_valid(original_transcript_buf), true,
     { fail_reason = "the session left behind keeps its transcript" })
 
-  entry_list[#entry_list + 1] = { id = "tab-target", name = "New tab target", workspace = workspace, provider = "mock" }
+  table.insert(browser.entries, { id = "tab-target", name = "New tab target", workspace = vim.fn.getcwd(), provider = "mock" })
   buffer.set(resumed.composer_buf, { "Keep this draft" })
-  session_picker.open({ transcript_win = resumed.transcript_win,
+  require("forge.views.harness.session_picker").open({ transcript_win = resumed.transcript_win,
     window_list = { resumed.transcript_win, resumed.composer_win }, control_win = resumed.composer_win })
-  active_picker = picker._state_for_test()
+  local active_picker = picker._state_for_test()
   keymap.invoke("/", { buffer = active_picker.buf })
   buffer.set(active_picker.search_buf, { "New tab target" })
   vim.api.nvim_exec_autocmds("TextChangedI", { buffer = active_picker.search_buf })

@@ -2,11 +2,11 @@ use forge_provider_api::catalog::SkillDefinition;
 use forge_provider_runtime::profile::{ProfileError, ResourceProfile};
 use std::path::Path;
 
-/// Preserve the named selection problem without exposing filesystem error details.
+use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
+
+/// Preserve the named selection problem.
 #[test]
 fn startup_diagnostic_skill_profile_rejection() {
-    use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
-
     let operation = ProviderOperation::ThreadOpen;
     let invalid = skill("invalid\x1b", Path::new("skills/example/SKILL.md"), true);
     let root = tempfile::tempdir().unwrap();
@@ -34,6 +34,11 @@ fn startup_diagnostic_skill_profile_rejection() {
             if failure.kind() == ProviderFailureKind::Rejected && failure.operation() == operation)
         );
     }
+}
+
+#[test]
+fn profile_permission_denials_do_not_expose_private_paths() {
+    let operation = ProviderOperation::ThreadOpen;
     let error = ProfileError::Io(std::io::Error::new(
         std::io::ErrorKind::PermissionDenied,
         "/private/fixture-path",

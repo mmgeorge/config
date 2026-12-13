@@ -291,6 +291,8 @@ async fn manual_compaction_reports_its_owner_once_and_the_refusal_in_the_cli_wor
 #[derive(Clone)]
 enum HelperBehavior {
     CompleteTurn,
+    NullAttribution,
+    UnsupportedAttribution,
     StalledTurn,
     InheritedCheckpoint,
     /// Create `notes/wave.txt` in the binding's workspace and report a notification type the
@@ -335,17 +337,44 @@ async fn thread_rename_uses_copilot_session_name() -> Result<()> {
     Ok(())
 }
 
-/// Read the bound SDK session's attribution and use a complete fallback on older runtimes.
+async fn inspect_context(
+    behavior: HelperBehavior,
+    expected_calls: &[&str],
+) -> Result<forge_provider_api::context::ContextBreakdown> {
+    let (provider, opened, _root, peer) = opened_fixture(behavior).await;
+    let report = provider
+        .context_breakdown(context("inspect-context"), &opened.binding.id)
+        .await?
+        .expect("context report");
+    let native = opened
+        .binding
+        .provider_session_id
+        .as_ref()
+        .expect("native session");
+    let requests = peer.requests();
+    let mut metadata = Vec::new();
+    for request in &requests {
+        let method = request["method"].as_str().unwrap();
+        assert_ne!(method, "session.send");
+        if method.starts_with("session.metadata.") {
+            assert_eq!(request["params"]["sessionId"], native.as_str());
+            metadata.push(method);
+        }
+    }
+    assert_eq!(metadata, expected_calls);
+    provider.shutdown(context("context-shutdown")).await?;
+    Ok(report)
+}
+
 #[tokio::test]
 async fn context_inspection_reads_copilot_attribution() -> Result<()> {
     use forge_provider_api::context::{ContextPresence, ContextSection, ContextSource};
 
-    let (provider, opened, _root, peer) = opened_fixture(HelperBehavior::CompleteTurn).await;
-    let binding = &opened.binding.id;
-    let report = provider
-        .context_breakdown(context("context-rich"), binding)
-        .await?
-        .expect("rich report");
+    let report = inspect_context(
+        HelperBehavior::CompleteTurn,
+        &["session.metadata.getContextAttribution"],
+    )
+    .await?;
     assert_eq!((report.usage.used, report.usage.size), (174, 1000));
     let category = |section| {
         report
@@ -374,12 +403,24 @@ async fn context_inspection_reads_copilot_attribution() -> Result<()> {
     assert_eq!(rollup.entries[0].label, "Tools plugin");
     assert_eq!(rollup.entries[0].entries[0].label, "Search");
     assert_eq!(rollup.entries[0].entries[0].entries[0].tokens, Some(3));
+    Ok(())
+}
 
-    for id in ["context-null", "context-unsupported"] {
-        let report = provider
-            .context_breakdown(context(id), binding)
-            .await?
-            .expect("aggregate report");
+#[tokio::test]
+async fn absent_or_unsupported_attribution_uses_aggregate_context_without_inventing_entries()
+-> Result<()> {
+    for behavior in [
+        HelperBehavior::NullAttribution,
+        HelperBehavior::UnsupportedAttribution,
+    ] {
+        let report = inspect_context(
+            behavior,
+            &[
+                "session.metadata.getContextAttribution",
+                "session.metadata.contextInfo",
+            ],
+        )
+        .await?;
         assert_eq!((report.usage.used, report.usage.size), (92, 800));
         assert_eq!(report.categories[0].tokens, 42);
         assert_eq!(report.categories[2].tokens, 19);
@@ -391,55 +432,14 @@ async fn context_inspection_reads_copilot_attribution() -> Result<()> {
                 .all(|category| category.entries.is_empty())
         );
     }
-    let requests = peer.requests();
-    assert!(
-        requests
-            .iter()
-            .all(|request| request["method"] != "session.send")
-    );
-    let metadata: Vec<_> = requests
-        .iter()
-        .filter(|request| {
-            request["method"]
-                .as_str()
-                .unwrap()
-                .starts_with("session.metadata.")
-        })
-        .collect();
-    assert_eq!(
-        metadata
-            .iter()
-            .map(|request| request["method"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        [
-            "session.metadata.getContextAttribution",
-            "session.metadata.getContextAttribution",
-            "session.metadata.contextInfo",
-            "session.metadata.getContextAttribution",
-            "session.metadata.contextInfo",
-        ]
-    );
-    let native = opened
-        .binding
-        .provider_session_id
-        .as_ref()
-        .expect("native session");
-    assert!(
-        metadata
-            .iter()
-            .all(|request| request["params"]["sessionId"] == native.as_str())
-    );
-    provider.shutdown(context("context-shutdown")).await?;
     Ok(())
 }
 
-/// Both attempts translate the selected native event to the same exclusive successor.
 #[tokio::test]
-async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event() -> anyhow::Result<()>
-{
+async fn checkpoint_lookup_rejects_foreign_history_and_delegated_events() -> Result<()> {
     use anyhow::Context;
 
-    let (provider, opened, root, peer) = opened_fixture(HelperBehavior::InheritedCheckpoint).await;
+    let (provider, opened, _root, peer) = opened_fixture(HelperBehavior::InheritedCheckpoint).await;
     let binding = &opened.binding.id;
     let history = opened
         .binding
@@ -475,14 +475,60 @@ async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event() -
             .thread_contains_checkpoint(context("checkpoint"), binding, history, &checkpoint)
             .await?
     );
+    assert_eq!(
+        peer.requests()
+            .iter()
+            .filter(|row| row["method"] == "session.eventLog.read")
+            .count(),
+        4
+    );
+    provider.shutdown(context("lookup-shutdown")).await?;
+    Ok(())
+}
 
-    let configuration = configuration();
-    let target = forge_provider_api::ForkTarget {
+fn inherited_target(root: &std::path::Path) -> forge_provider_api::ForkTarget {
+    forge_provider_api::ForkTarget {
         thread_id: forge_provider_api::testing::root_thread("inherited-fork-target"),
-        workspace: root.path().to_string_lossy().into_owned(),
-        configuration,
+        workspace: root.to_string_lossy().into_owned(),
+        configuration: configuration(),
         system_instructions: String::new(),
-    };
+    }
+}
+
+async fn attach_persisted_history(
+    provider: &CopilotProvider,
+    root: &std::path::Path,
+) -> Result<test_peer::SdkPeer> {
+    let (reader, writer, persisted_peer) = test_peer::streams(|request| {
+        let reply = match request["method"].as_str().unwrap() {
+            "status.get" => json!({"version":"1.0.103"}),
+            "sessions.readPersistedEvents" => fork_history_page(&request["params"]["cursor"]),
+            "sessions.fork" => json!({"sessionId":"retried-copilot-history"}),
+            method => panic!("unexpected checkpoint retry request: {method}"),
+        };
+        vec![test_peer::response(request, reply)]
+    });
+    provider
+        .attach_streams(None, reader, writer, root.to_owned(), None)
+        .await?;
+    Ok(persisted_peer)
+}
+
+/// Both attempts translate the selected native event to the same exclusive successor.
+#[tokio::test]
+async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event() -> anyhow::Result<()>
+{
+    use anyhow::Context;
+
+    let (provider, opened, root, peer) = opened_fixture(HelperBehavior::InheritedCheckpoint).await;
+    let binding = &opened.binding.id;
+    let history = opened
+        .binding
+        .provider_session_id
+        .as_ref()
+        .context("fixture has no history")?;
+    let checkpoint = forge_provider_api::CheckpointId::new("inherited-checkpoint")?;
+    let target = inherited_target(root.path());
     let forked = provider
         .thread_fork(
             context("inherited-fork"),
@@ -501,37 +547,9 @@ async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event() -
         "forked-copilot-history"
     );
     let requests = peer.requests();
-    assert_fork_requests(&requests, "session.eventLog.read", history.as_str(), 6);
+    assert_fork_requests(&requests, "session.eventLog.read", history.as_str(), 2);
 
-    let (reader, writer, persisted_peer) = test_peer::streams(|request| {
-        let reply = match request["method"].as_str().unwrap() {
-            "status.get" => json!({"version":"1.0.103"}),
-            "sessions.readPersistedEvents" => fork_history_page(&request["params"]["cursor"]),
-            "sessions.fork" => json!({"sessionId":"retried-copilot-history"}),
-            method => panic!("unexpected checkpoint retry request: {method}"),
-        };
-        vec![test_peer::response(request, reply)]
-    });
-    provider
-        .attach_streams(None, reader, writer, root.path().to_owned(), None)
-        .await?;
-    let tip = SessionForkRequest {
-        source: ForkSource::Checkpoint {
-            provider_session_id: history.clone(),
-            checkpoint: forge_provider_api::CheckpointId::new("later-prompt")?,
-        },
-        target: target.clone(),
-    };
-    provider
-        .thread_fork(context("guarded-tip"), tip.clone())
-        .await?;
-    let tip_requests = peer.requests();
-    let tip_fork = tip_requests[requests.len()..]
-        .iter()
-        .find(|row| row["method"] == "sessions.fork")
-        .context("the ready tip was forked through the live binding")?;
-    assert_eq!(tip_fork["params"]["sessionId"], history.as_str());
-    assert!(tip_fork["params"].get("toEventId").is_none());
+    let persisted_peer = attach_persisted_history(&provider, root.path()).await?;
     provider
         .thread_close(context("inherited-source-close"), binding)
         .await?;
@@ -559,7 +577,44 @@ async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event() -
         history.as_str(),
         2,
     );
+    provider
+        .shutdown(context("inherited-fork-shutdown"))
+        .await?;
+    Ok(())
+}
 
+#[tokio::test]
+async fn tip_fork_requires_a_live_binding_to_guard_the_source() -> Result<()> {
+    use anyhow::Context;
+
+    let (provider, opened, root, peer) = opened_fixture(HelperBehavior::InheritedCheckpoint).await;
+    let binding = &opened.binding.id;
+    let history = opened
+        .binding
+        .provider_session_id
+        .as_ref()
+        .context("fixture has no history")?;
+    let persisted_peer = attach_persisted_history(&provider, root.path()).await?;
+    let tip = SessionForkRequest {
+        source: ForkSource::Checkpoint {
+            provider_session_id: history.clone(),
+            checkpoint: forge_provider_api::CheckpointId::new("later-prompt")?,
+        },
+        target: inherited_target(root.path()),
+    };
+    provider
+        .thread_fork(context("guarded-tip"), tip.clone())
+        .await?;
+    let tip_requests = peer.requests();
+    let tip_fork = tip_requests
+        .iter()
+        .find(|row| row["method"] == "sessions.fork")
+        .context("the ready tip was forked through the live binding")?;
+    assert_eq!(tip_fork["params"]["sessionId"], history.as_str());
+    assert!(tip_fork["params"].get("toEventId").is_none());
+    provider
+        .thread_close(context("inherited-source-close"), binding)
+        .await?;
     let unreserved_tip = provider.thread_fork(context("unreserved-tip"), tip).await;
     assert!(
         matches!(unreserved_tip, Err(ProviderError::Failure { failure: error, .. })
@@ -571,11 +626,9 @@ async fn inherited_checkpoint_fork_and_retry_include_the_last_selected_event() -
             .iter()
             .filter(|row| row["method"] == "sessions.fork")
             .count(),
-        1
+        0
     );
-    provider
-        .shutdown(context("inherited-fork-shutdown"))
-        .await?;
+    provider.shutdown(context("tip-shutdown")).await?;
     Ok(())
 }
 
@@ -1017,7 +1070,7 @@ async fn opened_fixture(
         .replace('\\', "/");
     let mut send_count = 0_usize;
     let mut compaction_count = 0_usize;
-    let mut context_query_count = 0_usize;
+
     let spill_directory = matches!(helper_behavior, HelperBehavior::CreatedFileWithSpill)
         .then(|| SpillDirectory::new().unwrap());
     let spill_path = spill_directory.as_ref().map(|directory| {
@@ -1028,30 +1081,27 @@ async fn opened_fixture(
 
     support::open(root,spill_directory,move |request| {
         let result = match request["method"].as_str().unwrap() {
-            "session.metadata.getContextAttribution" => {
-                context_query_count += 1;
-                match context_query_count {
-                    1 => json!({"contextAttribution": {
-                        "totalTokens":174,"limit":1000,"promptTokenLimit":950,
-                        "bufferTokens":50,"compactionThreshold":850,
-                        "modelId":"auto","modelSource":"selected","compactions":{"count":0},
-                        "categories":{"messages":120,"systemPrompt":21,"customInstructions":14,
-                            "systemTools":9,"mcpTools":10,"freeSpace":776,"buffer":50},
-                        "entries":[
-                            {"id":"skill:review","kind":"skill","label":"Review","tokens":8},
-                            {"id":"mcpServer:files","kind":"mcpServer","label":"Files","tokens":4},
-                            {"id":"plugin:tools","kind":"plugin","label":"Tools plugin","tokens":6},
-                            {"id":"mcpServer:search","kind":"mcpServer","label":"Search","tokens":6,"parentId":"plugin:tools"},
-                            {"id":"mcpTool:search:find","kind":"mcpTool","label":"Find","tokens":3,"parentId":"mcpServer:search"}
-                        ]
-                    }}),
-                    2 => json!({"contextAttribution":null}),
-                    _ => {
-                        return vec![json!({"jsonrpc":"2.0","id":request["id"],
-                        "error":{"code":-32601,"message":"Method not found"}})];
-                    }
+            "session.metadata.getContextAttribution" => match &helper_behavior {
+                HelperBehavior::NullAttribution => json!({"contextAttribution":null}),
+                HelperBehavior::UnsupportedAttribution => {
+                    return vec![json!({"jsonrpc":"2.0","id":request["id"],
+                    "error":{"code":-32601,"message":"Method not found"}})];
                 }
-            }
+                _ => json!({"contextAttribution": {
+                    "totalTokens":174,"limit":1000,"promptTokenLimit":950,
+                    "bufferTokens":50,"compactionThreshold":850,
+                    "modelId":"auto","modelSource":"selected","compactions":{"count":0},
+                    "categories":{"messages":120,"systemPrompt":21,"customInstructions":14,
+                        "systemTools":9,"mcpTools":10,"freeSpace":776,"buffer":50},
+                    "entries":[
+                        {"id":"skill:review","kind":"skill","label":"Review","tokens":8},
+                        {"id":"mcpServer:files","kind":"mcpServer","label":"Files","tokens":4},
+                        {"id":"plugin:tools","kind":"plugin","label":"Tools plugin","tokens":6},
+                        {"id":"mcpServer:search","kind":"mcpServer","label":"Search","tokens":6,"parentId":"plugin:tools"},
+                        {"id":"mcpTool:search:find","kind":"mcpTool","label":"Find","tokens":3,"parentId":"mcpServer:search"}
+                    ]
+                }}),
+            },
             "session.metadata.contextInfo" => {
                 assert_eq!(request["params"]["promptTokenLimit"], 0);
                 assert_eq!(request["params"]["outputTokenLimit"], 0);

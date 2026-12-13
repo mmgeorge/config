@@ -5,6 +5,7 @@ mod support;
 use async_trait::async_trait;
 use forge_provider_antigravity::{AcpProvider, AcpStreams};
 use forge_provider_api::ProviderError;
+use forge_provider_api::session::{SteeringDelivery, SteeringRequest};
 use forge_provider_api::submission::InputReceipt;
 use serde_json::json;
 use std::sync::Arc;
@@ -168,6 +169,49 @@ fn fixture_prompt_with_receipt(
     }
 }
 
+fn steering_request(
+    scope: forge_provider_api::InvocationScope,
+    text: &str,
+    delivery: SteeringDelivery,
+) -> SteeringRequest {
+    SteeringRequest {
+        scope,
+        delivery,
+        dispatch: None,
+        input: forge_provider_api::forge::TurnInput::user(
+            forge_provider_api::input::PromptInput::Text(text.into()),
+        ),
+        attachments: Default::default(),
+    }
+}
+
+fn prompt_count(fixture: &WireFixture) -> usize {
+    fixture
+        .peer
+        .requests()
+        .iter()
+        .filter(|request| request["method"] == "session/prompt")
+        .count()
+}
+
+async fn turn_outcome(
+    opened: &mut forge_provider_api::OpenedSession,
+) -> forge_provider_api::turn::TurnOutcome {
+    loop {
+        let envelope = opened.events.recv().await.unwrap().unwrap();
+        match envelope.event {
+            forge_provider_api::ProviderEvent::Turn {
+                event: forge_provider_api::TurnEvent::Completed(completed),
+                ..
+            } => return completed.result().outcome(),
+            forge_provider_api::ProviderEvent::Provider {
+                event: forge_provider_api::ProviderConnectionEvent::Unavailable(unavailable),
+            } => panic!("the turn failed: {}", unavailable.failure),
+            _ => {}
+        }
+    }
+}
+
 /// Drive an ordinary prompt through the production adapter and collect its terminal event.
 async fn send_instruction_fixture_prompt(
     provider: &AcpProvider,
@@ -183,19 +227,7 @@ async fn send_instruction_fixture_prompt(
         .turn_start(operation_context(), &opened.binding.id, request)
         .await
         .unwrap();
-    loop {
-        let envelope = opened.events.recv().await.unwrap().unwrap();
-        match envelope.event {
-            forge_provider_api::ProviderEvent::Turn {
-                event: forge_provider_api::TurnEvent::Completed(_),
-                ..
-            } => break,
-            forge_provider_api::ProviderEvent::Provider {
-                event: forge_provider_api::ProviderConnectionEvent::Unavailable(unavailable),
-            } => panic!("the instruction turn failed: {}", unavailable.failure),
-            _ => {}
-        }
-    }
+    turn_outcome(opened).await;
     // Await collection before trying to admit the next prompt on this binding.
     provider
         .turn_interrupt(
@@ -339,15 +371,7 @@ async fn agent_activity_accepts_a_running_prompt_before_its_reply() {
         futures_util::poll!(&mut prompt).is_pending(),
         "the native request must still be running when its prompt is accepted",
     );
-    assert_eq!(
-        fixture
-            .peer
-            .requests()
-            .iter()
-            .filter(|request| request["method"] == "session/prompt")
-            .count(),
-        1,
-    );
+    assert_eq!(prompt_count(&fixture), 1,);
 
     // The held peer answers the prompt as cancelled once it receives `session/cancel`.
     let (interrupted, _) = tokio::join!(
@@ -409,7 +433,6 @@ async fn prompt_reaped_before_agent_activity_stays_uncertain() {
 #[tokio::test(start_paused = true)]
 async fn activity_after_a_steer_does_not_accept_the_steer() {
     use forge_provider_api::provider::Provider;
-    use forge_provider_api::session::{SteeringDelivery, SteeringRequest};
 
     let (fixture, provider, mut opened) = provider_fixture("held", "").await;
     let binding = opened.binding.id.clone();
@@ -423,17 +446,13 @@ async fn activity_after_a_steer_does_not_accept_the_steer() {
     let mut steer = Box::pin(provider.turn_steer(
         operation_context(),
         &binding,
-        SteeringRequest {
+        steering_request(
             scope,
-            delivery: SteeringDelivery::Tracked {
+            "steer",
+            SteeringDelivery::Tracked {
                 receipt: steer_receipt.clone(),
             },
-            dispatch: None,
-            input: forge_provider_api::forge::TurnInput::user(
-                forge_provider_api::input::PromptInput::Text("steer".into()),
-            ),
-            attachments: Default::default(),
-        },
+        ),
     ));
     // The peer streams a second answer chunk when it receives the steer, then holds it.
     loop {
@@ -458,15 +477,7 @@ async fn activity_after_a_steer_does_not_accept_the_steer() {
         let steer_receipt = steer_receipt.state.lock().unwrap();
         assert!(steer_receipt.sending && !steer_receipt.accepted && !steer_receipt.rejected);
     }
-    assert_eq!(
-        fixture
-            .peer
-            .requests()
-            .iter()
-            .filter(|request| request["method"] == "session/prompt")
-            .count(),
-        2,
-    );
+    assert_eq!(prompt_count(&fixture), 2,);
 
     provider
         .thread_terminate(operation_context(), &binding)
@@ -491,7 +502,6 @@ async fn only_accepted_steers_echo_on_their_original_turn() {
 
 async fn assert_steer_echo(mode: &str, expected_echoes: usize) {
     use forge_provider_api::provider::Provider;
-    use forge_provider_api::session::{SteeringDelivery, SteeringRequest};
     use forge_provider_api::{ItemCompletion, ItemEvent, ItemStart, ProviderEvent, TurnEvent};
 
     let (_fixture, provider, mut opened) = provider_fixture(mode, "").await;
@@ -508,17 +518,13 @@ async fn assert_steer_echo(mode: &str, expected_echoes: usize) {
         .turn_steer(
             operation_context(),
             &binding,
-            SteeringRequest {
+            steering_request(
                 scope,
-                delivery: SteeringDelivery::Tracked {
+                "steered draft",
+                SteeringDelivery::Tracked {
                     receipt: receipt.clone(),
                 },
-                dispatch: None,
-                input: forge_provider_api::forge::TurnInput::user(
-                    forge_provider_api::input::PromptInput::Text("steered draft".into()),
-                ),
-                attachments: Default::default(),
-            },
+            ),
         )
         .await
         .unwrap();
@@ -576,7 +582,6 @@ async fn assert_steer_echo(mode: &str, expected_echoes: usize) {
 #[tokio::test]
 async fn unsupported_attachment_does_not_poison_a_running_prompt() {
     use forge_provider_api::provider::Provider;
-    use forge_provider_api::session::{SteeringDelivery, SteeringRequest};
 
     let (fixture, provider, mut opened) = provider_fixture("attachment_steer", "").await;
     let binding = opened.binding.id.clone();
@@ -602,31 +607,23 @@ async fn unsupported_attachment_does_not_poison_a_running_prompt() {
     }
 
     let receipt = FixtureReceipt::named("unsupported attachment");
+    let mut image = steering_request(
+        scope.clone(),
+        "see the image",
+        SteeringDelivery::Tracked {
+            receipt: receipt.clone(),
+        },
+    );
+    image.attachments = vec![forge_provider_api::input::FileAttachment {
+        path: fixture.directory.path().join("image.png"),
+        label: "image.png".into(),
+        media_type: "image/png".into(),
+        contents: forge_provider_api::input::AttachmentContents::InlineImage(Arc::new(vec![1_u8])),
+        context: "image context".into(),
+    }]
+    .into();
     let rejected = provider
-        .turn_steer(
-            operation_context(),
-            &binding,
-            SteeringRequest {
-                scope: scope.clone(),
-                delivery: SteeringDelivery::Tracked {
-                    receipt: receipt.clone(),
-                },
-                dispatch: None,
-                input: forge_provider_api::forge::TurnInput::user(
-                    forge_provider_api::input::PromptInput::Text("see the image".into()),
-                ),
-                attachments: vec![forge_provider_api::input::FileAttachment {
-                    path: fixture.directory.path().join("image.png"),
-                    label: "image.png".into(),
-                    media_type: "image/png".into(),
-                    contents: forge_provider_api::input::AttachmentContents::InlineImage(Arc::new(
-                        vec![1_u8],
-                    )),
-                    context: "image context".into(),
-                }]
-                .into(),
-            },
-        )
+        .turn_steer(operation_context(), &binding, image)
         .await;
     assert!(matches!(
         rejected,
@@ -643,49 +640,18 @@ async fn unsupported_attachment_does_not_poison_a_running_prompt() {
         .turn_steer(
             operation_context(),
             &binding,
-            SteeringRequest {
-                scope,
-                delivery: SteeringDelivery::Context,
-                dispatch: None,
-                input: forge_provider_api::forge::TurnInput::user(
-                    forge_provider_api::input::PromptInput::Text("finish".into()),
-                ),
-                attachments: Default::default(),
-            },
+            steering_request(scope, "finish", SteeringDelivery::Context),
         )
         .await
         .unwrap();
     primary.await.unwrap();
-    loop {
-        let envelope = opened.events.recv().await.unwrap().unwrap();
-        match envelope.event {
-            forge_provider_api::ProviderEvent::Turn {
-                event: forge_provider_api::TurnEvent::Completed(completed),
-                ..
-            } => {
-                assert_eq!(
-                    completed.result().outcome(),
-                    forge_provider_api::turn::TurnOutcome::Completed {
-                        stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-                    },
-                );
-                break;
-            }
-            forge_provider_api::ProviderEvent::Provider {
-                event: forge_provider_api::ProviderConnectionEvent::Unavailable(unavailable),
-            } => panic!("the primary failed: {}", unavailable.failure),
-            _ => {}
-        }
-    }
     assert_eq!(
-        fixture
-            .peer
-            .requests()
-            .iter()
-            .filter(|request| request["method"] == "session/prompt")
-            .count(),
-        2,
+        turn_outcome(&mut opened).await,
+        forge_provider_api::turn::TurnOutcome::Completed {
+            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+        },
     );
+    assert_eq!(prompt_count(&fixture), 2,);
     provider
         .thread_close(operation_context(), &binding)
         .await
@@ -921,15 +887,7 @@ async fn provider_error_message_acp_prompt() {
         assert_eq!(failure.kind(), kind);
         assert_eq!(error.message(), Some("Native prompt error λ\nsecond line"));
         assert!(!error.to_string().contains("fixture-private"));
-        assert_eq!(
-            fixture
-                .peer
-                .requests()
-                .iter()
-                .filter(|request| request["method"] == "session/prompt")
-                .count(),
-            1
-        );
+        assert_eq!(prompt_count(&fixture), 1);
         provider
             .thread_close(operation_context(), &opened.binding.id)
             .await

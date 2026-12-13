@@ -10,7 +10,9 @@ async fn history(client: &mut Client, session: &str) -> Result<Vec<Value>> {
 }
 
 async fn fork_choices(client: &mut Client, session: &str) -> Result<Vec<Value>> {
-    let options = client.call(Some(session), "session.fork.turn.list", json!({})).await?;
+    let options = client
+        .call(Some(session), "session.fork.turn.list", json!({}))
+        .await?;
     serde_json::from_value(options).context("missing fork choices")
 }
 
@@ -74,13 +76,7 @@ async fn nested_fork_uses_inherited_checkpoint_until_its_own_turn_finishes() -> 
             json!({"session_id":test.session}),
         )
         .await?;
-    let retained = fork(
-        &mut test.client,
-        &test.store,
-        &latest,
-        at_turn(&options[0]),
-    )
-    .await?;
+    let retained = fork(&mut test.client, &test.store, &latest, at_turn(&options[0])).await?;
     assert_eq!(history(&mut test.client, &retained).await?, completed);
     test.shutdown().await
 }
@@ -104,19 +100,10 @@ async fn selected_fork_prefix_survives_undo_and_limits_future_choices() -> Resul
         history(&mut test.client, &test.session).await?,
         expected[..1]
     );
-    let nested = fork(
-        &mut test.client,
-        &test.store,
-        &branch,
-        at_turn(&options[1]),
-    )
-    .await?;
+    let nested = fork(&mut test.client, &test.store, &branch, at_turn(&options[1])).await?;
     assert_eq!(history(&mut test.client, &nested).await?, expected[..2]);
     let listed = fork_choices(&mut test.client, &nested).await?;
-    assert_eq!(
-        listed,
-        &options[..2]
-    );
+    assert_eq!(listed, &options[..2]);
     for (exchange, turn, error) in [(2, 2, "outside session"), (0, 1, "visible history")] {
         let refusal = test.client.call(Some(&nested), "session.fork", json!({
             "session_id":nested, "exchange_id":options[exchange]["id"], "turn_id":options[turn]["turn_id"]
@@ -232,12 +219,19 @@ async fn inline_discussion() -> Result<InlineDiscussion> {
         }}
     })).await?;
     settled(&test.store, id, 1).await?;
-    Ok(InlineDiscussion { test, hold, id: id.to_owned(), scope: opening["reservation"]["scope"].clone() })
+    Ok(InlineDiscussion {
+        test,
+        hold,
+        id: id.to_owned(),
+        scope: opening["reservation"]["scope"].clone(),
+    })
 }
 
 #[tokio::test]
 async fn discussion_status_tracks_the_live_followup_and_hides_context_by_default() -> Result<()> {
-    let InlineDiscussion { mut test, hold, id, .. } = inline_discussion().await?;
+    let InlineDiscussion {
+        mut test, hold, id, ..
+    } = inline_discussion().await?;
     let id = id.as_str();
     let followup = test.client.hold_turn(id).await?;
     let rows = test
@@ -273,7 +267,12 @@ async fn discussion_status_tracks_the_live_followup_and_hides_context_by_default
 
 #[tokio::test]
 async fn queued_changes_link_the_discussion_to_the_delivered_exchange() -> Result<()> {
-    let InlineDiscussion { mut test, hold, id, scope } = inline_discussion().await?;
+    let InlineDiscussion {
+        mut test,
+        hold,
+        id,
+        scope,
+    } = inline_discussion().await?;
     test.client.call(Some(&test.session), "session.active.input.apply", json!({
         "id":"change-submit", "control_revision":0, "target":{"owner":"status_diff","action":"request_changes","context":{
             "location":"source.txt","excerpt":["+example"],
@@ -360,7 +359,13 @@ async fn nested_aside_keeps_its_original_session() -> Result<()> {
 async fn aside_can_steer_and_queue_messages_for_its_active_origin() -> Result<()> {
     let mut test = Test::new().await?;
     test.chat("Remember this").await?;
-    let aside = fork(&mut test.client, &test.store, &test.session, json!({"aside":true})).await?;
+    let aside = fork(
+        &mut test.client,
+        &test.store,
+        &test.session,
+        json!({"aside":true}),
+    )
+    .await?;
     let hold = test.client.hold_turn(&test.session).await?;
     let running = test.store.list_exchange(&test.session)?[1].id.clone();
     test.client

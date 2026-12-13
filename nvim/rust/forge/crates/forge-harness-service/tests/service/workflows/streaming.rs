@@ -19,11 +19,17 @@ async fn provider_failure_is_shown_once_and_does_not_leak_into_the_next_answer()
             },
         )
         .await?;
-    assert_eq!(test.chat("First question").await?.state(), ExchangeState::Failed);
+    assert_eq!(
+        test.chat("First question").await?.state(),
+        ExchangeState::Failed
+    );
     let live = test.client.transcript(&test.session).await?;
     assert_eq!(live.matches(message).count(), 1, "{live}");
     test.provider().respond("Second answer.").await?;
-    assert_eq!(test.chat("Second question").await?.state(), ExchangeState::Complete);
+    assert_eq!(
+        test.chat("Second question").await?.state(),
+        ExchangeState::Complete
+    );
     let text = test.client.transcript(&test.session).await?;
     assert!(text.contains("Second answer."), "{text}");
     assert_eq!(text.matches(message).count(), 1, "{text}");
@@ -66,11 +72,15 @@ async fn sync_transcript(test: &Test, snapshot: &BufferSnapshot) -> Result<Value
             revision: snapshot.revision,
         },
         &test.client.sink,
-    )).await
+    ))
+    .await
 }
 
 fn code_block(snapshot: &BufferSnapshot) -> Option<&forge_buffer::block::BufferBlock> {
-    snapshot.block.iter().find(|block| block.text.rows().any(|row| row.contains("fn sta")))
+    snapshot
+        .block
+        .iter()
+        .find(|block| block.text.rows().any(|row| row.contains("fn sta")))
 }
 
 #[tokio::test]
@@ -91,7 +101,8 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
     assert_eq!(sync["syntax_pending"], false);
     let before = loop {
         let snapshot = matching(&test, &document, "fn stable").await?;
-        if code_block(&snapshot).is_some_and(|block| !block.metadata.visible_decoration.is_empty()) {
+        if code_block(&snapshot).is_some_and(|block| !block.metadata.visible_decoration.is_empty())
+        {
             break snapshot;
         }
         tokio::task::yield_now().await;
@@ -120,13 +131,10 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
     test.shutdown().await
 }
 
-async fn matching(
-    test: &Test,
-    document: &DocumentId,
-    text: &str,
-) -> Result<BufferSnapshot> {
+async fn matching(test: &Test, document: &DocumentId, text: &str) -> Result<BufferSnapshot> {
     loop {
-        let snapshot: BufferSnapshot = serde_json::from_value(transcript_snapshot(test, document).await?)?;
+        let snapshot: BufferSnapshot =
+            serde_json::from_value(transcript_snapshot(test, document).await?)?;
         if snapshot
             .block
             .iter()

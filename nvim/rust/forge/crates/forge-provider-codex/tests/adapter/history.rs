@@ -14,8 +14,7 @@ fn thread_history(turn_ids: &[&str]) -> Value {
 async fn inherited_checkpoint_membership_reads_the_exact_bound_native_history() -> anyhow::Result<()>
 {
     use futures_util::StreamExt;
-    let (provider, session, _events, mut socket) =
-        open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+    let (provider, session, _events, mut socket) = open_durable().await;
     let history = session.binding.provider_session_id.clone().unwrap();
     let checkpoint = forge_provider_api::CheckpointId::new("inherited-turn")?;
     let foreign = forge_provider_api::ProviderSessionId::try_from("foreign-thread".to_owned())?;
@@ -43,6 +42,15 @@ async fn inherited_checkpoint_membership_reads_the_exact_bound_native_history() 
         assert_eq!(request["params"]["includeTurns"], true);
         assert_eq!(found?, expected);
     }
+    provider.shutdown(context()).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fork_copies_only_the_verified_checkpoint_and_releases_the_target() -> anyhow::Result<()> {
+    let (provider, session, _events, mut socket) = open_durable().await;
+    let history = session.binding.provider_session_id.clone().unwrap();
+    let checkpoint = forge_provider_api::CheckpointId::new("inherited-turn")?;
     let request = forge_provider_api::SessionForkRequest {
         source: forge_provider_api::ForkSource::BindingCheckpoint {
             binding: session.binding.id.clone(),
@@ -105,8 +113,7 @@ async fn rewind_that_removes_turns_voids_the_surviving_context_item() {
         json!({"result":{}}),
         json!({"error":{"code":-32000,"message":"injection refused"}}),
     ] {
-        let (provider, session, _events, mut socket) =
-            open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+        let (provider, session, _events, mut socket) = open_durable().await;
         use futures_util::StreamExt;
         let binding = session.binding.id.clone();
         let rewind = provider.thread_rewind(
@@ -166,8 +173,7 @@ async fn rewind_that_removes_turns_voids_the_surviving_context_item() {
 async fn rewind_omits_notes_without_removed_context() {
     use futures_util::StreamExt;
     for remove in [false, true] {
-        let (provider, session, _events, mut socket) =
-            open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+        let (provider, session, _events, mut socket) = open_durable().await;
         if remove {
             reject_context(&provider, &session, &mut socket).await;
         }
@@ -226,8 +232,7 @@ async fn interrupt(
 /// Lost rollback acknowledgment retains uncertainty and cannot remove a newer turn on retry.
 #[tokio::test]
 async fn uncertain_retraction_never_repeats_native_rollback() {
-    let (provider, session, _events, mut socket) =
-        open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+    let (provider, session, _events, mut socket) = open_durable().await;
     let input = request(&session);
     let operation = context();
     let request = forge_provider_api::InputRetractRequest {
@@ -287,8 +292,7 @@ async fn uncertain_retraction_never_repeats_native_rollback() {
 /// instead of returning its prompt to the composer.
 #[tokio::test]
 async fn prompt_interrupted_before_codex_recorded_it_is_retracted() {
-    let (provider, session, _events, mut socket) =
-        open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+    let (provider, session, _events, mut socket) = open_durable().await;
     let input = request(&session);
     let request = forge_provider_api::InputRetractRequest {
         scope: input.scope.clone(),

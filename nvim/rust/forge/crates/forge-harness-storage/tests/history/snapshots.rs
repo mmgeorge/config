@@ -8,10 +8,7 @@ use forge_harness_storage::{
     inspection,
     projection::{Body, exchange, text_prefixes},
 };
-use rusqlite::{
-    hooks::{AuthAction, AuthContext, Authorization},
-    params,
-};
+use rusqlite::params;
 
 #[test]
 fn resident_measurements_reach_their_turn_rows() -> Result<()> {
@@ -125,19 +122,7 @@ fn saved_inspection_uses_local_entities_without_event_reads() -> Result<()> {
          VALUES (1, 1, 'codex', 2, 2, 3, 9, 'native-boundary', '\"normal\"');
          INSERT INTO fork (session_id, state, source_turn_id) VALUES ('fork', 0, 1);",
     )?;
-    connection.authorizer(Some(|access: AuthContext<'_>| {
-        if matches!(
-            access.action,
-            AuthAction::Read {
-                table_name: "session_event",
-                ..
-            }
-        ) {
-            Authorization::Deny
-        } else {
-            Authorization::Allow
-        }
-    }))?;
+    super::deny_event_reads(&connection)?;
 
     let saved = inspection::exchange(&connection, directory.path(), "source", "1")?
         .context("source exchange is missing")?;
@@ -167,13 +152,7 @@ fn saved_thought_breaks_equal_timestamps_by_row_kind_and_id() -> Result<()> {
          INSERT INTO instruction_read (id, exchange_id, turn_id, display_at_ms, path, file_name)
          VALUES (1, 1, 1, 9, 'AGENTS.md', 'AGENTS.md');",
     )?;
-    connection.authorizer(Some(|request: AuthContext<'_>| match request.action {
-        AuthAction::Read {
-            table_name: "session_event",
-            ..
-        } => Authorization::Deny,
-        _ => Authorization::Allow,
-    }))?;
+    super::deny_event_reads(&connection)?;
     let rows = activity::exchange(&connection, 1)?;
     assert_eq!(
         rows.iter()

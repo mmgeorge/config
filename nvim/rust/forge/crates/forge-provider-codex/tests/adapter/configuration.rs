@@ -9,12 +9,7 @@ async fn invalidate(
     reply: Value,
 ) -> ProviderError {
     let peer = async {
-        answer_native_request(
-            socket,
-            "thread/backgroundTerminals/list",
-            json!({"result":{"data":[]}}),
-        )
-        .await;
+        no_background_terminals(socket).await;
         let (stream, _) = session.listener.accept().await.unwrap();
         let mut replacement = tokio_tungstenite::accept_async(stream).await.unwrap();
         answer_native_request(
@@ -40,8 +35,7 @@ async fn provider_error_message_survives_configuration_handoff() {
     use forge_provider_api::{FailureDisposition, ProviderPhase};
 
     for message in [None, Some("configuration refused")] {
-        let (provider, session, _events, mut socket) =
-            open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+        let (provider, session, _events, mut socket) = open_durable().await;
         let reply = json!({"error":{"code":-32602,"message":message}});
         let (result, _) = tokio::join!(
             provider.thread_configure(context(), &session.binding.id, configuration()),
@@ -77,8 +71,7 @@ async fn provider_error_message_survives_configuration_handoff() {
 /// Concurrent resumes under different owners cannot acquire the same retained durable history.
 #[tokio::test]
 async fn duplicate_resume_is_excluded_until_invalidated_history_owner_is_collected() {
-    let (provider, session, _events, mut socket) =
-        open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+    let (provider, session, _events, mut socket) = open_durable().await;
     invalidate(
         &provider,
         &session,

@@ -6581,15 +6581,19 @@ mod quota_tests {
         assert!(!codex_account_scope_matches(&defaults, &project));
     }
 
-    #[test]
-    fn usage_groups_codex_resets_without_counting_legacy_buckets() {
-        let codex = json!({
+    fn codex_limits() -> Value {
+        json!({
             "limitId":"codex",
             "planType":"pro",
             "primary":{"usedPercent":20,"windowDurationMins":300,"resetsAt":1_800_000_000},
             "secondary":{"usedPercent":35,"windowDurationMins":10080},
             "credits":{"hasCredits":true,"unlimited":false,"balance":"8.25"}
-        });
+        })
+    }
+
+    #[test]
+    fn usage_groups_codex_resets_without_counting_legacy_buckets() {
+        let codex = codex_limits();
         let usage = decode_codex_usage(json!({
             "ordinaryUsageAllowed":true,
             "rateLimits":codex,
@@ -6601,15 +6605,6 @@ mod quota_tests {
                     "spendControlReached":false
                 }
             },
-            "rateLimitResetCredits":{
-                "availableCount":4,
-                "credits":[
-                    {"status":"available","expiresAt":1_800_100_000},
-                    {"status":"available","expiresAt":null},
-                    {"status":"redeemed","expiresAt":1_800_200_000},
-                    {"status":"unknown","expiresAt":1_800_300_000}
-                ]
-            }
         }))
         .unwrap()
         .unwrap();
@@ -6633,6 +6628,24 @@ mod quota_tests {
         let cap = &usage.groups[1].windows[0];
         assert_eq!(cap.balance.as_ref().unwrap().unit, "USD");
         assert_eq!(cap.balance.as_ref().unwrap().used.as_deref(), Some("4.25"));
+    }
+
+    #[test]
+    fn reset_expiries_include_only_available_credits() {
+        let usage = decode_codex_usage(json!({
+            "rateLimits":codex_limits(),
+            "rateLimitResetCredits":{
+                "availableCount":4,
+                "credits":[
+                    {"status":"available","expiresAt":1_800_100_000},
+                    {"status":"available","expiresAt":null},
+                    {"status":"redeemed","expiresAt":1_800_200_000},
+                    {"status":"unknown","expiresAt":1_800_300_000}
+                ]
+            }
+        }))
+        .unwrap()
+        .unwrap();
         assert_eq!(
             usage.earned_resets,
             Some(EarnedResets {
@@ -6640,7 +6653,11 @@ mod quota_tests {
                 expiries: Some(vec![Some(1_800_100_000), None]),
             })
         );
-        let legacy = decode_codex_usage(json!({"rateLimits":codex}))
+    }
+
+    #[test]
+    fn legacy_usage_keeps_rolling_windows_and_balance() {
+        let legacy = decode_codex_usage(json!({"rateLimits":codex_limits()}))
             .unwrap()
             .unwrap();
         assert_eq!(legacy.groups.len(), 1);

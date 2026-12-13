@@ -42,44 +42,27 @@ fn exchange_rate_includes_only_normally_completed_turns() -> anyhow::Result<()> 
     let mut exchange = running_exchange("normal-model-activity");
     let start = Instant::now();
     let at = |seconds| start + Duration::from_secs(seconds);
+    let completed = |stop_reason| Some(TurnOutcome::Completed { stop_reason });
+    let failed = TurnOutcome::Failed {
+        error: ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Runtime),
+        retry: RetryDecision::NotAllowed,
+    };
     for (id, offset, tokens, outcome) in [
-        (
-            "normal",
-            0,
-            50,
-            Some(TurnOutcome::Completed {
-                stop_reason: TurnCompletionReason::Normal,
-            }),
-        ),
+        ("normal", 0, 50, completed(TurnCompletionReason::Normal)),
         (
             "second-normal",
             1,
             70,
-            Some(TurnOutcome::Completed {
-                stop_reason: TurnCompletionReason::Normal,
-            }),
+            completed(TurnCompletionReason::Normal),
         ),
         (
             "limited",
             2,
             120,
-            Some(TurnOutcome::Completed {
-                stop_reason: TurnCompletionReason::TokenLimit,
-            }),
+            completed(TurnCompletionReason::TokenLimit),
         ),
         ("interrupted", 3, 150, Some(TurnOutcome::Interrupted)),
-        (
-            "failed",
-            4,
-            250,
-            Some(TurnOutcome::Failed {
-                error: ProviderFailure::new(
-                    ProviderOperation::TurnStart,
-                    ProviderFailureKind::Runtime,
-                ),
-                retry: RetryDecision::NotAllowed,
-            }),
-        ),
+        ("failed", 4, 250, Some(failed)),
         ("open", 4, 200, None),
     ] {
         let address = test_support::address(&exchange, id);

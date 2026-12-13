@@ -8,9 +8,12 @@ use forge_buffer::{
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 use super::super::activity;
-use super::{display::body_page, saved_transcript::{SavedTranscriptDetail, SavedTranscriptTarget}};
-use crate::storage::SqliteStore;
+use super::{
+    display::body_page,
+    saved_transcript::{SavedTranscriptDetail, SavedTranscriptTarget},
+};
 use crate::buffer::projection::TranscriptAction;
+use crate::storage::SqliteStore;
 use forge_transcript::heading::HeadingDisplay;
 
 const SHOWN: HeadingDisplay = HeadingDisplay {
@@ -37,7 +40,13 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
         vec!["2", "compaction:4", "1"],
     );
     let interrupted = &page.entries[0];
-    assert!(interrupted.entry.block[1].text.wire_rows().join(" ").contains("Interrupted"));
+    assert!(
+        interrupted.entry.block[1]
+            .text
+            .wire_rows()
+            .join(" ")
+            .contains("Interrupted")
+    );
     assert!(interrupted.text_body.is_empty());
     let complete = &page.entries[2];
     assert_eq!(
@@ -66,7 +75,11 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
     assert_eq!(thought.metadata.fold[0].id, FoldId("1:exchange".into()));
     assert!(thought.metadata.fold[0].closed);
     for hidden in ["3", "4"] {
-        assert!(store.indexed_transcript_summary_with_usage("session", hidden, &width, SHOWN)?.is_none());
+        assert!(
+            store
+                .indexed_transcript_summary_with_usage("session", hidden, &width, SHOWN)?
+                .is_none()
+        );
     }
     Ok(())
 }
@@ -77,17 +90,30 @@ fn expanded(store: &SqliteStore, session: &str) -> Result<Option<super::Projecte
         FoldId("1:question-set:fixture-set".into()),
         FoldId("1:agents".into()),
     ]);
-    store.indexed_transcript_expansion_with_usage(session, "1", &WidthProfile::default(), &folds, SHOWN)
+    store.indexed_transcript_expansion_with_usage(
+        session,
+        "1",
+        &WidthProfile::default(),
+        &folds,
+        SHOWN,
+    )
 }
 
 fn rows(expanded: &super::ProjectedEntry) -> Vec<&str> {
-    expanded.entry.block.iter().flat_map(|block| block.text.rows()).collect()
+    expanded
+        .entry
+        .block
+        .iter()
+        .flat_map(|block| block.text.rows())
+        .collect()
 }
 
 fn ordered(rows: &[&str], expected: &[&str]) -> Result<()> {
     let mut remaining = rows.iter();
     for text in expected {
-        remaining.find(|row| row.contains(text)).with_context(|| format!("missing or out of order: {text}"))?;
+        remaining
+            .find(|row| row.contains(text))
+            .with_context(|| format!("missing or out of order: {text}"))?;
     }
     Ok(())
 }
@@ -98,10 +124,26 @@ fn expanded_history_interleaves_steers_and_refreshes_revised_rows() -> Result<()
     let (_history, store) = saved_history()?;
     let entry = expanded(&store, "session")?.context("missing saved exchange")?;
     let initial = rows(&entry);
-    ordered(&initial, &["earlier answer", "Steer text", "Fixture tool", "Which path?", "Steer later"])?;
+    ordered(
+        &initial,
+        &[
+            "earlier answer",
+            "Steer text",
+            "Fixture tool",
+            "Which path?",
+            "Steer later",
+        ],
+    )?;
     ordered(&initial, &["Plan submitted", "world", "Turn refused"])?;
-    for label in ["fixture-model", "Fixture patch error", "No automatic checks ran"] {
-        assert!(initial.iter().any(|row| row.contains(label)), "missing {label}");
+    for label in [
+        "fixture-model",
+        "Fixture patch error",
+        "No automatic checks ran",
+    ] {
+        assert!(
+            initial.iter().any(|row| row.contains(label)),
+            "missing {label}"
+        );
     }
     store.connection.execute_batch(
         "UPDATE question SET revision = 1, stream_id = 'revised-question', text_end_byte = 13,
@@ -113,7 +155,10 @@ fn expanded_history_interleaves_steers_and_refreshes_revised_rows() -> Result<()
     let entry = expanded(&store, "session")?.context("missing revised exchange")?;
     let revised = rows(&entry);
     for label in ["Revised path?", "Post-fork tool"] {
-        assert!(revised.iter().any(|row| row.contains(label)), "missing {label}");
+        assert!(
+            revised.iter().any(|row| row.contains(label)),
+            "missing {label}"
+        );
     }
     Ok(())
 }
@@ -132,7 +177,12 @@ fn expanded_history_preserves_local_action_targets() -> Result<()> {
         Some(TranscriptAction::AgentExchange { session_id, exchange_id })
             if session_id == "child" && exchange_id == "5"
     ));
-    assert_eq!(store.indexed_question_set("session", 1, "fixture-set")?.len(), 1);
+    assert_eq!(
+        store
+            .indexed_question_set("session", 1, "fixture-set")?
+            .len(),
+        1
+    );
     assert!(matches!(
         expanded.action.get(&TargetId("notice:4".into())),
         Some(TranscriptAction::File { path, .. }) if path == "/fixture"
@@ -166,9 +216,17 @@ fn tool_detail_skips_unrelated_prompt_response_and_notice_bodies() -> Result<()>
     let connection = &store.connection;
     let width = WidthProfile::default();
     let (saved, targets, _) = store.saved_transcript("session", &width, SHOWN, None)?;
-    assert!(!saved.block.iter().any(|block| block.id.0 == "history-tools:8"));
+    assert!(
+        !saved
+            .block
+            .iter()
+            .any(|block| block.id.0 == "history-tools:8")
+    );
     let thought = target(targets, "1:summary")?;
-    let SavedTranscriptDetail::Ok { target: children, .. } = store.saved_transcript_detail("session", &width, SHOWN, thought)? else {
+    let SavedTranscriptDetail::Ok {
+        target: children, ..
+    } = store.saved_transcript_detail("session", &width, SHOWN, thought)?
+    else {
         anyhow::bail!("could not expand the thought section");
     };
     let tool = target(children, "history-tools:8")?;
@@ -188,10 +246,17 @@ fn tool_detail_skips_unrelated_prompt_response_and_notice_bodies() -> Result<()>
         } => Authorization::Deny,
         _ => Authorization::Allow,
     }))?;
-    let SavedTranscriptDetail::Ok { block, .. } = store.saved_transcript_detail("session", &width, SHOWN, tool)? else {
+    let SavedTranscriptDetail::Ok { block, .. } =
+        store.saved_transcript_detail("session", &width, SHOWN, tool)?
+    else {
         anyhow::bail!("could not expand the tool");
     };
-    assert!(block.iter().flat_map(|block| block.text.wire_rows()).any(|row| row.contains("Fixture tool")));
+    assert!(
+        block
+            .iter()
+            .flat_map(|block| block.text.wire_rows())
+            .any(|row| row.contains("Fixture tool"))
+    );
     Ok(())
 }
 
@@ -255,8 +320,19 @@ fn saved_detail_revalidates_its_own_version_and_visibility() -> Result<()> {
         [],
     )?;
     let (running, _, _) = store.saved_transcript("session", &width, SHOWN, None)?;
-    assert_eq!(running.block.iter().filter(|block| block.id.0 == "12:prompt").count(), 1);
-    let heading = running.block.iter().find(|block| block.id.0 == "12:summary").context("running heading")?;
+    assert_eq!(
+        running
+            .block
+            .iter()
+            .filter(|block| block.id.0 == "12:prompt")
+            .count(),
+        1
+    );
+    let heading = running
+        .block
+        .iter()
+        .find(|block| block.id.0 == "12:summary")
+        .context("running heading")?;
     assert!(heading.text.wire_rows().join(" ").contains("Thinking"));
     assert!(matches!(read()?, SavedTranscriptDetail::Ok { .. }));
     connection.execute(
@@ -294,10 +370,24 @@ fn fork_visibility_respects_the_last_turn_and_strips_source_actions() -> Result<
     assert!(!partial.block.iter().any(|block| block.id.0 == "1:prompt"));
     let (inherited, _, _) = store.saved_transcript("fork-full", &width, SHOWN, None)?;
     assert!(inherited.block.iter().any(|block| block.id.0 == "2:prompt"));
-    let prompt = inherited.block.iter().find(|block| block.id.0 == "1:prompt").context("missing inherited opening")?;
+    let prompt = inherited
+        .block
+        .iter()
+        .find(|block| block.id.0 == "1:prompt")
+        .context("missing inherited opening")?;
     assert!(prompt.metadata.prompt_input_id.is_none());
-    assert_eq!(store.indexed_session_preview_with_usage("fork-full", &width, SHOWN)?.entries.len(), 2);
-    assert!(store.indexed_transcript_summary_with_usage("fork-full", "1", &width, SHOWN)?.is_some());
+    assert_eq!(
+        store
+            .indexed_session_preview_with_usage("fork-full", &width, SHOWN)?
+            .entries
+            .len(),
+        2
+    );
+    assert!(
+        store
+            .indexed_transcript_summary_with_usage("fork-full", "1", &width, SHOWN)?
+            .is_some()
+    );
     assert!(expanded(&store, "fork-full")?.is_some());
     Ok(())
 }
@@ -342,13 +432,42 @@ fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
         "UPDATE exchange SET history_disposition = 1, rolled_back_at_ms = 0 WHERE id IN (1, 2)",
         [],
     )?;
-    assert!(store.saved_transcript("fork", &width, SHOWN, None)?.0.block.is_empty());
-    assert!(store.indexed_session_preview_with_usage("fork", &width, SHOWN)?.entries.is_empty());
-    assert!(store.indexed_transcript_summary_with_usage("fork", "1", &width, SHOWN)?.is_none());
+    assert!(
+        store
+            .saved_transcript("fork", &width, SHOWN, None)?
+            .0
+            .block
+            .is_empty()
+    );
+    assert!(
+        store
+            .indexed_session_preview_with_usage("fork", &width, SHOWN)?
+            .entries
+            .is_empty()
+    );
+    assert!(
+        store
+            .indexed_transcript_summary_with_usage("fork", "1", &width, SHOWN)?
+            .is_none()
+    );
     assert!(expanded(&store, "fork")?.is_none());
-    assert!(store.indexed_question_set("fork", 1, "fixture-set").is_err());
+    assert!(
+        store
+            .indexed_question_set("fork", 1, "fixture-set")
+            .is_err()
+    );
     assert!(activity::visible_local_tool_by_id(connection, "fork", 8)?.is_none());
-    assert!(body_page(connection, &store.objects, "fork", &BlockId("notice:4".into()), 0, 8)?.is_none());
+    assert!(
+        body_page(
+            connection,
+            &store.objects,
+            "fork",
+            &BlockId("notice:4".into()),
+            0,
+            8
+        )?
+        .is_none()
+    );
     Ok(())
 }
 

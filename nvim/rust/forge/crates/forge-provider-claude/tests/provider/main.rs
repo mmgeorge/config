@@ -411,28 +411,67 @@ async fn open(
     (provider, opened)
 }
 
+fn cancel_request(scope: forge_provider_api::InvocationScope) -> forge_provider_api::CancelRequest {
+    forge_provider_api::CancelRequest {
+        scope,
+        input: forge_provider_api::operations::InterruptInput::Retain,
+    }
+}
+
+fn pending_start(
+    provider: &ClaudeProvider,
+    binding: &forge_provider_api::BindingId,
+    context: forge_provider_api::OperationContext,
+    request: forge_provider_api::PromptRequest,
+) -> tokio::task::JoinHandle<Result<forge_provider_api::InputAcceptance, ProviderError>> {
+    let provider = provider.clone();
+    let binding = binding.clone();
+    tokio::spawn(async move { provider.turn_start(context, &binding, request).await })
+}
+
+async fn interrupt(
+    provider: &ClaudeProvider,
+    binding: &forge_provider_api::BindingId,
+    scope: forge_provider_api::InvocationScope,
+) {
+    provider
+        .turn_interrupt(operation_context(), binding, cancel_request(scope))
+        .await
+        .unwrap();
+}
+
+async fn steer(
+    provider: &ClaudeProvider,
+    binding: &forge_provider_api::BindingId,
+    request: forge_provider_api::session::SteeringRequest,
+) {
+    provider
+        .turn_steer(operation_context(), binding, request)
+        .await
+        .unwrap();
+}
+
+fn first_reply(uuids: &[Value]) -> Vec<Value> {
+    let mut frames = vec![
+        lifecycle(&uuids[0], "queued"),
+        lifecycle(&uuids[0], "started"),
+    ];
+    frames.extend(text_message("msg-1", &["first"]));
+    frames
+}
+
 /// Run one prompt on `binding`, interrupting it once its answer starts when `interrupt` is set.
 async fn run_turn(
     provider: &ClaudeProvider,
     opened: &mut forge_provider_api::OpenedSession,
     turn: &str,
-    interrupt: bool,
+    interrupted: bool,
 ) -> forge_provider_api::CompletedTurn {
     let binding = opened.binding.id.clone();
     let scope = start_prompt(provider, &binding, turn).await;
-    if interrupt {
+    if interrupted {
         until_message(&mut opened.events).await;
-        provider
-            .turn_interrupt(
-                operation_context(),
-                &binding,
-                forge_provider_api::CancelRequest {
-                    scope,
-                    input: forge_provider_api::operations::InterruptInput::Retain,
-                },
-            )
-            .await
-            .unwrap();
+        interrupt(provider, &binding, scope).await;
     }
     until_completed(&mut opened.events).await.1
 }

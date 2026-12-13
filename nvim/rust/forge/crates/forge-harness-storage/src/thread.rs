@@ -612,8 +612,89 @@ mod tests {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
     #[test]
+    fn thread_handoff_orders_steers_around_the_selected_response() -> Result<()> {
+        let (connection, _) = reserved_threads()?;
+        let handoff = thread_exchange_list(&connection, "first", None, true, true)?;
+        assert_eq!(handoff[0].steers.len(), 2);
+        assert_eq!(handoff[0].steers[0].text, "Clarification");
+        assert!(!handoff[0].steers[0].after_response);
+        assert_eq!(handoff[0].steers[1].text, "Later clarification");
+        assert!(handoff[0].steers[1].after_response);
+
+        Ok(())
+    }
+
+    #[test]
     fn discovers_opened_threads_and_reads_only_selected_exchange_bodies() -> Result<()> {
         let directory = tempfile::tempdir()?;
+        let (connection, scope) = reserved_threads()?;
+        connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "turn" | "session_event" | "steer",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))?;
+        let links = thread_list(&connection, directory.path(), scope)?;
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].fork_session_id, "first");
+        assert_eq!(links[0].origin_session_id.as_deref(), Some("origin"));
+        let exchanges = thread_exchange_list(&connection, "first", None, false, true)?;
+        assert_eq!(exchanges.len(), 3);
+        assert_eq!(exchanges[0].prompt.as_deref(), Some("Question"));
+        assert_eq!(exchanges[0].response_stream_id.as_deref(), Some("selected"));
+        assert_eq!(exchanges[0].response.as_deref(), Some("Answer"));
+        assert_eq!(exchanges[1].prompt.as_deref(), Some("Follow-up"));
+        assert_eq!(exchanges[2].prompt.as_deref(), Some("In progress"));
+        assert!(exchanges[2].interrupted);
+        assert!(exchanges[2].active_state.is_none());
+        let active = thread_exchange_list(
+            &connection,
+            "first",
+            Some(("4", forge_exchange::ExchangeState::Running)),
+            false,
+            false,
+        )?;
+        assert_eq!(active.len(), 3);
+        assert_eq!(active[2].prompt.as_deref(), Some("In progress"));
+        assert!(!active[2].interrupted);
+        assert_eq!(
+            active[2].active_state,
+            Some(forge_exchange::ExchangeState::Running)
+        );
+        assert!(thread_exchange_list(&connection, "pending", None, false, true)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_pending_prompt_counts_as_an_opening_before_the_exchange_starts() -> Result<()> {
+        let (connection, _) = reserved_threads()?;
+        assert!(!thread_has_opening(&connection, "pending")?);
+        let input =
+            forge_exchange::input::InputMessage::queued(forge_exchange::input::InputDraft {
+                id: "pending-opening".into(),
+                text: "Pending question".into(),
+                purpose: forge_exchange::input::InputPurpose::User,
+                attachments: Vec::new(),
+                config: None,
+                intent: forge_exchange::input::InputIntent::Auto,
+            });
+        super::super::pending_messages::save_view_input(
+            &connection,
+            "pending",
+            &input,
+            None,
+            true,
+        )?;
+        assert!(thread_has_opening(&connection, "pending")?);
+        assert_eq!(
+            crate::pending_messages::load_view_inputs(&connection, "pending")?[0].text,
+            "Pending question"
+        );
+        Ok(())
+    }
+
+    fn reserved_threads() -> Result<(Connection, SourceScope)> {
         let connection = crate::tests::history_database()?;
         connection.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
@@ -661,70 +742,6 @@ mod tests {
         reserve(&transaction, "pending", &scope, &anchor, "pending-opening")?;
         transaction.commit()?;
 
-        let handoff = thread_exchange_list(&connection, "first", None, true, true)?;
-        assert_eq!(handoff[0].steers.len(), 2);
-        assert_eq!(handoff[0].steers[0].text, "Clarification");
-        assert!(!handoff[0].steers[0].after_response);
-        assert_eq!(handoff[0].steers[1].text, "Later clarification");
-        assert!(handoff[0].steers[1].after_response);
-
-        connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-            AuthAction::Read {
-                table_name: "turn" | "session_event" | "steer",
-                ..
-            } => Authorization::Deny,
-            _ => Authorization::Allow,
-        }))?;
-        let links = thread_list(&connection, directory.path(), scope)?;
-        assert_eq!(links.len(), 1);
-        assert_eq!(links[0].fork_session_id, "first");
-        assert_eq!(links[0].origin_session_id.as_deref(), Some("origin"));
-        let exchanges = thread_exchange_list(&connection, "first", None, false, true)?;
-        assert_eq!(exchanges.len(), 3);
-        assert_eq!(exchanges[0].prompt.as_deref(), Some("Question"));
-        assert_eq!(exchanges[0].response_stream_id.as_deref(), Some("selected"));
-        assert_eq!(exchanges[0].response.as_deref(), Some("Answer"));
-        assert_eq!(exchanges[1].prompt.as_deref(), Some("Follow-up"));
-        assert_eq!(exchanges[2].prompt.as_deref(), Some("In progress"));
-        assert!(exchanges[2].interrupted);
-        assert!(exchanges[2].active_state.is_none());
-        let active = thread_exchange_list(
-            &connection,
-            "first",
-            Some(("4", forge_exchange::ExchangeState::Running)),
-            false,
-            false,
-        )?;
-        assert_eq!(active.len(), 3);
-        assert_eq!(active[2].prompt.as_deref(), Some("In progress"));
-        assert!(!active[2].interrupted);
-        assert_eq!(
-            active[2].active_state,
-            Some(forge_exchange::ExchangeState::Running)
-        );
-        assert!(thread_exchange_list(&connection, "pending", None, false, true)?.is_empty());
-        assert!(!thread_has_opening(&connection, "pending")?);
-        let input =
-            forge_exchange::input::InputMessage::queued(forge_exchange::input::InputDraft {
-                id: "pending-opening".into(),
-                text: "Pending question".into(),
-                purpose: forge_exchange::input::InputPurpose::User,
-                attachments: Vec::new(),
-                config: None,
-                intent: forge_exchange::input::InputIntent::Auto,
-            });
-        super::super::pending_messages::save_view_input(
-            &connection,
-            "pending",
-            &input,
-            None,
-            true,
-        )?;
-        assert!(thread_has_opening(&connection, "pending")?);
-        assert_eq!(
-            crate::pending_messages::load_view_inputs(&connection, "pending")?[0].text,
-            "Pending question"
-        );
-        Ok(())
+        Ok((connection, scope))
     }
 }

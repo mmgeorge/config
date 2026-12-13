@@ -76,9 +76,15 @@ impl Review {
     }
 
     async fn request(&self, request: PresentationRequest) -> Result<Value> {
-        self.test.client.service.document(
-            Some(self.test.session.clone()), request, &self.test.client.sink,
-        ).await
+        self.test
+            .client
+            .service
+            .document(
+                Some(self.test.session.clone()),
+                request,
+                &self.test.client.sink,
+            )
+            .await
     }
 
     async fn snapshot(&self, name: &str) -> Result<BufferSnapshot> {
@@ -86,16 +92,24 @@ impl Review {
         Ok(serde_json::from_value(result["snapshot"].clone())?)
     }
 
-    async fn mark(&self, snapshot: &BufferSnapshot, action: &str, blocks: &[&BufferBlock]) -> Result<()> {
+    async fn mark(
+        &self,
+        snapshot: &BufferSnapshot,
+        action: &str,
+        blocks: &[&BufferBlock],
+    ) -> Result<()> {
         let current = blocks.last().context("empty selection")?;
         let mut input = action_input(snapshot, action, current);
-        if blocks.len() > 1 && let Some(target) = current.metadata.target.first() {
+        if blocks.len() > 1
+            && let Some(target) = current.metadata.target.first()
+        {
             input.position = target.range.start;
         }
         self.request(PresentationRequest::PlanAction {
             input,
             selected_blocks: Some(blocks.iter().map(|block| block.id.clone()).collect()),
-        }).await?;
+        })
+        .await?;
         Ok(())
     }
 }
@@ -109,7 +123,11 @@ fn action_input(snapshot: &BufferSnapshot, action: &str, block: &BufferBlock) ->
         action: action.into(),
         block: block.id.clone(),
         position: TextPosition { row: 0, column: 0 },
-        target: block.metadata.target.first().map(|target| target.id.clone()),
+        target: block
+            .metadata
+            .target
+            .first()
+            .map(|target| target.id.clone()),
     }
 }
 
@@ -132,9 +150,13 @@ async fn file_review() -> Result<Review> {
 }
 
 fn headings(snapshot: &BufferSnapshot) -> Vec<&BufferBlock> {
-    snapshot.block.iter().filter(|block| {
-        block.id.0.starts_with("plan:design:file:") && !block.id.0.contains(":hunk:")
-    }).collect()
+    snapshot
+        .block
+        .iter()
+        .filter(|block| {
+            block.id.0.starts_with("plan:design:file:") && !block.id.0.contains(":hunk:")
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -146,7 +168,9 @@ async fn visual_file_review_moves_only_selected_files_in_one_request() -> Result
     review.mark(&snapshot, "viewed", &headings[..2]).await?;
 
     let reopened = review.snapshot("reopened").await?;
-    let viewed: Vec<_> = reopened.block.iter()
+    let viewed: Vec<_> = reopened
+        .block
+        .iter()
         .skip_while(|block| block.id.0 != "plan:section:changes:viewed")
         .filter(|block| headings.iter().any(|heading| heading.id == block.id))
         .map(|block| &block.id)
@@ -156,11 +180,19 @@ async fn visual_file_review_moves_only_selected_files_in_one_request() -> Result
 }
 
 fn changed_lines<'a>(snapshot: &'a BufferSnapshot, file: &BlockId) -> Vec<&'a BufferBlock> {
-    snapshot.block.iter().filter(|block| {
-        block.metadata.change_scope.as_ref().is_some_and(|scope| {
-            scope.file == file.0 && matches!(scope.target, forge_buffer::change::ChangeTarget::Line { .. })
+    snapshot
+        .block
+        .iter()
+        .filter(|block| {
+            block.metadata.change_scope.as_ref().is_some_and(|scope| {
+                scope.file == file.0
+                    && matches!(
+                        scope.target,
+                        forge_buffer::change::ChangeTarget::Line { .. }
+                    )
+            })
         })
-    }).collect()
+        .collect()
 }
 
 #[tokio::test]
@@ -205,9 +237,16 @@ fn narrative_example() -> Result<DeclarationDesign> {
 }
 
 fn highlighted_fence(snapshot: &BufferSnapshot) -> Result<&BufferBlock> {
-    let block = snapshot.block.iter().find(|block| {
-        block.text.row(0).is_some_and(|row| row.ends_with("fn fenced() {}"))
-    }).context("missing fenced source row")?;
+    let block = snapshot
+        .block
+        .iter()
+        .find(|block| {
+            block
+                .text
+                .row(0)
+                .is_some_and(|row| row.ends_with("fn fenced() {}"))
+        })
+        .context("missing fenced source row")?;
     let column = block.text.row(0).unwrap().find("fn").unwrap();
     assert!(column > 0, "the quote prefix must shift the capture");
     assert!(block.metadata.decoration.iter().any(|span| {
@@ -215,7 +254,10 @@ fn highlighted_fence(snapshot: &BufferSnapshot) -> Result<&BufferBlock> {
             && span.range.start.column == column
             && span.range.end.column == column + 2
     }));
-    assert!(!block.metadata.target.is_empty(), "the source row lost its anchor");
+    assert!(
+        !block.metadata.target.is_empty(),
+        "the source row lost its anchor"
+    );
     Ok(block)
 }
 
@@ -225,11 +267,16 @@ async fn saved_narrative_fence_highlights_survive_reflow() -> Result<()> {
     let review = Review::save(Test::new().await?, narrative_example()?)?;
     let snapshot = review.snapshot("fence-review").await?;
     let before = highlighted_fence(&snapshot)?;
-    let response = review.request(PresentationRequest::PlanView {
-        document: snapshot.document.clone(),
-        view: ViewId("plan".into()),
-        width: Some(WidthProfile { columns: 36, ..Default::default() }),
-    }).await?;
+    let response = review
+        .request(PresentationRequest::PlanView {
+            document: snapshot.document.clone(),
+            view: ViewId("plan".into()),
+            width: Some(WidthProfile {
+                columns: 36,
+                ..Default::default()
+            }),
+        })
+        .await?;
     let patch: BufferPatch = serde_json::from_value(response["patch"].clone())?;
     assert_ne!(patch.next_rows, patch.base_rows);
     let reflowed = apply_snapshot_reference(&snapshot, &patch)?;
@@ -316,12 +363,19 @@ fn visible<'a>(snapshot: &'a BufferSnapshot, text: &str) -> Option<&'a BufferBlo
 }
 
 fn gutter(row: &BufferBlock) -> String {
-    row.metadata.gutter.iter().flat_map(|mark| &mark.chunk)
-        .map(|chunk| chunk.text.as_str()).collect()
+    row.metadata
+        .gutter
+        .iter()
+        .flat_map(|mark| &mark.chunk)
+        .map(|chunk| chunk.text.as_str())
+        .collect()
 }
 
 fn marker(row: &BufferBlock, capture: &str) -> bool {
-    row.metadata.gutter.iter().flat_map(|mark| &mark.chunk)
+    row.metadata
+        .gutter
+        .iter()
+        .flat_map(|mark| &mark.chunk)
         .any(|chunk| chunk.capture == capture)
 }
 
@@ -329,13 +383,32 @@ fn marker(row: &BufferBlock, capture: &str) -> bool {
 async fn saved_signature_retains_the_baseline_comment_anchor() -> Result<()> {
     let (review, snapshot) = behavior_review().await?;
     // This revision predates precomputed declaration summaries.
-    assert!(snapshot.block.iter().any(|block| block.text.row(0) == Some("Modified app.rs")));
+    assert!(
+        snapshot
+            .block
+            .iter()
+            .any(|block| block.text.row(0) == Some("Modified app.rs"))
+    );
     let signature = "pub fn app() -> App;";
     let app = visible(&snapshot, signature).context("missing declaration")?;
-    assert_eq!(gutter(app).split_whitespace().collect::<Vec<_>>(), ["1", "1"]);
-    let signatures = snapshot.block.iter().filter(|block| block.text.row(0) == Some(signature));
-    let baseline = signatures.clone().next().context("missing baseline comment anchor")?;
-    assert_eq!(signatures.filter(|row| row.metadata.conceal.is_empty()).count(), 1);
+    assert_eq!(
+        gutter(app).split_whitespace().collect::<Vec<_>>(),
+        ["1", "1"]
+    );
+    let signatures = snapshot
+        .block
+        .iter()
+        .filter(|block| block.text.row(0) == Some(signature));
+    let baseline = signatures
+        .clone()
+        .next()
+        .context("missing baseline comment anchor")?;
+    assert_eq!(
+        signatures
+            .filter(|row| row.metadata.conceal.is_empty())
+            .count(),
+        1
+    );
     forge_test_support::protocol::assert_matches_recording(
         "plan-review-behavior-signature.json",
         &json!({
@@ -350,14 +423,24 @@ async fn saved_signature_retains_the_baseline_comment_anchor() -> Result<()> {
 async fn multiline_signature_changes_highlight_only_modified_parameters() -> Result<()> {
     let (review, snapshot) = behavior_review().await?;
     for line in ["pub fn initialize(", ") -> Result<Value, ProviderError>;"] {
-        assert!(gutter(visible(&snapshot, line).unwrap()).trim_end().ends_with(char::is_numeric));
+        assert!(
+            gutter(visible(&snapshot, line).unwrap())
+                .trim_end()
+                .ends_with(char::is_numeric)
+        );
     }
     assert!(gutter(visible(&snapshot, "  obsolete: bool,").unwrap()).ends_with("- "));
     assert!(visible(&snapshot, "  requirement: &RuntimeRequirement,").is_none());
     let parameter = visible(&snapshot, "  requirement: Option<&RuntimeRequirement>,")
         .context("missing modified parameter")?;
     assert!(gutter(parameter).ends_with("~ "));
-    assert!(parameter.metadata.visible_decoration.iter().any(|span| span.capture == "ForgeModifyRange"));
+    assert!(
+        parameter
+            .metadata
+            .visible_decoration
+            .iter()
+            .any(|span| span.capture == "ForgeModifyRange")
+    );
     review.test.shutdown().await
 }
 
@@ -369,11 +452,19 @@ async fn change_navigation_jumps_to_the_revised_parameter() -> Result<()> {
     let parameter = visible(&snapshot, "  requirement: Option<&RuntimeRequirement>,").unwrap();
     let mut input = action_input(&snapshot, "jump_entity", usage);
     input.position.column = text.find("requirement").unwrap();
-    let target = usage.metadata.target.iter()
+    let target = usage
+        .metadata
+        .target
+        .iter()
         .find(|target| target.range.start <= input.position && input.position < target.range.end)
         .context("missing Change navigation target")?;
     input.target = Some(target.id.clone());
-    let destination = review.request(PresentationRequest::PlanAction { input, selected_blocks: None }).await?;
+    let destination = review
+        .request(PresentationRequest::PlanAction {
+            input,
+            selected_blocks: None,
+        })
+        .await?;
     assert_eq!(destination["jump"]["block"], parameter.id.0);
     review.test.shutdown().await
 }
@@ -390,7 +481,12 @@ async fn changes_keep_diff_markers_and_algorithm_highlighting() -> Result<()> {
     ] {
         assert!(gutter(row).ends_with(sign));
         assert!(marker(row, number));
-        assert!(row.metadata.decoration.iter().any(|span| span.capture == background));
+        assert!(
+            row.metadata
+                .decoration
+                .iter()
+                .any(|span| span.capture == background)
+        );
     }
     assert!(marker(context, "ForgeContextBg"));
     let text = added.text.row(0).unwrap();
@@ -399,7 +495,12 @@ async fn changes_keep_diff_markers_and_algorithm_highlighting() -> Result<()> {
             && text.get(span.range.start.column..span.range.end.column) == Some("Plugin")
     }));
     for row in [removed, added, context] {
-        assert!(!row.metadata.visible_decoration.iter().any(|span| span.capture == "@function.call.algorithm"));
+        assert!(
+            !row.metadata
+                .visible_decoration
+                .iter()
+                .any(|span| span.capture == "@function.call.algorithm")
+        );
     }
     review.test.shutdown().await
 }
@@ -410,15 +511,29 @@ async fn change_elisions_and_saved_prose_keep_their_own_styles() -> Result<()> {
     let separator = visible(&snapshot, "    ...").context("missing leading elision")?;
     assert!(!gutter(separator).contains('└'));
     assert!(marker(separator, "ForgeContextBg"));
-    for (row, start) in [(separator, 4), (visible(&snapshot, "      ... # existing request handling").unwrap(), 6)] {
+    for (row, start) in [
+        (separator, 4),
+        (
+            visible(&snapshot, "      ... # existing request handling").unwrap(),
+            6,
+        ),
+    ] {
         assert!(row.metadata.visible_decoration.iter().any(|span| {
-            span.capture == "Comment" && span.range.start.column == start
+            span.capture == "Comment"
+                && span.range.start.column == start
                 && span.range.end.column == row.text.row(0).unwrap().len()
         }));
     }
-    let legacy = visible(&snapshot, "    Return the counter.").context("missing historical prose Change")?;
+    let legacy =
+        visible(&snapshot, "    Return the counter.").context("missing historical prose Change")?;
     assert!(gutter(legacy).ends_with("~ "));
-    assert!(!legacy.metadata.visible_decoration.iter().any(|span| span.capture.ends_with(".algorithm")));
+    assert!(
+        !legacy
+            .metadata
+            .visible_decoration
+            .iter()
+            .any(|span| span.capture.ends_with(".algorithm"))
+    );
     review.test.shutdown().await
 }
 
@@ -450,10 +565,12 @@ fn expanded_bodies() -> &'static [(&'static str, &'static [&'static str])] {
 }
 
 async fn toggle(review: &Review, input: &mut DocumentInput) -> Result<BufferPatch> {
-    let result = review.request(PresentationRequest::PlanAction {
-        input: input.clone(),
-        selected_blocks: None,
-    }).await?;
+    let result = review
+        .request(PresentationRequest::PlanAction {
+            input: input.clone(),
+            selected_blocks: None,
+        })
+        .await?;
     assert_eq!(result["jump"]["block"], input.block.0);
     let patch: BufferPatch = serde_json::from_value(result["patch"].clone())?;
     input.revision = patch.next;
@@ -468,14 +585,22 @@ async fn behavior_bodies_open_in_full_and_fold_at_their_signatures() -> Result<(
         assert!(visible(&snapshot, absent).is_none());
     }
     assert!(gutter(visible(&snapshot, "pub fn changed() -> u64;").unwrap()).ends_with("~ "));
-    for added in ["    if ready", "      return true", "    configure(requirement)"] {
+    for added in [
+        "    if ready",
+        "      return true",
+        "    configure(requirement)",
+    ] {
         assert!(gutter(visible(&snapshot, added).unwrap()).ends_with("+ "));
     }
     let mut revision = snapshot.revision;
     let mut sequence = InputSequence(1);
     for &(text, rows) in expanded_bodies() {
         let signature = visible(&snapshot, text).context("missing fold signature")?;
-        let fold = signature.metadata.collapse.first().context("missing body fold")?;
+        let fold = signature
+            .metadata
+            .collapse
+            .first()
+            .context("missing body fold")?;
         assert!(!fold.closed);
         assert_eq!(fold.opening.block, signature.id);
         let mut input = action_input(&snapshot, "toggle_declaration", signature);
@@ -487,7 +612,12 @@ async fn behavior_bodies_open_in_full_and_fold_at_their_signatures() -> Result<(
         for row in rows {
             let block = visible(&snapshot, row).context("missing expanded body row")?;
             assert!(closed.removed_block.contains(&block.id));
-            assert!(opened.text_edit.iter().any(|edit| edit.text.wire_rows().contains(row)));
+            assert!(
+                opened
+                    .text_edit
+                    .iter()
+                    .any(|edit| edit.text.wire_rows().contains(row))
+            );
         }
         revision = opened.next;
         sequence = input.sequence;

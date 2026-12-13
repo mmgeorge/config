@@ -143,21 +143,10 @@ async fn task_alias_reuses_the_command_identity() -> Result<()> {
 
 /// Queries and edits to other sessions must still complete while the provider holds a turn.
 #[tokio::test]
-async fn session_queries_complete_during_a_running_turn() -> Result<()> {
+async fn prompt_recall_and_renaming_stay_available_during_execution() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
     let client = &mut test.client;
     let id = &test.session;
-    let options = initialize(&test.state)?;
-    let inactive = forge_harness::broker::prepare_new_session(
-        forge_test::provider::catalog(),
-        std::path::Path::new(&options.data_root),
-        &options.client_id,
-        "mock",
-        false,
-        id,
-        &json!({"name":"inactive deletion target"}),
-        0,
-    )?;
     let hold = client.hold_turn(id).await?;
     let session = Some(id.as_str());
     client
@@ -181,12 +170,32 @@ async fn session_queries_complete_during_a_running_turn() -> Result<()> {
             json!({"session_id":id,"name":"active rename"}),
         )
         .await?;
-    let state = client
-        .call(session, "session.active.state.get", json!({}))
-        .await?;
+    let state = client.state(id).await?;
     assert_eq!(state["session"]["name"], "active rename");
     assert_eq!(state["prompt_recall"], true);
     assert!(state.get("prompt_history").is_none());
+    client.release(id, &hold).await?;
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn session_queries_complete_during_a_running_turn() -> Result<()> {
+    let mut test = forge_test::Test::new().await?;
+    let client = &mut test.client;
+    let id = &test.session;
+    let options = initialize(&test.state)?;
+    let inactive = forge_harness::broker::prepare_new_session(
+        forge_test::provider::catalog(),
+        std::path::Path::new(&options.data_root),
+        &options.client_id,
+        "mock",
+        false,
+        id,
+        &json!({"name":"inactive deletion target"}),
+        0,
+    )?;
+    let hold = client.hold_turn(id).await?;
+    let session = Some(id.as_str());
     for (method, params) in [
         ("session.delete", json!({"session_id":inactive.id})),
         ("session.plan.list", json!({})),

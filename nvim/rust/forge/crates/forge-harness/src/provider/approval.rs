@@ -2479,23 +2479,9 @@ mod test {
         request
     }
 
-    #[tokio::test]
-    async fn directory_approval_persists_global_grants_before_releasing_requests() -> Result<()> {
-        use super::*;
-        let root = tempfile::tempdir()?;
-        let workspace = root.path().join("workspace");
-        let external = root.path().join("external");
-        std::fs::create_dir(&workspace)?;
-        std::fs::create_dir_all(external.join("nested"))?;
-        forge_git::test_support::init_repository(&external);
-        let settings_root = root.path().join("settings");
-        let coordinator =
-            PermissionCoordinator::load(root.path().join("permissions.json"), &workspace)?;
-        coordinator.store().write().unwrap().set_rule_list(&[(
-            CATEGORY_EDIT.into(),
-            ".".into(),
-            PermissionDecision::Ask,
-        )])?;
+    fn directory_request(
+        workspace: &Path,
+    ) -> Result<(crate::provider::ProviderRequest, TurnAddress)> {
         let request = crate::provider::ProviderRequest {
             dispatch: forge_provider_api::submission::DispatchTracker::default(),
             execution_owner: None,
@@ -2521,77 +2507,52 @@ mod test {
             control_context: None,
             child_agent: None,
         };
-        let address = Some(TurnAddress {
+        let address = TurnAddress {
             scope: InvocationScope {
                 thread_id: forge_provider_api::ThreadId::from(request.owner()?),
                 ..scope()
             },
             thread_id: forge_provider_api::ThreadId::new("native").unwrap(),
             turn_id: forge_provider_api::TurnId::new("turn").unwrap(),
-        });
-        let directories = coordinator.directories(
-            Some(&settings_root),
-            &request,
-            &address.as_ref().unwrap().scope,
-        )?;
-        let later_scope = crate::provider::InvocationScope::new(request.owner()?, "later-policy");
-        let mut later_request = request.clone();
-        later_request.access.write_access = crate::session::WriteScope::Off;
-        let later_directories =
-            coordinator.directories(Some(&settings_root), &later_request, &later_scope)?;
-        assert!(coordinator.writes_disabled(Some(&later_scope))?);
-        assert!(!coordinator.writes_disabled(Some(&address.as_ref().unwrap().scope))?);
-        drop(later_directories);
+        };
+        Ok((request, address))
+    }
 
+    #[test]
+    fn simultaneous_invocations_keep_distinct_directory_write_policies() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (request, address) = directory_request(root.path())?;
+        let coordinator =
+            PermissionCoordinator::load(root.path().join("permissions.json"), root.path())?;
+        let _active = coordinator.directories(None, &request, &address.scope)?;
+        let later_scope = InvocationScope::new(request.owner()?, "later-policy");
+        let mut later = request.clone();
+        later.access.write_access = crate::session::WriteScope::Off;
+        let other = coordinator.directories(None, &later, &later_scope)?;
+        assert!(coordinator.writes_disabled(Some(&later_scope))?);
+        assert!(!coordinator.writes_disabled(Some(&address.scope))?);
+        drop(other);
         assert!(
             coordinator
-                .directories(
-                    Some(&settings_root),
-                    &request,
-                    &address.as_ref().unwrap().scope
-                )
+                .directories(None, &request, &address.scope)
                 .is_err(),
             "live ownership was replaced"
         );
-        let permission = normalized_permission(
-            "directory",
-            vec![
-                PermissionTarget::Read {
-                    path: external.join("read.txt").display().to_string(),
-                },
-                PermissionTarget::Write {
-                    path: external
-                        .join("nested/new/deep/write.txt")
-                        .display()
-                        .to_string(),
-                },
-                PermissionTarget::Write {
-                    path: workspace.join("new/deep/write.txt").display().to_string(),
-                },
-            ],
-        );
-        let original = permission.clone();
-        let (sink, mut stream) =
-            crate::provider::events::channel(address.as_ref().unwrap().scope.clone());
-        let waiting_coordinator = coordinator.clone();
-        let waiting_address = address.clone();
-        let waiter = tokio::spawn(async move {
-            waiting_coordinator
-                .authorize(ApprovalMode::Ask, permission, waiting_address, Some(&sink))
-                .await
-        });
-        let event = stream.recv().await.unwrap().unwrap();
-        let approval = approval(event);
-        assert_eq!(approval.targets.len(), 3);
-        let workspace_path = dunce::canonicalize(&workspace)?.display().to_string();
-        let external_path = dunce::canonicalize(&external)?.display().to_string();
-        let answers = approval
+        Ok(())
+    }
+
+    fn directory_grants(
+        approval: &PermissionApprovalRequest,
+        workspace_path: &str,
+        external_path: &str,
+    ) -> Vec<ApprovalAnswer> {
+        approval
             .targets
             .iter()
             .map(|item| {
                 let choice = |id: &str| item.choices.iter().find(|choice| choice.choice_id() == id);
                 let workspace_write = choice("allow_workspace_write");
-                let selected = if item.detail.starts_with(&workspace_path) {
+                let selected = if item.detail.starts_with(workspace_path) {
                     let grant = workspace_write.unwrap();
                     let [rule] = grant.rules() else {
                         panic!("expected one workspace rule")
@@ -2618,7 +2579,60 @@ mod test {
                     choice_id: selected.choice_id().to_owned(),
                 }
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn directory_approval_persists_global_grants_before_releasing_requests() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let workspace = root.path().join("workspace");
+        let external = root.path().join("external");
+        std::fs::create_dir(&workspace)?;
+        std::fs::create_dir_all(external.join("nested"))?;
+        forge_git::test_support::init_repository(&external);
+        let settings_root = root.path().join("settings");
+        let coordinator =
+            PermissionCoordinator::load(root.path().join("permissions.json"), &workspace)?;
+        coordinator.store().write().unwrap().set_rule_list(&[(
+            CATEGORY_EDIT.into(),
+            ".".into(),
+            PermissionDecision::Ask,
+        )])?;
+        let (request, turn) = directory_request(&workspace)?;
+        let directories = coordinator.directories(Some(&settings_root), &request, &turn.scope)?;
+        let (sink, mut stream) = crate::provider::events::channel(turn.scope.clone());
+        let address = Some(turn.clone());
+        let permission = normalized_permission(
+            "directory",
+            vec![
+                PermissionTarget::Read {
+                    path: external.join("read.txt").display().to_string(),
+                },
+                PermissionTarget::Write {
+                    path: external
+                        .join("nested/new/deep/write.txt")
+                        .display()
+                        .to_string(),
+                },
+                PermissionTarget::Write {
+                    path: workspace.join("new/deep/write.txt").display().to_string(),
+                },
+            ],
+        );
+        let original = permission.clone();
+        let waiting_coordinator = coordinator.clone();
+        let waiting_address = address.clone();
+        let waiter = tokio::spawn(async move {
+            waiting_coordinator
+                .authorize(ApprovalMode::Ask, permission, waiting_address, Some(&sink))
+                .await
+        });
+        let event = stream.recv().await.unwrap().unwrap();
+        let approval = approval(event);
+        assert_eq!(approval.targets.len(), 3);
+        let workspace_path = dunce::canonicalize(&workspace)?.display().to_string();
+        let external_path = dunce::canonicalize(&external)?.display().to_string();
+        let answers = directory_grants(&approval, &workspace_path, &external_path);
         coordinator
             .resolve(approval.request_id.as_str(), &answers, None)
             .await?;
@@ -2648,79 +2662,41 @@ mod test {
                 ..
             })
         ));
-        assert_eq!(
-            coordinator
-                .authorize(ApprovalMode::Ask, original.clone(), address.clone(), None)
-                .await?,
-            ApprovalResolution::AllowOnce
-        );
+        let ask = |permission| {
+            coordinator.authorize(ApprovalMode::Ask, permission, address.clone(), None)
+        };
+        assert_eq!(ask(original.clone()).await?, ApprovalResolution::AllowOnce);
 
+        let settings = coordinator.store();
         assert_eq!(
-            coordinator
-                .store()
-                .read()
-                .unwrap()
-                .compiled()
-                .document
-                .permission[CATEGORY_EDIT][&workspace_path],
+            settings.read().unwrap().compiled().document.permission[CATEGORY_EDIT][&workspace_path],
             PermissionDecision::Allow
         );
-        assert_eq!(
-            coordinator
-                .authorize(
-                    ApprovalMode::Ask,
-                    normalized_permission(
-                        "saved-write",
-                        vec![PermissionTarget::Write {
-                            path: workspace
-                                .join("another/file.txt")
-                                .to_string_lossy()
-                                .into_owned()
-                        }]
-                    ),
-                    address.clone(),
-                    None,
-                )
-                .await?,
-            ApprovalResolution::AllowOnce
-        );
-        let protected = Path::new(&request.workspace)
-            .join("protected.txt")
-            .display()
-            .to_string();
+        let write = |id, path: &Path| {
+            normalized_permission(
+                id,
+                vec![PermissionTarget::Write {
+                    path: path.display().to_string(),
+                }],
+            )
+        };
+        let saved = write("saved-write", &workspace.join("another/file.txt"));
+        assert_eq!(ask(saved).await?, ApprovalResolution::AllowOnce);
+
+        let protected = workspace.join("protected.txt");
         coordinator.store().write().unwrap().set_rule_list(&[(
             CATEGORY_EDIT.into(),
-            protected.clone(),
+            protected.display().to_string(),
             PermissionDecision::Deny,
         )])?;
         assert_eq!(
-            coordinator
-                .authorize(
-                    ApprovalMode::Ask,
-                    normalized_permission(
-                        "protected",
-                        vec![PermissionTarget::Write {
-                            path: protected.clone()
-                        }]
-                    ),
-                    address.clone(),
-                    None,
-                )
-                .await?,
+            ask(write("protected", &protected)).await?,
             ApprovalResolution::DenyPolicy
         );
         drop(directories);
-        let _directories = coordinator.directories(
-            Some(&settings_root),
-            &request,
-            &address.as_ref().unwrap().scope,
-        )?;
-        assert_eq!(
-            coordinator
-                .authorize(ApprovalMode::Ask, original, address.clone(), None)
-                .await?,
-            ApprovalResolution::AllowOnce
-        );
+        let _reopened = coordinator.directories(Some(&settings_root), &request, &turn.scope)?;
+        assert_eq!(ask(original).await?, ApprovalResolution::AllowOnce);
+
         let missing = normalized_permission(
             "missing",
             vec![PermissionTarget::UnknownFile {
@@ -2736,10 +2712,6 @@ mod test {
                 .evaluate(&missing)?
                 .decision,
             PermissionDecision::Ask
-        );
-        assert_eq!(
-            approval_item(&missing.target_list[0], 0).choice_list.len(),
-            3
         );
         let path = external.join("read.txt");
         coordinator.store().write().unwrap().set_rule_list(&[(

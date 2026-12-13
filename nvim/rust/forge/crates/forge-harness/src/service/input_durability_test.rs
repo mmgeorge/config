@@ -937,34 +937,103 @@ impl DelegatingSession {
             .await
     }
 
-    async fn script(&self, script: forge_provider_api::testing::TestPromptScript) -> Result<()> {
+    async fn held_reply(&self, id: &str, text: &str) -> Result<()> {
+        use forge_provider_api::testing::{TestPromptScript, TestPromptTerminal};
+        use forge_test::provider::step::{barrier, response};
+        let script = TestPromptScript {
+            acceptance: Default::default(),
+            steps: vec![barrier(id), response(text)],
+            terminal: TestPromptTerminal::Completed,
+        };
         self.control(crate::provider::mock_response::MockResponseCommand::Script { script })
             .await?;
         Ok(())
     }
 
+    async fn hold(&self) -> Result<String> {
+        let held = self
+            .control(crate::provider::mock_response::MockResponseCommand::Hold {
+                mode: None,
+                any_session: false,
+            })
+            .await?;
+        Ok(held["id"]
+            .as_str()
+            .context("missing provider hold")?
+            .to_owned())
+    }
+
+    async fn wait(&self, id: &str) -> Result<()> {
+        self.control(crate::provider::mock_response::MockResponseCommand::Wait {
+            id: id.to_owned(),
+        })
+        .await
+        .with_context(|| format!("provider did not reach hold {id}"))?;
+        Ok(())
+    }
+
+    async fn release(&self, id: &str) -> Result<()> {
+        self.control(
+            crate::provider::mock_response::MockResponseCommand::Release { id: id.to_owned() },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// A provider barrier observes dispatch before the owner commits the native turn.
+    async fn started_exchange(&self, history: &SqliteStore) -> Result<crate::exchange::Exchange> {
+        loop {
+            if let Some(exchange) = history.latest_exchange(&self.session)?
+                && !exchange.turn.is_empty()
+            {
+                return Ok(exchange);
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Keep queued inputs parked while the caller inspects the just-settled turn.
+    async fn park_after_reply(&self, id: &str) -> Result<crate::command::ExecutionPermit> {
+        self.release(id).await?;
+        Ok(self
+            .controller
+            .coordinator
+            .execution
+            .clone()
+            .acquire_owned()
+            .await?)
+    }
+
     /// Queue one user prompt, as the editor's composer does.
     fn submit(&self, id: &str, text: &str) -> Result<()> {
-        use crate::input::{InputAction, InputIntent, InputMessage, InputOperation};
         self.controller
             .coordinator
             .submissions
-            .apply(InputOperation {
-                id: format!("submit-{id}"),
-                control_revision: 0,
-                after_control: None,
-                action: InputAction::Submit {
-                    message: Box::new(InputMessage::queued(crate::input::InputDraft {
-                        id: id.into(),
-                        text: text.into(),
-                        purpose: crate::input::InputPurpose::User,
-                        attachments: Vec::new(),
-                        config: None,
-                        intent: InputIntent::Auto,
-                    })),
-                },
-            })?;
+            .apply(Self::submission(id, text, crate::input::InputIntent::Auto))?;
         Ok(())
+    }
+
+    fn submission(
+        id: &str,
+        text: &str,
+        intent: crate::input::InputIntent,
+    ) -> crate::input::InputOperation {
+        use crate::input::{InputAction, InputMessage, InputOperation};
+        InputOperation {
+            id: format!("submit-{id}"),
+            control_revision: 0,
+            after_control: None,
+            action: InputAction::Submit {
+                message: Box::new(InputMessage::queued(crate::input::InputDraft {
+                    id: id.into(),
+                    text: text.into(),
+                    purpose: crate::input::InputPurpose::User,
+                    attachments: Vec::new(),
+                    config: None,
+                    intent,
+                })),
+            },
+        }
     }
 
     /// Wait until execution is idle, the queue is empty, and at least `count` exchanges exist,
@@ -1143,15 +1212,6 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
     let fixture = DelegatingSession::start("goal-budget").await?;
     let controller = &fixture.controller;
     let session = &fixture.session;
-    let hold = || async {
-        let held = fixture
-            .control(MockResponseCommand::Hold {
-                mode: None,
-                any_session: false,
-            })
-            .await?;
-        Ok::<_, anyhow::Error>(held["id"].as_str().context("provider hold")?.to_owned())
-    };
     let budget = || {
         let task = controller
             .task_controller
@@ -1162,28 +1222,16 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
         };
         Ok::<_, anyhow::Error>((goal.continuation.turn_count, task.turn.clone()))
     };
-    let initial = hold().await?;
+    let initial = fixture.hold().await?;
     let request = forge_protocol::message::Request {
         id: 2,
         method: "session.active.goal.set".into(),
         params: json!({"operation_id":"goal-budget","objective":"Review the check result"}),
     };
     assert!(super::task_state::apply(controller, session, &request, 30, &fixture.sink).await?);
-    fixture
-        .control(MockResponseCommand::Wait {
-            id: initial.clone(),
-        })
-        .await
-        .context("initial goal turn did not reach the provider hold")?;
+    fixture.wait(&initial).await?;
     let history = crate::storage::HistoryReader::current(&controller.data_root)?;
-    let original = loop {
-        if let Some(exchange) = history.latest_exchange(session)?
-            && !exchange.turn.is_empty()
-        {
-            break exchange;
-        }
-        tokio::task::yield_now().await;
-    };
+    let original = fixture.started_exchange(&history).await?;
     let check = "goal-budget-check";
     let finish_check = crate::checks::hold_tool_check(
         controller.checks.clone(),
@@ -1192,17 +1240,9 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
         check,
     )?;
 
-    let answer = hold().await?;
-    let successor = hold().await?;
-    fixture
-        .control(MockResponseCommand::Release { id: initial })
-        .await?;
-    let execution = controller
-        .coordinator
-        .execution
-        .clone()
-        .acquire_owned()
-        .await?;
+    let answer = fixture.hold().await?;
+    let successor = fixture.hold().await?;
+    let execution = fixture.park_after_reply(&initial).await?;
     let parked = history
         .load_exchange(&original.id)?
         .context("parked goal exchange")?;
@@ -1219,10 +1259,7 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
         .exchange_owner
         .input_ready(fixture.sink.clone())
         .await?;
-    fixture
-        .control(MockResponseCommand::Wait { id: answer.clone() })
-        .await
-        .context("goal check continuation did not reach the provider hold")?;
+    fixture.wait(&answer).await?;
     assert_eq!(
         budget()?.0,
         0,
@@ -1235,16 +1272,8 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
             .id,
         original.id
     );
-
-    fixture
-        .control(MockResponseCommand::Release { id: answer })
-        .await?;
-    fixture
-        .control(MockResponseCommand::Wait {
-            id: successor.clone(),
-        })
-        .await
-        .context("next goal exchange did not reach the provider hold")?;
+    fixture.release(&answer).await?;
+    fixture.wait(&successor).await?;
     let closed = history
         .load_exchange(&original.id)?
         .context("closed goal exchange")?;
@@ -1277,16 +1306,27 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
 #[tokio::test]
 async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()> {
     use crate::exchange::ExchangeState;
-    use crate::provider::mock_response::MockResponseCommand;
+    use crate::input::InputIntent;
     use forge_buffer::{
         identity::{DocumentId, ViewId},
         width::WidthProfile,
     };
-    use forge_provider_api::testing::{
-        TestHoldId, TestInputAcceptance, TestMessageContent, TestPromptScript, TestPromptStep,
-        TestPromptTerminal,
-    };
+    const STEER: &str = "Review the output when it arrives";
 
+    let final_response = |block: &forge_buffer::block::BufferBlock| {
+        block
+            .metadata
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.marker.as_ref())
+            .is_some_and(|marker| marker.capture == "ForgeHarnessResponse")
+    };
+    let steer_count = |blocks: &[forge_buffer::block::BufferBlock]| {
+        blocks
+            .iter()
+            .filter(|block| block.text.rows().any(|row| row.contains(STEER)))
+            .count()
+    };
     let fixture = DelegatingSession::start("check-before-next-exchange").await?;
     let controller = &fixture.controller;
     let history = crate::storage::HistoryReader::current(&controller.data_root)?;
@@ -1297,65 +1337,25 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         ViewId("check-response-view".into()),
         WidthProfile::default(),
     )?;
-    let initial = TestHoldId::new("check-owner-before-reply")?;
-    let steering = TestHoldId::new("check-owner-steering-turn")?;
-    let follow_up = TestHoldId::new("check-follow-up-before-reply")?;
+    let initial = "check-owner-before-reply";
+    let steering = "check-owner-steering-turn";
+    let follow_up = "check-follow-up-before-reply";
     let interim = "The check is still being collected.";
     let steering_reply = "I will review the output when the check completes.";
     let final_reply = "The check passed.";
-    for (barrier, reply) in [
-        (&initial, interim),
-        (&steering, steering_reply),
-        (&follow_up, final_reply),
-    ] {
-        fixture
-            .script(TestPromptScript {
-                acceptance: TestInputAcceptance::BeforeResponse,
-                steps: vec![
-                    TestPromptStep::Barrier {
-                        id: barrier.clone(),
-                    },
-                    TestPromptStep::Message {
-                        content: TestMessageContent::Response,
-                        text: reply.into(),
-                    },
-                ],
-                terminal: TestPromptTerminal::Completed,
-            })
-            .await?;
-    }
+    fixture.held_reply(initial, interim).await?;
+    fixture.held_reply(steering, steering_reply).await?;
+    fixture.held_reply(follow_up, final_reply).await?;
     fixture.submit("first", "Run the check")?;
-    fixture
-        .control(MockResponseCommand::Wait {
-            id: initial.as_str().to_owned(),
-        })
-        .await?;
-    // MockProvider has started, but the owner still needs to commit its start observation.
-    let original = loop {
-        if let Some(exchange) = history.latest_exchange(&fixture.session)?
-            && !exchange.turn.is_empty()
-        {
-            break exchange;
-        }
-        tokio::task::yield_now().await;
-    };
+    fixture.wait(initial).await?;
+    let original = fixture.started_exchange(&history).await?;
     let scope = &original.turn[0].provider().scope;
     let check = "verify-first-exchange";
     let finish_check =
         crate::checks::hold_tool_check(controller.checks.clone(), &original, scope, check)?;
 
     // Keep collection and input delivery separate while the first native turn settles.
-    fixture
-        .control(MockResponseCommand::Release {
-            id: initial.as_str().to_owned(),
-        })
-        .await?;
-    let execution = controller
-        .coordinator
-        .execution
-        .clone()
-        .acquire_owned()
-        .await?;
+    let execution = fixture.park_after_reply(initial).await?;
     let parked = history
         .load_exchange(&original.id)?
         .context("parked check owner")?;
@@ -1379,13 +1379,8 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         .expect("transcript lock")
         .snapshot(&document)?;
     assert!(
-        !live.block.iter().any(|block| block
-            .metadata
-            .layout
-            .as_ref()
-            .and_then(|layout| layout.marker.as_ref())
-            .is_some_and(|marker| marker.capture == "ForgeHarnessResponse")),
-        "the open transcript presented the interim reply as final"
+        !live.block.iter().any(final_response),
+        "interim reply presented as final"
     );
 
     // The native turn released execution. Wait for its input receipt to retire too.
@@ -1404,24 +1399,15 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     }
 
     // Queue a new exchange, then submit a steer while the original exchange owns the result.
-    controller
-        .coordinator
-        .submissions
-        .apply(serde_json::from_value(json!({
-            "id":"submit-next", "action":{"kind":"submit", "message":{
-                "id":"next", "text":"Start the next exchange", "intent":"queue"
-            }}
-        }))?)?;
+    let next = DelegatingSession::submission("next", "Start the next exchange", InputIntent::Queue);
+    submissions.apply(next)?;
+    let steer = DelegatingSession::submission("steer", STEER, InputIntent::Auto);
     controller
         .input_request(
             forge_protocol::message::Request {
                 id: 2,
                 method: "session.active.input.apply".into(),
-                params: json!({
-                    "id":"submit-steer", "action":{"kind":"submit", "message":{
-                        "id":"steer", "text":"Review the output when it arrives", "intent":"auto"
-                    }}
-                }),
+                params: serde_json::to_value(steer)?,
             },
             crate::protocol::RuntimeMethod::SessionInputApply,
             &fixture.sink,
@@ -1433,21 +1419,11 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         .input_ready(fixture.sink.clone())
         .await?;
     // Readiness only wakes the owner. The provider's barrier establishes that dispatch ran.
-    fixture
-        .control(MockResponseCommand::Wait {
-            id: steering.as_str().to_owned(),
-        })
-        .await?;
+    fixture.wait(steering).await?;
     assert!(
-        !controller
-            .coordinator
-            .submissions
-            .snapshot()?
-            .messages
-            .iter()
-            .any(|message| {
-                message.id == "steer" && message.delivery() == crate::input::InputDelivery::Queued
-            }),
+        !submissions.snapshot()?.messages.iter().any(|message| {
+            message.id == "steer" && message.delivery() == crate::input::InputDelivery::Queued
+        }),
         "Ctrl-S stayed queued while its exchange waited for the check"
     );
     // Wait for the owner's native start, then synchronize the pending visual batch.
@@ -1468,27 +1444,11 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         tokio::task::yield_now().await;
     };
     assert_eq!(
-        live.block
-            .iter()
-            .filter(|block| block
-                .text
-                .rows()
-                .any(|row| row.contains("Review the output when it arrives")))
-            .count(),
+        steer_count(&live.block),
         1,
-        "the resumed steer should appear once while its turn is running"
+        "the live steer should appear once"
     );
-    fixture
-        .control(MockResponseCommand::Release {
-            id: steering.as_str().to_owned(),
-        })
-        .await?;
-    let execution = controller
-        .coordinator
-        .execution
-        .clone()
-        .acquire_owned()
-        .await?;
+    let execution = fixture.park_after_reply(steering).await?;
     let parked = history
         .load_exchange(&original.id)?
         .context("steered check owner")?;
@@ -1507,11 +1467,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         .input_ready(fixture.sink.clone())
         .await?;
     drop(execution);
-    fixture
-        .control(MockResponseCommand::Wait {
-            id: follow_up.as_str().to_owned(),
-        })
-        .await?;
+    fixture.wait(follow_up).await?;
     let exchanges = loop {
         let exchanges = history.list_exchange(&fixture.session)?;
         if exchanges.len() != 1 || exchanges[0].turn.len() == 3 {
@@ -1549,11 +1505,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     {
         tokio::task::yield_now().await;
     }
-    fixture
-        .control(MockResponseCommand::Release {
-            id: follow_up.as_str().to_owned(),
-        })
-        .await?;
+    fixture.release(follow_up).await?;
     let exchanges = fixture.settled_exchanges(2).await?;
     let [checked, next] = exchanges.as_slice() else {
         anyhow::bail!("expected exactly the check exchange and its successor");
@@ -1563,7 +1515,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     assert_eq!(checked.turn.len(), 3);
     assert_eq!(
         checked.input_node("steer").map(|input| input.text.as_str()),
-        Some("Review the output when it arrives"),
+        Some(STEER),
         "reopened history should retain the resumed steer"
     );
     let (_, answer) = checked.response().context("missing final reply")?;
@@ -1577,18 +1529,12 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
         .iter()
         .find(|entry| entry.entry.id == checked.id)
         .context("check exchange document entry")?;
-    let blocks = &check_entry.entry.block;
-    let finals: Vec<_> = blocks
+    let finals = check_entry
+        .entry
+        .block
         .iter()
-        .filter(|block| {
-            block
-                .metadata
-                .layout
-                .as_ref()
-                .and_then(|layout| layout.marker.as_ref())
-                .is_some_and(|marker| marker.capture == "ForgeHarnessResponse")
-        })
-        .collect();
+        .filter(|block| final_response(block))
+        .collect::<Vec<_>>();
     assert_eq!(
         finals.len(),
         1,
@@ -1612,24 +1558,16 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
             .iter()
             .any(|block| block.text.rows().any(|row| row.contains(interim)))
     );
-    assert_eq!(
-        blocks
-            .iter()
-            .filter(|block| block
-                .text
-                .rows()
-                .any(|row| row.contains("Review the output when it arrives")))
-            .count(),
-        1
-    );
-    let connection = crate::storage::test::raw_connection(&controller.data_root)?;
-    let (close, start): (i64, i64) = connection.query_row(
-        "SELECT
-           (SELECT closed_at_ms FROM exchange WHERE id = ?1),
-           (SELECT MIN(started_at_ms) FROM turn WHERE exchange_id = ?2)",
-        (&checked.id, &next.id),
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    assert_eq!(steer_count(blocks), 1, "the saved steer should appear once");
+    let close = checked
+        .completed_at_ms()
+        .context("missing check close time")?;
+    let start = next
+        .turn
+        .iter()
+        .map(|turn| turn.started_at_ms())
+        .min()
+        .context("missing successor turn")?;
     assert!(
         close <= start,
         "the next native turn began before the check exchange closed"
@@ -1640,23 +1578,12 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
 /// A result addressed to a closed exchange cannot reach another exchange's provider turn.
 #[tokio::test]
 async fn check_result_waits_for_its_own_exchange() -> Result<()> {
-    use crate::provider::mock_response::MockResponseCommand;
     let fixture = DelegatingSession::start("other-check-owner").await?;
     fixture.submit("original", "Start checks")?;
     let origin = fixture.settled_exchanges(1).await?[0].id.clone();
-    let hold = fixture
-        .control(MockResponseCommand::Hold {
-            mode: None,
-            any_session: false,
-        })
-        .await?;
-    let barrier = hold["id"].as_str().context("mock hold")?.to_owned();
+    let barrier = fixture.hold().await?;
     fixture.submit("question", "What command ran?")?;
-    fixture
-        .control(MockResponseCommand::Wait {
-            id: barrier.clone(),
-        })
-        .await?;
+    fixture.wait(&barrier).await?;
     let controller = &fixture.controller;
     let control = controller
         .coordinator
@@ -1666,16 +1593,12 @@ async fn check_result_waits_for_its_own_exchange() -> Result<()> {
         .await?;
     submit_check_result(controller, &origin, "deferred")?;
     let inbox = &controller.observer.pending;
-    {
-        drop(control);
-        fixture
-            .control(MockResponseCommand::Release { id: barrier })
-            .await?;
-        let exchanges = fixture.settled_exchanges(2).await?;
-        assert_eq!(exchanges[0].id, origin);
-        assert_eq!(exchanges[0].turn.len(), 1);
-        assert_eq!(exchanges[1].turn.len(), 1);
-        assert!(inbox.contains("check-result:deferred"));
-        return fixture.finish().await;
-    }
+    drop(control);
+    fixture.release(&barrier).await?;
+    let exchanges = fixture.settled_exchanges(2).await?;
+    assert_eq!(exchanges[0].id, origin);
+    assert_eq!(exchanges[0].turn.len(), 1);
+    assert_eq!(exchanges[1].turn.len(), 1);
+    assert!(inbox.contains("check-result:deferred"));
+    fixture.finish().await
 }

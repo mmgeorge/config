@@ -129,6 +129,57 @@ use forge_harness_storage::{
 };
 use forge_provider_api::forge::HandoffEntry;
 
+fn add_handoff_evidence(connection: &Connection) -> Result<()> {
+    connection.execute_batch(
+        "INSERT INTO exchange_text (exchange_id, turn_id, item_id, native_item_id,
+                                    display_at_ms, kind, content_json, pending_check_ids_json,
+                                    state, finished_at_ms, stream_id, body, text_end_byte)
+         VALUES (1, 10, 'r', 'r', 13, 1, '{}', '[]', 2, 13, 's2', 'stopped answer', 0),
+                (1, 10, 'u', 'u', 14, 0, '{}', '[]', 0, NULL, 's3', 'unfinished', 0),
+                (1, 10, 'n', 'n', 15, NULL, '{}', '[]', 1, 15, 's4', 'no role', 0);",
+    )?;
+    // One transaction, because a question and its selected option reference each other.
+    connection.execute_batch(
+        "BEGIN;
+         INSERT INTO prompt (id, recall_eligible, session_id, authored_text)
+         VALUES (5, 1, 'source', 'also check the docs');
+         INSERT INTO steer (session_id, exchange_id, turn_id, prompt_id, input_id, display_at_ms)
+         VALUES ('source', 1, 10, 5, 'steer-1', 11);
+         INSERT INTO tool_call (session_id, exchange_id, turn_id, item_id, display_at_ms, kind,
+                                title, outcome, file_paths_json, input_text)
+         VALUES ('source', 1, 10, 'tool', 11, 1, 'edit', 0, '[\"src/lib.rs\"]',
+                 'secret tool input');
+         INSERT INTO question (id, exchange_id, question_set_id, ordinal, display_at_ms, revision,
+                               header, stream_id, body, text_end_byte, requirement,
+                               allow_freeform, state, selected_option_id)
+         VALUES ('q1', 1, 'set', 0, 11, 1, 'Scope', 'qs', 'Which scope?', 0, 1, 0, 1, 'o1');
+         INSERT INTO question_option (id, question_id, ordinal, label, description, recommended)
+         VALUES ('o1', 'q1', 0, 'Narrow', '', 1);
+         INSERT INTO \"check\" (id, exchange_id, name, state, admitted_at_ms)
+         VALUES ('run-1', 1, 'rust-test', 3, 11);
+         INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
+                              settings, deleted, created_at_ms, updated_at_ms)
+         VALUES ('kid', '/workspace', 'explorer', 4, 'source', 'mock', '{}', 0, 11, 11);
+         INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind,
+                               opening_text, assigning_exchange_id, assigning_session_id)
+         VALUES (7, 'kid', 3, 11, 12, 1, 'look around', 1, 'source');
+         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
+         VALUES (70, 7, 'mock', 1, 11);
+         INSERT INTO exchange_text (exchange_id, turn_id, item_id, native_item_id,
+                                    display_at_ms, kind, content_json, pending_check_ids_json,
+                                    state, finished_at_ms, stream_id, body, text_end_byte)
+         VALUES (7, 70, 'a', 'a', 12, 1, '{}', '[]', 1, 12, 'resp', 'found it', 0);
+         INSERT INTO exchange_summary (exchange_id, thinking_has_detail, response_stream_id,
+             response_text_end_byte, response_at_ms, tool_count, tool_success_count,
+             tool_failure_count, tool_denial_count, check_has_detail, check_run_count,
+             check_definition_count, check_definition_passed_count, check_case_count,
+             check_case_passed_count, timeline_has_notices)
+         VALUES (7, 0, 'resp', 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+         COMMIT;",
+    )?;
+    Ok(())
+}
+
 fn continued() -> Result<(Connection, tempfile::TempDir, ObjectStore)> {
     let mut connection = super::database(&["source"])?;
     let directory = tempfile::tempdir()?;
@@ -212,63 +263,9 @@ fn handoff_preserves_post_fork_rollback_and_pinned_model() -> Result<()> {
 
 #[test]
 fn handoff_records_conversation_without_tools_or_event_reads() -> Result<()> {
-    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-
     let (connection, _directory, objects) = continued()?;
-    connection.execute_batch(
-        "INSERT INTO exchange_text (exchange_id, turn_id, item_id, native_item_id,
-                                    display_at_ms, kind, content_json, pending_check_ids_json,
-                                    state, finished_at_ms, stream_id, body, text_end_byte)
-         VALUES (1, 10, 'r', 'r', 13, 1, '{}', '[]', 2, 13, 's2', 'stopped answer', 0),
-                (1, 10, 'u', 'u', 14, 0, '{}', '[]', 0, NULL, 's3', 'unfinished', 0),
-                (1, 10, 'n', 'n', 15, NULL, '{}', '[]', 1, 15, 's4', 'no role', 0);",
-    )?;
-    // One transaction, because a question and its selected option reference each other.
-    connection.execute_batch(
-        "BEGIN;
-         INSERT INTO prompt (id, recall_eligible, session_id, authored_text)
-         VALUES (5, 1, 'source', 'also check the docs');
-         INSERT INTO steer (session_id, exchange_id, turn_id, prompt_id, input_id, display_at_ms)
-         VALUES ('source', 1, 10, 5, 'steer-1', 11);
-         INSERT INTO tool_call (session_id, exchange_id, turn_id, item_id, display_at_ms, kind,
-                                title, outcome, file_paths_json, input_text)
-         VALUES ('source', 1, 10, 'tool', 11, 1, 'edit', 0, '[\"src/lib.rs\"]',
-                 'secret tool input');
-         INSERT INTO question (id, exchange_id, question_set_id, ordinal, display_at_ms, revision,
-                               header, stream_id, body, text_end_byte, requirement,
-                               allow_freeform, state, selected_option_id)
-         VALUES ('q1', 1, 'set', 0, 11, 1, 'Scope', 'qs', 'Which scope?', 0, 1, 0, 1, 'o1');
-         INSERT INTO question_option (id, question_id, ordinal, label, description, recommended)
-         VALUES ('o1', 'q1', 0, 'Narrow', '', 1);
-         INSERT INTO \"check\" (id, exchange_id, name, state, admitted_at_ms)
-         VALUES ('run-1', 1, 'rust-test', 3, 11);
-         INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
-                              settings, deleted, created_at_ms, updated_at_ms)
-         VALUES ('kid', '/workspace', 'explorer', 4, 'source', 'mock', '{}', 0, 11, 11);
-         INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind,
-                               opening_text, assigning_exchange_id, assigning_session_id)
-         VALUES (7, 'kid', 3, 11, 12, 1, 'look around', 1, 'source');
-         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
-         VALUES (70, 7, 'mock', 1, 11);
-         INSERT INTO exchange_text (exchange_id, turn_id, item_id, native_item_id,
-                                    display_at_ms, kind, content_json, pending_check_ids_json,
-                                    state, finished_at_ms, stream_id, body, text_end_byte)
-         VALUES (7, 70, 'a', 'a', 12, 1, '{}', '[]', 1, 12, 'resp', 'found it', 0);
-         INSERT INTO exchange_summary (exchange_id, thinking_has_detail, response_stream_id,
-             response_text_end_byte, response_at_ms, tool_count, tool_success_count,
-             tool_failure_count, tool_denial_count, check_has_detail, check_run_count,
-             check_definition_count, check_definition_passed_count, check_case_count,
-             check_case_passed_count, timeline_has_notices)
-         VALUES (7, 0, 'resp', 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-         COMMIT;",
-    )?;
-    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-        AuthAction::Read {
-            table_name: "session_event",
-            ..
-        } => Authorization::Deny,
-        _ => Authorization::Allow,
-    }))?;
+    add_handoff_evidence(&connection)?;
+    super::deny_event_reads(&connection)?;
     let exchange = read_exchange(&connection, &objects, "source", 1)?;
     let has = |wanted: &dyn Fn(&HandoffEntry) -> bool| exchange.entries.iter().any(wanted);
     assert!(has(
@@ -405,57 +402,9 @@ fn a_provider_continuation_owns_a_fresh_usage_history() -> Result<()> {
 
 #[test]
 fn fork_publishes_only_the_pinned_finish_and_retries_native_failure() -> Result<()> {
-    use row::{NativeForkOutcome, mark_deleted, publish_fork_boundary, settle_native_fork};
-    let mut connection = super::database(&["source"])?;
-    let transaction = connection.transaction()?;
-    transaction.execute("UPDATE session SET provider_thread_id = 'native'", [])?;
-    transaction.execute_batch(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-       VALUES (1, 'source', 1, 1, 0);
-     INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
-       VALUES (1, 1, 'codex', 1, 2);",
-    )?;
-    let fork = ForkLineage {
-        parent_id: "source".into(),
-        source_turn_id: Some(1),
-        copied_native_history: false,
-        state: Some(ForkState::WaitingForTurn {
-            turn_id: "1".into(),
-        }),
-    };
-    let mut pending = child("child");
-    pending.fork = Some(fork);
-    row::create(&transaction, &pending)?;
-    transaction.commit()?;
-
-    let transaction = connection.transaction()?;
-    let waiting = advance_waiting::<(), Settings>(&transaction, "child", 3, false)?;
-    assert!(matches!(
-        waiting.fork.and_then(|fork| fork.state),
-        Some(ForkState::WaitingForTurn { turn_id }) if turn_id == "1"
-    ));
-    transaction.execute_batch(
-        "UPDATE turn SET state = 2, finished_at_ms = 4,
-        provider_boundary_id = 'pinned-checkpoint' WHERE id = 1;
-     INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms,
-                       provider_boundary_id)
-       VALUES (2, 1, 'codex', 2, 5, 6, 'newer-checkpoint');",
-    )?;
-    let point = ProviderForkPoint {
-        provider_session_id: Some("native".into()),
-        checkpoint_id: Some("pinned-checkpoint".into()),
-    };
-    assert!(publish_fork_boundary(&transaction, "child", 2, point.clone(), 6).is_err());
-    let child = advance_waiting::<(), Settings>(&transaction, "child", 6, false)?;
-    let fork = child.fork.context("child should have lineage")?;
-    assert_eq!(fork.source_turn_id, Some(1));
-    assert_eq!(
-        fork.state,
-        Some(ForkState::Preparing {
-            point: point.clone()
-        })
-    );
-    transaction.commit()?;
+    use row::{NativeForkOutcome, mark_deleted, settle_native_fork};
+    let mut connection = waiting_fork()?;
+    let point = finish_pinned_turn(&mut connection)?;
     let transaction = connection.transaction()?;
     settle_native_fork(
         &transaction,
@@ -517,6 +466,65 @@ fn fork_publishes_only_the_pinned_finish_and_retries_native_failure() -> Result<
     assert_eq!(copied_count, 0);
     Ok(())
 }
+
+fn waiting_fork() -> Result<Connection> {
+    let mut connection = super::database(&["source"])?;
+    let transaction = connection.transaction()?;
+    transaction.execute("UPDATE session SET provider_thread_id = 'native'", [])?;
+    transaction.execute_batch(
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
+       VALUES (1, 'source', 1, 1, 0);
+     INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
+       VALUES (1, 1, 'codex', 1, 2);",
+    )?;
+    let fork = ForkLineage {
+        parent_id: "source".into(),
+        source_turn_id: Some(1),
+        copied_native_history: false,
+        state: Some(ForkState::WaitingForTurn {
+            turn_id: "1".into(),
+        }),
+    };
+    let mut pending = child("child");
+    pending.fork = Some(fork);
+    row::create(&transaction, &pending)?;
+    transaction.commit()?;
+
+    Ok(connection)
+}
+
+fn finish_pinned_turn(connection: &mut Connection) -> Result<ProviderForkPoint> {
+    use row::publish_fork_boundary;
+    let transaction = connection.transaction()?;
+    let waiting = advance_waiting::<(), Settings>(&transaction, "child", 3, false)?;
+    assert!(matches!(
+        waiting.fork.and_then(|fork| fork.state),
+        Some(ForkState::WaitingForTurn { turn_id }) if turn_id == "1"
+    ));
+    transaction.execute_batch(
+        "UPDATE turn SET state = 2, finished_at_ms = 4,
+        provider_boundary_id = 'pinned-checkpoint' WHERE id = 1;
+     INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms,
+                       provider_boundary_id)
+       VALUES (2, 1, 'codex', 2, 5, 6, 'newer-checkpoint');",
+    )?;
+    let point = ProviderForkPoint {
+        provider_session_id: Some("native".into()),
+        checkpoint_id: Some("pinned-checkpoint".into()),
+    };
+    assert!(publish_fork_boundary(&transaction, "child", 2, point.clone(), 6).is_err());
+    let child = advance_waiting::<(), Settings>(&transaction, "child", 6, false)?;
+    let fork = child.fork.context("child should have lineage")?;
+    assert_eq!(fork.source_turn_id, Some(1));
+    assert_eq!(
+        fork.state,
+        Some(ForkState::Preparing {
+            point: point.clone()
+        })
+    );
+    transaction.commit()?;
+    Ok(point)
+}
 use anyhow::Context;
 use forge_harness_storage::{
     fork::{Boundary, admit, advance_waiting},
@@ -559,6 +567,16 @@ fn child(id: &str) -> SessionRow<(), Settings> {
         created_at_ms: 1,
         updated_at_ms: 1,
     }
+}
+
+fn seed_running_successor(transaction: &Connection) -> Result<()> {
+    transaction.execute_batch(
+        "INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms,
+                           finished_at_ms, provider_boundary_id)
+         VALUES (1, 1, 'codex', 2, 2, 3, 'previous-checkpoint'),
+                (2, 1, 'codex', 1, 4, NULL, NULL);",
+    )?;
+    Ok(())
 }
 
 fn database() -> Result<Connection> {
@@ -641,12 +659,7 @@ fn historical_fork_requires_the_final_completed_turn_of_a_finished_exchange() ->
 fn latest_fork_uses_the_last_completed_turn_while_a_later_turn_runs() -> Result<()> {
     let mut connection = database()?;
     let transaction = connection.transaction()?;
-    transaction.execute_batch(
-        "INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms,
-                           finished_at_ms, provider_boundary_id)
-         VALUES (1, 1, 'codex', 2, 2, 3, 'previous-checkpoint'),
-                (2, 1, 'codex', 1, 4, NULL, NULL);",
-    )?;
+    seed_running_successor(&transaction)?;
     let latest = Boundary::Latest {
         stops_at_compaction: true,
     };
@@ -704,12 +717,7 @@ fn latest_fork_uses_the_last_completed_turn_while_a_later_turn_runs() -> Result<
 fn a_waiting_fork_from_an_earlier_host_resumes_from_its_pinned_finish() -> Result<()> {
     let mut connection = database()?;
     let transaction = connection.transaction()?;
-    transaction.execute_batch(
-        "INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms,
-                           finished_at_ms, provider_boundary_id)
-         VALUES (1, 1, 'codex', 2, 2, 3, 'previous-checkpoint'),
-                (2, 1, 'codex', 1, 4, NULL, NULL);",
-    )?;
+    seed_running_successor(&transaction)?;
     // Admission no longer pins a running turn; build the row an earlier host saved.
     let expected = Some(ForkState::WaitingForTurn {
         turn_id: "2".to_owned(),

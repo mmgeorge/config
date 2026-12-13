@@ -746,8 +746,10 @@ mod tests {
     }
 
     /// Saved passes must reference this attempt's selected verification result for the same case.
-    #[test]
-    fn restored_run_rejects_detached_planned_results() {
+    #[cfg(test)]
+    fn saved_run(
+        commands: Vec<crate::checks::CommandCheck<crate::checks::model::CheckCommand>>,
+    ) -> serde_json::Value {
         let mut execution = execution(requested(), Default::default()).unwrap();
         execution.resolve(
             "snapshot".into(),
@@ -757,12 +759,33 @@ mod tests {
                 definitions: Vec::new(),
             },
         );
+        execution.record_results(&commands);
+        run_record(execution, commands)
+    }
+
+    #[cfg(test)]
+    fn retried_run() -> serde_json::Value {
         let first = command(Some(CaseStatus::Failed));
         let mut last = command(Some(CaseStatus::Passed));
         last.id = "run:1".into();
-        let commands = vec![first, last];
-        execution.record_results(&commands);
-        let source = run_record(execution, commands);
+        saved_run(vec![first, last])
+    }
+
+    #[cfg(test)]
+    fn reject_mutations(source: &serde_json::Value, mutations: &[(&str, serde_json::Value)]) {
+        for (path, value) in mutations {
+            let mut invalid = source.clone();
+            *invalid.pointer_mut(path).unwrap() = value.clone();
+            assert!(
+                serde_json::from_value::<crate::checks::CheckRun>(invalid).is_err(),
+                "accepted changed {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn restored_run_rejects_detached_planned_results() {
+        let source = retried_run();
         let restored: crate::checks::CheckRun = serde_json::from_value(source.clone()).unwrap();
         assert_eq!(
             restored.status(),
@@ -805,14 +828,7 @@ mod tests {
             ("/commands/1/result/cases/0/status", json!("skipped")),
             ("/commands/1/result/cases/0/id", json!("other-case")),
         ];
-        for (path, value) in mutations {
-            let mut invalid = source.clone();
-            *invalid.pointer_mut(path).unwrap() = value;
-            assert!(
-                serde_json::from_value::<crate::checks::CheckRun>(invalid).is_err(),
-                "accepted changed {path}"
-            );
-        }
+        reject_mutations(&source, &mutations);
         let mut missing = source.clone();
         missing["commands"].as_array_mut().unwrap().pop();
         assert!(serde_json::from_value::<crate::checks::CheckRun>(missing).is_err());
@@ -823,6 +839,11 @@ mod tests {
             .unwrap()
             .push(case);
         assert!(serde_json::from_value::<crate::checks::CheckRun>(duplicate).is_err());
+    }
+
+    #[test]
+    fn invalidated_and_unfinished_results_never_restore_a_passing_gate() {
+        let source = retried_run();
         let mut invalidated = source.clone();
         invalidated["planned_tests"]["state"]["state"] = json!("invalidated");
         invalidated["planned_tests"]["state"]["reason"] = json!("source changed");
@@ -847,18 +868,7 @@ mod tests {
     /// Reject partial inventories and inputs attributed to another task, revision, or configuration.
     #[test]
     fn restored_run_requires_complete_consistent_resolution_inputs() {
-        let mut planned = execution(requested(), Default::default()).unwrap();
-        planned.resolve(
-            "snapshot".into(),
-            &[inventory()],
-            &crate::checks::CheckConfig {
-                version: 2,
-                definitions: Vec::new(),
-            },
-        );
-        let commands = vec![command(Some(CaseStatus::Passed))];
-        planned.record_results(&commands);
-        let source = run_record(planned, commands);
+        let source = saved_run(vec![command(Some(CaseStatus::Passed))]);
         let mutations = [
             ("/planned_tests/inputs", json!(null)),
             (
@@ -894,14 +904,7 @@ mod tests {
             ("/context/task_id", json!("other-task")),
             ("/context/task_overrides/enabled", json!({"tests":false})),
         ];
-        for (path, value) in mutations {
-            let mut invalid = source.clone();
-            *invalid.pointer_mut(path).unwrap() = value;
-            assert!(
-                serde_json::from_value::<crate::checks::CheckRun>(invalid).is_err(),
-                "accepted changed {path}"
-            );
-        }
+        reject_mutations(&source, &mutations);
         let mut missing = source;
         missing["planned_tests"]["inputs"]
             .as_object_mut()

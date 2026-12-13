@@ -36,40 +36,7 @@ async fn cancellation_before_start_acknowledgment_interrupts_after_admission() {
     );
     tokio::pin!(interrupt);
     assert!(futures_util::poll!(&mut interrupt).is_pending());
-    let peer = async {
-        send(
-            &mut socket,
-            json!({"id":frame["id"],"result":{"turn":{"id":"late-ack-turn"}}}),
-        )
-        .await;
-        for notification in [
-            json!({"method":"turn/started","params":{"threadId":"compaction-thread","turn":{"id":"late-ack-turn","status":"inProgress"}}}),
-            json!({"method":"turn/diff/updated","params":{"threadId":"compaction-thread","turnId":"late-ack-turn","diff":""}}),
-        ] {
-            let early = answer_native_request(
-                &mut socket,
-                "turn/interrupt",
-                json!({"error":{"code":-32600,"message":"no active turn to interrupt"}}),
-            )
-            .await;
-            assert_eq!(early["params"]["turnId"], "late-ack-turn");
-            send(&mut socket, notification).await;
-        }
-        let interrupt = receive(&mut socket).await;
-        assert_eq!(interrupt["method"], "turn/interrupt");
-        assert_eq!(interrupt["params"]["turnId"], "late-ack-turn");
-        send(&mut socket, json!({"method":"item/started","params":{"threadId":"compaction-thread","turnId":"late-ack-turn",
-                "item":{"type":"commandExecution","id":"command","command":"check-project",
-                    "status":"inProgress","source":"unifiedExecStartup","processId":"42"}}})).await;
-        send(&mut socket, json!({"id":interrupt["id"],"result":{}})).await;
-        send(&mut socket, json!({"method":"turn/completed","params":{"threadId":"compaction-thread","turn":{"id":"late-ack-turn","status":"interrupted"}}})).await;
-        answer_native_request(
-            &mut socket,
-            "thread/backgroundTerminals/list",
-            json!({"result":{"data":[]}}),
-        )
-        .await;
-    };
+    let peer = acknowledge_late_start(&mut socket, frame);
     let (accepted, settled, ()) = tokio::join!(submitted, interrupt, peer);
     accepted.unwrap();
     let settled = settled.unwrap();
@@ -82,11 +49,40 @@ async fn cancellation_before_start_acknowledgment_interrupts_after_admission() {
     provider.shutdown(context()).await.unwrap();
 }
 
+async fn acknowledge_late_start(socket: &mut Socket, frame: Value) {
+    send(
+        socket,
+        json!({"id":frame["id"],"result":{"turn":{"id":"late-ack-turn"}}}),
+    )
+    .await;
+    for notification in [
+        json!({"method":"turn/started","params":{"threadId":"compaction-thread","turn":{"id":"late-ack-turn","status":"inProgress"}}}),
+        json!({"method":"turn/diff/updated","params":{"threadId":"compaction-thread","turnId":"late-ack-turn","diff":""}}),
+    ] {
+        let early = answer_native_request(
+            socket,
+            "turn/interrupt",
+            json!({"error":{"code":-32600,"message":"no active turn to interrupt"}}),
+        )
+        .await;
+        assert_eq!(early["params"]["turnId"], "late-ack-turn");
+        send(socket, notification).await;
+    }
+    let interrupt = receive(socket).await;
+    assert_eq!(interrupt["method"], "turn/interrupt");
+    assert_eq!(interrupt["params"]["turnId"], "late-ack-turn");
+    send(socket, json!({"method":"item/started","params":{"threadId":"compaction-thread","turnId":"late-ack-turn",
+                "item":{"type":"commandExecution","id":"command","command":"check-project",
+                    "status":"inProgress","source":"unifiedExecStartup","processId":"42"}}})).await;
+    send(socket, json!({"id":interrupt["id"],"result":{}})).await;
+    send(socket, json!({"method":"turn/completed","params":{"threadId":"compaction-thread","turn":{"id":"late-ack-turn","status":"interrupted"}}})).await;
+    no_background_terminals(socket).await;
+}
+
 /// Preserve a start notification that arrives before the turn/start response.
 #[tokio::test]
 async fn response_dispatch_keeps_unrelated_notifications_in_order() {
-    let (provider, session, mut events, mut socket) =
-        open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+    let (provider, session, mut events, mut socket) = open_durable().await;
     let peer = async {
         answer_native_request(&mut socket, "thread/inject_items", json!({"result":{}})).await;
         let frame = receive(&mut socket).await;
@@ -109,92 +105,73 @@ async fn response_dispatch_keeps_unrelated_notifications_in_order() {
     provider.shutdown(context()).await.unwrap();
 }
 
-/// Canonical failure and legacy publication share the same retained retry permission.
-#[tokio::test]
-async fn canonical_native_failure_preserves_coverage_and_retry_decision() {
-    let reason = Some("  Native failure Ω\nrequest 45  ");
-    for (code, sensitive, allowed, kind, reason) in [
-        (
-            "serverOverloaded",
-            false,
-            true,
-            ProviderFailureKind::Transport,
-            reason,
-        ),
-        (
-            "serverOverloaded",
-            false,
-            true,
-            ProviderFailureKind::Transport,
-            None,
-        ),
-        (
-            "serverOverloaded",
-            true,
-            false,
-            ProviderFailureKind::Transport,
-            reason,
-        ),
-        (
-            "unauthorized",
-            false,
-            false,
-            ProviderFailureKind::Authentication,
-            reason,
-        ),
-    ] {
-        let (provider, session, mut events, mut socket) =
-            open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
-        let mut input = request(&session);
-        let original = input.input_coverage().pop().unwrap();
-        let steering = forge_provider_api::CoveredInput::new(
-            "steering".try_into().unwrap(),
-            forge_provider_api::DeliveryAttemptId::new("steering-attempt").unwrap(),
-        );
-        for covered_input in [original.clone(), steering.clone()] {
-            input
-                .recovered_inputs
-                .push(forge_provider_api::session::RecoveredInput {
-                    covered_input: Some(covered_input),
-                    input: input.input.clone(),
-                    attachments: Arc::from([]),
-                });
-        }
-        start(&provider, &session, &mut socket, input, "failed-turn").await;
-        if sensitive {
-            send(
-                &mut socket,
-                json!({"method":"item/started","params":{
+fn recovered_prompt(session: &Session) -> (PromptRequest, [forge_provider_api::CoveredInput; 2]) {
+    let mut input = request(session);
+    let original = input.input_coverage().pop().unwrap();
+    let steering = forge_provider_api::CoveredInput::new(
+        "steering".try_into().unwrap(),
+        forge_provider_api::DeliveryAttemptId::new("steering-attempt").unwrap(),
+    );
+    for covered_input in [original.clone(), steering.clone()] {
+        input
+            .recovered_inputs
+            .push(forge_provider_api::session::RecoveredInput {
+                covered_input: Some(covered_input),
+                input: input.input.clone(),
+                attachments: Arc::from([]),
+            });
+    }
+    (input, [original, steering])
+}
+
+/// Precede the owning turn's failure with a retryable notification and a child failure.
+async fn fail_native_turn(socket: &mut Socket, code: &str, sensitive: bool, reason: Option<&str>) {
+    if sensitive {
+        send(
+            socket,
+            json!({"method":"item/started","params":{
                     "threadId":"compaction-thread","turnId":"failed-turn","item":{
                         "type":"commandExecution","id":"shell","cwd":".",
                         "command":"check-project","status":"inProgress"}}}),
-            )
-            .await;
-            answer_native_request(
-                &mut socket,
-                "thread/backgroundTerminals/list",
-                json!({"result":{"data":[]}}),
-            )
-            .await;
-        }
-        for message in [
-            json!({"method":"error","params":{
-                "threadId":"compaction-thread","turnId":"failed-turn",
-                "willRetry":true,"error":{"message":"superseded request"}
-            }}),
-            json!({"method":"turn/completed","params":{
-                "threadId":"child-thread","turn":{"id":"failed-turn","status":"failed",
-                    "error":{"message":"child failure"}}
-            }}),
-            json!({"method":"turn/completed","params":{
-                "threadId":"compaction-thread","turn":{"id":"failed-turn","status":"failed",
-                    "error":{"codexErrorInfo":code,"message":reason}}
-            }}),
-        ] {
-            send(&mut socket, message).await;
-        }
+        )
+        .await;
+        no_background_terminals(socket).await;
+    }
+    for message in [
+        json!({"method":"error","params":{
+            "threadId":"compaction-thread","turnId":"failed-turn",
+            "willRetry":true,"error":{"message":"superseded request"}
+        }}),
+        json!({"method":"turn/completed","params":{
+            "threadId":"child-thread","turn":{"id":"failed-turn","status":"failed",
+                "error":{"message":"child failure"}}
+        }}),
+        json!({"method":"turn/completed","params":{
+            "threadId":"compaction-thread","turn":{"id":"failed-turn","status":"failed",
+                "error":{"codexErrorInfo":code,"message":reason}}
+        }}),
+    ] {
+        send(socket, message).await;
+    }
+}
+
+/// Canonical failure and legacy publication share the same retained retry permission.
+#[tokio::test]
+async fn canonical_native_failure_preserves_coverage_and_retry_decision() {
+    use ProviderFailureKind::{Authentication, Transport};
+    let reason = Some("  Native failure Ω\nrequest 45  ");
+    for (code, sensitive, allowed, kind, reason) in [
+        ("serverOverloaded", false, true, Transport, reason),
+        ("serverOverloaded", false, true, Transport, None),
+        ("serverOverloaded", true, false, Transport, reason),
+        ("unauthorized", false, false, Authentication, reason),
+    ] {
+        let (provider, session, mut events, mut socket) = open_durable().await;
+        let (input, expected) = recovered_prompt(&session);
+        start(&provider, &session, &mut socket, input, "failed-turn").await;
+        fail_native_turn(&mut socket, code, sensitive, reason).await;
         let collected = completion(&mut events).await;
-        assert_eq!(collected.covered_inputs(), &[original, steering]);
+        assert_eq!(collected.covered_inputs(), &expected);
         assert_eq!(collected.failure_message(), reason);
         assert!(
             matches!(collected.outcome(), forge_provider_api::turn::TurnOutcome::Failed { error, retry }
@@ -210,8 +187,7 @@ async fn canonical_native_failure_preserves_coverage_and_retry_decision() {
 async fn managed_coordination_codex_steers_one_parent_message() {
     use forge_provider_api::forge::{AgentMessage, TurnInput, TurnKind};
 
-    let (provider, session, mut events, mut socket) =
-        open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+    let (provider, session, mut events, mut socket) = open_durable().await;
     let input = request(&session);
     let scope = input.scope.clone();
     start(&provider, &session, &mut socket, input, "child-turn").await;
@@ -257,23 +233,17 @@ async fn managed_coordination_codex_steers_one_parent_message() {
 /// Apply each write scope at turn start on the same retained thread.
 #[tokio::test]
 async fn write_scope_updates_turn_start_without_replacing_the_codex_thread() {
-    use forge_provider_api::access::WriteScope;
+    use forge_provider_api::access::WriteScope::{Full, Off, Workspace};
 
-    let (provider, session, _events, mut socket) =
-        open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+    let (provider, session, _events, mut socket) = open_durable().await;
 
     let cases = [
-        (
-            true,
-            WriteScope::Workspace,
-            Some("/state/authoring"),
-            "workspaceWrite",
-        ),
-        (true, WriteScope::Workspace, None, "workspaceWrite"),
-        (true, WriteScope::Off, None, "readOnly"),
-        (true, WriteScope::Full, None, "workspaceWrite"),
-        (false, WriteScope::Off, None, "dangerFullAccess"),
-        (false, WriteScope::Workspace, None, "dangerFullAccess"),
+        (true, Workspace, Some("/state/authoring"), "workspaceWrite"),
+        (true, Workspace, None, "workspaceWrite"),
+        (true, Off, None, "readOnly"),
+        (true, Full, None, "workspaceWrite"),
+        (false, Off, None, "dangerFullAccess"),
+        (false, Workspace, None, "dangerFullAccess"),
     ];
     for (index, (sandbox, write_access, root, mode)) in cases.into_iter().enumerate() {
         let mut input = request(&session);
@@ -289,32 +259,15 @@ async fn write_scope_updates_turn_start_without_replacing_the_codex_thread() {
                 .access
                 .writable_roots(&session.workspace),
         };
-        let submitted = provider.turn_start(context(), &session.binding.id, input);
-        let wire = async {
-            if index == 0 {
-                answer_unsupported(&mut socket).await;
-            }
-            // Reject before admission so the next case uses the same idle binding.
-            answer_native_request(
-                &mut socket,
-                "turn/start",
-                json!({"error":{"code":-32602,"message":"test reply"}}),
-            )
-            .await
-        };
-        let (result, start) = tokio::join!(submitted, wire);
-        assert!(
-            matches!(result, Err(ProviderError::PreparationFailed(_))),
-            "{result:?}"
-        );
-        assert_eq!(start["params"]["threadId"], "compaction-thread");
+        let start = reject_start(&provider, &session, &mut socket, input, index == 0).await;
+        assert_eq!(start["threadId"], "compaction-thread");
         assert_eq!(
-            start["params"]["runtimeWorkspaceRoots"],
+            start["runtimeWorkspaceRoots"],
             json!([root.unwrap_or(&session.workspace)])
         );
-        assert_eq!(start["params"]["sandboxPolicy"]["type"], mode);
-        assert_eq!(start["params"]["approvalPolicy"], "untrusted");
-        let native_roots = &start["params"]["sandboxPolicy"]["writableRoots"];
+        assert_eq!(start["sandboxPolicy"]["type"], mode);
+        assert_eq!(start["approvalPolicy"], "untrusted");
+        let native_roots = &start["sandboxPolicy"]["writableRoots"];
         if mode == "workspaceWrite" {
             assert_eq!(*native_roots, json!(roots));
         } else {
@@ -329,8 +282,7 @@ async fn write_scope_updates_turn_start_without_replacing_the_codex_thread() {
 #[tokio::test]
 async fn cancellation_during_preparation_ends_the_unanswered_request() {
     for method in ["model/list", "thread/inject_items"] {
-        let (provider, session, _events, mut socket) =
-            open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+        let (provider, session, _events, mut socket) = open_durable().await;
         if method == "model/list" {
             // The terminal refresh proves the dispatcher processed the preceding cache invalidation.
             send(&mut socket, json!({"method":"account/updated","params":{}})).await;
@@ -339,12 +291,7 @@ async fn cancellation_during_preparation_ends_the_unanswered_request() {
                 json!({"method":"thread/status/changed","params":{"threadId":"compaction-thread"}}),
             )
             .await;
-            answer_native_request(
-                &mut socket,
-                "thread/backgroundTerminals/list",
-                json!({"result":{"data":[]}}),
-            )
-            .await;
+            no_background_terminals(&mut socket).await;
         }
         let input = request(&session);
         let scope = input.scope.clone();
@@ -379,8 +326,7 @@ async fn cancellation_during_preparation_ends_the_unanswered_request() {
 /// Defer only the latest title until completion and send later changes directly.
 #[tokio::test]
 async fn thread_rename_keeps_the_latest_name_for_the_native_thread() {
-    let (provider, session, mut events, mut socket) =
-        open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+    let (provider, session, mut events, mut socket) = open_durable().await;
     let binding = &session.binding.id;
     provider.thread_rename(binding, "First prompt");
     provider.thread_rename(binding, "Explicit title");
@@ -410,8 +356,7 @@ async fn thread_rename_keeps_the_latest_name_for_the_native_thread() {
 /// Normal native completion collects automatically; late cancellation cannot touch a newer invocation.
 #[tokio::test]
 async fn completed_invocation_settles_once_and_late_cancel_preserves_successor() {
-    let (provider, session, mut events, mut socket) =
-        open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+    let (provider, session, mut events, mut socket) = open_durable().await;
     let input = request(&session);
     let scope = input.scope.clone();
     let expected = input.input_coverage();
@@ -435,17 +380,7 @@ async fn completed_invocation_settles_once_and_late_cancel_preserves_successor()
     assert_eq!(settled.thread_id, session.binding.thread_id);
     assert!(settled.watermark.get() > 0);
 
-    let mut successor = request(&session);
-    successor.scope =
-        forge_provider_api::InvocationScope::new(session.binding.thread_id.clone(), "successor");
-    successor.turn_id = successor.scope.turn_id().unwrap();
-    successor.dispatch = forge_provider_api::submission::DispatchReporter::channel(
-        session.binding.id.clone(),
-        successor.scope.clone(),
-        successor.submission_id.clone(),
-        successor.attempt_id.clone(),
-    )
-    .0;
+    let successor = request_for(&session, "successor");
     start(
         &provider,
         &session,
@@ -472,8 +407,7 @@ async fn failed_turn_records_native_reason_under_the_admitting_span() -> anyhow:
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::layer::SubscriberExt;
 
-    let (provider, session, mut events, mut socket) =
-        open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+    let (provider, session, mut events, mut socket) = open_durable().await;
     let reason = "failed to load workspace requirements: invalid data";
     let terminal = json!({"method": "turn/completed", "params": {
         "threadId": "compaction-thread",

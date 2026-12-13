@@ -121,6 +121,11 @@ fn formatted_projection_preserves_nested_styles_and_literal_stars() -> Result<()
         block.metadata.target[0].range,
         row_range(0, 0, "the diff".len())
     );
+    Ok(())
+}
+
+#[test]
+fn sentence_preview_keeps_styles_on_the_first_sentence() -> Result<(), ContractError> {
     let thought = MarkdownRenderer::styled_sentence(
         BlockId("thought".into()),
         "Checking **the diff** now. Later.",
@@ -135,10 +140,8 @@ fn formatted_projection_preserves_nested_styles_and_literal_stars() -> Result<()
 }
 
 #[test]
-fn formatted_fences_and_math_retain_source_anchors() -> Result<(), ContractError> {
+fn linked_and_plain_fences_keep_their_own_headers_and_source_rows() -> Result<(), ContractError> {
     let source = concat!(
-        "Inline \\(x + 1\\).\n\n",
-        "\\[\na + b\n\\]\n\n",
         "```rust src/main.rs#L7-L8\nlet x = 7;\nlet y = 8;\n```\n\n",
         "```lua\nreturn 1\n```",
     );
@@ -163,6 +166,19 @@ fn formatted_fences_and_math_retain_source_anchors() -> Result<(), ContractError
         rendered.code[0].row[0].position.row,
         rendered.linked_fence[0].first_row
     );
+    Ok(())
+}
+
+#[test]
+fn multiline_math_conversion_rebases_the_following_code_without_losing_source_offsets()
+-> Result<(), ContractError> {
+    let source = concat!(
+        "Inline \\(x + 1\\).\n\n",
+        "\\[\na + b\n\\]\n\n",
+        "```rust src/main.rs#L7-L8\nlet x = 7;\nlet y = 8;\n```\n\n",
+    );
+    let rendered =
+        MarkdownRenderer::render(BlockId("fences".into()), source, &WidthProfile::default())?;
     assert_eq!(&source[rendered.math[0].source.clone()], r"\(x + 1\)");
     assert_eq!(&source[rendered.math[1].source.clone()], "\\[\na + b\n\\]");
     assert!(rendered.math[1].display);
@@ -330,6 +346,10 @@ fn only_valid_file_locations_create_fence_targets() {
     let rendered = labelled("```rust src/lib.rs#L4-L4\nfn foo() {}\n```");
     assert_eq!(rendered.link.len(), 1);
     assert_eq!(rendered.link[0].destination, "src/lib.rs#L4-L4");
+}
+
+#[test]
+fn incomplete_fences_defer_file_targets_while_streaming() {
     for source in [
         "```rust src/lib.rs#L4-L4\nfn foo() {}",
         "```rust src/lib.rs#L4-L4\nfn foo() {}\n",

@@ -1,53 +1,84 @@
 //! Observe document revisions at deterministic provider boundaries.
 mod transcript;
-pub(super) use transcript::{Transcript, text};
-use forge_buffer::block::BufferBlock;
-use forge_harness::plan::PlanRecord;
 use anyhow::{Context, Result};
+use forge_buffer::block::BufferBlock;
 use forge_buffer::{
     identity::{DocumentId, ViewId},
     patch::BufferSnapshot,
     width::WidthProfile,
 };
 use forge_harness::buffer::session::PresentationRequest;
+use forge_harness::plan::PlanRecord;
 use forge_provider_api::{TestMessageContent, Todo, TodoStatus, testing::TestPromptStep};
 use forge_test::provider::step::barrier;
 use serde_json::json;
+pub(super) use transcript::{Transcript, text};
 
 #[tokio::test]
 async fn streamed_reply_keeps_one_row_and_live_todos_stay_out_of_history() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
-    let transcript = Transcript::open(&test, WidthProfile { columns: 40, ..Default::default() }).await?;
+    let transcript = Transcript::open(
+        &test,
+        WidthProfile {
+            columns: 40,
+            ..Default::default()
+        },
+    )
+    .await?;
     test.provider().turn(streamed_steps()).await?;
-    let prompt = test.submit("Explain the changes to this small module with a deliberately wrapped prompt").await?;
+    let prompt = test
+        .submit("Explain the changes to this small module with a deliberately wrapped prompt")
+        .await?;
     test.client.wait(&test.session, "started").await?;
     let first = live_reply(&transcript, "A short", "○ Check parser").await?;
     test.client.release(&test.session, "started").await?;
     test.client.wait(&test.session, "appended").await?;
     let appended = live_reply(&transcript, "A short answer", "✓ Check parser").await?;
-    assert_eq!(prose(&first, "A short")?.id, prose(&appended, "A short answer")?.id);
+    assert_eq!(
+        prose(&first, "A short")?.id,
+        prose(&appended, "A short answer")?.id
+    );
     let sync = transcript.sync(first.revision).await?;
     assert!(sync["snapshot"].is_null(), "{sync}");
     let patch = sync["patch"].to_string();
-    assert!(patch.contains("answer") && !patch.contains("Explain the changes"), "{patch}");
+    assert!(
+        patch.contains("answer") && !patch.contains("Explain the changes"),
+        "{patch}"
+    );
     let reopened = transcript.reopen().await?;
-    assert!(reopened["status"].to_string().contains("✓ Check parser"), "{reopened}");
+    assert!(
+        reopened["status"].to_string().contains("✓ Check parser"),
+        "{reopened}"
+    );
     test.client.release(&test.session, "appended").await?;
     test.settled(&prompt).await?;
     let reply = transcript.snapshot().await?;
     assert_eq!(text(&reply).matches("A short answer").count(), 1);
     assert!(!text(&reply).contains("Check parser"));
     let final_row = prose(&reply, "A short answer")?;
-    assert!(final_row.metadata.node.as_ref().is_none_or(|node| node.parent.is_none()));
+    assert!(
+        final_row
+            .metadata
+            .node
+            .as_ref()
+            .is_none_or(|node| node.parent.is_none())
+    );
     test.shutdown().await
 }
 
 fn prose<'a>(frame: &'a BufferSnapshot, expected: &str) -> Result<&'a BufferBlock> {
-    frame.block.iter().find(|block| block.text.rows().any(|row| row.contains(expected)))
+    frame
+        .block
+        .iter()
+        .find(|block| block.text.rows().any(|row| row.contains(expected)))
         .with_context(|| format!("missing prose {expected}"))
 }
 
-async fn live_reply(transcript: &Transcript, expected: &str, progress: &str) -> Result<BufferSnapshot> {
+async fn live_reply(
+    transcript: &Transcript,
+    expected: &str,
+    progress: &str,
+) -> Result<BufferSnapshot> {
     loop {
         let frame = transcript.snapshot().await?;
         let sync = transcript.sync(frame.revision).await?;
@@ -67,22 +98,22 @@ fn streamed_steps() -> [TestPromptStep; 7] {
         }],
     };
     [
-            progress(TodoStatus::Pending),
-            TestPromptStep::UnclassifiedMessageStart {
-                item: "answer".into(),
-                text: "A short".into(),
-            },
-            barrier("started"),
-            TestPromptStep::MessageDelta {
-                item: "answer".into(),
-                text: " answer".into(),
-            },
-            progress(TodoStatus::Completed),
-            barrier("appended"),
-            TestPromptStep::MessageCompletion {
-                item: "answer".into(),
-                content: TestMessageContent::Response,
-            },
+        progress(TodoStatus::Pending),
+        TestPromptStep::UnclassifiedMessageStart {
+            item: "answer".into(),
+            text: "A short".into(),
+        },
+        barrier("started"),
+        TestPromptStep::MessageDelta {
+            item: "answer".into(),
+            text: " answer".into(),
+        },
+        progress(TodoStatus::Completed),
+        barrier("appended"),
+        TestPromptStep::MessageCompletion {
+            item: "answer".into(),
+            content: TestMessageContent::Response,
+        },
     ]
 }
 
@@ -163,8 +194,14 @@ async fn suggestion_pages_follow_the_reply_without_reloading_the_parent() -> Res
         }
         let section = &block.metadata.section[0];
         assert_eq!(section.revision, sequence as u64);
-        let node = block.metadata.node.as_ref().context("missing suggestion node")?;
-        transcript.load_more(&section.id.0, node.generation, sequence as u64).await?;
+        let node = block
+            .metadata
+            .node
+            .as_ref()
+            .context("missing suggestion node")?;
+        transcript
+            .load_more(&section.id.0, node.generation, sequence as u64)
+            .await?;
         let sync = transcript.sync(frame.revision).await?;
         assert!(sync["snapshot"].is_null(), "{sync}");
         assert!(

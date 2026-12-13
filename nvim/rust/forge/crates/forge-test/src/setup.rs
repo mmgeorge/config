@@ -152,13 +152,26 @@ impl Test {
 
     /// Fork the source conversation while keeping the test client attached to it.
     pub async fn fork_to(&mut self, provider: &str) -> Result<String> {
-        let reply = self.client.call(Some(&self.session), "session.new", serde_json::json!({
-            "source_session_id": self.session, "provider": provider,
-            "fork": true, "wait_for_provider": true
-        })).await?;
+        let reply = self
+            .client
+            .call(
+                Some(&self.session),
+                "session.new",
+                serde_json::json!({
+                    "source_session_id": self.session, "provider": provider,
+                    "fork": true, "wait_for_provider": true
+                }),
+            )
+            .await?;
         let session = &reply["session"];
-        anyhow::ensure!(session["provider"] == provider, "unexpected fork provider: {session}");
-        Ok(session["id"].as_str().context("missing fork ID")?.to_owned())
+        anyhow::ensure!(
+            session["provider"] == provider,
+            "unexpected fork provider: {session}"
+        );
+        Ok(session["id"]
+            .as_str()
+            .context("missing fork ID")?
+            .to_owned())
     }
 
     pub async fn queue(&mut self, text: &str) -> Result<QueuedInput> {

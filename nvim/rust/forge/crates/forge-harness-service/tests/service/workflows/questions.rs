@@ -26,13 +26,24 @@ async fn pending(client: &mut Client, session: &str) -> Result<Value> {
 }
 
 async fn start_goal(client: &mut Client, session: &str) -> Result<()> {
-    client.call(Some(session), "session.active.goal.set",
-        json!({"operation_id":"goal","objective":"Review the point system"})).await?;
+    client
+        .call(
+            Some(session),
+            "session.active.goal.set",
+            json!({"operation_id":"goal","objective":"Review the point system"}),
+        )
+        .await?;
     Ok(())
 }
 
 async fn send_answer(test: &mut Test, question: &Value) -> Result<Value> {
-    test.client.call(Some(&test.session), "session.active.question.answer_batch", answer(question)).await
+    test.client
+        .call(
+            Some(&test.session),
+            "session.active.question.answer_batch",
+            answer(question),
+        )
+        .await
 }
 
 fn answer(question: &Value) -> Value {
@@ -230,10 +241,19 @@ async fn plan_awaiting_answer() -> Result<(Test, Value, String)> {
 async fn cancelling_a_plan_withdraws_its_question_without_losing_it() -> Result<()> {
     let (mut test, _, _) = plan_awaiting_answer().await?;
     let owner = Some(test.session.as_str());
-    test.client.call(owner, "session.active.goal.clear", json!({"operation_id":"clear-plan"})).await?;
+    test.client
+        .call(
+            owner,
+            "session.active.goal.clear",
+            json!({"operation_id":"clear-plan"}),
+        )
+        .await?;
     let state = test.client.state(&test.session).await?;
     assert!(state["session"]["active_task"].is_null());
-    let preview = test.client.call(owner,"session.preview",json!({"session_id":test.session})).await?;
+    let preview = test
+        .client
+        .call(owner, "session.preview", json!({"session_id":test.session}))
+        .await?;
     assert!(!preview.to_string().contains("Question lost"));
     test.shutdown().await
 }
@@ -242,7 +262,8 @@ async fn cancelling_a_plan_withdraws_its_question_without_losing_it() -> Result<
 async fn answering_a_planning_question_resumes_the_draft() -> Result<()> {
     let (mut test, question, draft) = plan_awaiting_answer().await?;
     send_answer(&mut test, &question).await?;
-    while test.store.load_plan(&draft)?.context("missing plan")?.state != PlanState::AwaitingReview {
+    while test.store.load_plan(&draft)?.context("missing plan")?.state != PlanState::AwaitingReview
+    {
         tokio::task::yield_now().await;
     }
     test.shutdown().await
@@ -258,12 +279,21 @@ async fn reopening_a_lost_question_pauses_planning_and_accepts_a_typed_answer() 
     let state = test.client.state(&test.session).await?;
     assert_eq!(state["session"]["active_task"]["status"], "paused");
     let timeline = serde_json::to_string(&test.store.list_session_event(&test.session)?)?;
-    assert!(timeline.contains("Question lost: Points") && timeline.contains("/task resume"), "{timeline}");
+    assert!(
+        timeline.contains("Question lost: Points") && timeline.contains("/task resume"),
+        "{timeline}"
+    );
     let typed = "One point per unit of subtotal.";
     let response = test.chat(typed).await?;
     assert_eq!(response.prompt, typed);
     assert_eq!(response.state(), ExchangeState::Complete);
-    test.client.call(Some(&test.session), "session.active.goal.resume",json!({"operation_id":"resume-plan"})).await?;
+    test.client
+        .call(
+            Some(&test.session),
+            "session.active.goal.resume",
+            json!({"operation_id":"resume-plan"}),
+        )
+        .await?;
     while test.store.load_plan(&draft)?.context("lost plan")?.state != PlanState::AwaitingReview {
         tokio::task::yield_now().await;
     }

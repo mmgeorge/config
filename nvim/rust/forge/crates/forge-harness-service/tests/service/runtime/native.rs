@@ -351,7 +351,12 @@ fn generation_probe(providers: &crate::MockProvider) -> Result<GenerationProbe> 
         }
     });
     providers.generation(crate::with_models(native)?);
-    Ok(GenerationProbe { opens, prompts, closes, release })
+    Ok(GenerationProbe {
+        opens,
+        prompts,
+        closes,
+        release,
+    })
 }
 
 /// Warming a spare must not send the evidence. The result is usable while native close is held.
@@ -365,7 +370,12 @@ async fn isolated_generation_submits_only_on_demand_and_returns_before_collectio
 
     let root = tempfile::tempdir()?;
     let host = crate::service_with(&providers);
-    let GenerationProbe { mut opens, mut prompts, mut closes, release } = generation_probe(&providers)?;
+    let GenerationProbe {
+        mut opens,
+        mut prompts,
+        mut closes,
+        release,
+    } = generation_probe(&providers)?;
     let config: TextGenerationConfig = serde_json::from_value(json!({
         "data_root":root.path().join("data"),"provider":{"kind":"mock","command":[]},
         "model":"fixture-model","reasoning_effort":"low"
@@ -597,7 +607,11 @@ async fn native_permissions_enforce_write_scope_and_distinguish_host_tools() -> 
     .await;
     assert!(matches!(allowed, PermissionResponse::Allow), "{allowed:?}");
     drop(release);
-    client.service.sessions.shutdown(Duration::from_secs(5)).await
+    client
+        .service
+        .sessions
+        .shutdown(Duration::from_secs(5))
+        .await
 }
 
 #[tokio::test]
@@ -629,7 +643,11 @@ async fn restricted_commands_report_the_policy_that_denied_them() -> Result<()> 
         assert!(reason.contains(expected), "{command}: {reason}");
     }
     drop(release);
-    client.service.sessions.shutdown(Duration::from_secs(5)).await
+    client
+        .service
+        .sessions
+        .shutdown(Duration::from_secs(5))
+        .await
 }
 
 async fn restricted_turn(root: &tempfile::TempDir) -> Result<(Client, Turn)> {
@@ -781,8 +799,13 @@ async fn live_inspection_exposes_commentary_only_after_completion() -> Result<()
     sink.send_wait(activity(completion)?).await?;
     loop {
         let current = live().await?;
-        let items = current["items"].as_array().context("missing exchange detail")?;
-        if items.iter().any(|item| item["kind"] == "commentary" && item["text"] == "Reading the build log") {
+        let items = current["items"]
+            .as_array()
+            .context("missing exchange detail")?;
+        if items
+            .iter()
+            .any(|item| item["kind"] == "commentary" && item["text"] == "Reading the build log")
+        {
             break;
         }
         tokio::task::yield_now().await;

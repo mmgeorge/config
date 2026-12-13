@@ -1,9 +1,7 @@
 use super::{Context, Duration, Result, descriptor, json, normal_completion, settled};
 use forge_harness::{exchange::ExchangeState, session::SessionStore};
 use forge_provider_api::testing::{TestMessageContent, TestPromptStep, TestToolEvent};
-use forge_test::provider::{
-    step::{barrier, commentary, response},
-};
+use forge_test::provider::step::{barrier, commentary, response};
 
 /// Lose the host after durable cancellation but before the native interrupt returns.
 #[test]
@@ -72,7 +70,11 @@ async fn interrupt_timeout_warns_then_restarts_while_status_tracks_new_input() -
     for code in ["stop_interrupt_slow", "stop_interrupt_timeout"] {
         let event = next_interrupt_notice(client).await?;
         assert_eq!(event["code"], code, "{event}");
-        assert_eq!(event["data"]["severity"] == "error", code == "stop_interrupt_timeout", "{event}");
+        assert_eq!(
+            event["data"]["severity"] == "error",
+            code == "stop_interrupt_timeout",
+            "{event}"
+        );
     }
     tokio::time::sleep(Duration::from_secs(30)).await;
     let exchanges = settled(&test.store, session, 2).await?;
@@ -125,7 +127,13 @@ async fn stop_clears_idle_drafts_without_starting_a_turn() -> Result<()> {
     test.client.hold_turn(&test.session).await?;
     test.client.stop(&test.session, "suspend").await?;
     // Configuration waits for native collection before we exercise Stop while idle.
-    test.client.call(Some(&test.session), "session.active.configure", json!({"effort":"high"})).await?;
+    test.client
+        .call(
+            Some(&test.session),
+            "session.active.configure",
+            json!({"effort":"high"}),
+        )
+        .await?;
     test.queue("Discard this").await?;
     let idle = test.client.stop(&test.session, "idle-stop").await?;
     assert_eq!(idle["input"]["messages"], json!([]), "{idle}");
@@ -139,7 +147,10 @@ async fn hold_after(
     id: &str,
     steps: impl IntoIterator<Item = TestPromptStep>,
 ) -> Result<()> {
-    client.provider(session).turn(steps.into_iter().chain([barrier(id)])).await?;
+    client
+        .provider(session)
+        .turn(steps.into_iter().chain([barrier(id)]))
+        .await?;
     client.submit(session, id, "Work on this").await?;
     client.wait(session, id).await?;
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -151,11 +162,23 @@ async fn stop_removes_only_unclassified_streamed_prose() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
     let session = &test.session;
     let client = &mut test.client;
-    hold_after(client, session, "stream", [
-        commentary("Commentary before the reply"),
-        TestPromptStep::UnclassifiedMessageStart { item: "draft".into(), text: "The reply starts".into() },
-        TestPromptStep::MessageDelta { item: "draft".into(), text: " and stops mid-wo".into() },
-    ]).await?;
+    hold_after(
+        client,
+        session,
+        "stream",
+        [
+            commentary("Commentary before the reply"),
+            TestPromptStep::UnclassifiedMessageStart {
+                item: "draft".into(),
+                text: "The reply starts".into(),
+            },
+            TestPromptStep::MessageDelta {
+                item: "draft".into(),
+                text: " and stops mid-wo".into(),
+            },
+        ],
+    )
+    .await?;
     let live = client.transcript(session).await?;
     assert!(live.contains("stops mid-wo"), "{live}");
     client.stop(session, "stop-stream").await?;
@@ -180,33 +203,31 @@ fn answered_command() -> Result<Vec<TestPromptStep>> {
     let id = forge_provider_api::ItemId::new("ran-command")?;
     Ok(vec![
         response("Running"),
-            TestPromptStep::ToolEvent {
-                id: id.clone(),
-                event: TestToolEvent::Announced {
-                    descriptor: forge_provider_api::ToolDescriptor {
-                        name: "shell".into(),
-                        title: "nu -c 1".into(),
-                        semantics: forge_provider_api::tool::ToolSemantics::Command {
-                            text: "nu -c 1".into(),
-                            shell: None,
-                            directory: None,
-                        },
-                        arguments: forge_provider_api::InspectableArguments::new(
-                            serde_json::json!({}),
-                        ),
+        TestPromptStep::ToolEvent {
+            id: id.clone(),
+            event: TestToolEvent::Announced {
+                descriptor: forge_provider_api::ToolDescriptor {
+                    name: "shell".into(),
+                    title: "nu -c 1".into(),
+                    semantics: forge_provider_api::tool::ToolSemantics::Command {
+                        text: "nu -c 1".into(),
+                        shell: None,
+                        directory: None,
                     },
+                    arguments: forge_provider_api::InspectableArguments::new(serde_json::json!({})),
                 },
             },
-            TestPromptStep::ToolEvent {
-                id: id.clone(),
-                event: TestToolEvent::ExecutionStarted,
+        },
+        TestPromptStep::ToolEvent {
+            id: id.clone(),
+            event: TestToolEvent::ExecutionStarted,
+        },
+        TestPromptStep::ToolEvent {
+            id,
+            event: TestToolEvent::Completed {
+                outcome: forge_provider_api::ToolOutcome::Succeeded,
             },
-            TestPromptStep::ToolEvent {
-                id,
-                event: TestToolEvent::Completed {
-                    outcome: forge_provider_api::ToolOutcome::Succeeded,
-                },
-            },
+        },
     ])
 }
 
@@ -216,8 +237,11 @@ async fn stopping_a_command_then_an_unanswered_steer_keeps_the_same_conversation
     let session = &test.session;
     let client = &mut test.client;
     let provider_id = || -> Result<_> {
-        test.store.load_session(session)?.context("session missing")?
-            .provider_session_id.context("provider missing")
+        test.store
+            .load_session(session)?
+            .context("session missing")?
+            .provider_session_id
+            .context("provider missing")
     };
     hold_after(client, session, "shell", answered_command()?).await?;
     let provider = provider_id()?;
@@ -227,7 +251,9 @@ async fn stopping_a_command_then_an_unanswered_steer_keeps_the_same_conversation
 
     hold_after(client, session, "follow", [response("Running")]).await?;
     client.provider(session).hold_steer().await?;
-    client.submit(session, "held-steer", "Change course").await?;
+    client
+        .submit(session, "held-steer", "Change course")
+        .await?;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let stopped = client.stop(session, "cancel-follow").await?;
     assert_eq!(stopped["input"]["messages"], json!([]), "{stopped}");
@@ -265,7 +291,11 @@ async fn stop_releases_a_refused_steer_after_the_next_explicit_prompt() -> Resul
     );
     client.submit(session, "after", "After").await?;
     for _ in 0..2 {
-        turns.recv().await.context("missing follow-up")?.finish(normal_completion())?;
+        turns
+            .recv()
+            .await
+            .context("missing follow-up")?
+            .finish(normal_completion())?;
     }
     let exchanges = settled(&test.store, session, 3).await?;
     let order: Vec<_> = exchanges
@@ -305,7 +335,11 @@ async fn prompt_submitted_behind_stop_uses_the_pre_stop_control_revision() -> Re
 async fn stop_records_a_late_steering_echo_without_returning_an_extra_draft() -> Result<()> {
     let mut descriptor = descriptor();
     descriptor.capability.native_conversation_rewind = false;
-    let super::EchoOnInterrupt { mut test, mut echoes, .. } = super::echo_on_interrupt(descriptor).await?;
+    let super::EchoOnInterrupt {
+        mut test,
+        mut echoes,
+        ..
+    } = super::echo_on_interrupt(descriptor).await?;
     let session = &test.session;
     let stopped = test.client.stop(session, "stop-before-echo").await?;
     assert!(stopped["restored_drafts"].is_null(), "{stopped}");
@@ -401,7 +435,10 @@ async fn stop_after_reasoning_retains_the_opening_and_session_settings() -> Resu
         text: "Considering the evidence".into(),
     };
     hold_after(client, session, "reasoning", [reasoning]).await?;
-    client.call(Some(session), "session.active.configure",
+    client
+        .call(
+            Some(session),
+            "session.active.configure",
             json!({
                 "tool_timeout":{"amount":43,"unit":"s"},"approval_timeout":{"amount":45,"unit":"s"}
             }),

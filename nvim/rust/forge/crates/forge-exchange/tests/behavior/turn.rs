@@ -8,64 +8,43 @@ use forge_provider_api::{
 };
 use forge_thread_identity::ScopeOwner;
 
-#[test]
-fn native_completion_receipt_names_the_original_streams_and_final_reports() -> Result<()> {
-    let address = address();
-    let earlier = ItemId::new("earlier")?;
-    let last = ItemId::new("last")?;
+fn streaming_turn() -> Result<Turn> {
+    let mut turn = Turn::new("receipt".into(), address(), 10);
+    for (id, text) in [("earlier", "discussion"), ("last", "answer")] {
+        turn.record_item_message(&ItemId::new(id)?, &message(text, None), Vec::new(), 0)?;
+    }
+    Ok(turn)
+}
+
+fn native_completion() -> Result<forge_provider_api::CompletedTurn> {
     let final_report_id = forge_provider_api::identity::UsageReportId::new("terminal")?;
-    let fixture = || -> Result<Turn> {
-        let mut turn = Turn::new("receipt".into(), address.clone(), 10);
-        for (id, text) in [(&earlier, "discussion"), (&last, "answer")] {
-            turn.record_item_message(id, &message(text, None), Vec::new(), 0)?;
-        }
-        Ok(turn)
-    };
-    let mut turn = fixture()?;
-    let mut projected = fixture()?;
-    let mut stale = fixture()?;
     let result = forge_provider_api::TurnResult::new(
         normal(),
         20,
         None,
         vec![],
         vec![TurnUsageReport::accounting(
-            final_report_id.clone(),
+            final_report_id,
             20,
             None,
             Some(8),
         )?],
         None,
     )?;
-    let completed =
-        forge_provider_runtime::test_fixtures::completed_turn(address.scope.clone(), result)?;
+    Ok(forge_provider_runtime::test_fixtures::completed_turn(
+        address().scope,
+        result,
+    )?)
+}
+
+#[test]
+fn native_completion_receipt_names_the_original_streams_and_final_reports() -> Result<()> {
+    let mut turn = streaming_turn()?;
+    let completed = native_completion()?;
+    let final_report_id = forge_provider_api::identity::UsageReportId::new("terminal")?;
     let receipt = turn
         .prepare_completion(&completed)?
         .expect("first native result");
-    let mut metadata = fixture()?.messages().to_vec();
-    let bytes: Vec<_> = metadata
-        .iter_mut()
-        .map(|message| {
-            let bytes = message.text().len();
-            message.text.clear();
-            bytes
-        })
-        .collect();
-    let mut header = Turn::new(turn.id().to_owned(), turn.provider().clone(), 10);
-    let sparse = header
-        .prepare_completion_with_streaming(&completed, metadata.iter().zip(bytes).rev())?
-        .expect("streaming metadata is sufficient for native completion");
-    stale.record_item_message(
-        &last,
-        &ItemEvent::Message {
-            event: MessageItemEvent::Classified(MessageClassification::Known(
-                AgentMessageRole::Commentary,
-            )),
-        },
-        Vec::new(),
-        0,
-    )?;
-    assert!(!stale.can_apply_completion(&receipt));
     assert!(turn.can_apply_completion(&receipt));
     assert_eq!(
         receipt
@@ -79,6 +58,62 @@ fn native_completion_receipt_names_the_original_streams_and_final_reports() -> R
         receipt.streaming_message_ids().collect::<Vec<_>>(),
         turn.streaming_message_ids().collect::<Vec<_>>()
     );
+    turn.apply_completion(&receipt);
+    assert_eq!(
+        turn.messages()[0].role(),
+        Some(AgentMessageRole::Commentary)
+    );
+    assert_eq!(turn.messages()[1].role(), Some(AgentMessageRole::Response));
+    assert!(
+        turn.messages()
+            .iter()
+            .all(|message| message.state() == MessageState::Completed)
+    );
+    assert_eq!(turn.duration_ms(), Some(8));
+    assert!(turn.prepare_completion(&completed)?.is_none());
+
+    Ok(())
+}
+
+#[test]
+fn a_changed_classification_invalidates_the_prepared_completion() -> Result<()> {
+    let mut stale = streaming_turn()?;
+    let receipt = stale.prepare_completion(&native_completion()?)?.unwrap();
+    stale.record_item_message(
+        &ItemId::new("last")?,
+        &ItemEvent::Message {
+            event: MessageItemEvent::Classified(MessageClassification::Known(
+                AgentMessageRole::Commentary,
+            )),
+        },
+        Vec::new(),
+        0,
+    )?;
+    assert!(!stale.can_apply_completion(&receipt));
+    Ok(())
+}
+
+#[test]
+fn metadata_only_completion_matches_the_full_turn_without_copying_prose() -> Result<()> {
+    let mut turn = streaming_turn()?;
+    let mut projected = streaming_turn()?;
+    let completed = native_completion()?;
+    let receipt = turn
+        .prepare_completion(&completed)?
+        .expect("first native result");
+    let mut metadata = turn.messages().to_vec();
+    let bytes: Vec<_> = metadata
+        .iter_mut()
+        .map(|message| {
+            let bytes = message.text().len();
+            message.text.clear();
+            bytes
+        })
+        .collect();
+    let mut header = Turn::new(turn.id().to_owned(), turn.provider().clone(), 10);
+    let sparse = header
+        .prepare_completion_with_streaming(&completed, metadata.iter().zip(bytes).rev())?
+        .expect("streaming metadata is sufficient for native completion");
     turn.apply_completion(&receipt);
     assert!(projected.can_apply_completion(&sparse));
     projected.apply_completion(&sparse);
@@ -96,20 +131,13 @@ fn native_completion_receipt_names_the_original_streams_and_final_reports() -> R
         forge_protocol::codec::to_value(&turn)?,
         forge_protocol::codec::to_value(&projected)?
     );
-    assert_eq!(
-        turn.messages()[0].role(),
-        Some(AgentMessageRole::Commentary)
-    );
-    assert_eq!(turn.messages()[1].role(), Some(AgentMessageRole::Response));
-    assert!(
-        turn.messages()
-            .iter()
-            .all(|message| message.state() == MessageState::Completed)
-    );
-    assert_eq!(turn.duration_ms(), Some(8));
-    assert!(turn.prepare_completion(&completed)?.is_none());
+    Ok(())
+}
 
-    let mut late = Turn::new("late".into(), turn.provider().clone(), 10);
+#[test]
+fn native_completion_supersedes_local_settlement_once() -> Result<()> {
+    let completed = native_completion()?;
+    let mut late = Turn::new("late".into(), address(), 10);
     late.finish(normal(), 15)?;
     let receipt = late
         .prepare_completion(&completed)?

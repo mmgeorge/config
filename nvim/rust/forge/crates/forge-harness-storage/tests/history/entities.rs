@@ -19,10 +19,7 @@ fn close_preserves_the_original_owner_and_committed_outcome() -> Result<()> {
          VALUES (1,'source',1,1,0),(2,'source',0,2,0);",
     )?;
 
-    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-        AuthAction::Select => Authorization::Deny,
-        _ => Authorization::Allow,
-    }))?;
+    super::deny_selects(&connection)?;
     let transaction = connection.transaction()?;
     let intended = ExchangeCloseIntent {
         outcome: ExchangeOutcome::Failed,
@@ -38,7 +35,7 @@ fn close_preserves_the_original_owner_and_committed_outcome() -> Result<()> {
     runtime::write_close(&transaction, owner, &intended, None)?;
     assert!(runtime::write_close(&transaction, owner, &interrupted, None).is_err());
     transaction.commit()?;
-    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    super::allow_reads(&connection)?;
     let state = |id| {
         connection.query_row("SELECT state FROM exchange WHERE id=?1", [id], |row| {
             row.get::<_, StateCode<ExchangeState>>(0)
@@ -161,13 +158,7 @@ fn live_check_lifecycle_and_result_commit_without_selects() -> Result<()> {
         "commands":[{"id":"lint", "command":"lint", "selected":true, "state":"pending", "output_bytes":0}], "progress":forge_plan::verification::SemanticProgress::default()
     }))?;
     connection.flush_prepared_statement_cache();
-    connection.authorizer(Some(|context: AuthContext<'_>| {
-        if matches!(context.action, AuthAction::Select) {
-            Authorization::Deny
-        } else {
-            Authorization::Allow
-        }
-    }))?;
+    super::deny_selects(&connection)?;
     admit_live_check(&mut connection, &objects, &run, Some(b"admitted tool"))?;
     run.state = CheckState::Running;
     start_live_check(&mut connection, &run)?;
@@ -190,20 +181,14 @@ fn live_check_lifecycle_and_result_commit_without_selects() -> Result<()> {
         }
     }))?;
     assert!(save_live_check_finding(&mut connection, &objects, 0, &finding, true).is_err());
-    connection.authorizer(Some(|context: AuthContext<'_>| {
-        if matches!(context.action, AuthAction::Select) {
-            Authorization::Deny
-        } else {
-            Authorization::Allow
-        }
-    }))?;
+    super::deny_selects(&connection)?;
     let early = save_live_check_finding(&mut connection, &objects, 0, &finding, true)?
         .context("missing early failure")?;
     assert_eq!(early.id, format!("check-result:{}:failure:0", run.id));
     finding.completed_at_ms = Some(50);
     let pending = finish_live_check(&mut connection, &objects, &finding, true)?;
     assert_eq!(pending.len(), 1);
-    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    super::allow_reads(&connection)?;
     let history = history(&connection, &objects, "session")?;
     assert_eq!(history[0].state, CheckState::Failed);
     assert_eq!(
@@ -363,39 +348,20 @@ fn accepted_steering_writes_original_prompt_and_turn_without_selects() -> Result
         ..scope
     };
     let prompt = PromptId::new(1)?;
-    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-        AuthAction::Select => Authorization::Deny,
-        _ => Authorization::Allow,
-    }))?;
+    super::deny_selects(&connection)?;
 
     let transaction = connection.transaction()?;
-    retain_row(
-        &transaction,
-        scope,
-        prompt,
-        "input",
-        Some("attempt"),
-        false,
-        4,
-    )?;
-    retain_row(
-        &transaction,
-        scope,
-        prompt,
-        "input",
-        Some("attempt"),
-        true,
-        5,
-    )?;
-    retain_row(
-        &transaction,
-        scope,
-        prompt,
-        "input",
-        Some("attempt"),
-        false,
-        6,
-    )?;
+    for (confirmed, at) in [(false, 4), (true, 5), (false, 6)] {
+        retain_row(
+            &transaction,
+            scope,
+            prompt,
+            "input",
+            Some("attempt"),
+            confirmed,
+            at,
+        )?;
+    }
     retain_row(&transaction, scope, prompt, "prelude", None, true, 6)?;
     retain_row(
         &transaction,
@@ -421,7 +387,7 @@ fn accepted_steering_writes_original_prompt_and_turn_without_selects() -> Result
     );
     transaction.commit()?;
 
-    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    super::allow_reads(&connection)?;
     let saved = connection.query_row(
         "SELECT turn_id, prompt_id, display_at_ms, submission_id FROM steer WHERE input_id = 'input'",
         [],
@@ -552,46 +518,14 @@ fn resident_usage_correction_writes_only_changed_totals() -> Result<()> {
         None,
     )?;
     for (turn_id, report) in [("1", first), ("2", second), ("3", independent)] {
-        let owner = TurnOwner {
-            session_id: "source",
-            exchange_id: "1",
-            turn_id,
-        };
-        let address = fixture_address(owner)?;
-        let mutation = metrics
-            .prepare_usage_report(&address, &report)?
-            .context("new report")?;
-        let transaction = connection.transaction()?;
-        commit_report(&transaction, owner, &mutation, 3)?;
-        transaction.commit()?;
-        metrics
-            .project_usage(mutation)
-            .context("prepared report lost its predecessor")?;
+        apply_usage(&mut connection, &mut metrics, turn_id, &report, 3)?;
     }
     connection.execute("DELETE FROM amended_usage", [])?;
     connection.flush_prepared_statement_cache();
-    connection.authorizer(Some(|request: AuthContext<'_>| match request.action {
-        AuthAction::Select => Authorization::Deny,
-        _ => Authorization::Allow,
-    }))?;
-
-    let owner = TurnOwner {
-        session_id: "source",
-        exchange_id: "1",
-        turn_id: "1",
-    };
-    let address = fixture_address(owner)?;
+    super::deny_selects(&connection)?;
     let correction = snapshot("late snapshot", 20, 15)?;
-    let mutation = metrics
-        .prepare_usage_report(&address, &correction)?
-        .context("new report")?;
-    let transaction = connection.transaction()?;
-    commit_report(&transaction, owner, &mutation, 4)?;
-    transaction.commit()?;
-    metrics
-        .project_usage(mutation)
-        .context("prepared correction lost its predecessor")?;
-    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    let address = apply_usage(&mut connection, &mut metrics, "1", &correction, 4)?;
+    super::allow_reads(&connection)?;
 
     let written = connection
         .prepare("SELECT turn_id FROM amended_usage ORDER BY turn_id")?
@@ -615,12 +549,11 @@ fn resident_usage_correction_writes_only_changed_totals() -> Result<()> {
 }
 #[test]
 fn report_retry_reuses_notice_and_replacement_keeps_the_original_body() -> Result<()> {
-    use forge_exchange::{Exchange, ExchangeNode, ExchangeOpening};
+    use forge_exchange::{Exchange, ExchangeOpening};
     use forge_harness_storage::{
         exchange::report::{ImplementationReportHistory, read_saved, record},
         notice::{self, NoticeKind},
     };
-    use forge_plan::implementation_report::{ImplementationReport, ImplementationReportRef};
     use forge_provider_api::turn::TurnCompletionReason;
 
     let directory = tempfile::tempdir()?;
@@ -656,37 +589,23 @@ fn report_retry_reuses_notice_and_replacement_keeps_the_original_body() -> Resul
             },
             i64::from(revision),
         )?;
-        let report = ImplementationReport {
-            original_revision: 1,
-            accepted_revision: revision,
-            review: None,
-            revisions: Vec::new(),
-            file: Vec::new(),
-            unavailable: Vec::new(),
-        };
-        let node = ExchangeNode::ImplementationReport {
-            id: "1:implementation-report".into(),
-            reference: ImplementationReportRef {
-                object_id: objects.put(&serde_json::to_vec(&report)?)?,
-                files: 0,
-                helpers: 0,
-                incomplete: false,
-            },
-            report: Some(std::sync::Arc::new(report)),
-        };
+        let node = report_node(&objects, revision)?;
         let history = ImplementationReportHistory {
             exchange: &exchange,
             turn_id,
             node: &node,
         };
-        record(
-            &transaction,
-            &objects,
-            "source",
-            &history,
-            i64::from(revision),
-            false,
-        )?;
+        let persist = || {
+            record(
+                &transaction,
+                &objects,
+                "source",
+                &history,
+                i64::from(revision),
+                false,
+            )
+        };
+        persist()?;
         let notices = notice::current_for_exchanges(&transaction, &[1])?;
         let [saved] = notices.as_slice() else {
             anyhow::bail!("missing report notice");
@@ -695,14 +614,7 @@ fn report_retry_reuses_notice_and_replacement_keeps_the_original_body() -> Resul
             anyhow::bail!("expected implementation report");
         };
         artifacts.push(artifact_id);
-        record(
-            &transaction,
-            &objects,
-            "source",
-            &history,
-            i64::from(revision),
-            false,
-        )?;
+        persist()?;
         assert_eq!(notice::current_for_exchanges(&transaction, &[1])?, notices);
     }
     transaction.commit()?;
@@ -718,71 +630,68 @@ fn report_retry_reuses_notice_and_replacement_keeps_the_original_body() -> Resul
     Ok(())
 }
 
+fn report_node(
+    objects: &objects::ObjectStore,
+    revision: u32,
+) -> Result<forge_exchange::ExchangeNode> {
+    use forge_exchange::ExchangeNode;
+    use forge_plan::implementation_report::{ImplementationReport, ImplementationReportRef};
+    let report = ImplementationReport {
+        original_revision: 1,
+        accepted_revision: revision,
+        review: None,
+        revisions: Vec::new(),
+        file: Vec::new(),
+        unavailable: Vec::new(),
+    };
+    let node = ExchangeNode::ImplementationReport {
+        id: "1:implementation-report".into(),
+        reference: ImplementationReportRef {
+            object_id: objects.put(&serde_json::to_vec(&report)?)?,
+            files: 0,
+            helpers: 0,
+            incomplete: false,
+        },
+        report: Some(std::sync::Arc::new(report)),
+    };
+    Ok(node)
+}
+
+fn apply_usage(
+    connection: &mut Connection,
+    metrics: &mut ExchangeMetrics,
+    turn_id: &str,
+    report: &TurnUsageReport,
+    elapsed_ms: u64,
+) -> Result<TurnAddress> {
+    let owner = TurnOwner {
+        session_id: "source",
+        exchange_id: "1",
+        turn_id,
+    };
+    let address = fixture_address(owner)?;
+    let mutation = metrics
+        .prepare_usage_report(&address, report)?
+        .context("new report")?;
+    let transaction = connection.transaction()?;
+    commit_report(&transaction, owner, &mutation, elapsed_ms)?;
+    transaction.commit()?;
+    metrics
+        .project_usage(mutation)
+        .context("prepared report lost its predecessor")?;
+    Ok(address)
+}
+
 #[test]
 fn reported_changes_keep_the_final_patch_and_opening_visibility() -> Result<()> {
     use forge_harness_storage::{
         activity::{self, FileChangeCount},
-        tool::{
-            ToolDisplay, ToolFinish, ToolOpening, ToolOwner,
-            changes::{ChangeFacts, saved as saved_patch},
-        },
+        tool::changes::saved as saved_patch,
     };
-    use forge_provider_api::{
-        InspectableArguments, ItemId, ProviderChangeKind, ProviderChangeSet, ProviderFileChange,
-        ToolDescriptor, ToolOutcome,
-    };
-
+    use forge_provider_api::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
     let mut connection = super::database(&["source"])?;
     let transaction = connection.transaction()?;
-    transaction.execute_batch(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-         VALUES (1, 'source', 1, 0, 0);
-         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
-         VALUES (1, 1, 'codex', 1, 0);",
-    )?;
-    let turn = TurnOwner {
-        session_id: "source",
-        exchange_id: "1",
-        turn_id: "1",
-    };
-    let tool = ToolOwner {
-        display: ToolDisplay {
-            outcome: |_| None,
-            changes: |_| {
-                Ok(ChangeFacts {
-                    files: Some(1),
-                    additions: Some(1),
-                    deletions: Some(1),
-                })
-            },
-        },
-        turn,
-        item_id: "native-tool",
-    };
-    tool.open(
-        &transaction,
-        2,
-        &ToolOpening {
-            native_item_id: ItemId::new("native-tool")?,
-            kind: forge_exchange::turn::ToolKind::FileChange,
-            descriptor: ToolDescriptor {
-                name: "patch".into(),
-                title: "Edit file".into(),
-                semantics: Default::default(),
-                arguments: InspectableArguments::new(serde_json::Value::Null),
-            },
-            runtime: None,
-        },
-    )?;
-    tool.finish(
-        &transaction,
-        3,
-        &ToolFinish {
-            outcome: ToolOutcome::Succeeded,
-            observed_duration_ms: None,
-            cause: None,
-        },
-    )?;
+    let tool = completed_patch_tool(&transaction)?;
     let changes = |diff: &str| {
         ProviderChangeSet::from(vec![ProviderFileChange {
             path: "seed.txt".into(),
@@ -824,6 +733,65 @@ fn reported_changes_keep_the_final_patch_and_opening_visibility() -> Result<()> 
         serde_json::to_value(changes("@@ -1 +1 @@\n-before\n+first patch"))?
     );
     Ok(())
+}
+
+fn completed_patch_tool(
+    transaction: &Connection,
+) -> Result<forge_harness_storage::tool::ToolOwner<'static>> {
+    use forge_harness_storage::tool::{
+        ToolDisplay, ToolFinish, ToolOpening, ToolOwner, changes::ChangeFacts,
+    };
+    use forge_provider_api::{InspectableArguments, ItemId, ToolDescriptor, ToolOutcome};
+    transaction.execute_batch(
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
+         VALUES (1, 'source', 1, 0, 0);
+         INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
+         VALUES (1, 1, 'codex', 1, 0);",
+    )?;
+    let turn = TurnOwner {
+        session_id: "source",
+        exchange_id: "1",
+        turn_id: "1",
+    };
+    let tool = ToolOwner {
+        display: ToolDisplay {
+            outcome: |_| None,
+            changes: |_| {
+                Ok(ChangeFacts {
+                    files: Some(1),
+                    additions: Some(1),
+                    deletions: Some(1),
+                })
+            },
+        },
+        turn,
+        item_id: "native-tool",
+    };
+    tool.open(
+        transaction,
+        2,
+        &ToolOpening {
+            native_item_id: ItemId::new("native-tool")?,
+            kind: forge_exchange::turn::ToolKind::FileChange,
+            descriptor: ToolDescriptor {
+                name: "patch".into(),
+                title: "Edit file".into(),
+                semantics: Default::default(),
+                arguments: InspectableArguments::new(serde_json::Value::Null),
+            },
+            runtime: None,
+        },
+    )?;
+    tool.finish(
+        transaction,
+        3,
+        &ToolFinish {
+            outcome: ToolOutcome::Succeeded,
+            observed_duration_ms: None,
+            cause: None,
+        },
+    )?;
+    Ok(tool)
 }
 
 fn fixture_address(owner: TurnOwner<'_>) -> Result<TurnAddress> {

@@ -24,17 +24,11 @@ fn fixture() -> (ProviderEventSink, ProviderEventStream, TurnAddress) {
 /// Preserve each live explanation on its own event while keeping saved data facts-only.
 #[tokio::test]
 async fn provider_error_message_survives_only_live_delivery() -> anyhow::Result<()> {
-    use forge_provider_api::retry::{RetryCategory, RetryableFailure};
-    use forge_provider_api::turn::{RetryDecision, TurnOutcome};
-
     let (sink, mut stream, address) = fixture();
     let publisher = sink.turn_publisher(address.clone())?;
     publisher.start_handle().observed(1).await?;
     let _started = stream.recv().await?.unwrap();
-    let error = forge_provider_api::ProviderFailure::new(
-        forge_provider_api::ProviderOperation::TurnStart,
-        forge_provider_api::ProviderFailureKind::Unknown,
-    );
+    let error = native_failure();
     let writer = sink.activity_writer();
     writer.send(AdapterActivity::Thread {
         thread_id: address.thread_id.clone(),
@@ -65,6 +59,19 @@ async fn provider_error_message_survives_only_live_delivery() -> anyhow::Result<
         event: TurnEvent::Error { message: Some(message), .. }, ..
     } if message == "turn marker"));
 
+    Ok(())
+}
+
+fn native_failure() -> forge_provider_api::ProviderFailure {
+    forge_provider_api::ProviderFailure::new(
+        forge_provider_api::ProviderOperation::TurnStart,
+        forge_provider_api::ProviderFailureKind::Unknown,
+    )
+}
+
+fn failed_turn() -> anyhow::Result<forge_provider_api::TurnResult> {
+    use forge_provider_api::turn::{RetryDecision, TurnOutcome};
+    let error = native_failure();
     let result = forge_provider_api::TurnResult::new(
         TurnOutcome::Failed {
             error,
@@ -76,6 +83,14 @@ async fn provider_error_message_survives_only_live_delivery() -> anyhow::Result<
         vec![],
         None,
     )?;
+    Ok(result)
+}
+
+#[test]
+fn retry_display_prefers_the_native_message_over_the_fallback() -> anyhow::Result<()> {
+    use forge_provider_api::retry::{RetryCategory, RetryableFailure};
+    let (_, _, address) = fixture();
+    let result = failed_turn()?;
     let category = RetryCategory::TemporaryTransport;
     let fallback = RetryableFailure::new(address.clone(), &result, category)?;
     assert_eq!(
@@ -83,17 +98,18 @@ async fn provider_error_message_survives_only_live_delivery() -> anyhow::Result<
         "provider failure is retryable (TemporaryTransport)"
     );
     let message = "  terminal Ω\nsecond line  ";
-    let live = result.clone().with_failure_message(Some(message.into()));
+    let live = result.with_failure_message(Some(message.into()));
     let retry = RetryableFailure::new(address, &live, category)?;
     assert_eq!(retry.to_string(), message);
-    publisher.completed(live, 3).await?;
-    let ProviderEvent::Turn {
-        event: TurnEvent::Completed(completed),
-        ..
-    } = stream.recv().await?.unwrap().event
-    else {
-        anyhow::bail!("expected a failed completion");
-    };
+    Ok(())
+}
+
+#[tokio::test]
+async fn saved_completion_retains_failure_category_without_live_detail() -> anyhow::Result<()> {
+    let message = "  terminal Ω\nsecond line  ";
+    let live = failed_turn()?.with_failure_message(Some(message.into()));
+    let error = native_failure();
+    let completed = deliver_completion(live).await?;
     let retained = completed.without_input_coverage();
     let failure = retained.result().failure_error().unwrap();
     assert_eq!(failure.message(), Some(message));
@@ -138,24 +154,12 @@ fn provider_error_message_requires_failed_outcome_and_nonblank_text() {
     }
 }
 
-#[tokio::test]
-async fn native_wait_intervals_survive_terminal_delivery() -> anyhow::Result<()> {
+async fn deliver_completion(
+    result: forge_provider_api::TurnResult,
+) -> anyhow::Result<forge_provider_api::CompletedTurn> {
     let (sink, mut stream, address) = fixture();
     let publisher = sink.turn_publisher(address)?;
     publisher.start_handle().observed(1).await?;
-    let finish = Instant::now();
-    let waits = vec![(finish - Duration::from_millis(250), finish)];
-    let result = forge_provider_api::TurnResult::new(
-        forge_provider_api::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-        },
-        2,
-        None,
-        vec![],
-        vec![],
-        None,
-    )?
-    .with_native_tool_waits(Some(waits.clone()));
     publisher.completed(result, 3).await?;
     assert!(matches!(
         stream.recv().await?.unwrap().event,
@@ -171,6 +175,25 @@ async fn native_wait_intervals_survive_terminal_delivery() -> anyhow::Result<()>
     else {
         anyhow::bail!("expected a collected terminal result");
     };
+    Ok(completed)
+}
+
+#[tokio::test]
+async fn native_wait_intervals_survive_terminal_delivery() -> anyhow::Result<()> {
+    let finish = Instant::now();
+    let waits = vec![(finish - Duration::from_millis(250), finish)];
+    let result = forge_provider_api::TurnResult::new(
+        forge_provider_api::turn::TurnOutcome::Completed {
+            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+        },
+        2,
+        None,
+        vec![],
+        vec![],
+        None,
+    )?
+    .with_native_tool_waits(Some(waits.clone()));
+    let completed = deliver_completion(result).await?;
     assert_eq!(
         completed.result().native_tool_waits(),
         Some(waits.as_slice())

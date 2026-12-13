@@ -799,160 +799,142 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Classify a refusal by both the request and native code, exposing only its message.
+    use ProviderFailureKind::{Protocol, Rejected, ResourceConflict, SessionMissing, Unknown};
+    use ProviderOperation::{McpList, ThreadFork, ThreadOpen, TurnStart, UsageRead};
+    use forge_provider_api::{
+        FailureDisposition::{self, Uncertain, Unchanged},
+        ProviderPhase::{self, Observation, Preparation},
+    };
+
+    fn assert_rpc_failure(
+        operation: ProviderOperation,
+        method: &str,
+        code: i32,
+        message: &str,
+        expected: (ProviderFailureKind, ProviderPhase, FailureDisposition),
+    ) {
+        let error = decode_result(
+            &json!({"id":17,"error":{"code":code,"message":message,"data":"private-native-payload"}}),
+            operation, method,
+        ).unwrap_err();
+        let failure = error.primary_failure().unwrap();
+        assert_eq!(failure.operation(), operation, "{method}");
+        assert_eq!(
+            (failure.kind(), failure.phase(), failure.disposition()),
+            expected,
+            "{method} {code}: {message}"
+        );
+        assert_eq!(error.message(), Some(message));
+        assert_eq!(error.to_string().matches(message).count(), 1);
+        assert!(!format!("{error:?} {error}").contains("private-native-payload"));
+        if method == "thread/resume" {
+            assert_eq!(
+                crate::provider::lacks_saved_conversation(&error),
+                expected.0 == SessionMissing,
+                "{message}"
+            );
+        }
+    }
+
     #[test]
     fn rpc_errors_preserve_operation_and_bound_recovery() {
-        use ProviderFailureKind::{Protocol, Rejected, ResourceConflict, SessionMissing, Unknown};
-        use ProviderOperation::{McpList, ThreadFork, ThreadOpen, TurnStart, UsageRead};
-        use forge_provider_api::{
-            FailureDisposition::{Uncertain, Unchanged},
-            ProviderPhase::{Observation, Preparation},
-        };
-
-        let conflict = "thread private-native-id already has an active writer";
-        let missing = "no rollout found for thread id fixture";
-        let absent = "thread not found: private-native-id";
-        for (operation, method, code, message, kind, phase, disposition) in [
+        for (operation, method, code, message) in [
             (
                 ThreadOpen,
                 "thread/start",
                 -32602,
                 "Working directory does not exist",
-                Rejected,
-                Observation,
-                Unchanged,
             ),
             (
                 McpList,
                 "mcpServerStatus/list",
                 -32602,
                 "invalid configuration",
-                Rejected,
-                Observation,
-                Unchanged,
-            ),
-            (
-                ThreadOpen,
-                "thread/resume",
-                -32600,
-                conflict,
-                ResourceConflict,
-                Preparation,
-                Unchanged,
-            ),
-            (
-                ThreadFork,
-                "thread/fork",
-                -32600,
-                conflict,
-                ResourceConflict,
-                Preparation,
-                Unchanged,
-            ),
-            (
-                ThreadOpen,
-                "thread/resume",
-                -32602,
-                conflict,
-                Rejected,
-                Observation,
-                Unchanged,
-            ),
-            (
-                ThreadOpen,
-                "thread/read",
-                -32600,
-                conflict,
-                Rejected,
-                Observation,
-                Unchanged,
-            ),
-            (
-                ThreadOpen,
-                "thread/resume",
-                -32600,
-                missing,
-                SessionMissing,
-                Observation,
-                Uncertain,
-            ),
-            (
-                ThreadOpen,
-                "thread/resume",
-                -32600,
-                absent,
-                SessionMissing,
-                Observation,
-                Uncertain,
-            ),
-            (
-                ThreadOpen,
-                "thread/unsubscribe",
-                -32600,
-                absent,
-                Rejected,
-                Observation,
-                Unchanged,
             ),
             (
                 TurnStart,
                 "turn/start",
                 -32601,
                 "  unexpected reply Δ\nsecond line  ",
-                Rejected,
-                Observation,
-                Unchanged,
-            ),
-            (
-                ThreadOpen,
-                "thread/read",
-                -32603,
-                "bad frame",
-                Protocol,
-                Observation,
-                Uncertain,
-            ),
-            (
-                ThreadOpen,
-                "thread/read",
-                -32099,
-                "unrecognized",
-                Unknown,
-                Observation,
-                Uncertain,
-            ),
-            (
-                UsageRead,
-                "account/rateLimits/read",
-                -32099,
-                "usage reply Δ",
-                Unknown,
-                Observation,
-                Unchanged,
             ),
         ] {
-            let error = decode_result(
-                &json!({"id":17,"error":{"code":code,"message":message,"data":"private-native-payload"}}),
-                operation, method,
-            ).unwrap_err();
-            let failure = error.primary_failure().unwrap();
-            assert_eq!(failure.operation(), operation, "{method}");
-            assert_eq!(
-                (failure.kind(), failure.phase(), failure.disposition()),
-                (kind, phase, disposition),
-                "{method} {code}: {message}"
+            assert_rpc_failure(
+                operation,
+                method,
+                code,
+                message,
+                (Rejected, Observation, Unchanged),
             );
-            assert_eq!(error.message(), Some(message));
-            assert_eq!(error.to_string().matches(message).count(), 1);
-            assert!(!format!("{error:?} {error}").contains("private-native-payload"));
-            if method == "thread/resume" {
-                assert_eq!(
-                    crate::provider::lacks_saved_conversation(&error),
-                    kind == SessionMissing,
-                    "{message}"
-                );
-            }
         }
+    }
+
+    #[test]
+    fn writer_conflict_requires_a_matching_operation_and_code() {
+        let conflict = "thread private-native-id already has an active writer";
+        for (operation, method) in [(ThreadOpen, "thread/resume"), (ThreadFork, "thread/fork")] {
+            assert_rpc_failure(
+                operation,
+                method,
+                -32600,
+                conflict,
+                (ResourceConflict, Preparation, Unchanged),
+            );
+        }
+        for (method, code) in [("thread/resume", -32602), ("thread/read", -32600)] {
+            assert_rpc_failure(
+                ThreadOpen,
+                method,
+                code,
+                conflict,
+                (Rejected, Observation, Unchanged),
+            );
+        }
+    }
+
+    #[test]
+    fn missing_history_allows_recovery_only_on_resume() {
+        let absent = "thread not found: private-native-id";
+        for message in ["no rollout found for thread id fixture", absent] {
+            assert_rpc_failure(
+                ThreadOpen,
+                "thread/resume",
+                -32600,
+                message,
+                (SessionMissing, Observation, Uncertain),
+            );
+        }
+        assert_rpc_failure(
+            ThreadOpen,
+            "thread/unsubscribe",
+            -32600,
+            absent,
+            (Rejected, Observation, Unchanged),
+        );
+    }
+
+    #[test]
+    fn unknown_usage_errors_leave_the_thread_unchanged() {
+        assert_rpc_failure(
+            ThreadOpen,
+            "thread/read",
+            -32603,
+            "bad frame",
+            (Protocol, Observation, Uncertain),
+        );
+        assert_rpc_failure(
+            ThreadOpen,
+            "thread/read",
+            -32099,
+            "unrecognized",
+            (Unknown, Observation, Uncertain),
+        );
+        assert_rpc_failure(
+            UsageRead,
+            "account/rateLimits/read",
+            -32099,
+            "usage reply Δ",
+            (Unknown, Observation, Unchanged),
+        );
     }
 
     /// Use the typed fallback when the provider supplied no usable explanation.

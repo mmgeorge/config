@@ -11,7 +11,10 @@ mod snapshots;
 mod transcript;
 
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{
+    Connection,
+    hooks::{AuthAction, AuthContext, Authorization},
+};
 
 /// Create a disposable history store with the same foreign keys as a writable owner.
 fn database(sessions: &[&str]) -> Result<Connection> {
@@ -25,4 +28,30 @@ fn database(sessions: &[&str]) -> Result<Connection> {
         )?;
     }
     Ok(connection)
+}
+
+/// Fail a write if it tries to rediscover state that its owner already holds.
+fn deny_selects(connection: &Connection) -> Result<()> {
+    connection.authorizer(Some(|request: AuthContext<'_>| match request.action {
+        AuthAction::Select => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
+    Ok(())
+}
+
+fn allow_reads(connection: &Connection) -> Result<()> {
+    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    Ok(())
+}
+
+/// A saved projection must use its entity rows even when event history is unavailable.
+fn deny_event_reads(connection: &Connection) -> Result<()> {
+    connection.authorizer(Some(|request: AuthContext<'_>| match request.action {
+        AuthAction::Read {
+            table_name: "session_event",
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
+    Ok(())
 }

@@ -36,7 +36,7 @@ local restored_options = {
 -- Options local to the window a case starts in, which outlives the case and so carries settings
 -- into the next one.
 local restored_window_options = {
-  "number", "relativenumber", "statuscolumn", "signcolumn", "foldcolumn", "winbar", "winhighlight",
+  "winfixbuf", "number", "relativenumber", "statuscolumn", "signcolumn", "foldcolumn", "winbar", "winhighlight",
   "conceallevel", "concealcursor", "wrap", "linebreak", "list", "cursorline", "spell", "scrolloff",
 }
 
@@ -164,6 +164,8 @@ local function close_layout(snapshot)
     if not snapshot.windows[window] then pcall(vim.api.nvim_win_close, window, true) end
   end
   if vim.api.nvim_win_is_valid(snapshot.current_window) and vim.api.nvim_buf_is_valid(snapshot.current_buffer) then
+    -- Harness can pin the transcript in the original window. Restore its pin with the other options.
+    if vim.wo[snapshot.current_window].winfixbuf then vim.wo[snapshot.current_window].winfixbuf = false end
     vim.api.nvim_win_set_buf(snapshot.current_window, snapshot.current_buffer)
   end
   for _, buffer in ipairs(vim.api.nvim_list_bufs()) do
@@ -186,11 +188,11 @@ end
 -- second round runs work those callbacks queued in turn.
 local drain_rounds = 2
 
-local function drain_scheduled_work()
+function isolation.drain_scheduled_work()
   for _ = 1, drain_rounds do
     local reached = false
     vim.schedule(function() reached = true end)
-    vim.wait(1000, function() return reached end, 1)
+    assert(vim.wait(1000, function() return reached end, 1), "scheduled callbacks stalled")
   end
 end
 
@@ -265,7 +267,7 @@ function isolation.hooks(options)
     post_case = function()
       local ok, failure = true, nil
       if options.post_case then ok, failure = pcall(options.post_case) end
-      pcall(drain_scheduled_work)
+      pcall(isolation.drain_scheduled_work)
       if snapshot then restore(snapshot) end
       snapshot = nil
       if not ok then error(failure, 0) end

@@ -189,31 +189,50 @@ async fn conflicted_worktree_remains_a_raw_override() -> Result<()> {
     Ok(())
 }
 
+struct CheckpointWorkspace {
+    directory: tempfile::TempDir,
+    store: ObjectStore,
+    repositories: Arc<RepositoryStore>,
+    checkpoint: GitCheckpoint,
+}
+
+impl CheckpointWorkspace {
+    fn new() -> Self {
+        let directory = repository();
+        let data = Arc::new(tempfile::tempdir().unwrap());
+        let checkpoint = GitCheckpoint::new(directory.path());
+        Self {
+            directory,
+            store: ObjectStore::with_lease(Lease(data)).unwrap(),
+            repositories: Arc::default(),
+            checkpoint,
+        }
+    }
+
+    async fn capture(&self, time: i64) -> CheckpointRecord {
+        self.checkpoint
+            .capture(&self.store, &self.repositories, "reuse", time)
+            .await
+            .unwrap()
+    }
+}
+
 #[tokio::test]
-async fn reuses_unchanged_checkpoint_and_detects_external_dirty_edits() {
-    let repository = repository();
-    let data = Arc::new(tempfile::tempdir().unwrap());
-    let store = ObjectStore::with_lease(Lease(Arc::clone(&data))).unwrap();
-    let repositories = Arc::new(RepositoryStore::default());
-    let checkpoint = GitCheckpoint::new(repository.path());
-    let original = checkpoint
-        .capture(&store, &repositories, "reuse", 1)
-        .await
-        .unwrap();
-    fs::write(repository.path().join("ignored.tmp"), "ignored").unwrap();
-    let reused = checkpoint
-        .capture(&store, &repositories, "reuse", 2)
-        .await
-        .unwrap();
+async fn ignored_edits_reuse_the_original_checkpoint_timestamp() {
+    let workspace = CheckpointWorkspace::new();
+    let original = workspace.capture(1).await;
+    fs::write(workspace.directory.path().join("ignored.tmp"), "ignored").unwrap();
+    let reused = workspace.capture(2).await;
     assert_eq!(reused.id, original.id);
     assert_eq!(reused.created_at_ms, 1);
+}
 
-    let path = repository.path().join("tracked.txt");
+#[tokio::test]
+async fn same_length_edit_with_restored_mtime_invalidates_checkpoint_reuse() {
+    let workspace = CheckpointWorkspace::new();
+    let path = workspace.directory.path().join("tracked.txt");
     fs::write(&path, "first!\n").unwrap();
-    let dirty = checkpoint
-        .capture(&store, &repositories, "reuse", 3)
-        .await
-        .unwrap();
+    let dirty = workspace.capture(1).await;
     let modified = fs::metadata(&path).unwrap().modified().unwrap();
     fs::write(&path, "second\n").unwrap();
     fs::File::options()
@@ -222,10 +241,7 @@ async fn reuses_unchanged_checkpoint_and_detects_external_dirty_edits() {
         .unwrap()
         .set_times(fs::FileTimes::new().set_modified(modified))
         .unwrap();
-    let edited = checkpoint
-        .capture(&store, &repositories, "reuse", 4)
-        .await
-        .unwrap();
+    let edited = workspace.capture(2).await;
     assert_ne!(
         edited.id, dirty.id,
         "same-length edits with restored mtime must invalidate reuse"
@@ -235,30 +251,29 @@ async fn reuses_unchanged_checkpoint_and_detects_external_dirty_edits() {
         .iter()
         .find(|file| file.path == "tracked.txt")
         .unwrap();
-    assert_eq!(store.get(&captured.object_id).unwrap(), b"second\n");
+    assert_eq!(
+        workspace.store.get(&captured.object_id).unwrap(),
+        b"second\n"
+    );
+}
 
-    fs::write(repository.path().join("new.txt"), "external").unwrap();
-    let added = checkpoint
-        .capture(&store, &repositories, "reuse", 5)
-        .await
-        .unwrap();
-    assert_ne!(added.id, edited.id);
-    fs::remove_file(path).unwrap();
-    let removed = checkpoint
-        .capture(&store, &repositories, "reuse", 6)
-        .await
-        .unwrap();
+#[tokio::test]
+async fn external_add_delete_and_commit_each_invalidate_the_previous_checkpoint() {
+    let workspace = CheckpointWorkspace::new();
+    let root = workspace.directory.path();
+    let original = workspace.capture(1).await;
+    fs::write(root.join("new.txt"), "external").unwrap();
+    let added = workspace.capture(2).await;
+    assert_ne!(added.id, original.id);
+    fs::remove_file(root.join("tracked.txt")).unwrap();
+    let removed = workspace.capture(3).await;
     assert!(removed.deleted.contains(&"tracked.txt".to_owned()));
-    // Stage by name, because `ignored.tmp` exists and the in-process helper ignores `.gitignore`.
     forge_git::test_support::stage_and_commit(
-        repository.path(),
+        root,
         &["tracked.txt", "new.txt"],
         "external changes",
     );
-    let committed = checkpoint
-        .capture(&store, &repositories, "reuse", 7)
-        .await
-        .unwrap();
+    let committed = workspace.capture(4).await;
     assert_ne!(committed.head, removed.head);
     assert_ne!(committed.id, removed.id);
 }

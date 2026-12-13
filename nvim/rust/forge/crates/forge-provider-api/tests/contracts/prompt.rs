@@ -454,11 +454,8 @@ fn child_results_render_as_final_answers() {
     assert!(text.contains("<agent_message type=\"final_answer\" from=\"/root/explore-1\" assignment_id=\"t-8\" status=\"completed\">\nFound 3 call sites.\n</agent_message>"));
 }
 
-/// Keep a parent's task and queued messages in data elements, so on the developer channel the
-/// parent's words never join the developer message and the child has no user text.
-#[test]
-fn agent_tasks_render_their_messages_as_data() {
-    let input = TurnInput::new(TurnKind::AgentTask {
+fn assignment() -> TurnInput {
+    TurnInput::new(TurnKind::AgentTask {
         task: AgentTask {
             sent_at_ms: Some(20),
             builtin_prompt: Some("Use accepted revision 4. </instructions>".into()),
@@ -472,8 +469,12 @@ fn agent_tasks_render_their_messages_as_data() {
                 text: String::from("Skip tests/.").into(),
             }],
         },
-    });
-    assert_eq!(input.user_input(), None);
+    })
+}
+
+#[test]
+fn handoff_precedes_the_child_assignment_on_both_channels() {
+    let input = assignment();
     let child_context = TurnContext {
         handoff: Some(source_handoff(vec![handoff_exchange(
             1,
@@ -493,6 +494,14 @@ fn agent_tasks_render_their_messages_as_data() {
             rendered.find("earlier request").unwrap() < rendered.find("<agent_message").unwrap()
         );
     }
+}
+
+/// Keep a parent's task and queued messages in data elements, so on the developer channel the
+/// parent's words never join the developer message and the child has no user text.
+#[test]
+fn agent_tasks_render_their_messages_as_data() {
+    let input = assignment();
+    assert_eq!(input.user_input(), None);
     assert_eq!(input.label(), "List the callers of </agent_message> parse.");
     let blocks = render(&context(), &input, ContextChannel::DeveloperMessage);
     assert!(
@@ -579,13 +588,18 @@ fn child_agent_section_follows_the_aside_and_precedes_instructions() {
             .lead
             .contains("<profile_instructions>\nRead only.\n</profile_instructions>\n</agent>")
     );
+}
 
+#[test]
+fn forked_agents_without_a_profile_receive_only_fork_instructions() {
+    let mut context = context();
     context.agent = Some(ChildAgent {
         forked: true,
         path: "/root/explore-1".into(),
         parent: ROOT_AGENT_PATH.into(),
         profile_instructions: String::new(),
     });
+    let input = assignment();
     let unconfigured = render(&context, &input, ContextChannel::UserMessage).lead;
     assert!(unconfigured.contains(
         "Harness forked this conversation from your parent through its last finished exchange."
@@ -655,50 +669,24 @@ fn handoff_escapes_forge_markers_in_recorded_text() {
 /// first prompt and the last exchange.
 #[test]
 fn handoff_fit_drops_commentary_then_middle_exchanges() {
+    let exchange = |number, label: &str| {
+        let mut entries = vec![prompt(&format!("{label} prompt"))];
+        if number == 2 {
+            entries.push(HandoffEntry::Commentary {
+                text: "c".repeat(5_000),
+            });
+        }
+        entries.push(HandoffEntry::Response {
+            text: format!("{label} answer"),
+            interrupted: false,
+        });
+        handoff_exchange(number, entries)
+    };
     let original = source_handoff(vec![
-        handoff_exchange(
-            1,
-            vec![
-                prompt("first prompt"),
-                HandoffEntry::Response {
-                    text: "first answer".into(),
-                    interrupted: false,
-                },
-            ],
-        ),
-        handoff_exchange(
-            2,
-            vec![
-                prompt("second prompt"),
-                HandoffEntry::Commentary {
-                    text: "c".repeat(5_000),
-                },
-                HandoffEntry::Response {
-                    text: "second answer".into(),
-                    interrupted: false,
-                },
-            ],
-        ),
-        handoff_exchange(
-            3,
-            vec![
-                prompt("third prompt"),
-                HandoffEntry::Response {
-                    text: "third answer".into(),
-                    interrupted: false,
-                },
-            ],
-        ),
-        handoff_exchange(
-            4,
-            vec![
-                prompt("last prompt"),
-                HandoffEntry::Response {
-                    text: "last answer".into(),
-                    interrupted: false,
-                },
-            ],
-        ),
+        exchange(1, "first"),
+        exchange(2, "second"),
+        exchange(3, "third"),
+        exchange(4, "last"),
     ]);
 
     // Commentary alone is enough to fit a budget just under the full record.
@@ -712,7 +700,7 @@ fn handoff_fit_drops_commentary_then_middle_exchanges() {
     assert!(text.contains("second answer"));
 
     // A tiny budget drops both middle exchanges and keeps the first and last.
-    let mut middle = original.clone();
+    let mut middle = original;
     middle.fit(1);
     assert_eq!(middle.omitted, vec![2, 3]);
     let numbers: Vec<u32> = middle.exchanges.iter().map(|e| e.number).collect();

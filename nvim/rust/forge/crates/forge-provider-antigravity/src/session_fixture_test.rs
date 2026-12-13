@@ -62,8 +62,8 @@ fn drain(stream: &mut events::ProviderEventStream) -> Vec<forge_provider_api::Pr
         .unwrap()
 }
 
-/// Deliver one tool frame on the active fixture session.
-async fn tool_update(state: &AcpSessionState, update: serde_json::Value) {
+/// Deliver one update on the active fixture session.
+async fn session_update(state: &AcpSessionState, update: serde_json::Value) {
     state
         .notification(
             "session/update",
@@ -71,6 +71,22 @@ async fn tool_update(state: &AcpSessionState, update: serde_json::Value) {
         )
         .await
         .unwrap();
+}
+
+async fn message_chunk(state: &AcpSessionState, id: Option<&str>, text: &str) {
+    let mut update = json!({
+        "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}
+    });
+    if let Some(id) = id {
+        update["messageId"] = json!(id);
+    }
+    session_update(state, update).await;
+}
+
+fn normal_completion() -> forge_provider_api::turn::TurnOutcome {
+    forge_provider_api::turn::TurnOutcome::Completed {
+        stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+    }
 }
 
 /// Preserve the pending item through kind refinement, live output, and completion.
@@ -82,7 +98,7 @@ async fn pending_tool_keeps_its_identity_through_execution() {
     };
 
     let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
-    tool_update(
+    session_update(
         &state,
         json!({"sessionUpdate":"tool_call","toolCallId":"call","title":"Working"}),
     )
@@ -109,7 +125,7 @@ async fn pending_tool_keeps_its_identity_through_execution() {
         }
     )));
 
-    tool_update(&state, json!({"sessionUpdate":"tool_call_update","toolCallId":"call","kind":"execute","rawInput":{"command":"Get-Location"},"status":"in_progress","rawOutput":"working"})).await;
+    session_update(&state, json!({"sessionUpdate":"tool_call_update","toolCallId":"call","kind":"execute","rawInput":{"command":"Get-Location"},"status":"in_progress","rawOutput":"working"})).await;
     let events = drain(&mut stream);
     assert!(events.iter().any(|event| matches!(event,
         ProviderEvent::Item { item_id, event: ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted }, .. } if item_id == item)));
@@ -120,7 +136,7 @@ async fn pending_tool_keeps_its_identity_through_execution() {
         ProviderEvent::Item { item_id, event: ItemEvent::Tool { event: ToolItemEvent::DescriptorUpdated(descriptor) }, .. }
         if item_id == item && matches!(&descriptor.semantics, ToolSemantics::Command { text, .. } if text == "Get-Location"))));
 
-    tool_update(
+    session_update(
         &state,
         json!({"sessionUpdate":"tool_call_update","toolCallId":"call","status":"completed"}),
     )
@@ -136,8 +152,8 @@ async fn tool_metadata_refinement_preserves_location_and_native_arguments() {
     use forge_provider_api::{ItemEvent, ProviderEvent, ToolItemEvent, tool::ToolSemantics};
 
     let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
-    tool_update(&state, json!({"sessionUpdate":"tool_call","toolCallId":"call","kind":"read","title":"Reading configuration","rawInput":"false"})).await;
-    tool_update(&state, json!({"sessionUpdate":"tool_call_update","toolCallId":"call","name":"read_file","locations":[{"path":"D:/config/README.md"}]})).await;
+    session_update(&state, json!({"sessionUpdate":"tool_call","toolCallId":"call","kind":"read","title":"Reading configuration","rawInput":"false"})).await;
+    session_update(&state, json!({"sessionUpdate":"tool_call_update","toolCallId":"call","name":"read_file","locations":[{"path":"D:/config/README.md"}]})).await;
     let events = drain(&mut stream);
     assert!(events.iter().any(|event| matches!(event,
         ProviderEvent::Item { event: ItemEvent::Tool { event: ToolItemEvent::DescriptorUpdated(descriptor) }, .. }
@@ -153,13 +169,13 @@ async fn tool_content_replacement_clears_output_and_file_changes() {
     };
 
     let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
-    tool_update(&state, json!({"sessionUpdate":"tool_call","toolCallId":"call","kind":"edit","title":"Edit","status":"in_progress",
+    session_update(&state, json!({"sessionUpdate":"tool_call","toolCallId":"call","kind":"edit","title":"Edit","status":"in_progress",
         "content":[{"type":"diff","path":"D:/config/new.txt","newText":"new\n"},{"type":"content","content":{"type":"text","text":"working"}}]})).await;
     assert!(drain(&mut stream).iter().any(|event| matches!(event,
         ProviderEvent::Item { event: ItemEvent::Tool { event: ToolItemEvent::Changes(changes) }, .. }
         if changes.files().iter().any(|change| change.kind == ProviderChangeKind::Add && change.path == "D:/config/new.txt"))));
 
-    tool_update(&state, json!({"sessionUpdate":"tool_call_update","toolCallId":"call","status":"completed","content":[]})).await;
+    session_update(&state, json!({"sessionUpdate":"tool_call_update","toolCallId":"call","status":"completed","content":[]})).await;
     let events = drain(&mut stream);
     assert!(events.iter().any(|event| matches!(event,
         ProviderEvent::Item { event: ItemEvent::Tool { event: ToolItemEvent::Output(TextUpdate::Replace(output)) }, .. } if output.is_empty())));
@@ -171,22 +187,17 @@ async fn tool_content_replacement_clears_output_and_file_changes() {
 #[tokio::test]
 async fn tool_terminal_replay_does_not_publish_output_twice() {
     let (state, permission, mut stream) = activate(AcpKind::Antigravity).await;
-    tool_update(
+    session_update(
         &state,
         json!({"sessionUpdate":"tool_call","toolCallId":"call","kind":"other","title":"Tool"}),
     )
     .await;
     let completed = json!({"sessionUpdate":"tool_call_update","toolCallId":"call","status":"completed","rawOutput":"result"});
-    tool_update(&state, completed.clone()).await;
+    session_update(&state, completed.clone()).await;
     assert!(!drain(&mut stream).is_empty());
-    tool_update(&state, completed.clone()).await;
+    session_update(&state, completed.clone()).await;
     assert!(drain(&mut stream).is_empty());
-    state
-        .finish(forge_provider_api::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-        })
-        .await
-        .unwrap();
+    state.finish(normal_completion()).await.unwrap();
     let scope = InvocationScope::new(
         forge_provider_api::testing::root_thread("fixture"),
         "next-exchange",
@@ -194,47 +205,30 @@ async fn tool_terminal_replay_does_not_publish_output_twice() {
     let binding = forge_provider_api::BindingId::new("fixture-binding").unwrap();
     let (sink, mut stream) = events::channel(binding, scope);
     state.begin_native("root", sink, permission).await.unwrap();
-    tool_update(&state, completed).await;
+    session_update(&state, completed).await;
     assert!(drain(&mut stream).is_empty());
 }
 
 #[tokio::test]
 async fn native_message_and_tool_updates_publish_normalized_addresses_and_outcomes() {
     let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
-    state
-        .notification(
-            "session/update",
-            json!({"sessionId":"root","update":{
-                "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"wire answer"}
-            }}),
-        )
-        .await
-        .unwrap();
-    state
-        .notification(
-            "session/update",
-            json!({"sessionId":"root","update":{
-                "sessionUpdate":"tool_call","toolCallId":"edit-1","kind":"edit","title":"Edit file",
-                "content":[{"type":"diff","path":"src/main.rs","oldText":"old\n","newText":"new\n"}]
-            }}),
-        )
-        .await
-        .unwrap();
-    state
-        .notification(
-            "session/update",
-            json!({"sessionId":"root","update":{
-                "sessionUpdate":"tool_call_update","toolCallId":"edit-1","status":"completed"
-            }}),
-        )
-        .await
-        .unwrap();
-    state
-        .finish(forge_provider_api::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-        })
-        .await
-        .unwrap();
+    message_chunk(&state, None, "wire answer").await;
+    session_update(
+        &state,
+        json!({
+            "sessionUpdate":"tool_call","toolCallId":"edit-1","kind":"edit","title":"Edit file",
+            "content":[{"type":"diff","path":"src/main.rs","oldText":"old\n","newText":"new\n"}]
+        }),
+    )
+    .await;
+    session_update(
+        &state,
+        json!({
+            "sessionUpdate":"tool_call_update","toolCallId":"edit-1","status":"completed"
+        }),
+    )
+    .await;
+    state.finish(normal_completion()).await.unwrap();
 
     let events = drain(&mut stream);
     assert!(!events.iter().any(|event| matches!(
@@ -299,50 +293,42 @@ fn message_classifications(
         .collect()
 }
 
+const COMMENTARY: forge_provider_api::MessageClassification =
+    forge_provider_api::MessageClassification::Known(
+        forge_provider_api::AgentMessageRole::Commentary,
+    );
+const RESPONSE: forge_provider_api::MessageClassification =
+    forge_provider_api::MessageClassification::Known(
+        forge_provider_api::AgentMessageRole::Response,
+    );
+
 /// A late tool update does not classify already-streaming final prose as commentary.
 #[tokio::test]
 async fn late_update_for_an_earlier_tool_keeps_the_final_answer_a_response() {
     let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
-    let session_update = |update: serde_json::Value| {
-        let state = state.clone();
-        async move {
-            state
-                .notification(
-                    "session/update",
-                    json!({"sessionId":"root","update":update}),
-                )
-                .await
-                .unwrap();
-        }
-    };
+    message_chunk(&state, None, "progress").await;
     session_update(
-        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"progress"}}),
+        &state,
+        json!({
+            "sessionUpdate":"tool_call","toolCallId":"abandoned","kind":"search","title":"grep"
+        }),
     )
     .await;
-    session_update(json!({"sessionUpdate":"tool_call","toolCallId":"abandoned","kind":"search","title":"grep"})).await;
-    session_update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"final answer"}})).await;
+    message_chunk(&state, None, "final answer").await;
     session_update(
-        json!({"sessionUpdate":"tool_call_update","toolCallId":"abandoned","status":"failed"}),
+        &state,
+        json!({
+            "sessionUpdate":"tool_call_update","toolCallId":"abandoned","status":"failed"
+        }),
     )
     .await;
-    state
-        .finish(forge_provider_api::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-        })
-        .await
-        .unwrap();
+    state.finish(normal_completion()).await.unwrap();
 
-    let commentary = forge_provider_api::MessageClassification::Known(
-        forge_provider_api::AgentMessageRole::Commentary,
-    );
-    let response = forge_provider_api::MessageClassification::Known(
-        forge_provider_api::AgentMessageRole::Response,
-    );
     assert_eq!(
         message_classifications(&drain(&mut stream)),
         vec![
-            ("progress".to_owned(), vec![commentary]),
-            ("final answer".to_owned(), vec![response]),
+            ("progress".to_owned(), vec![COMMENTARY]),
+            ("final answer".to_owned(), vec![RESPONSE]),
         ]
     );
 }
@@ -354,35 +340,20 @@ async fn late_update_for_an_earlier_tool_keeps_the_final_answer_a_response() {
 #[tokio::test]
 async fn interrupted_turn_classifies_its_last_prose_as_the_response() {
     let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
-    for (native_message_id, text) in [("msg-1", "progress"), ("msg-2", "partial answer")] {
-        state
-            .notification(
-                "session/update",
-                json!({"sessionId":"root","update":{
-                    "sessionUpdate":"agent_message_chunk","messageId":native_message_id,
-                    "content":{"type":"text","text":text}
-                }}),
-            )
-            .await
-            .unwrap();
-    }
+    message_chunk(&state, Some("msg-1"), "progress").await;
+    message_chunk(&state, Some("msg-2"), "partial answer").await;
     state
         .finish(forge_provider_api::turn::TurnOutcome::Interrupted)
         .await
         .unwrap();
 
     let events = drain(&mut stream);
-    let commentary = forge_provider_api::MessageClassification::Known(
-        forge_provider_api::AgentMessageRole::Commentary,
-    );
-    let response = forge_provider_api::MessageClassification::Known(
-        forge_provider_api::AgentMessageRole::Response,
-    );
+
     assert_eq!(
         message_classifications(&events),
         vec![
-            ("progress".to_owned(), vec![commentary]),
-            ("partial answer".to_owned(), vec![response]),
+            ("progress".to_owned(), vec![COMMENTARY]),
+            ("partial answer".to_owned(), vec![RESPONSE]),
         ]
     );
     assert!(events.iter().any(|event| matches!(event,
@@ -400,116 +371,34 @@ async fn native_message_ids_split_adjacent_prose_into_separate_messages() {
         (None, " without"),
         (None, " an id"),
     ] {
-        let mut update = json!({
-            "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}
-        });
-        if let Some(native_message_id) = native_message_id {
-            update["messageId"] = json!(native_message_id);
-        }
-        state
-            .notification(
-                "session/update",
-                json!({"sessionId":"root","update":update}),
-            )
-            .await
-            .unwrap();
+        message_chunk(&state, native_message_id, text).await;
     }
-    state
-        .finish(forge_provider_api::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-        })
-        .await
-        .unwrap();
+    state.finish(normal_completion()).await.unwrap();
 
-    let commentary = forge_provider_api::MessageClassification::Known(
-        forge_provider_api::AgentMessageRole::Commentary,
-    );
-    let response = forge_provider_api::MessageClassification::Known(
-        forge_provider_api::AgentMessageRole::Response,
-    );
     assert_eq!(
         message_classifications(&drain(&mut stream)),
         vec![
-            ("first message".to_owned(), vec![commentary]),
-            ("second message".to_owned(), vec![commentary]),
-            (" without an id".to_owned(), vec![response]),
+            ("first message".to_owned(), vec![COMMENTARY]),
+            ("second message".to_owned(), vec![COMMENTARY]),
+            (" without an id".to_owned(), vec![RESPONSE]),
         ]
     );
 }
 
 /// Reconcile anonymous wire text only when native history proves the whole item.
-#[tokio::test]
-async fn native_transcript_splits_only_exact_anonymous_replies() {
-    use forge_provider_api::MessageOutcome::{Completed, Interrupted};
-    for (message_id, reply, wire_tail, trailing_thought, interrupted, expected) in [
-        (
-            None,
-            Some("second"),
-            "\n\nsecond",
-            false,
-            false,
-            vec![("first\n\nstill first", Completed), ("second", Completed)],
-        ),
-        (
-            None,
-            Some("different"),
-            "\n\nsecond",
-            false,
-            false,
-            vec![("first\n\nstill first\n\nsecond", Completed)],
-        ),
-        (
-            Some("wire-id"),
-            Some("second"),
-            "\n\nsecond",
-            false,
-            false,
-            vec![("first\n\nstill first\n\nsecond", Completed)],
-        ),
-        (
-            None,
-            Some("second"),
-            "\n\nsecond",
-            false,
-            true,
-            vec![("first\n\nstill first", Completed), ("second", Interrupted)],
-        ),
-        (
-            None,
-            None,
-            "",
-            false,
-            true,
-            vec![("first\n\nstill first", Completed)],
-        ),
-        (
-            None,
-            None,
-            "",
-            true,
-            true,
-            vec![("first\n\nstill first", Completed)],
-        ),
-        (
-            None,
-            None,
-            "\n\n継続\n\n…",
-            false,
-            true,
-            vec![
-                ("first\n\nstill first", Completed),
-                ("継続\n\n…", Interrupted),
-            ],
-        ),
-        (
-            None,
-            None,
-            "\nsecond",
-            false,
-            true,
-            vec![("first\n\nstill first\nsecond", Interrupted)],
-        ),
-    ] {
+struct TranscriptReplay<'a> {
+    message_id: Option<&'a str>,
+    reply: Option<&'a str>,
+    wire_tail: &'a str,
+    trailing_thought: bool,
+}
+
+impl TranscriptReplay<'_> {
+    async fn check(
+        &self,
+        outcome: forge_provider_api::turn::TurnOutcome,
+        expected: &[(&str, forge_provider_api::MessageOutcome)],
+    ) {
         let (state, _, mut stream) = activate(AcpKind::Antigravity).await;
         let directory = tempfile::tempdir().unwrap();
         let session_id = "35b67ea7-0c3f-4fcb-b3c0-8932fa0a064e";
@@ -531,13 +420,13 @@ async fn native_transcript_splits_only_exact_anonymous_replies() {
             json!({"type":"USER_INPUT","status":"DONE","content":"steer"}),
             json!({"type":"SYSTEM_MESSAGE","status":"DONE","content":"runtime metadata"}),
         ];
-        if let Some(reply) = reply {
+        if let Some(reply) = self.reply {
             rows.push(json!({"type":"PLANNER_RESPONSE","status":"DONE","content":reply}));
         }
-        if trailing_thought {
+        if self.trailing_thought {
             rows.push(json!({"type":"PLANNER_RESPONSE","status":"DONE","thinking":"thinking"}));
         }
-        if interrupted {
+        if matches!(outcome, forge_provider_api::turn::TurnOutcome::Interrupted) {
             rows.push(json!({"type":"ERROR_MESSAGE","status":"DONE","content":"stopped"}));
         }
         let records = rows
@@ -546,84 +435,150 @@ async fn native_transcript_splits_only_exact_anonymous_replies() {
             .collect::<String>();
         std::fs::write(logs.join("transcript_full.jsonl"), records).unwrap();
         std::fs::write(logs.join("transcript.jsonl"), "abbreviated record\n").unwrap();
-        for text in ["first\n\nstill ", "first", wire_tail] {
-            let mut update = json!({
-                "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}
-            });
-            if let Some(message_id) = message_id {
-                update["messageId"] = json!(message_id);
-            }
-            state
-                .notification(
-                    "session/update",
-                    json!({"sessionId":"root","update":update}),
-                )
-                .await
-                .unwrap();
+        for text in ["first\n\nstill ", "first", self.wire_tail] {
+            message_chunk(&state, self.message_id, text).await;
         }
-        if trailing_thought {
-            state
-                .notification(
-                    "session/update",
-                    json!({"sessionId":"root","update":{
-                        "sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}
-                    }}),
-                )
-                .await
-                .unwrap();
+        if self.trailing_thought {
+            session_update(&state, json!({
+                "sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}
+            })).await;
         }
-        let outcome = if interrupted {
-            forge_provider_api::turn::TurnOutcome::Interrupted
-        } else {
-            forge_provider_api::turn::TurnOutcome::Completed {
-                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-            }
-        };
         state
             .finish_with_transcript(outcome, Some(history))
             .await
             .unwrap();
 
         let events = drain(&mut stream);
-        let completed = events
+        assert_reply_sequence(&events, expected);
+    }
+}
+
+fn assert_reply_sequence(
+    events: &[forge_provider_api::ProviderEvent],
+    expected: &[(&str, forge_provider_api::MessageOutcome)],
+) {
+    let completed = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| match event {
+            forge_provider_api::ProviderEvent::Item {
+                item_id,
+                event:
+                    forge_provider_api::ItemEvent::Completed(
+                        forge_provider_api::ItemCompletion::AgentMessage(message),
+                    ),
+                ..
+            } => Some((index, item_id, message)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        completed
             .iter()
-            .enumerate()
-            .filter_map(|(index, event)| match event {
+            .map(|(_, _, message)| (message.text.as_str(), message.outcome))
+            .collect::<Vec<_>>(),
+        expected,
+    );
+    for &(index, completed_id, completion) in completed.iter().skip(1) {
+        let start = events[..index]
+            .iter()
+            .find_map(|event| match event {
                 forge_provider_api::ProviderEvent::Item {
                     item_id,
                     event:
-                        forge_provider_api::ItemEvent::Completed(
-                            forge_provider_api::ItemCompletion::AgentMessage(message),
+                        forge_provider_api::ItemEvent::Started(
+                            forge_provider_api::ItemStart::AgentMessage(start),
                         ),
                     ..
-                } => Some((index, item_id, message)),
+                } if item_id == completed_id => Some(start),
                 _ => None,
             })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            completed
-                .iter()
-                .map(|(_, _, message)| (message.text.as_str(), message.outcome))
-                .collect::<Vec<_>>(),
-            expected,
-        );
-        for &(index, completed_id, completion) in completed.iter().skip(1) {
-            let start = events[..index]
-                .iter()
-                .find_map(|event| match event {
-                    forge_provider_api::ProviderEvent::Item {
-                        item_id,
-                        event:
-                            forge_provider_api::ItemEvent::Started(
-                                forge_provider_api::ItemStart::AgentMessage(start),
-                            ),
-                        ..
-                    } if item_id == completed_id => Some(start),
-                    _ => None,
-                })
-                .expect("recovered reply starts before it completes");
-            assert_eq!(start.text, completion.text);
+            .expect("recovered reply starts before it completes");
+        assert_eq!(start.text, completion.text);
+    }
+}
+
+#[tokio::test]
+async fn native_transcript_splits_only_exact_anonymous_replies() {
+    use forge_provider_api::MessageOutcome::Completed;
+    for (message_id, reply, expected) in [
+        (
+            None,
+            "second",
+            vec![("first\n\nstill first", Completed), ("second", Completed)],
+        ),
+        (
+            None,
+            "different",
+            vec![("first\n\nstill first\n\nsecond", Completed)],
+        ),
+        (
+            Some("wire-id"),
+            "second",
+            vec![("first\n\nstill first\n\nsecond", Completed)],
+        ),
+    ] {
+        TranscriptReplay {
+            message_id,
+            reply: Some(reply),
+            wire_tail: "\n\nsecond",
+            trailing_thought: false,
         }
+        .check(normal_completion(), &expected)
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn interruption_preserves_the_recorded_prefix_and_marks_only_unfinished_prose() {
+    use forge_provider_api::MessageOutcome::{Completed, Interrupted};
+    use forge_provider_api::turn::TurnOutcome;
+    let prefix = ("first\n\nstill first", Completed);
+    for (reply, wire_tail, expected) in [
+        (
+            Some("second"),
+            "\n\nsecond",
+            vec![prefix, ("second", Interrupted)],
+        ),
+        (
+            None,
+            "\n\n継続\n\n…",
+            vec![prefix, ("継続\n\n…", Interrupted)],
+        ),
+        (
+            None,
+            "\nsecond",
+            vec![("first\n\nstill first\nsecond", Interrupted)],
+        ),
+    ] {
+        TranscriptReplay {
+            message_id: None,
+            reply,
+            wire_tail,
+            trailing_thought: false,
+        }
+        .check(TurnOutcome::Interrupted, &expected)
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn interruption_after_a_recorded_reply_keeps_it_complete_even_with_a_trailing_thought() {
+    for trailing_thought in [false, true] {
+        TranscriptReplay {
+            message_id: None,
+            reply: None,
+            wire_tail: "",
+            trailing_thought,
+        }
+        .check(
+            forge_provider_api::turn::TurnOutcome::Interrupted,
+            &[(
+                "first\n\nstill first",
+                forge_provider_api::MessageOutcome::Completed,
+            )],
+        )
+        .await;
     }
 }
 
@@ -660,7 +615,7 @@ async fn antigravity_denial_keeps_the_host_reason() {
 
     let (state, permissions, mut stream) = activate(AcpKind::Antigravity).await;
     *permissions.rejection.lock().unwrap() = Some("Harness refused the command".into());
-    tool_update(
+    session_update(
         &state,
         json!({
             "sessionUpdate":"tool_call","toolCallId":"command","kind":"execute",
@@ -673,7 +628,7 @@ async fn antigravity_denial_keeps_the_host_reason() {
         "options":[{"kind":"allow_once","optionId":"allow"},{"kind":"reject_once","optionId":"deny"}]
     })).await.unwrap();
     assert_eq!(response["outcome"]["optionId"], "deny");
-    tool_update(
+    session_update(
         &state,
         json!({
             "sessionUpdate":"tool_call_update","toolCallId":"command","status":"failed"

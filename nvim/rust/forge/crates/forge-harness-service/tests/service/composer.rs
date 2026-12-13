@@ -64,17 +64,23 @@ async fn composer_recall_seeks_one_draft_across_sessions() -> Result<()> {
         )
         .await?;
     assert_eq!(end, json!({"entry":null}));
-    let malformed = client
+    service.sessions.shutdown(Duration::from_secs(1)).await
+}
+
+#[tokio::test]
+async fn malformed_recall_cursor_is_rejected() -> Result<()> {
+    let mut test = forge_test::Test::new().await?;
+    let malformed = test
+        .client
         .request(
-            Some(session),
+            Some(&test.session),
             "session.prompt.history.recall",
             json!({"before":"0"}),
         )
         .await
         .expect_err("invalid recall cursor succeeded");
     assert!(format!("{malformed:#}").contains("invalid prompt recall cursor"));
-    service.sessions.shutdown(Duration::from_secs(1)).await?;
-    Ok(())
+    test.shutdown().await
 }
 
 /// Replaying a transformed submission must retain exactly one original draft after restart.

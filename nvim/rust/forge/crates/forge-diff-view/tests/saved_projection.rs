@@ -13,8 +13,7 @@ use forge_syntax::source::{Representation, SourcePair, SourceVersion};
 use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage};
 use forge_syntax::workers::{AnalysisPool, PoolLimits, WorkPriority};
 
-#[tokio::test]
-async fn patch_only_edit_keeps_hunk_styling_across_expansion_and_paging() {
+fn patch_only_source() -> SavedDiffSource {
     let patch = concat!(
         "diff --git a/docs/walkthrough.json b/docs/walkthrough.json\n",
         "--- a/docs/walkthrough.json\n",
@@ -27,22 +26,30 @@ async fn patch_only_edit_keeps_hunk_styling_across_expansion_and_paging() {
         "-    \"enabled\": true\n",
         "+    \"enabled\": false\n",
     );
-    let source = SavedDiffSource {
+    SavedDiffSource {
         text: Arc::new(patch.into()),
         file: Vec::new(),
         diagnostic: None,
-    };
-    let mut model =
-        SavedDiffProjection::new(source.clone(), SavedPatchPresentation::Hunks).unwrap();
+    }
+}
+
+fn syntax_service() -> Arc<SourceAnalysis> {
+    SourceAnalysis::new(Arc::new(AnalysisPool::new(PoolLimits {
+        workers: 1,
+        jobs: 2,
+    })))
+}
+
+#[tokio::test]
+async fn patch_only_edit_loads_and_caches_only_demanded_hunks() {
+    let source = patch_only_source();
+    let mut model = SavedDiffProjection::new(source, SavedPatchPresentation::Hunks).unwrap();
     model.collapse_files();
     let frame = model.render("edit").unwrap();
     let target = frame.target.values().next().unwrap().clone();
     assert!(!rows(&model).contains("@@"));
     assert!(model.pending_source(&target.file).is_none());
-    let syntax = SourceAnalysis::new(Arc::new(AnalysisPool::new(PoolLimits {
-        workers: 1,
-        jobs: 2,
-    })));
+    let syntax = syntax_service();
     model.highlight_demanded_hunks(&syntax).await;
     assert_eq!(syntax.usage().cached_entries, 0);
 
@@ -74,6 +81,15 @@ async fn patch_only_edit_keeps_hunk_styling_across_expansion_and_paging() {
     model.highlight_demanded_hunks(&syntax).await;
     assert_eq!(syntax.usage().cached_entries, 4);
     assert!(!model.more());
+}
+
+#[tokio::test]
+async fn patch_only_edit_preserves_line_numbers_and_json_styling() {
+    let mut model =
+        SavedDiffProjection::new(patch_only_source(), SavedPatchPresentation::Hunks).unwrap();
+    let file = model.next_file().unwrap().to_owned();
+    model.demand(&file, ChunkLimits::default()).unwrap();
+    model.highlight_demanded_hunks(&syntax_service()).await;
     let frame = model.render("edit").unwrap();
     let hunk = frame
         .block
@@ -112,6 +128,14 @@ async fn patch_only_edit_keeps_hunk_styling_across_expansion_and_paging() {
             }
         ));
     }
+}
+
+#[test]
+fn patch_only_edit_round_trips_an_unavailable_semantic_view() {
+    let mut model =
+        SavedDiffProjection::new(patch_only_source(), SavedPatchPresentation::Hunks).unwrap();
+    let file = model.next_file().unwrap().to_owned();
+    model.demand(&file, ChunkLimits::default()).unwrap();
     let formatted = rows(&model);
     assert!(formatted.contains("@@ -40 +50 @@\n    \"enabled\": true\n    \"enabled\": false"));
     model = model
@@ -128,15 +152,19 @@ async fn patch_only_edit_keeps_hunk_styling_across_expansion_and_paging() {
         .reconfigure(DiffViewOptions::default(), ChunkLimits::default())
         .unwrap();
     assert_eq!(rows(&model), formatted);
+}
 
+#[test]
+fn raw_presentation_keeps_the_original_patch() {
+    let source = patch_only_source();
+    let patch = Arc::clone(&source.text);
     let mut raw = SavedDiffProjection::new(source, SavedPatchPresentation::Raw).unwrap();
     let file = raw.next_file().unwrap().to_owned();
     raw.demand(&file, ChunkLimits::default()).unwrap();
     assert!(rows(&raw).contains(patch.trim_end()));
 }
 
-#[tokio::test]
-async fn saved_semantics_retains_body_evidence_visibility_and_cached_full_rows() {
+async fn analyzed_projection() -> SavedDiffProjection {
     let before = "pub fn visible() {\n    previous();\n}\nfn hidden() { old_private(); }\n";
     let after = before
         .replace("previous", "updated")
@@ -160,10 +188,7 @@ async fn saved_semantics_retains_body_evidence_visibility_and_cached_full_rows()
     .unwrap();
     let key = model.next_file().unwrap().to_owned();
     assert!(model.pending_source(&key).is_some());
-    let syntax = SourceAnalysis::new(Arc::new(AnalysisPool::new(PoolLimits {
-        workers: 1,
-        jobs: 2,
-    })));
+    let syntax = syntax_service();
     let mut parsed = Vec::new();
     for source in [source.old.clone(), source.new.clone()] {
         parsed.push(
@@ -193,14 +218,24 @@ async fn saved_semantics_retains_body_evidence_visibility_and_cached_full_rows()
         )
         .unwrap();
     model.demand(&key, ChunkLimits::default()).unwrap();
+    model
+}
+
+fn semantic_options() -> DiffViewOptions {
+    DiffViewOptions {
+        visibility: DiffVisibility::All,
+        presentation: DiffPresentation::Semantic,
+    }
+}
+
+#[tokio::test]
+async fn expanding_saved_declaration_keeps_the_full_view_unchanged() {
+    let mut model = analyzed_projection().await;
     assert!(!model.more());
     let full = rows(&model);
     assert!(full.contains("new mode 100755"));
     assert!(full.contains("updated();"));
-    let options = DiffViewOptions {
-        visibility: DiffVisibility::All,
-        presentation: DiffPresentation::Semantic,
-    };
+    let options = semantic_options();
     let retained_full = model.clone();
     model = model
         .into_reconfigured(options, ChunkLimits::default())
@@ -242,6 +277,24 @@ async fn saved_semantics_retains_body_evidence_visibility_and_cached_full_rows()
         .section(&target, true, ChunkLimits::default())
         .unwrap();
     assert!(rows(&model).contains("updated();"));
+}
+
+#[tokio::test]
+async fn saved_projection_retains_expansion_across_visibility_and_presentation_changes() {
+    let mut model = analyzed_projection().await;
+    let full = rows(&model);
+    let options = semantic_options();
+    model = model
+        .into_reconfigured(options, ChunkLimits::default())
+        .unwrap();
+    let frame = model.render("test").unwrap();
+    let target = frame
+        .target
+        .values()
+        .find(|target| target.declaration.as_deref() == Some("/function_item:visible"))
+        .unwrap();
+    let key = target.file.clone();
+    model.section(target, true, ChunkLimits::default()).unwrap();
     model = model
         .into_reconfigured(
             DiffViewOptions {

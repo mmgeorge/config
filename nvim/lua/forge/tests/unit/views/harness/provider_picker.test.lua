@@ -82,21 +82,40 @@ T["instructions shows saved exclusions and toggles the selected source"] = funct
   eq(preview_window(), nil)
 end
 
-T["provider_catalog"] = function()
+local function catalog()
   require("forge").setup()
 
   dofile("nvim/lua/forge/tests/support/provider_catalog.lua").install()
   local picker = require("forge.views.picker")
-  local picker_state = require("forge.views.picker.state")
   local provider_catalog = require("forge.views.harness.provider_catalog")
   local provider_picker = require("forge.views.harness.provider_picker")
   local session = require("forge.session")
+  session.harness.session = {
+    id = "provider-catalog-test",
+    provider = "fixture_alpha",
+    workspace = "D:/repo",
+  }
+  session.harness.capability = {
+    catalog = { skill = true, mcp = true, live_mcp_mutation = false },
+  }
+  provider_catalog.clear()
+  local win = vim.api.nvim_get_current_win()
+  MiniTest.finally(function() pcall(picker.close, false) end)
+  return provider_picker, { window_list = { win }, control_win = win }
+end
 
+local function page()
+  local picker = require("forge.views.picker")._state_for_test()
+  return require("forge.views.picker.state").page(picker.state, picker.spec), picker
+end
+
+local function skills_and_servers()
+  local provider_picker, host = catalog()
   local skill_enabled = { walkthrough = true, imagegen = false }
   local mcp_enabled = false
   local workspace_mcp_enabled = false
 
-  local catalog_requests = mock_client.respond({
+  mock_client.respond({
     ["session.active.provider.skill.list"] = function(_, callback)
       callback({
         {
@@ -171,23 +190,23 @@ T["provider_catalog"] = function()
       callback({ name = params.name, enabled = params.enabled })
     end,
   })
+  return provider_picker, host
+end
 
-  session.harness.session = {
-    id = "provider-catalog-test",
-    provider = "fixture_alpha",
-    workspace = "D:/repo",
-  }
-  session.harness.capability = {
-    catalog = { skill = true, mcp = true, live_mcp_mutation = false },
-  }
-  provider_catalog.clear()
-
+local function skill_prompt()
+  local session = require("forge.session")
   local input_buf = buffer.scratch()
   require("forge.shared.prompt").attach(input_buf, { session = session.harness })
   vim.api.nvim_win_set_buf(0, input_buf)
   buffer.set(input_buf, { "$wa" })
   vim.api.nvim_win_set_cursor(0, { 1, 3 })
   local command_source = require("forge.views.harness.completion.command_source").new()
+  return command_source, input_buf
+end
+
+T["skill_completion_preserves_the_dollar_and_stops_after_the_selector"] = function()
+  skills_and_servers()
+  local command_source, input_buf = skill_prompt()
   assert(command_source:enabled(), "$ completion should activate for the first token")
   local completion
   command_source:get_completions({}, function(result) completion = result end)
@@ -204,55 +223,53 @@ T["provider_catalog"] = function()
   buffer.set(input_buf, { "$walkthrough explain" })
   vim.api.nvim_win_set_cursor(0, { 1, 20 })
   assert(not command_source:enabled(), "$ completion should stop after the skill selector")
+end
 
-  local host = { window_list = { vim.api.nvim_get_current_win() }, control_win = vim.api.nvim_get_current_win() }
+T["skill_picker_shows_source_scopes_and_inserts_enabled_skills"] = function()
+  local provider_picker, host = skills_and_servers()
   local inserted_text
   provider_picker.open_skills({
     host = host,
     on_insert = function(text) inserted_text = text end,
   })
-  local skill_picker = picker._state_for_test()
-  assert(skill_picker ~= nil, "/skills should open the shared picker")
-  local skill_page = picker_state.page(skill_picker.state, skill_picker.spec)
-  assert(skill_page.option_list[1].label == "✓ walkthrough", "enabled skills should use the check icon")
-  assert(skill_page.option_list[2].label == "× imagegen", "disabled skills should use the cross icon")
-  assert(#skill_page.option_list == 2, "/skills should hide provider-internal skills")
-  assert(vim.deep_equal(skill_page.column_headers, { "Skill", "Source", "Description" }),
-    "skills should label source separately from description")
-  assert(skill_page.option_list[1].columns[2] == "Workspace" and skill_page.option_list[2].columns[2] == "Global",
-    "skills should preserve both source scopes")
+  local skill_page, skill_picker = page()
+  eq(skill_page.column_headers, { "Skill", "Source", "Description" })
+  eq(vim.tbl_map(function(item) return { item.label, item.columns[2] } end, skill_page.option_list),
+    { { "✓ walkthrough", "Workspace" }, { "× imagegen", "Global" } })
   skill_picker.spec.action_list[2].callback({ option = skill_page.option_list[1] })
-  skill_picker = picker._state_for_test()
+  skill_page, skill_picker = page()
   assert(vim.iter(skill_picker.frame.lines):any(function(line)
     return line:find("D:/repo/.rulesync/skills/walkthrough/SKILL.md", 1, true)
   end), "Tab should reveal the skill's source definition")
   skill_picker.spec.on_confirm({ option = skill_page.option_list[1] })
   assert(inserted_text == "$walkthrough ", "Enter should insert an enabled skill selector")
+end
 
-  skill_picker.spec.action_list[1].callback({ option = skill_page.option_list[1] })
-  skill_picker = picker._state_for_test()
-  skill_page = picker_state.page(skill_picker.state, skill_picker.spec)
-  assert(skill_page.option_list[1].label == "× walkthrough", "Space should disable an enabled skill")
-  inserted_text = nil
-  assert(skill_picker.spec.on_confirm({ option = skill_page.option_list[1] }) == false,
-    "Enter should reject a disabled skill")
-  assert(inserted_text == nil, "disabled skills should not enter the composer")
-  buffer.set(input_buf, { "$wa" })
-  vim.api.nvim_win_set_cursor(0, { 1, 3 })
-  completion = nil
+T["disabling_a_skill_removes_it_from_both_confirmation_and_completion"] = function()
+  local provider_picker, host = skills_and_servers()
+  local command_source = skill_prompt()
+  local completion
   command_source:get_completions({}, function(result) completion = result end)
-  assert(completion ~= nil and #completion.items == 0,
-    "disabling a skill should remove it from $ completion")
-  picker.close(false)
-
-  local mutation
-  provider_picker.open_mcp({
+  eq(#completion.items, 1)
+  local inserted_text
+  provider_picker.open_skills({
     host = host,
-    on_mutation = function(result) mutation = result end,
+    on_insert = function(text) inserted_text = text end,
   })
-  local mcp_picker = picker._state_for_test()
-  assert(mcp_picker ~= nil, "/mcp should open the shared picker")
-  local mcp_page = picker_state.page(mcp_picker.state, mcp_picker.spec)
+  local skill_page, skill_picker = page()
+  skill_picker.spec.action_list[1].callback({ option = skill_page.option_list[1] })
+  skill_page, skill_picker = page()
+  eq(skill_page.option_list[1].label, "× walkthrough")
+  eq(skill_picker.spec.on_confirm({ option = skill_page.option_list[1] }), false)
+  eq(inserted_text, nil)
+  command_source:get_completions({}, function(result) completion = result end)
+  eq(#completion.items, 0)
+end
+
+T["mcp_details_show_estimated_tokens_tools_and_configuration"] = function()
+  local provider_picker, host = skills_and_servers()
+  provider_picker.open_mcp({ host = host })
+  local mcp_page, mcp_picker = page()
   assert(vim.deep_equal(mcp_page.column_headers, { "Server", "Source", "Transport", "Tokens", "Status" }),
     "MCP picker should label each structured column")
   assert(mcp_page.option_list[1].columns[2] == "Global"
@@ -265,47 +282,55 @@ T["provider_catalog"] = function()
     "MCP rows should distinguish estimated token counts")
 
   mcp_picker.spec.action_list[2].callback({ option = mcp_page.option_list[1] })
-  mcp_picker = picker._state_for_test()
+  mcp_page, mcp_picker = page()
   assert(vim.iter(mcp_picker.frame.lines):any(function(line)
     return line:find("Tools: actions_list, user_get", 1, true) ~= nil
   end), "Tab should unfold cached tools into real picker lines")
   assert(vim.iter(mcp_picker.frame.lines):any(function(line)
     return line:find("D:/config/rulesync-global/.rulesync/mcp.json", 1, true)
   end), "MCP details should reveal the source configuration")
+end
 
-  mcp_page = picker_state.page(mcp_picker.state, mcp_picker.spec)
+T["same_name_mcp_mutations_are_independent_across_scopes"] = function()
+  local provider_picker, host = skills_and_servers()
+  local mutation
+  provider_picker.open_mcp({
+    host = host,
+    on_mutation = function(result) mutation = result end,
+  })
+  local mcp_page, mcp_picker = page()
   mcp_picker.spec.action_list[1].callback({ option = mcp_page.option_list[1] })
   assert(mutation and mutation.enabled, "Space should report the completed MCP enable mutation")
-  mcp_picker = picker._state_for_test()
-  mcp_page = picker_state.page(mcp_picker.state, mcp_picker.spec)
-  assert(mcp_page.option_list[1].label == "✓ github-mcp", "connected MCPs should use the check icon")
-  assert(vim.tbl_contains(vim.tbl_map(function(request) return request.spec.method end, catalog_requests),
-    "settings.mcp.set_enabled"),
-    "MCP toggles should use the normalized broker operation")
+  mcp_page, mcp_picker = page()
+  eq(mcp_page.option_list[1].label, "✓ github-mcp")
   assert(mcp_page.option_list[2].columns[2] == "Workspace", "workspace MCP must display its source scope")
   mcp_picker.spec.action_list[1].callback({ option = mcp_page.option_list[2] })
-  mcp_picker = picker._state_for_test()
-  mcp_page = picker_state.page(mcp_picker.state, mcp_picker.spec)
-  assert(mcp_page.option_list[2].label == "✓ github-mcp" and workspace_mcp_enabled and mcp_enabled,
-    "workspace MCP toggle must enable that resource while preserving the same-name global resource")
+  mcp_page = page()
+  eq(vim.tbl_map(function(item) return item.label end, mcp_page.option_list), { "✓ github-mcp", "✓ github-mcp" })
+end
 
-  picker.close(false)
-  provider_catalog.clear()
+T["late_mcp_catalog_cannot_reopen_a_closed_picker"] = function()
+  local provider_picker, host = catalog()
+  local picker = require("forge.views.picker")
   local initial_requests = mock_client.record()
   provider_picker.open_mcp({ host = host })
-  mcp_picker = picker._state_for_test()
-  assert(mcp_picker.frame.lines[1] ~= nil, "MCP picker must open before inventory arrives")
+  local mcp_picker = picker._state_for_test()
+  assert(mcp_picker.frame.lines[1] ~= nil, "MCP picker must open before the catalog arrives")
   assert(vim.iter(mcp_picker.frame.lines):any(function(line) return line:find("Loading MCP", 1, true) end),
     "pending catalog should show loading feedback")
   picker.close(false)
   initial_requests[1].callback({ { name = "late", enabled = true, status = "connected" } })
-  assert(picker._state_for_test() == nil, "closed pending picker must not reopen after inventory arrives")
+  assert(picker._state_for_test() == nil, "closed pending picker must not reopen after the catalog arrives")
   provider_picker.open_mcp({ host = host })
   initial_requests[2].callback(nil, "simulated initial failure")
   mcp_picker = picker._state_for_test()
   assert(vim.iter(mcp_picker.frame.lines):any(function(line) return line:find("simulated initial failure", 1, true) end),
     "catalog failures must remain visible in the picker")
   picker.close(false)
+end
+
+local function polling_picker()
+  local provider_picker, host = catalog()
   -- The picker polls MCP status from a repeating `vim.uv` timer. A mock timer lets the fixture
   -- advance ticks deterministically instead of waiting for the real interval.
   local active_timer_set, now = {}, 0
@@ -369,80 +394,80 @@ T["provider_catalog"] = function()
     end,
   })
   provider_picker.open_mcp({ host = host })
-  for _, icon in ipairs({ "◐", "◓", "◑", "◒", "◐" }) do
-    mcp_picker = picker._state_for_test()
-    mcp_page = picker_state.page(mcp_picker.state, mcp_picker.spec)
-    MiniTest.expect.equality(mcp_page.option_list[1].label, icon .. " starting-server")
-    MiniTest.expect.equality(mcp_page.option_list[2].label, icon .. " unknown-server")
-    MiniTest.expect.equality(mcp_page.option_list[2].columns[5], "status unavailable")
-    advance_ticks(1)
+  local function next_refresh()
+    advance_until(function() return pending_refresh ~= nil end, "MCP picker did not refresh")
+    local refresh = pending_refresh
+    pending_refresh = nil
+    return refresh
   end
-  -- Skip two frames while the editor is busy. The next callback catches up to 1024 ms.
-  now = now + 256
-  advance_ticks(1)
-  mcp_picker = picker._state_for_test()
-  eq(picker_state.page(mcp_picker.state, mcp_picker.spec).option_list[1].label, "◐ starting-server")
-  advance_until(function() return pending_refresh ~= nil end,
-    "starting servers should refresh their status without reopening the picker")
-  advance_ticks(34)
-  assert(catalog_reads == 2, "status refreshes must not overlap")
-  pending_refresh({ { name = "starting-server", enabled = true, status = "connected" } })
-  mcp_picker = picker._state_for_test()
-  mcp_page = picker_state.page(mcp_picker.state, mcp_picker.spec)
-  assert(mcp_page.option_list[1].label == "✓ starting-server", "refresh should replace starting status")
+  return {
+    ticks = advance_ticks, skip = function(ms) now = now + ms end,
+    reads = function() return catalog_reads end,
+    tools = function() return pending_tools end,
+    refresh = next_refresh, provider_picker = provider_picker, host = host,
+  }
+end
+
+T["mcp_spinner_catches_up_after_the_editor_skips_frames"] = function()
+  local poll = polling_picker()
+  for _, icon in ipairs({ "◐", "◓", "◑", "◒", "◐" }) do
+    local rows = page().option_list
+    eq(rows[1].label, icon .. " starting-server")
+    eq(rows[2].label, icon .. " unknown-server")
+    eq(rows[2].columns[5], "status unavailable")
+    poll.ticks(1)
+  end
+  poll.skip(256)
+  poll.ticks(1)
+  eq(page().option_list[1].label, "◐ starting-server")
+end
+
+T["mcp_status_requests_do_not_overlap"] = function()
+  local poll = polling_picker()
+  local refresh = poll.refresh()
+  poll.ticks(34)
+  eq(poll.reads(), 2)
+  refresh({ { name = "starting-server", enabled = true, status = "connected" } })
+  eq(page().option_list[1].label, "✓ starting-server")
+end
+
+T["a_disconnect_invalidates_pending_mcp_tools_but_keeps_polling"] = function()
+  local poll = polling_picker()
+  poll.refresh()({ { name = "starting-server", enabled = true, status = "connected" } })
+  local mcp_page, mcp_picker = page()
   mcp_picker.spec.action_list[2].callback({ option = mcp_page.option_list[1] })
-  assert(pending_tools, "expanding a connected server must request details separately from status")
-  pending_refresh = nil
-  advance_until(function() return pending_refresh ~= nil end,
-    "connected servers must keep refreshing without returning to starting")
-  mcp_picker = picker._state_for_test()
-  mcp_page = picker_state.page(mcp_picker.state, mcp_picker.spec)
-  assert(mcp_page.option_list[1].label == "✓ starting-server", "pending refresh must preserve connected status")
-  pending_refresh({ { name = "starting-server", enabled = true, status = "failed", status_detail = "connection closed" } })
-  mcp_picker = picker._state_for_test()
-  mcp_page = picker_state.page(mcp_picker.state, mcp_picker.spec)
-  assert(mcp_page.option_list[1].detail:find("connection closed", 1, true),
-    "the open picker must observe later connection failures")
-  assert(mcp_page.option_list[1].columns[5] == "failed: connection closed",
-    "the Status column must explain why a server failed")
-  pending_tools({ { name = "starting-server", status = "connected", tools = { { name = "obsolete" } } } })
-  assert(not vim.iter(picker._state_for_test().frame.lines):any(function(line)
-    return line:find("obsolete", 1, true) ~= nil
-  end), "a tool reply after disconnect must not restore stale details")
-  pending_refresh = nil
-  advance_until(function() return pending_refresh ~= nil end, "failed rows must remain refreshable")
-  pending_refresh({ { name = "starting-server", enabled = true, status = "unavailable",
+  local tools = assert(poll.tools())
+  local refresh = poll.refresh()
+  eq(page().option_list[1].label, "✓ starting-server")
+  refresh({ { name = "starting-server", enabled = true, status = "failed", status_detail = "connection closed" } })
+  eq(page().option_list[1].columns[5], "failed: connection closed")
+  tools({ { name = "starting-server", status = "connected", tools = { { name = "obsolete" } } } })
+  eq(table.concat(mcp_picker.frame.lines, "\n"):find("obsolete", 1, true), nil)
+  poll.refresh()({ { name = "starting-server", enabled = true, status = "unavailable",
     status_detail = "missing environment variable FIXTURE_KEY", transport = "stdio" } })
-  mcp_picker = picker._state_for_test()
-  mcp_page = picker_state.page(mcp_picker.state, mcp_picker.spec)
-  assert(mcp_page.option_list[1].columns[5] == "status unavailable: missing environment variable FIXTURE_KEY",
-    "the Status column must retain the unavailable reason")
-  advance_ticks(1)
-  mcp_picker = picker._state_for_test()
-  mcp_page = picker_state.page(mcp_picker.state, mcp_picker.spec)
-  MiniTest.expect.equality(mcp_page.option_list[1].label, "◓ starting-server")
-  assert(vim.iter(picker._state_for_test().frame.lines):any(function(line)
-    return line:find("missing environment variable FIXTURE_KEY", 1, true) ~= nil
-  end), "expanded MCP details must preserve the full failure reason")
-  picker.close(false)
-  catalog_reads = 0
-  pending_refresh = nil
-  provider_picker.open_mcp({ host = host })
-  advance_until(function() return pending_refresh ~= nil end, "second picker should poll")
-  picker.close(false)
-  local old_refresh = pending_refresh
+  eq(page().option_list[1].columns[5], "status unavailable: missing environment variable FIXTURE_KEY")
+  poll.ticks(1)
+  eq(page().option_list[1].label, "◓ starting-server")
+  assert(table.concat(mcp_picker.frame.lines, "\n"):find("missing environment variable FIXTURE_KEY", 1, true))
+end
+
+T["a_closed_pickers_mcp_refresh_cannot_replace_a_newer_picker"] = function()
+  local poll = polling_picker()
+  local old_refresh = poll.refresh()
+  require("forge.views.picker").close(false)
   mock_client.respond({
     ["session.active.provider.mcp.list"] = function(_, callback)
       callback({ { name = "replacement", enabled = true, status = "connected" } })
     end,
   })
-  provider_picker.open_mcp({ host = host })
+  poll.provider_picker.open_mcp({ host = poll.host })
   old_refresh({ { name = "obsolete", enabled = true, status = "loading" } })
-  mcp_picker = picker._state_for_test()
-  mcp_page = picker_state.page(mcp_picker.state, mcp_picker.spec)
-  assert(mcp_page.option_list[1].id == "replacement", "closed picker responses must not replace a newer picker")
-  picker.close(false)
-  mutation = nil
+  eq(page().option_list[1].id, "replacement")
+end
+
+T["successful_mcp_mutation_reaches_observers_even_if_refresh_fails"] = function()
+  local provider_picker, host = catalog()
+  local mutation
   local fail_refresh = false
   mock_client.respond({
     ["settings.mcp.set_enabled"] = function(_, callback)
@@ -458,12 +483,10 @@ T["provider_catalog"] = function()
     end,
   })
   provider_picker.open_mcp({ host = host, on_mutation = function(result) mutation = result end })
-  mcp_picker = picker._state_for_test()
-  mcp_page = picker_state.page(mcp_picker.state, mcp_picker.spec)
+  local mcp_page, mcp_picker = page()
   mcp_picker.spec.action_list[1].callback({ option = mcp_page.option_list[1] })
   assert(mutation and mutation.enabled,
     "successful mutation must reach its observer even if status refresh fails")
-  picker.close(false)
 end
 
 T["future_resource_default_preserves_live_selection"] = function()

@@ -5,7 +5,6 @@ use forge_harness_storage::{
     },
     state_code::UnknownStateCode,
 };
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 #[test]
 fn keyed_notice_replays_without_selecting_and_reads_in_display_order() -> Result<()> {
@@ -20,10 +19,7 @@ fn keyed_notice_replays_without_selecting_and_reads_in_display_order() -> Result
         body: None,
         kind: NoticeKind::Status(StatusNotice::TaskCancelled),
     };
-    connection.authorizer(Some(|request: AuthContext<'_>| match request.action {
-        AuthAction::Select => Authorization::Deny,
-        _ => Authorization::Allow,
-    }))?;
+    super::deny_selects(&connection)?;
     let transaction = connection.transaction()?;
     let recent = insert_row(&transaction, notice("later", "Recent", 20))?;
     let first = insert_row(&transaction, notice("earlier", "First", 10))?;
@@ -34,7 +30,7 @@ fn keyed_notice_replays_without_selecting_and_reads_in_display_order() -> Result
     );
     assert!(insert_row(&transaction, notice("earlier", "Changed", 10)).is_err());
     transaction.commit()?;
-    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    super::allow_reads(&connection)?;
     let rows = current_for_session(&connection, "parent")?;
     assert_eq!(
         rows.iter().map(|row| row.id).collect::<Vec<_>>(),

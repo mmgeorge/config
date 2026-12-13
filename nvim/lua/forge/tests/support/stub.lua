@@ -3,7 +3,8 @@
 -- `MiniTest.finally`, which a hook runs as soon as the hook returns.
 --
 --   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
---   local original_stdpath = stub(vim.fn, "stdpath", function(kind)
+--   local original_stdpath = vim.fn.stdpath
+--   stub(vim.fn, "stdpath", function(kind)
 --     return kind == "data" and data or original_stdpath(kind)
 --   end)
 ---@generic T
@@ -15,6 +16,6 @@ return function(target, key, value)
   local original = rawget(target, key)
   if original == nil then original = target[key] end
   target[key] = value
-  MiniTest.finally(function() target[key] = original end)
+  require("mini.test").finally(function() target[key] = original end)
   return original
 end

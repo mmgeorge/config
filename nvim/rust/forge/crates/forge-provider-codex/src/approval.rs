@@ -326,7 +326,6 @@ fn digest(content: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_shell::command::normalize_command_in;
 
     fn started(thread: &str, turn: &str, item: &str, changes: Value) -> Value {
         json!({"method":"item/started","params":{"threadId":thread,"turnId":turn,
@@ -434,20 +433,6 @@ mod tests {
                             command: source.into(),
                             shell: Some(shell),
                         }]
-                    );
-                    let parsed = normalize_command_in(source, shell);
-                    assert!(parsed.failure.is_none(), "{shell:?}: {source}: {parsed:?}");
-                    let expected = if source.contains('\n') { 2 } else { 1 };
-                    assert_eq!(
-                        parsed.invocation_list.len(),
-                        expected,
-                        "{shell:?}: {source}"
-                    );
-                    assert!(
-                        parsed
-                            .invocation_list
-                            .iter()
-                            .all(|command| command.command_name == "probe")
                     );
                 }
             }

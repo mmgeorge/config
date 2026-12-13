@@ -1,5 +1,39 @@
 use super::*;
 
+fn follow_up(
+    binding: &forge_provider_api::BindingId,
+    turn: &str,
+) -> forge_provider_api::PromptRequest {
+    let mut request = prompt_request(
+        binding,
+        turn,
+        receipt(turn),
+        forge_provider_api::permissions::PermissionResponse::Allow,
+    );
+    request.input = forge_provider_api::forge::TurnInput::user(
+        forge_provider_api::input::PromptInput::Text("again".into()),
+    );
+    request
+}
+
+async fn assert_binding_usable(
+    provider: &ClaudeProvider,
+    opened: &mut forge_provider_api::OpenedSession,
+    turn: &str,
+) {
+    let binding = &opened.binding.id;
+    provider
+        .turn_start(operation_context(), binding, follow_up(binding, turn))
+        .await
+        .unwrap();
+    let (events, completed) = until_completed(&mut opened.events).await;
+    assert_eq!(streamed_text(&events), "answer");
+    assert!(matches!(
+        completed.result().outcome(),
+        forge_provider_api::turn::TurnOutcome::Completed { .. }
+    ));
+}
+
 /// Interruption sends `interrupt` with queued steers cancelled, and the aborted result ends the
 /// turn as interrupted.
 #[tokio::test]
@@ -29,17 +63,7 @@ async fn interrupt_ends_the_turn_as_interrupted() {
     let binding = opened.binding.id.clone();
     let scope = start_prompt(&provider, &binding, "turn-1").await;
     until_message(&mut opened.events).await;
-    provider
-        .turn_interrupt(
-            operation_context(),
-            &binding,
-            forge_provider_api::CancelRequest {
-                scope,
-                input: forge_provider_api::operations::InterruptInput::Retain,
-            },
-        )
-        .await
-        .unwrap();
+    interrupt(&provider, &binding, scope).await;
     let (events, completed) = until_completed(&mut opened.events).await;
     assert_eq!(completed.result().failure_message(), None);
 
@@ -119,17 +143,7 @@ async fn interrupted_tool_result_ends_the_tool_as_interrupted() {
             break;
         }
     }
-    provider
-        .turn_interrupt(
-            operation_context(),
-            &binding,
-            forge_provider_api::CancelRequest {
-                scope,
-                input: forge_provider_api::operations::InterruptInput::Retain,
-            },
-        )
-        .await
-        .unwrap();
+    interrupt(&provider, &binding, scope).await;
     let (events, completed) = until_completed(&mut opened.events).await;
 
     assert_eq!(
@@ -172,14 +186,7 @@ async fn unanswered_interrupt_ends_the_turn() {
     let binding = opened.binding.id.clone();
     let scope = start_prompt(&provider, &binding, "turn-1").await;
     until_message(&mut opened.events).await;
-    let interrupt = provider.turn_interrupt(
-        operation_context(),
-        &binding,
-        forge_provider_api::CancelRequest {
-            scope,
-            input: forge_provider_api::operations::InterruptInput::Retain,
-        },
-    );
+    let interrupt = provider.turn_interrupt(operation_context(), &binding, cancel_request(scope));
     let ended = async {
         loop {
             match opened.events.recv().await {
@@ -200,15 +207,7 @@ async fn unanswered_interrupt_ends_the_turn() {
     let (_, ended) = tokio::join!(interrupt, ended);
 
     assert_eq!(ended, "invalidated");
-    let mut request = prompt_request(
-        &binding,
-        "turn-2",
-        receipt("second"),
-        forge_provider_api::permissions::PermissionResponse::Allow,
-    );
-    request.input = forge_provider_api::forge::TurnInput::user(
-        forge_provider_api::input::PromptInput::Text("again".into()),
-    );
+    let request = follow_up(&binding, "turn-2");
     assert!(
         provider
             .turn_start(operation_context(), &binding, request)
@@ -289,14 +288,7 @@ async fn interrupt_after_the_result_abandons_the_context_query() {
     }
     tokio::time::timeout(
         std::time::Duration::from_secs(1),
-        provider.turn_interrupt(
-            unbounded_context(),
-            &binding,
-            forge_provider_api::CancelRequest {
-                scope,
-                input: forge_provider_api::operations::InterruptInput::Retain,
-            },
-        ),
+        provider.turn_interrupt(unbounded_context(), &binding, cancel_request(scope)),
     )
     .await
     .expect("the interrupt ends before the context query's deadline")
@@ -368,14 +360,7 @@ async fn unacknowledged_steer_cannot_outlive_its_interrupt() {
     }
     let interrupted = tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        provider.turn_interrupt(
-            unbounded_context(),
-            &binding,
-            forge_provider_api::CancelRequest {
-                scope,
-                input: forge_provider_api::operations::InterruptInput::Retain,
-            },
-        ),
+        provider.turn_interrupt(unbounded_context(), &binding, cancel_request(scope)),
     )
     .await;
 
@@ -436,54 +421,18 @@ async fn interrupting_a_queued_input_ends_the_turn_and_keeps_the_binding() {
     );
     let scope = request.scope.clone();
     // `turn_start` returns once the turn starts natively, which this input never does.
-    let start = tokio::spawn({
-        let provider = provider.clone();
-        let binding = binding.clone();
-        async move {
-            provider
-                .turn_start(operation_context(), &binding, request)
-                .await
-        }
-    });
+    let start = pending_start(&provider, &binding, operation_context(), request);
     while !queued_receipt.state.lock().unwrap().accepted {
         tokio::task::yield_now().await;
     }
 
-    provider
-        .turn_interrupt(
-            operation_context(),
-            &binding,
-            forge_provider_api::CancelRequest {
-                scope,
-                input: forge_provider_api::operations::InterruptInput::Retain,
-            },
-        )
-        .await
-        .unwrap();
+    interrupt(&provider, &binding, scope).await;
     assert!(
         matches!(start.await.unwrap(), Err(ProviderError::Cancelled)),
         "the cancelled input started no turn"
     );
 
-    let mut request = prompt_request(
-        &binding,
-        "turn-2",
-        receipt("second"),
-        forge_provider_api::permissions::PermissionResponse::Allow,
-    );
-    request.input = forge_provider_api::forge::TurnInput::user(
-        forge_provider_api::input::PromptInput::Text("again".into()),
-    );
-    provider
-        .turn_start(operation_context(), &binding, request)
-        .await
-        .unwrap();
-    let (events, completed) = until_completed(&mut opened.events).await;
-    assert_eq!(streamed_text(&events), "answer");
-    assert!(matches!(
-        completed.result().outcome(),
-        forge_provider_api::turn::TurnOutcome::Completed { .. }
-    ));
+    assert_binding_usable(&provider, &mut opened, "turn-2").await;
     provider.shutdown(operation_context()).await.unwrap();
 }
 
@@ -514,31 +463,10 @@ async fn interrupting_a_prompt_held_before_dispatch_reports_it_collected() {
         );
         request.turn_control = control.clone();
         let scope = request.scope.clone();
-        let start = tokio::spawn({
-            let provider = provider.clone();
-            let binding = binding.clone();
-            async move {
-                provider
-                    .turn_start(operation_context(), &binding, request)
-                    .await
-            }
-        });
+        let start = pending_start(&provider, &binding, operation_context(), request);
         control.entered.notified().await;
 
-        let interrupted = provider
-            .turn_interrupt(
-                operation_context(),
-                &binding,
-                forge_provider_api::CancelRequest {
-                    scope,
-                    input: forge_provider_api::operations::InterruptInput::Retain,
-                },
-            )
-            .await;
-        assert!(
-            interrupted.is_ok(),
-            "{turn}: interrupting an undispatched prompt failed: {interrupted:?}"
-        );
+        interrupt(&provider, &binding, scope).await;
         assert!(
             start.await.unwrap().is_err(),
             "{turn}: the cancelled prompt reported acceptance"
@@ -549,25 +477,7 @@ async fn interrupting_a_prompt_held_before_dispatch_reports_it_collected() {
         );
     }
 
-    let mut request = prompt_request(
-        &binding,
-        "turn-3",
-        receipt("third"),
-        forge_provider_api::permissions::PermissionResponse::Allow,
-    );
-    request.input = forge_provider_api::forge::TurnInput::user(
-        forge_provider_api::input::PromptInput::Text("again".into()),
-    );
-    provider
-        .turn_start(operation_context(), &binding, request)
-        .await
-        .unwrap();
-    let (events, completed) = until_completed(&mut opened.events).await;
-    assert_eq!(streamed_text(&events), "answer");
-    assert!(matches!(
-        completed.result().outcome(),
-        forge_provider_api::turn::TurnOutcome::Completed { .. }
-    ));
+    assert_binding_usable(&provider, &mut opened, "turn-3").await;
     provider.shutdown(operation_context()).await.unwrap();
 }
 
@@ -598,28 +508,13 @@ async fn unacknowledged_input_cannot_outlive_its_interrupt() {
     );
     let scope = request.scope.clone();
     // Harness gives a turn start no deadline, so only the interrupt can end this wait.
-    let (_, start_cancellation) = forge_provider_api::OperationCancellation::channel();
-    let start_context = forge_provider_api::OperationContext::unbounded(
-        forge_provider_api::OperationId::new(uuid::Uuid::new_v4().to_string()).unwrap(),
-        start_cancellation,
-    );
-    let start = tokio::spawn({
-        let provider = provider.clone();
-        let binding = binding.clone();
-        async move { provider.turn_start(start_context, &binding, request).await }
-    });
+    let start_context = unbounded_context();
+    let start = pending_start(&provider, &binding, start_context, request);
     while launcher.frames("user").is_empty() {
         tokio::task::yield_now().await;
     }
 
-    let interrupt = provider.turn_interrupt(
-        operation_context(),
-        &binding,
-        forge_provider_api::CancelRequest {
-            scope,
-            input: forge_provider_api::operations::InterruptInput::Retain,
-        },
-    );
+    let interrupt = provider.turn_interrupt(operation_context(), &binding, cancel_request(scope));
     let started = tokio::time::timeout(std::time::Duration::from_secs(120), async {
         let _ = interrupt.await;
         start.await.unwrap()
@@ -631,15 +526,7 @@ async fn unacknowledged_input_cannot_outlive_its_interrupt() {
         "a prompt the CLI never acknowledged started"
     );
 
-    let mut request = prompt_request(
-        &binding,
-        "turn-2",
-        receipt("second"),
-        forge_provider_api::permissions::PermissionResponse::Allow,
-    );
-    request.input = forge_provider_api::forge::TurnInput::user(
-        forge_provider_api::input::PromptInput::Text("again".into()),
-    );
+    let request = follow_up(&binding, "turn-2");
     assert!(
         provider
             .turn_start(operation_context(), &binding, request)

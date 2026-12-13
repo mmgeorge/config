@@ -780,7 +780,9 @@ fn tool_output_stays_resident_until_settlement() -> Result<()> {
 }
 
 /// Route late accounting, diagnostics, and completion to the original admitted turn.
-fn settled_usage_owner(broker: &mut HarnessBroker) -> Result<(Exchange, crate::provider::TurnAddress, Exchange)> {
+fn settled_usage_owner(
+    broker: &mut HarnessBroker,
+) -> Result<(Exchange, crate::provider::TurnAddress, Exchange)> {
     broker.clock = Arc::new(FixedClock(10));
     broker.session.purpose = crate::session::SessionPurpose::InlineDiscussion;
     broker.trace.configure(forge_trace::LogLevel::Info)?;
@@ -804,7 +806,10 @@ fn settled_usage_owner(broker: &mut HarnessBroker) -> Result<(Exchange, crate::p
         close_indexed_historical_fixture(&mut broker.store, &mut current, None)?;
     }
     broker.reconcile_timeline()?;
-    let retained = broker.store.load_exchange(&settled.id)?.context("retained usage projection")?;
+    let retained = broker
+        .store
+        .load_exchange(&settled.id)?
+        .context("retained usage projection")?;
     broker.present_admitted_interaction(retained)?;
     Ok((settled, address, current))
 }
@@ -841,7 +846,12 @@ async fn late_usage_is_charged_and_logged_once_for_the_original_exchange() -> Re
             )?),
         },
     );
-    assert_eq!(settled_events(&mut broker, &current, &observation).await?.len(), 1);
+    assert_eq!(
+        settled_events(&mut broker, &current, &observation)
+            .await?
+            .len(),
+        1
+    );
     let usage_count = "SELECT count(*) FROM turn, json_each(turn.usage_reports_json)
                        WHERE turn.exchange_id = ?1";
     let count: i64 = database.query_row(usage_count, [&settled.id], |row| row.get(0))?;
@@ -902,11 +912,24 @@ async fn late_diagnostics_and_completion_preserve_the_original_turn_boundary() -
         )
     };
     let original = diagnostic(Some("late rejection".into()));
-    assert_eq!(settled_events(&mut broker, &current, &original).await?.len(), 2);
+    assert_eq!(
+        settled_events(&mut broker, &current, &original)
+            .await?
+            .len(),
+        2
+    );
     for replay in [original, diagnostic(None)] {
-        assert!(settled_events(&mut broker, &current, &replay).await?.is_empty());
+        assert!(
+            settled_events(&mut broker, &current, &replay)
+                .await?
+                .is_empty()
+        );
     }
-    let terminal = crate::turn::test_support::completed_event(&address, crate::turn::TurnOutcome::Interrupted, 8);
+    let terminal = crate::turn::test_support::completed_event(
+        &address,
+        crate::turn::TurnOutcome::Interrupted,
+        8,
+    );
     settled_events(&mut broker, &current, &terminal).await?;
     let completed_at_ms = {
         let (finished_at, native_completed_at): (i64, i64) = database.query_row(
@@ -934,18 +957,30 @@ async fn settled_events(
     event: &HarnessEvent,
 ) -> Result<Vec<SessionEvent>> {
     let mut updates = Vec::new();
-    assert!(broker.test_apply_settled_parent_event(current, event, &mut updates).await?);
+    assert!(
+        broker
+            .test_apply_settled_parent_event(current, event, &mut updates)
+            .await?
+    );
     Ok(updates)
 }
 
 fn observe_idle(broker: &mut HarnessBroker, event: HarnessEvent) -> Result<()> {
-    assert!(broker.observe_session_event(OwnerObservation::Event(event))?.is_empty(),
-        "late evidence unexpectedly changed the idle timeline");
+    assert!(
+        broker
+            .observe_session_event(OwnerObservation::Event(event))?
+            .is_empty(),
+        "late evidence unexpectedly changed the idle timeline"
+    );
     Ok(())
 }
 
-fn background_tool(broker: &mut HarnessBroker) -> Result<(Exchange, Exchange, crate::turn::ToolAddress)> {
-    use forge_provider_api::{InspectableArguments, ItemEvent, ItemStart, TextUpdate, ToolDescriptor, ToolItemEvent};
+fn background_tool(
+    broker: &mut HarnessBroker,
+) -> Result<(Exchange, Exchange, crate::turn::ToolAddress)> {
+    use forge_provider_api::{
+        InspectableArguments, ItemEvent, ItemStart, TextUpdate, ToolDescriptor, ToolItemEvent,
+    };
     broker.clock = Arc::new(FixedClock(10));
 
     let mut settled = completed_interaction("background-owner", &broker.session.id, Vec::new());
@@ -1020,17 +1055,28 @@ fn background_tool(broker: &mut HarnessBroker) -> Result<(Exchange, Exchange, cr
         close_indexed_historical_fixture(&mut broker.store, &mut current, Some(&foreground))?;
     }
     broker.reconcile_timeline()?;
-    Ok((settled, current, crate::turn::ToolAddress { turn: provider, item_id }))
+    Ok((
+        settled,
+        current,
+        crate::turn::ToolAddress {
+            turn: provider,
+            item_id,
+        },
+    ))
 }
 
 #[tokio::test]
-async fn collapsed_history_drops_background_output_even_when_foreground_hydration_fails() -> Result<()> {
+async fn collapsed_history_drops_background_output_even_when_foreground_hydration_fails()
+-> Result<()> {
+    use crate::buffer::{
+        nodes::{NodeAction, NodeRequest},
+        session::PresentationRequest,
+    };
     use forge_buffer::{
         identity::{DocumentId, ViewId},
         node::{NodeDisplay, NodeKind},
         width::WidthProfile,
     };
-    use crate::buffer::{nodes::{NodeAction, NodeRequest}, session::PresentationRequest};
     use forge_provider_api::{ItemEvent, TextUpdate, ToolItemEvent};
     let repository = repository();
     let data = tempfile::tempdir()?;
@@ -1043,10 +1089,15 @@ async fn collapsed_history_drops_background_output_even_when_foreground_hydratio
         sequence += 1;
         PresentationRequest::Node {
             request: NodeRequest {
-                document: document.clone(), view: view.clone(), sequence,
-                node: node.id.0.clone(), generation: node.generation,
-                action: NodeAction::SetExpansion { expanded }, rows: 64, width: WidthProfile::default(),
-            }
+                document: document.clone(),
+                view: view.clone(),
+                sequence,
+                node: node.id.0.clone(),
+                generation: node.generation,
+                action: NodeAction::SetExpansion { expanded },
+                rows: 64,
+                width: WidthProfile::default(),
+            },
         }
     };
     {
@@ -1091,8 +1142,11 @@ async fn collapsed_history_drops_background_output_even_when_foreground_hydratio
     let body = corrupt_indexed_fixture_message(&database, &current.id)?;
     assert!(broker.store.load_exchange(&current.id).is_err());
     let late = crate::turn::test_support::item_event(
-        &tool.turn, tool.item_id.as_str(),
-        ItemEvent::Tool { event: ToolItemEvent::Output(TextUpdate::Append("λ ".into())) },
+        &tool.turn,
+        tool.item_id.as_str(),
+        ItemEvent::Tool {
+            event: ToolItemEvent::Output(TextUpdate::Append("λ ".into())),
+        },
     );
     observe_idle(&mut broker, late)?;
     {
@@ -1104,8 +1158,12 @@ async fn collapsed_history_drops_background_output_even_when_foreground_hydratio
                 .iter()
                 .all(|block| { block.text.rows().all(|row| !row.contains('λ')) })
         );
-        let tools = snapshot.block.iter().filter_map(|block| block.metadata.node.as_ref())
-            .find(|node| node.kind == NodeKind::ToolGroup).context("expanded background tool group")?;
+        let tools = snapshot
+            .block
+            .iter()
+            .filter_map(|block| block.metadata.node.as_ref())
+            .find(|node| node.kind == NodeKind::ToolGroup)
+            .context("expanded background tool group")?;
         presentation.dispatch(expansion(tools, false))?;
         let collapsed = presentation.snapshot(&document)?;
         assert!(
@@ -1138,7 +1196,10 @@ async fn historical_tool_lifecycle_keeps_original_owner_without_output() -> Resu
     let data = tempfile::tempdir()?;
     let mut broker = fixture_broker(repository.path(), data.path());
     let (settled, current, call) = background_tool(&mut broker)?;
-    let crate::turn::ToolAddress { turn: provider, item_id } = &call;
+    let crate::turn::ToolAddress {
+        turn: provider,
+        item_id,
+    } = &call;
     let current_before = serde_json::to_value(
         broker
             .store
@@ -1154,11 +1215,7 @@ async fn historical_tool_lifecycle_keeps_original_owner_without_output() -> Resu
         }))
     };
     let update = |event| {
-        crate::turn::test_support::item_event(
-            provider,
-            item_id.as_str(),
-            ItemEvent::Tool { event },
-        )
+        crate::turn::test_support::item_event(provider, item_id.as_str(), ItemEvent::Tool { event })
     };
     let append = |text: &str| update(ToolItemEvent::Output(TextUpdate::Append(text.into())));
     let replace = |text: &str| update(ToolItemEvent::Output(TextUpdate::Replace(text.into())));
@@ -1184,10 +1241,18 @@ async fn historical_tool_lifecycle_keeps_original_owner_without_output() -> Resu
             event: forge_provider_api::MessageItemEvent::Delta("late".into()),
         },
     );
-    assert!(settled_events(&mut broker, &current, &stale_message).await?.is_empty());
+    assert!(
+        settled_events(&mut broker, &current, &stale_message)
+            .await?
+            .is_empty()
+    );
     observe_idle(&mut broker, stale_message)?;
     observe_idle(&mut broker, append("END\n"))?;
-    assert!(settled_events(&mut broker, &current, &append("queued")).await?.is_empty());
+    assert!(
+        settled_events(&mut broker, &current, &append("queued"))
+            .await?
+            .is_empty()
+    );
     let changes = ProviderChangeSet::from(vec![ProviderFileChange {
         path: "out.txt".into(),
         move_path: None,
@@ -1202,7 +1267,11 @@ async fn historical_tool_lifecycle_keeps_original_owner_without_output() -> Resu
         arguments: InspectableArguments::new(Value::Null),
     };
     let refined = update(ToolItemEvent::DescriptorUpdated(descriptor.clone()));
-    assert!(settled_events(&mut broker, &current, &refined).await?.is_empty());
+    assert!(
+        settled_events(&mut broker, &current, &refined)
+            .await?
+            .is_empty()
+    );
     for metadata in [
         ToolItemEvent::TitleChanged("Final command title".into()),
         ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Replace(
@@ -1218,7 +1287,11 @@ async fn historical_tool_lifecycle_keeps_original_owner_without_output() -> Resu
     }
     descriptor.title = "Final command title".into();
     descriptor.arguments = arguments;
-    assert!(settled_events(&mut broker, &current, &replace("")).await?.is_empty());
+    assert!(
+        settled_events(&mut broker, &current, &replace(""))
+            .await?
+            .is_empty()
+    );
     observe_idle(&mut broker, replace(""))?;
     observe_idle(&mut broker, append("ν\n"))?;
     let finish = crate::turn::test_support::item_event(
@@ -1226,14 +1299,23 @@ async fn historical_tool_lifecycle_keeps_original_owner_without_output() -> Resu
         item_id.as_str(),
         completion(ToolOutcome::Succeeded),
     );
-    assert!(settled_events(&mut broker, &current, &finish).await?.is_empty());
+    assert!(
+        settled_events(&mut broker, &current, &finish)
+            .await?
+            .is_empty()
+    );
     observe_idle(&mut broker, finish)?;
     let contradictory = crate::turn::test_support::item_event(
         provider,
         item_id.as_str(),
         completion(ToolOutcome::Interrupted),
     );
-    assert!(broker.test_apply_settled_parent_event(&current, &contradictory, &mut Vec::new()).await.is_err());
+    assert!(
+        broker
+            .test_apply_settled_parent_event(&current, &contradictory, &mut Vec::new())
+            .await
+            .is_err()
+    );
     assert!(
         broker
             .observe_session_event(super::OwnerObservation::Event(update(
@@ -1255,7 +1337,11 @@ async fn historical_tool_lifecycle_keeps_original_owner_without_output() -> Resu
     assert_eq!(tool.completed_active_ms, Some(9));
     assert_eq!(saved_tool_duration()?, committed_tool_duration);
     for output in [append("late"), replace("late")] {
-        assert!(settled_events(&mut broker, &current, &output).await?.is_empty());
+        assert!(
+            settled_events(&mut broker, &current, &output)
+                .await?
+                .is_empty()
+        );
     }
     assert_eq!(saved.state(), ExchangeState::Complete);
     assert_eq!(

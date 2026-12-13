@@ -89,6 +89,37 @@ async fn workspace_models_use_an_unpersisted_process() {
     provider.shutdown(operation_context()).await.unwrap();
 }
 
+async fn open_mcp(
+    launcher: Arc<PeerLauncher>,
+    workspace: &std::path::Path,
+    authorization: Option<&str>,
+) -> (ClaudeProvider, forge_provider_api::OpenedSession) {
+    let provider = ClaudeProvider::with_launcher(launcher, workspace.join("runtime"));
+    let mut request = session_request(workspace);
+    request
+        .configuration
+        .resources
+        .mcp
+        .push(forge_provider_api::McpLaunch {
+            name: "sample".into(),
+            transport: forge_provider_api::McpTransport::Http {
+                url: "https://mcp.example.invalid".into(),
+                headers: authorization
+                    .into_iter()
+                    .map(|value| ("Authorization".to_owned(), value.to_owned()))
+                    .collect(),
+            },
+            timeout: None,
+            working_directory: None,
+            tools: None,
+        });
+    let opened = provider
+        .thread_open(operation_context(), request)
+        .await
+        .unwrap();
+    (provider, opened)
+}
+
 /// Read each status reply before the first prompt, without substituting a cached init frame.
 #[tokio::test]
 async fn mcp_status_reads_the_native_reply_on_each_refresh() {
@@ -114,27 +145,7 @@ async fn mcp_status_reads_the_native_reply_on_each_refresh() {
             )])
         })
     });
-    let provider =
-        ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
-    let mut request = session_request(directory.path());
-    request
-        .configuration
-        .resources
-        .mcp
-        .push(forge_provider_api::McpLaunch {
-            name: "sample".into(),
-            transport: forge_provider_api::McpTransport::Http {
-                url: "https://example.invalid".into(),
-                headers: Default::default(),
-            },
-            timeout: None,
-            working_directory: None,
-            tools: None,
-        });
-    let opened = provider
-        .thread_open(operation_context(), request)
-        .await
-        .unwrap();
+    let (provider, opened) = open_mcp(launcher.clone(), directory.path(), None).await;
     let context = QueryContext::Binding(opened.binding.id.clone());
     for expected in [McpStatus::Loading, McpStatus::Connected] {
         let rows = provider
@@ -165,29 +176,12 @@ async fn mcp_status_reads_the_native_reply_on_each_refresh() {
 async fn mcp_credentials_stay_off_the_command_line() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(|| Box::new(|_| None));
-    let provider =
-        ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
-    let mut request = session_request(directory.path());
-    request
-        .configuration
-        .resources
-        .mcp
-        .push(forge_provider_api::McpLaunch {
-            name: "remote".into(),
-            transport: forge_provider_api::McpTransport::Http {
-                url: "https://mcp.example.invalid".into(),
-                headers: [("Authorization".to_owned(), "Bearer secret-token".to_owned())]
-                    .into_iter()
-                    .collect(),
-            },
-            timeout: None,
-            working_directory: None,
-            tools: None,
-        });
-    provider
-        .thread_open(operation_context(), request)
-        .await
-        .unwrap();
+    let (provider, _opened) = open_mcp(
+        launcher.clone(),
+        directory.path(),
+        Some("Bearer secret-token"),
+    )
+    .await;
 
     let launch = launcher.record.lock().unwrap().launches[0].clone();
     assert!(
@@ -289,13 +283,30 @@ impl ClaudeLauncher for RecoveryLauncher {
     }
 }
 
-/// Prove that the selected binding can copy an older entry on its persisted main branch.
-#[tokio::test]
-async fn inherited_checkpoint_membership_follows_the_selected_claude_branch() -> anyhow::Result<()>
-{
-    use forge_provider_api::session::SessionForkRequest;
-    use forge_provider_api::{CheckpointId, ForkSource, ForkTarget, ProviderSessionId};
-    let root = tempfile::tempdir()?;
+struct SavedBranch {
+    provider: ClaudeProvider,
+    peer: Arc<PeerLauncher>,
+    opened: forge_provider_api::OpenedSession,
+    request: forge_provider_api::SessionRequest,
+    history: forge_provider_api::ProviderSessionId,
+    inherited: forge_provider_api::CheckpointId,
+    discarded: forge_provider_api::CheckpointId,
+    transcript: std::path::PathBuf,
+    entries: String,
+    initial: uuid::Uuid,
+    latest: uuid::Uuid,
+}
+
+impl SavedBranch {
+    fn publish(&self, leaf: uuid::Uuid) -> anyhow::Result<()> {
+        let marker = json!({"type":"last-prompt","leafUuid":leaf});
+        std::fs::write(&self.transcript, format!("{}\n{marker}\n", self.entries))?;
+        Ok(())
+    }
+}
+
+async fn saved_branch(root: &tempfile::TempDir) -> anyhow::Result<SavedBranch> {
+    use forge_provider_api::{CheckpointId, ProviderSessionId};
     let projects = root.path().join("projects");
     let project = projects.join("workspace");
     std::fs::create_dir_all(&project)?;
@@ -315,12 +326,8 @@ async fn inherited_checkpoint_membership_follows_the_selected_claude_branch() ->
     .map(ToString::to_string)
     .collect::<Vec<_>>()
     .join("\n");
-    let publish_branch = |leaf| -> anyhow::Result<()> {
-        let marker = json!({"type":"last-prompt","leafUuid":leaf});
-        std::fs::write(&transcript, format!("{entries}\n{marker}\n"))?;
-        Ok(())
-    };
-    publish_branch(latest)?;
+    let marker = json!({"type":"last-prompt","leafUuid":latest});
+    std::fs::write(&transcript, format!("{entries}\n{marker}\n"))?;
     let peer = PeerLauncher::new(noting_peer);
     let provider = ClaudeProvider::with_launcher(
         Arc::new(RecoveryLauncher {
@@ -337,45 +344,72 @@ async fn inherited_checkpoint_membership_follows_the_selected_claude_branch() ->
     let opened = provider
         .thread_open(operation_context(), request.clone())
         .await?;
-    let binding = &opened.binding.id;
-    let checkpoint = CheckpointId::new(inherited.to_string())?;
-    let discarded_checkpoint = CheckpointId::new(discarded.to_string())?;
-    let foreign_history: ProviderSessionId = uuid::Uuid::new_v4().to_string().try_into()?;
-    assert!(
-        !provider
-            .thread_contains_checkpoint(operation_context(), binding, &foreign_history, &checkpoint)
-            .await?
-    );
-    assert!(
-        !provider
+
+    Ok(SavedBranch {
+        provider,
+        peer,
+        request,
+        opened,
+        history,
+        transcript,
+        entries,
+        initial,
+        latest,
+        inherited: CheckpointId::new(inherited.to_string())?,
+        discarded: CheckpointId::new(discarded.to_string())?,
+    })
+}
+
+#[tokio::test]
+async fn inherited_checkpoint_membership_follows_the_selected_claude_branch() -> anyhow::Result<()>
+{
+    use forge_provider_api::ProviderSessionId;
+    let root = tempfile::tempdir()?;
+    let branch = saved_branch(&root).await?;
+    let foreign: ProviderSessionId = uuid::Uuid::new_v4().to_string().try_into()?;
+    for (history, checkpoint, expected) in [
+        (&foreign, &branch.inherited, false),
+        (&branch.history, &branch.discarded, false),
+        (&branch.history, &branch.inherited, true),
+    ] {
+        let found = branch
+            .provider
             .thread_contains_checkpoint(
                 operation_context(),
-                binding,
-                &history,
-                &discarded_checkpoint
+                &branch.opened.binding.id,
+                history,
+                checkpoint,
             )
-            .await?
-    );
-    assert!(
-        provider
-            .thread_contains_checkpoint(operation_context(), binding, &history, &checkpoint)
-            .await?
-    );
+            .await?;
+        assert_eq!(found, expected);
+    }
+    branch.provider.shutdown(operation_context()).await?;
+    Ok(())
+}
 
+#[tokio::test]
+async fn fork_rechecks_the_checkpoint_against_the_current_transcript_leaf() -> anyhow::Result<()> {
+    use forge_provider_api::{ForkSource, ForkTarget, SessionForkRequest};
+    let root = tempfile::tempdir()?;
+    let branch = saved_branch(&root).await?;
+    let provider = &branch.provider;
+    let request = &branch.request;
+    let peer = &branch.peer;
+    let binding = &branch.opened.binding.id;
     let fork = SessionForkRequest {
         source: ForkSource::BindingCheckpoint {
             binding: binding.clone(),
-            provider_session_id: history,
-            checkpoint,
+            provider_session_id: branch.history.clone(),
+            checkpoint: branch.inherited.clone(),
         },
         target: ForkTarget {
             thread_id: forge_provider_api::testing::root_thread("claude-inherited-fork"),
-            workspace: request.workspace,
-            configuration: request.configuration,
-            system_instructions: request.system_instructions,
+            workspace: request.workspace.clone(),
+            configuration: request.configuration.clone(),
+            system_instructions: request.system_instructions.clone(),
         },
     };
-    publish_branch(initial)?;
+    branch.publish(branch.initial)?;
     assert!(
         provider
             .thread_fork(operation_context(), fork.clone())
@@ -384,13 +418,16 @@ async fn inherited_checkpoint_membership_follows_the_selected_claude_branch() ->
     );
     assert_eq!(peer.record.lock().unwrap().launches.len(), 1);
 
-    publish_branch(latest)?;
+    branch.publish(branch.latest)?;
     provider.thread_fork(operation_context(), fork).await?;
     {
         let record = peer.record.lock().unwrap();
         assert_eq!(record.launches.len(), 2);
-        assert!(record.launches[1].contains(&format!("--resume={native_session}")));
-        assert!(record.launches[1].contains(&format!("--resume-session-at={inherited}")));
+        assert!(record.launches[1].contains(&format!("--resume={}", branch.history.as_str())));
+        assert!(record.launches[1].contains(&format!(
+            "--resume-session-at={}",
+            branch.inherited.as_str()
+        )));
         assert!(
             record.launches[1]
                 .iter()

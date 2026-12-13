@@ -76,6 +76,78 @@ async fn native_policy_and_launch_changes_cannot_silently_widen_an_import() -> R
             "command":command, "tools":["only-this-tool"], "env":{"TOKEN":"literal$token"}
         }}}}
     });
+    std::fs::write(&source, document.to_string())?;
+    let providers = MockProvider::default();
+    let (native, _turns) = held_provider(descriptor());
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    native.with_session_open(move |request| {
+        let _ = sent.send(request.configuration.resources.mcp);
+        async { Ok(()) }
+    });
+    providers.session(with_models(native)?);
+    let host = service_with(&providers);
+    let mut client = Client::new(&host);
+    host.initialize_services(1, initialize(&root)?)
+        .await?
+        .result()
+        .context("services failed to start")?;
+    import_servers(&mut client, &source).await?;
+
+    document["projects"][&project]["mcpServers"]["restricted"]["env"]["TOKEN"] =
+        json!("rotated$token");
+    document["mcpServers"]["policy"]["disabled_tools"] = json!(["secret"]);
+    document["mcpServers"]["changed"]["command"] = json!(command);
+    std::fs::write(source, document.to_string())?;
+    let (session, _store) = client.open_session(&root).await?;
+    let launched = received.recv().await.context("missing launch selection")?;
+    assert_eq!(launched.len(), 1);
+    assert_eq!(launched[0].name, "restricted");
+    assert_eq!(
+        launched[0].tools,
+        Some(McpToolSelection::from_names(vec!["only-this-tool".into()])?)
+    );
+    assert!(
+        matches!(&launched[0].transport, McpTransport::Stdio { environment, .. }
+        if environment.get("TOKEN").map(String::as_str) == Some("rotated$token"))
+    );
+    let status = client
+        .call(
+            Some(&session),
+            "session.active.provider.mcp.list",
+            json!({}),
+        )
+        .await?;
+    assert_rejected_changes(&status)?;
+    host.sessions.shutdown(Duration::from_secs(2)).await
+}
+
+fn assert_rejected_changes(status: &serde_json::Value) -> Result<()> {
+    let servers = status.as_array().context("MCP server status")?;
+    for (name, reason) in [
+        ("changed", "launch structure changed"),
+        ("policy", "disabled_tools"),
+    ] {
+        let row = servers
+            .iter()
+            .find(|row| row["name"] == name)
+            .with_context(|| format!("missing status for {name}"))?;
+        assert_eq!(row["status"], "unavailable");
+        assert!(
+            row["status_detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains(reason)),
+            "{row}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsupported_import_settings_are_blocked_without_disclosing_values() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("native.json");
+    let command = std::env::current_exe()?;
+    let mut document = json!({"mcpServers":{}});
     let unsupported = [
         "enabled_tools",
         "disabled_tools",
@@ -89,15 +161,7 @@ async fn native_policy_and_launch_changes_cannot_silently_widen_an_import() -> R
     }
     std::fs::write(&source, document.to_string())?;
 
-    let providers = MockProvider::default();
-    let (native, _turns) = held_provider(descriptor());
-    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
-    native.with_session_open(move |request| {
-        let _ = sent.send(request.configuration.resources.mcp);
-        async { Ok(()) }
-    });
-    providers.session(with_models(native)?);
-    let host = service_with(&providers);
+    let host = service_with(&MockProvider::default());
     let mut client = Client::new(&host);
     host.initialize_services(1, initialize(&root)?)
         .await?
@@ -120,6 +184,18 @@ async fn native_policy_and_launch_changes_cannot_silently_widen_an_import() -> R
             .with_context(|| format!("missing rejection for {key}"))?;
         assert!(reason.contains(key), "{reason}");
     }
+    host.sessions.shutdown(Duration::from_secs(2)).await
+}
+
+async fn import_servers(client: &mut Client, source: &std::path::Path) -> Result<()> {
+    let preview = client
+        .call(
+            None,
+            "settings.import.preview",
+            json!({"kind":"mcp","source":source}),
+        )
+        .await?;
+    let candidates = preview["candidate"].as_array().context("MCP candidates")?;
     let approved: Vec<_> = candidates
         .iter()
         .filter(|entry| entry["blocked"].is_null())
@@ -146,46 +222,5 @@ async fn native_policy_and_launch_changes_cannot_silently_widen_an_import() -> R
             .await?;
     }
 
-    document["projects"][&project]["mcpServers"]["restricted"]["env"]["TOKEN"] =
-        json!("rotated$token");
-    document["mcpServers"]["policy"]["disabled_tools"] = json!(["secret"]);
-    document["mcpServers"]["changed"]["command"] = json!(command);
-    std::fs::write(source, document.to_string())?;
-    let (session, _store) = client.open_session(&root).await?;
-    let launched = received.recv().await.context("missing launch selection")?;
-    assert_eq!(launched.len(), 1);
-    assert_eq!(launched[0].name, "restricted");
-    assert_eq!(
-        launched[0].tools,
-        Some(McpToolSelection::from_names(vec!["only-this-tool".into()])?)
-    );
-    assert!(
-        matches!(&launched[0].transport, McpTransport::Stdio { environment, .. }
-        if environment.get("TOKEN").map(String::as_str) == Some("rotated$token"))
-    );
-    let status = client
-        .call(
-            Some(&session),
-            "session.active.provider.mcp.list",
-            json!({}),
-        )
-        .await?;
-    let servers = status.as_array().context("MCP server status")?;
-    for (name, reason) in [
-        ("changed", "launch structure changed"),
-        ("policy", "disabled_tools"),
-    ] {
-        let row = servers
-            .iter()
-            .find(|row| row["name"] == name)
-            .with_context(|| format!("missing status for {name}"))?;
-        assert_eq!(row["status"], "unavailable");
-        assert!(
-            row["status_detail"]
-                .as_str()
-                .is_some_and(|detail| detail.contains(reason)),
-            "{row}"
-        );
-    }
-    host.sessions.shutdown(Duration::from_secs(2)).await
+    Ok(())
 }

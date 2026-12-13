@@ -168,94 +168,24 @@ async fn child_approval_preserves_native_turn_and_deduplicates_delayed_cancellat
 /// Supply a foreign thread and an obsolete task directly to ingestion. A live provider
 /// binding rejects these addresses before the broker can check assignment ownership.
 #[tokio::test]
-async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_history()
--> Result<()> {
+async fn replayed_child_messages_cannot_reach_a_sibling() -> Result<()> {
     let repository = repository();
     let data = tempfile::tempdir()?;
     let mut broker = fixture_broker(repository.path(), data.path());
-    let mut parent = Exchange::agent_admission(&broker.session.id, 1, "Admission".into(), 100);
-    broker
-        .store
-        .save_allocated_exchange_opening(&mut parent, None, None)?;
-    let selection = crate::agent::AgentSelection {
-        builtin: None,
-        forked: false,
-        profile: "worker".into(),
-        instructions: String::new(),
-        provider: forge_test::provider::catalog()
-            .nonselectable_id()
-            .expect("registry supplies a nonselectable fixture identity"),
-        model: "mock-model".into(),
-        reasoning_effort: "low".into(),
-        context_window: None,
-        service_tier: Default::default(),
-        access: broker.session.access.clone(),
-        approval_mode: broker.session.approval_mode,
-    };
-    let mut admission = Vec::new();
-    for name in ["first", "sibling"] {
-        let spawn = crate::agent::SpawnAgentRequest {
-            profile: Some(name.into()),
-            access: None,
-            text: "Inspect".into(),
-        };
-        let request = crate::agent::AgentRequest {
-            selection: None,
-            operation_id: name.into(),
-            source: crate::agent::AgentSource::User,
-            operation: crate::agent::AgentOperation::Spawn(spawn.clone()),
-        };
-        let admitted = broker.agent_coordinator.reserve_spawn(
-            &request,
-            &spawn,
-            crate::agent::PreparedAgentSpawn::fresh(selection.clone()),
-            &parent.id,
-            100,
-        )?;
-        let task = broker
-            .store
-            .admit_agent_task(&admitted.agent, &admitted.task, &parent)?;
-        parent.append_agent_task(&task)?;
-        let admitted = match admitted.commit(task)? {
-            crate::agent::AgentCommit::Admitted(work)
-            | crate::agent::AgentCommit::Existing(work) => work,
-        };
-        broker.agent_registry.insert(admitted.agent.clone());
-        admission.push(admitted);
-    }
+    let (_, first, sibling) = running_siblings(&mut broker).await?;
     let mut event = Vec::new();
-    for admitted in &admission {
-        let owner = crate::provider::ThreadOwner::new(
-            (broker.session.id.clone()).into(),
-            forge_provider_api::agent::AgentId::new(admitted.agent.id.clone()).unwrap(),
-        )
-        .expect("registered session and agent identities are nonempty");
-        let update = child_event(
-            &child_address(&broker, &owner, &admitted.task.id),
-            crate::provider::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(0)),
-        );
-        broker
-            .observe_child_fixture(owner.clone(), &admitted.task.id, update, &mut event)
-            .await?;
-    }
-    let first = &admission[0];
-    let owner = crate::provider::ThreadOwner::new(
-        (broker.session.id.clone()).into(),
-        forge_provider_api::agent::AgentId::new(first.agent.id.clone()).unwrap(),
-    )
-    .expect("registered session and agent identities are nonempty");
+    let owner = first.owner().clone();
     let mut update = completed_message(
         &child_address(&broker, &owner, &first.task.id),
         "thought",
         crate::provider::TestMessageContent::Commentary,
         "First child thought",
     );
-    broker
-        .observe_child_fixture(owner.clone(), &first.task.id, update.clone(), &mut event)
-        .await?;
-    broker
-        .observe_child_fixture(owner.clone(), &first.task.id, update.clone(), &mut event)
-        .await?;
+    for _ in 0..2 {
+        broker
+            .observe_child_fixture(owner.clone(), &first.task.id, update.clone(), &mut event)
+            .await?;
+    }
     let retained = broker.store.load_exchange(&first.task.id)?.unwrap();
     assert_eq!(
         retained
@@ -266,29 +196,32 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
         1
     );
     assert_eq!(retained.turn[0].messages()[0].text(), "First child thought");
+    let other = broker
+        .store
+        .load_exchange(&sibling.task.id)?
+        .context("sibling exchange")?;
+    assert!(other.turn[0].messages().is_empty());
+    let mut foreign = update.remove(0);
+    let ProviderEvent::Item { thread_id, .. } = &mut foreign else {
+        anyhow::bail!("expected a child item");
+    };
+    *thread_id = broker.managed_execution_owner(sibling.owner()).thread_id();
     assert!(
         broker
-            .store
-            .load_exchange(&admission[1].task.id)?
-            .unwrap()
-            .turn[0]
-            .messages()
-            .is_empty()
-    );
-    let mut foreign = update.clone();
-    if let ProviderEvent::Item { thread_id, .. } = &mut foreign[0] {
-        let sibling = crate::provider::ThreadOwner::new(
-            broker.session.id.clone().into(),
-            forge_provider_api::agent::AgentId::new(admission[1].agent.id.clone())?,
-        )?;
-        *thread_id = broker.managed_execution_owner(&sibling).thread_id();
-    }
-    assert!(
-        broker
-            .observe_child_fixture(owner.clone(), &first.task.id, foreign.remove(0), &mut event)
+            .observe_child_fixture(owner.clone(), &first.task.id, foreign, &mut event)
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_child_steering_preserves_the_message_in_the_inbox() -> Result<()> {
+    let repository = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = fixture_broker(repository.path(), data.path());
+    let (_, first, _) = running_siblings(&mut broker).await?;
+    let mut event = Vec::new();
     let routing_fixture = crate::provider::test_support::ProviderTestSession::from_native(
         idle_child_provider().with_steering(|_| async {
             Err(crate::provider::ProviderError::failure(
@@ -322,14 +255,25 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
             .as_str(),
         "Retain after rejected steering"
     );
-    update = completed_message(
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_child_failure_keeps_the_first_result_and_preserves_the_followup() -> Result<()> {
+    let repository = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = fixture_broker(repository.path(), data.path());
+    let (mut parent, first, _) = running_siblings(&mut broker).await?;
+    let owner = first.owner().clone();
+    let mut event = Vec::new();
+    let update = completed_message(
         &child_address(&broker, &owner, &first.task.id),
         "final",
         crate::provider::TestMessageContent::Response,
         "Child final response",
     );
     broker
-        .observe_child_fixture(owner.clone(), &first.task.id, update.clone(), &mut event)
+        .observe_child_fixture(owner.clone(), &first.task.id, update, &mut event)
         .await?;
     {
         let address = child_address(&broker, &owner, &first.task.id);
@@ -386,28 +330,22 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
             work
         }
     };
-    update = vec![child_event(
-        &child_address(&broker, &owner, &next.task.id),
-        crate::provider::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(0)),
-    )];
-    broker
-        .observe_child_fixture(owner.clone(), &next.task.id, update.clone(), &mut event)
-        .await?;
-    update = completed_message(
+    start_child(&mut broker, &next).await?;
+    let update = completed_message(
         &child_address(&broker, &owner, &next.task.id),
         "next-thought",
         crate::provider::TestMessageContent::Commentary,
         "New task thought",
     );
     broker
-        .observe_child_fixture(owner.clone(), &next.task.id, update.clone(), &mut event)
+        .observe_child_fixture(owner.clone(), &next.task.id, update, &mut event)
         .await?;
     assert_eq!(
         broker.store.load_exchange(&next.task.id)?.unwrap().turn[0].messages()[0].text(),
         "New task thought"
     );
     let saved_next = serde_json::to_value(broker.store.load_exchange(&next.task.id)?)?;
-    update = completed_message(
+    let update = completed_message(
         &child_address(&broker, &owner, &first.task.id),
         "late-old-task",
         crate::provider::TestMessageContent::Commentary,
@@ -454,6 +392,44 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
             .all(|exchange| exchange.turn.is_empty())
     );
     Ok(())
+}
+
+async fn running_siblings(
+    broker: &mut HarnessBroker,
+) -> Result<(Exchange, crate::agent::AgentWork, crate::agent::AgentWork)> {
+    let mut parent = Exchange::agent_admission(&broker.session.id, 1, "Admission".into(), 100);
+    broker
+        .store
+        .save_allocated_exchange_opening(&mut parent, None, None)?;
+    let mut admit = |name| -> Result<crate::agent::AgentWork> {
+        let admitted = super::test_support::reserve_child(broker, &parent, name)?;
+        let task = broker
+            .store
+            .admit_agent_task(&admitted.agent, &admitted.task, &parent)?;
+        parent.append_agent_task(&task)?;
+        let admitted = match admitted.commit(task)? {
+            crate::agent::AgentCommit::Admitted(work)
+            | crate::agent::AgentCommit::Existing(work) => work,
+        };
+        broker.agent_registry.insert(admitted.agent.clone());
+        Ok(admitted)
+    };
+    let first = admit("first")?;
+    let sibling = admit("sibling")?;
+    start_child(broker, &first).await?;
+    start_child(broker, &sibling).await?;
+    Ok((parent, first, sibling))
+}
+
+async fn start_child(broker: &mut HarnessBroker, child: &crate::agent::AgentWork) -> Result<()> {
+    let owner = child.owner();
+    let update = child_event(
+        &child_address(broker, owner, &child.task.id),
+        crate::provider::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(0)),
+    );
+    broker
+        .observe_child_fixture(owner.clone(), &child.task.id, update, &mut Vec::new())
+        .await
 }
 
 /// Supply a bridge for cleanup or rejected steering after the original native turn is gone.

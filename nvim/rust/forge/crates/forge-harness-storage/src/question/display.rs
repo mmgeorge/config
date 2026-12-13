@@ -812,143 +812,13 @@ mod tests {
     #[test]
     fn saved_question_keeps_group_order_and_reuses_answer_opening() -> Result<()> {
         let mut connection = crate::tests::history_database()?;
-        connection.execute_batch(
-            "INSERT INTO session (id, workspace_path, name, session_type, provider,
-                                  settings, deleted, created_at_ms, updated_at_ms)
-             VALUES ('source', '.', 'Source', 0, 'mock', '{}', 0, 0, 0);
-             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
-             VALUES (1, 'source', 1, 1, 0), (2, 'source', 1, 30, 0);
-             INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
-             VALUES (1, 1, 'mock', 1, 2);
-             INSERT INTO tool_call (id, session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title)
-             VALUES (1, 'source', 1, 1, 'asking', 10, 2, 'Question');",
-        )?;
         let transaction = connection.transaction()?;
-        let primary = QuestionId::try_from("first".to_owned())?;
-        let secondary = QuestionId::try_from("second".to_owned())?;
-        let other_set = QuestionId::try_from("other".to_owned())?;
-        let mut wording = QuestionContent {
-            revision: 1,
-            header: "Scope".into(),
-            question: "Which files?".into(),
-            options: vec![QuestionOption {
-                id: "all".into(),
-                label: "All".into(),
-                description: "Every file".into(),
-                recommended: true,
-            }],
-        };
-        for (ordinal, id) in [&primary, &secondary].into_iter().enumerate().rev() {
-            open(
-                &transaction,
-                QuestionOpening {
-                    session_id: "source",
-                    exchange_id: 1,
-                    id,
-                    question_set_id: "set",
-                    ordinal,
-                    display_at_ms: 10,
-                    requirement: QuestionRequirement::Required,
-                    allow_freeform: false,
-                    content: &wording,
-                },
-            )?;
-            transaction.execute(
-                "UPDATE question SET asking_tool_call_id = 1 WHERE id = ?1",
-                [stored_id("source", id)],
-            )?;
-        }
-        open(
-            &transaction,
-            QuestionOpening {
-                session_id: "source",
-                exchange_id: 1,
-                id: &other_set,
-                question_set_id: "independent-set",
-                ordinal: 0,
-                display_at_ms: 11,
-                requirement: QuestionRequirement::Optional,
-                allow_freeform: true,
-                content: &wording,
-            },
-        )?;
-        let first_wording = set(&transaction, "source", 1, "set")?.remove(0).wording;
-        wording.revision = 2;
-        wording.question = "Which changed files?".into();
-        revise(&transaction, "source", &primary, &wording)?;
-        let clarification = QuestionText::write("clarification".into(), "Only touched files?")?;
-        discuss(
-            &transaction,
-            "source",
-            &primary,
-            &SavedQuestionMessage {
-                id: "clarification".into(),
-                exchange_id: None,
-                display_at_ms: 22,
-                kind: QuestionMessageKind::Clarification,
-                text: clarification,
-                reply_to_id: None,
-            },
-            2,
-        )?;
-        let answer = QuestionText::write("opening:2".into(), "All changed files")?;
-        discuss(
-            &transaction,
-            "source",
-            &primary,
-            &SavedQuestionMessage {
-                id: "answer".into(),
-                exchange_id: None,
-                display_at_ms: 26,
-                kind: QuestionMessageKind::Answer,
-                text: answer.clone(),
-                reply_to_id: Some("clarification".into()),
-            },
-            2,
-        )?;
-        resolve(
-            &transaction,
-            "source",
-            &primary,
-            2,
-            &Resolution::Answered {
-                source: ResolutionSource::Timeout,
-                selected_option_id: Some("all".into()),
-                answer_message_id: "answer".into(),
-                opening_exchange_id: None,
-            },
-        )?;
-        let other_answer = QuestionText::write("opening:2:other".into(), "Focus on tests")?;
-        discuss(
-            &transaction,
-            "source",
-            &other_set,
-            &SavedQuestionMessage {
-                id: "other-answer".into(),
-                exchange_id: None,
-                display_at_ms: 26,
-                kind: QuestionMessageKind::Answer,
-                text: other_answer,
-                reply_to_id: None,
-            },
-            1,
-        )?;
-        resolve(
-            &transaction,
-            "source",
-            &other_set,
-            1,
-            &Resolution::Answered {
-                source: ResolutionSource::User,
-                selected_option_id: None,
-                answer_message_id: "other-answer".into(),
-                opening_exchange_id: None,
-            },
-        )?;
-        transaction.execute(
-            "UPDATE exchange SET opening_stream_id = ?1, opening_question_id = ?2 WHERE id = 2",
-            params![answer.stream_id, stored_id("source", &primary)],
-        )?;
+        let Answers {
+            primary,
+            other_set,
+            first_wording,
+            answer,
+        } = answered_questions(&transaction)?;
         transaction.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| {
             use rusqlite::hooks::{AuthAction, Authorization};
             match context.action {
@@ -964,20 +834,7 @@ mod tests {
         bind_answer_opening(&transaction, "source", &other_set, "other-answer", 1, 2)?;
         transaction.commit()?;
 
-        connection.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| {
-            use rusqlite::hooks::{AuthAction, Authorization};
-            if matches!(
-                context.action,
-                AuthAction::Read {
-                    table_name: "session_event",
-                    ..
-                }
-            ) {
-                Authorization::Deny
-            } else {
-                Authorization::Allow
-            }
-        }))?;
+        deny_event_reads(&connection)?;
         let questions = list(&connection, &[2])?;
         assert_eq!(
             questions
@@ -1006,5 +863,183 @@ mod tests {
             Some("clarification")
         );
         Ok(())
+    }
+
+    fn deny_event_reads(connection: &Connection) -> Result<()> {
+        connection.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| {
+            use rusqlite::hooks::{AuthAction, Authorization};
+            if matches!(
+                context.action,
+                AuthAction::Read {
+                    table_name: "session_event",
+                    ..
+                }
+            ) {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }))?;
+        Ok(())
+    }
+
+    struct Answers {
+        primary: QuestionId,
+        other_set: QuestionId,
+        first_wording: QuestionText,
+        answer: QuestionText,
+    }
+
+    fn answered_questions(transaction: &rusqlite::Transaction<'_>) -> Result<Answers> {
+        transaction.execute_batch(
+            "INSERT INTO session (id, workspace_path, name, session_type, provider,
+                                  settings, deleted, created_at_ms, updated_at_ms)
+             VALUES ('source', '.', 'Source', 0, 'mock', '{}', 0, 0, 0);
+             INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind)
+             VALUES (1, 'source', 1, 1, 0), (2, 'source', 1, 30, 0);
+             INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms)
+             VALUES (1, 1, 'mock', 1, 2);
+             INSERT INTO tool_call (id, session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title)
+             VALUES (1, 'source', 1, 1, 'asking', 10, 2, 'Question');",
+        )?;
+        let primary = QuestionId::try_from("first".to_owned())?;
+        let secondary = QuestionId::try_from("second".to_owned())?;
+        let other_set = QuestionId::try_from("other".to_owned())?;
+        let mut wording = QuestionContent {
+            revision: 1,
+            header: "Scope".into(),
+            question: "Which files?".into(),
+            options: vec![QuestionOption {
+                id: "all".into(),
+                label: "All".into(),
+                description: "Every file".into(),
+                recommended: true,
+            }],
+        };
+        for (ordinal, id) in [&primary, &secondary].into_iter().enumerate().rev() {
+            open(
+                transaction,
+                QuestionOpening {
+                    session_id: "source",
+                    exchange_id: 1,
+                    id,
+                    question_set_id: "set",
+                    ordinal,
+                    display_at_ms: 10,
+                    requirement: QuestionRequirement::Required,
+                    allow_freeform: false,
+                    content: &wording,
+                },
+            )?;
+            transaction.execute(
+                "UPDATE question SET asking_tool_call_id = 1 WHERE id = ?1",
+                [stored_id("source", id)],
+            )?;
+        }
+        open(
+            transaction,
+            QuestionOpening {
+                session_id: "source",
+                exchange_id: 1,
+                id: &other_set,
+                question_set_id: "independent-set",
+                ordinal: 0,
+                display_at_ms: 11,
+                requirement: QuestionRequirement::Optional,
+                allow_freeform: true,
+                content: &wording,
+            },
+        )?;
+        let first_wording = set(transaction, "source", 1, "set")?.remove(0).wording;
+        wording.revision = 2;
+        wording.question = "Which changed files?".into();
+        revise(transaction, "source", &primary, &wording)?;
+        let answer = answer_revised_question(transaction, &primary)?;
+        let other_answer = QuestionText::write("opening:2:other".into(), "Focus on tests")?;
+        discuss(
+            transaction,
+            "source",
+            &other_set,
+            &SavedQuestionMessage {
+                id: "other-answer".into(),
+                exchange_id: None,
+                display_at_ms: 26,
+                kind: QuestionMessageKind::Answer,
+                text: other_answer,
+                reply_to_id: None,
+            },
+            1,
+        )?;
+        resolve(
+            transaction,
+            "source",
+            &other_set,
+            1,
+            &Resolution::Answered {
+                source: ResolutionSource::User,
+                selected_option_id: None,
+                answer_message_id: "other-answer".into(),
+                opening_exchange_id: None,
+            },
+        )?;
+        transaction.execute(
+            "UPDATE exchange SET opening_stream_id = ?1, opening_question_id = ?2 WHERE id = 2",
+            params![answer.stream_id, stored_id("source", &primary)],
+        )?;
+        Ok(Answers {
+            primary,
+            other_set,
+            first_wording,
+            answer,
+        })
+    }
+
+    fn answer_revised_question(
+        transaction: &rusqlite::Transaction<'_>,
+        primary: &QuestionId,
+    ) -> Result<QuestionText> {
+        let clarification = QuestionText::write("clarification".into(), "Only touched files?")?;
+        discuss(
+            transaction,
+            "source",
+            primary,
+            &SavedQuestionMessage {
+                id: "clarification".into(),
+                exchange_id: None,
+                display_at_ms: 22,
+                kind: QuestionMessageKind::Clarification,
+                text: clarification,
+                reply_to_id: None,
+            },
+            2,
+        )?;
+        let answer = QuestionText::write("opening:2".into(), "All changed files")?;
+        discuss(
+            transaction,
+            "source",
+            primary,
+            &SavedQuestionMessage {
+                id: "answer".into(),
+                exchange_id: None,
+                display_at_ms: 26,
+                kind: QuestionMessageKind::Answer,
+                text: answer.clone(),
+                reply_to_id: Some("clarification".into()),
+            },
+            2,
+        )?;
+        resolve(
+            transaction,
+            "source",
+            primary,
+            2,
+            &Resolution::Answered {
+                source: ResolutionSource::Timeout,
+                selected_option_id: Some("all".into()),
+                answer_message_id: "answer".into(),
+                opening_exchange_id: None,
+            },
+        )?;
+        Ok(answer)
     }
 }

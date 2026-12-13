@@ -77,6 +77,24 @@ pub(super) fn admit_child_fixture(
         "Admission".into(),
         100,
     );
+    let admission = reserve_child(broker, &parent, name)?;
+    let admission = match broker.commit_agent_reservation(
+        &mut parent,
+        admission,
+        crate::storage::SqliteStore::admit_manual_agent_task,
+    )? {
+        crate::agent::AgentCommit::Admitted(work) => work,
+        crate::agent::AgentCommit::Existing(_) => anyhow::bail!("fixture reused a child admission"),
+    };
+    broker.agent_registry.insert(admission.agent.clone());
+    Ok(admission)
+}
+
+pub(super) fn reserve_child(
+    broker: &HarnessBroker,
+    parent: &Exchange,
+    name: &str,
+) -> Result<crate::agent::AgentAdmission> {
     let spawn = crate::agent::SpawnAgentRequest {
         profile: Some(name.into()),
         access: None,
@@ -103,23 +121,13 @@ pub(super) fn admit_child_fixture(
         access: broker.session.access.clone(),
         approval_mode: broker.session.approval_mode,
     };
-    let admission = broker.agent_coordinator.reserve_spawn(
+    broker.agent_coordinator.reserve_spawn(
         &request,
         &spawn,
         crate::agent::PreparedAgentSpawn::fresh(selection),
         &parent.id,
         100,
-    )?;
-    let admission = match broker.commit_agent_reservation(
-        &mut parent,
-        admission,
-        crate::storage::SqliteStore::admit_manual_agent_task,
-    )? {
-        crate::agent::AgentCommit::Admitted(work) => work,
-        crate::agent::AgentCommit::Existing(_) => anyhow::bail!("fixture reused a child admission"),
-    };
-    broker.agent_registry.insert(admission.agent.clone());
-    Ok(admission)
+    )
 }
 
 /// Address the fixture invocation to the child's provider owner.

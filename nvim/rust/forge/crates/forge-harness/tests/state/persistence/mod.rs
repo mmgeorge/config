@@ -16,7 +16,7 @@ use forge_harness::{
 use serde_json::json;
 
 #[test]
-fn clear_versions_excludes_live_owners_and_preserves_settings() -> Result<()> {
+fn clear_versions_excludes_live_owners() -> Result<()> {
     let root = tempfile::tempdir()?;
     use forge_harness::storage::state::{clear, directory};
     use forge_harness_storage::{layout, state::StateLease};
@@ -33,6 +33,39 @@ fn clear_versions_excludes_live_owners_and_preserves_settings() -> Result<()> {
     let old_owner = StateLease::open_version(root.path(), 1)?;
     let mut store = SqliteStore::open(root.path())?;
     store.save_session(&session("session", "workspace")?)?;
+    let locked = clear(root.path())?;
+    assert!(!locked.current_cleared);
+    assert_eq!(locked.retained.len(), 2);
+    assert!(old.join("objects/retained").is_file());
+    assert!(
+        old.join("plan-workspaces/session/plan/files/retained.rs")
+            .is_file()
+    );
+    drop(store);
+
+    let partial = clear(root.path())?;
+    assert!(partial.current_cleared);
+    assert_eq!(partial.removed, vec![directory(root.path())]);
+    assert_eq!(partial.retained.len(), 1);
+    assert!(old.join("objects/retained").is_file());
+    assert!(
+        old.join("plan-workspaces/session/plan/files/retained.rs")
+            .is_file()
+    );
+    drop(old_owner);
+    let complete = clear(root.path())?;
+    assert!(complete.retained.is_empty());
+    assert!(!old.exists());
+    let fresh = SqliteStore::open(root.path())?;
+    assert!(fresh.load_session("session")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn history_clear_preserves_host_preferences_and_permission_rules() -> Result<()> {
+    use std::fs;
+    let root = tempfile::tempdir()?;
+    let store = SqliteStore::open(root.path())?;
     let mut pins = forge_harness_storage::model_pin::ModelPinStore::open(root.path())?;
     pins.set("mock", "chosen-model", true)?;
     forge_harness_storage::preferences::host_set(root.path(), "provider", &"mock")?;
@@ -41,6 +74,53 @@ fn clear_versions_excludes_live_owners_and_preserves_settings() -> Result<()> {
         "logging",
         &forge_trace::LogLevel::Warn,
     )?;
+    use forge_harness::permissions::document::{
+        PermissionDecision, default_permission_document, parse_permission_document,
+        serialize_permission_document, set_permission_rule,
+    };
+    let mut permissions = default_permission_document();
+    set_permission_rule(
+        &mut permissions,
+        "read",
+        "retained/**",
+        PermissionDecision::Allow,
+    )?;
+    set_permission_rule(
+        &mut permissions,
+        "edit",
+        "protected/**",
+        PermissionDecision::Deny,
+    )?;
+    fs::write(
+        root.path().join("permissions.json"),
+        serialize_permission_document(&permissions)?,
+    )?;
+    drop(store);
+    assert!(forge_harness::storage::state::clear(root.path())?.current_cleared);
+    assert_eq!(
+        forge_harness_storage::preferences::host_get::<String>(root.path(), "provider")?.as_deref(),
+        Some("mock")
+    );
+    assert_eq!(
+        forge_harness_storage::preferences::host_get::<forge_trace::LogLevel>(
+            root.path(),
+            "logging"
+        )?,
+        Some(forge_trace::LogLevel::Warn)
+    );
+    assert_eq!(
+        parse_permission_document(&fs::read_to_string(root.path().join("permissions.json"))?)?,
+        permissions
+    );
+    assert_eq!(pins.load("mock")?, vec!["chosen-model"]);
+    Ok(())
+}
+
+#[test]
+fn history_clear_preserves_workspace_and_provider_settings() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = SqliteStore::open(root.path())?;
+    store.save_session(&session("session", "workspace")?)?;
     let preference = forge_harness::session::HarnessPreference {
         access: Default::default(),
         shell: Default::default(),
@@ -75,83 +155,16 @@ fn clear_versions_excludes_live_owners_and_preserves_settings() -> Result<()> {
     let captured = settings.get("workspace", "session", "mock")?;
     let captured_settings =
         serde_json::to_value((&captured.desired, &captured.provider, captured.revision))?;
-    use forge_harness::permissions::document::{
-        PermissionDecision, default_permission_document, parse_permission_document,
-        serialize_permission_document, set_permission_rule,
-    };
-    let mut permissions = default_permission_document();
-    set_permission_rule(
-        &mut permissions,
-        "read",
-        "retained/**",
-        PermissionDecision::Allow,
-    )?;
-    set_permission_rule(
-        &mut permissions,
-        "edit",
-        "protected/**",
-        PermissionDecision::Deny,
-    )?;
-    fs::write(
-        root.path().join("permissions.json"),
-        serialize_permission_document(&permissions)?,
-    )?;
-    let assert_persistent_settings = || -> Result<()> {
-        assert_eq!(
-            forge_harness_storage::preferences::host_get::<String>(root.path(), "provider")?
-                .as_deref(),
-            Some("mock")
-        );
-        assert_eq!(
-            forge_harness_storage::preferences::host_get::<forge_trace::LogLevel>(
-                root.path(),
-                "logging"
-            )?,
-            Some(forge_trace::LogLevel::Warn)
-        );
-        assert_eq!(
-            parse_permission_document(&fs::read_to_string(root.path().join("permissions.json"))?)?,
-            permissions
-        );
-        Ok(())
-    };
     drop(settings);
-    let locked = clear(root.path())?;
-    assert!(!locked.current_cleared);
-    assert_eq!(locked.retained.len(), 2);
-    assert!(old.join("objects/retained").is_file());
-    assert!(
-        old.join("plan-workspaces/session/plan/files/retained.rs")
-            .is_file()
-    );
-    assert_persistent_settings()?;
     drop(store);
-
-    let partial = clear(root.path())?;
-    assert!(partial.current_cleared);
-    assert_eq!(partial.removed, vec![directory(root.path())]);
-    assert_eq!(partial.retained.len(), 1);
-    assert!(old.join("objects/retained").is_file());
-    assert!(
-        old.join("plan-workspaces/session/plan/files/retained.rs")
-            .is_file()
-    );
-    assert_eq!(pins.load("mock")?, vec!["chosen-model"]);
-    assert_persistent_settings()?;
-    drop(old_owner);
-    let complete = clear(root.path())?;
-    assert!(complete.retained.is_empty());
-    assert!(!old.exists());
-    assert_persistent_settings()?;
+    assert!(forge_harness::storage::state::clear(root.path())?.current_cleared);
     let fresh = SqliteStore::open(root.path())?;
-    assert!(fresh.load_session("session")?.is_none());
     let reopened = forge_harness::settings::SettingsStore::open(root.path())?;
     let after = reopened.get("workspace", "session", "mock")?;
     assert_eq!(
         serde_json::to_value((&after.desired, &after.provider, after.revision))?,
         captured_settings
     );
-    assert_eq!(pins.load("mock")?, vec!["chosen-model"]);
     assert_eq!(
         serde_json::to_value(fresh.load_preference("workspace", "mock")?.unwrap())?,
         serde_json::to_value(preference)?
@@ -348,38 +361,10 @@ fn incompatible_settings_report_their_cause_without_reset() -> Result<()> {
 
 #[test]
 fn runtime_plan_evidence_preserves_ownership_and_original_admission_order() -> Result<()> {
-    use forge_harness::plan::{
-        PlanAudit, PlanDeviation, PlanDeviationDisposition, PlanDeviationKind, PlanResolutionKind,
-        PlanResolutionRecord, PlanTaskSummary, PlanTestSummary,
-    };
-
+    use forge_harness::plan::{PlanDeviation, PlanDeviationDisposition, PlanResolutionKind};
     let directory = tempfile::tempdir()?;
-    let workspace = directory.path().to_string_lossy();
-    let mut store = SqliteStore::open(directory.path())?;
-    store.save_session(&session("owner", &workspace)?)?;
-    store.save_session(&session("foreign", &workspace)?)?;
-    assert!(store.list_plan_deviation("owner")?.is_empty());
-    assert!(store.list_plan_audit("owner")?.is_empty());
-    assert!(store.list_plan_resolution("owner")?.is_empty());
-    store.save_plan(&draft("plan", "owner")?)?;
-    store.save_plan(&draft("foreign-plan", "foreign")?)?;
-    store.save_plan_execution(&execution("owner", "plan")?)?;
-
-    let mut deviation = PlanDeviation {
-        id: "first".into(),
-        plan_id: "plan".into(),
-        execution_id: "execution".into(),
-        kind: PlanDeviationKind::Scope,
-        disposition: PlanDeviationDisposition::Pending,
-        summary: "Scope change".into(),
-        reason: "Observed constraint".into(),
-        task_path: None,
-        subtask_path: None,
-        affected_paths: Vec::new(),
-        proposed_changes: Default::default(),
-        created_at_ms: 2,
-        resolved_at_ms: None,
-    };
+    let mut store = plan_execution_store(directory.path())?;
+    let mut deviation = pending_deviation();
     assert!(store.save_plan_deviation("foreign", &deviation).is_err());
     store.save_plan_deviation("owner", &deviation)?;
     store.save_plan_deviation(
@@ -404,12 +389,77 @@ fn runtime_plan_evidence_preserves_ownership_and_original_admission_order() -> R
             .is_err()
     );
 
+    complete_audit(&mut store, deviation.id)?;
+    drop(store);
+
+    let reopened = SqliteStore::open(directory.path())?;
+    let deviations = reopened.list_plan_deviation("owner")?;
+    assert_eq!(
+        deviations
+            .iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    assert_eq!(
+        deviations[0].disposition,
+        PlanDeviationDisposition::UserApproved
+    );
+    assert_eq!(reopened.list_plan_audit("owner")?[0].passed_tests, 1);
+    assert_eq!(
+        reopened.list_plan_resolution("owner")?[0].kind,
+        PlanResolutionKind::Completed
+    );
+    assert!(reopened.list_plan_deviation("foreign")?.is_empty());
+    assert_eq!(reopened.list_plan_audit("owner")?.len(), 1);
+    assert_eq!(reopened.list_plan_resolution("owner")?.len(), 1);
+    Ok(())
+}
+
+fn plan_execution_store(directory: &std::path::Path) -> Result<SqliteStore> {
+    let workspace = directory.to_string_lossy();
+    let mut store = SqliteStore::open(directory)?;
+    store.save_session(&session("owner", &workspace)?)?;
+    store.save_session(&session("foreign", &workspace)?)?;
+    assert!(store.list_plan_deviation("owner")?.is_empty());
+    assert!(store.list_plan_audit("owner")?.is_empty());
+    assert!(store.list_plan_resolution("owner")?.is_empty());
+    store.save_plan(&draft("plan", "owner")?)?;
+    store.save_plan(&draft("foreign-plan", "foreign")?)?;
+    store.save_plan_execution(&execution("owner", "plan")?)?;
+
+    Ok(store)
+}
+
+fn pending_deviation() -> forge_harness::plan::PlanDeviation {
+    use forge_harness::plan::{PlanDeviation, PlanDeviationDisposition, PlanDeviationKind};
+    PlanDeviation {
+        id: "first".into(),
+        plan_id: "plan".into(),
+        execution_id: "execution".into(),
+        kind: PlanDeviationKind::Scope,
+        disposition: PlanDeviationDisposition::Pending,
+        summary: "Scope change".into(),
+        reason: "Observed constraint".into(),
+        task_path: None,
+        subtask_path: None,
+        affected_paths: Vec::new(),
+        proposed_changes: Default::default(),
+        created_at_ms: 2,
+        resolved_at_ms: None,
+    }
+}
+
+fn complete_audit(store: &mut SqliteStore, deviation_id: String) -> Result<()> {
+    use forge_harness::plan::{
+        PlanAudit, PlanResolutionKind, PlanResolutionRecord, PlanTaskSummary, PlanTestSummary,
+    };
     let audit = PlanAudit {
         id: "audit".into(),
         plan_id: "plan".into(),
         execution_id: "execution".into(),
         task: Vec::new(),
-        deviation_ids: vec![deviation.id.clone()],
+        deviation_ids: vec![deviation_id.clone()],
         unplanned_paths: Vec::new(),
         unchanged_planned_paths: Vec::new(),
         passed_tests: 1,
@@ -439,35 +489,12 @@ fn runtime_plan_evidence_preserves_ownership_and_original_admission_order() -> R
             skipped: 0,
             not_run: 0,
         },
-        deviation_ids: vec![deviation.id],
+        deviation_ids: vec![deviation_id],
         audit_id: audit.id,
         resolved_at_ms: 6,
     };
     store.save_plan_resolution(&resolution)?;
     store.save_plan_resolution(&resolution)?;
-    drop(store);
-
-    let reopened = SqliteStore::open(directory.path())?;
-    let deviations = reopened.list_plan_deviation("owner")?;
-    assert_eq!(
-        deviations
-            .iter()
-            .map(|record| record.id.as_str())
-            .collect::<Vec<_>>(),
-        ["first", "second"]
-    );
-    assert_eq!(
-        deviations[0].disposition,
-        PlanDeviationDisposition::UserApproved
-    );
-    assert_eq!(reopened.list_plan_audit("owner")?[0].passed_tests, 1);
-    assert_eq!(
-        reopened.list_plan_resolution("owner")?[0].kind,
-        PlanResolutionKind::Completed
-    );
-    assert!(reopened.list_plan_deviation("foreign")?.is_empty());
-    assert_eq!(reopened.list_plan_audit("owner")?.len(), 1);
-    assert_eq!(reopened.list_plan_resolution("owner")?.len(), 1);
     Ok(())
 }
 

@@ -27,16 +27,20 @@ fn published_categories_match_constructible_contracts() {
     let config = AdapterConfig::Script(ScriptAdapterConfig {
         command: vec!["nu".into(), "--stdin".into(), "adapter.nu".into()],
     });
+    let adapters = [
+        ("script", config),
+        (
+            "rust_nextest",
+            AdapterConfig::RustNextest(RustNextestOptions::default()),
+        ),
+        (
+            "rust_format",
+            AdapterConfig::RustFormat(RustFormatOptions::default()),
+        ),
+        ("vitest", AdapterConfig::Vitest),
+    ];
     let entries = catalog();
-    assert_eq!(entries.len(), 4);
-    let supports = |kind, category| {
-        entries
-            .iter()
-            .find(|entry| entry.kind == kind)
-            .unwrap()
-            .categories
-            .contains(&category)
-    };
+    assert_eq!(entries.len(), adapters.len());
     for category in [
         CheckCategory::TypeCheck,
         CheckCategory::Test,
@@ -45,29 +49,13 @@ fn published_categories_match_constructible_contracts() {
         CheckCategory::Build,
         CheckCategory::Custom,
     ] {
-        assert_eq!(
-            build(&config, category).is_ok(),
-            supports("script", category)
-        );
-        assert_eq!(
-            build(
-                &AdapterConfig::RustNextest(RustNextestOptions::default()),
-                category
-            )
-            .is_ok(),
-            supports("rust_nextest", category)
-        );
-        assert_eq!(
-            build(
-                &AdapterConfig::RustFormat(RustFormatOptions::default()),
-                category
-            )
-            .is_ok(),
-            supports("rust_format", category)
-        );
-        assert_eq!(
-            build(&AdapterConfig::Vitest, category).is_ok(),
-            supports("vitest", category)
-        );
+        for (kind, config) in &adapters {
+            let entry = entries.iter().find(|entry| entry.kind == *kind).unwrap();
+            assert_eq!(
+                build(config, category).is_ok(),
+                entry.categories.contains(&category),
+                "{kind} {category:?}"
+            );
+        }
     }
 }

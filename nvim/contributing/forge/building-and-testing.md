@@ -56,7 +56,12 @@ For host behavior, import `forge_test::prelude::*` and open a session with
 `let mut test = Test::new().await?`. Queue the mock provider's next reply with
 `test.provider().respond("Done").await?`. For a turn that invokes a tool, use
 `test.provider().turn([step::run_check("first"), step::response("Started")]).await?`.
-Submitting a prompt triggers those actions. To check that a follow-up stays
+Use `let exchange = test.chat("Review").await?` to submit and wait for that input's
+saved exchange. Use `test.submit` and `test.settled` separately when the case needs
+to observe or interrupt an active turn. For provider handoffs, register a named
+peer with `providers.record_turns("claude", "alternate-model")?` before opening
+the session, then inspect the peer's received requests after `test.fork_to("claude")`
+and the child prompt. To check that a follow-up stays
 editable across a continuation, call `let input = test.queue("Follow up").await?`
 and then `test.withdraw(input).await?` after the continuation. Withdrawal uses the
 original message revision. Use `test.client` for raw service requests.

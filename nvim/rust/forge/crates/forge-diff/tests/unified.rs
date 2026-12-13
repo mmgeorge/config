@@ -5,6 +5,59 @@ use forge_diff::raw::compute_hunks;
 use forge_diff::unified::{write_file_header, write_unified};
 use forge_syntax::source::{Representation, SourcePair, SourceVersion};
 
+fn unified_patch(before: &str, after: &str) -> Vec<u8> {
+    let diff = compute_hunks(SourcePair {
+        old: SourceVersion::new(before.as_bytes().to_vec(), Representation::Raw).unwrap(),
+        new: SourceVersion::new(after.as_bytes().to_vec(), Representation::Raw).unwrap(),
+    });
+    let mut patch = Vec::new();
+    write_file_header("a/source name 雪.txt", "b/source name 雪.txt", &mut patch).unwrap();
+    if before.is_empty() {
+        patch.extend_from_slice(b"new file mode 100644\n");
+    } else if after.is_empty() {
+        patch.extend_from_slice(b"deleted file mode 100644\n");
+    }
+    write_unified(
+        &diff,
+        if before.is_empty() {
+            "/dev/null"
+        } else {
+            "a/source name 雪.txt"
+        },
+        if after.is_empty() {
+            "/dev/null"
+        } else {
+            "b/source name 雪.txt"
+        },
+        3,
+        &mut patch,
+    )
+    .unwrap();
+    patch
+}
+
+fn git_apply(root: &std::path::Path, patch: &[u8], reverse: bool) {
+    let mut command = Command::new("git");
+    command.arg("apply").arg("--whitespace=nowarn");
+    if reverse {
+        command.arg("--reverse");
+    }
+    let mut child = command
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(patch).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "reverse={reverse}: {}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(patch)
+    );
+}
+
 #[test]
 fn git_applies_and_reverses_exact_unified_bytes_including_crlf_and_missing_newlines() {
     let separated_old = (0..30)
@@ -25,63 +78,13 @@ fn git_applies_and_reverses_exact_unified_bytes_including_crlf_and_missing_newli
         (large_old.as_str(), large_new.as_str()),
     ] {
         let directory = tempfile::tempdir().unwrap();
-        let initialized = Command::new("git")
-            .args(["init", "--quiet"])
-            .current_dir(directory.path())
-            .output()
-            .unwrap();
-        assert!(initialized.status.success());
         let path = directory.path().join("source name 雪.txt");
         if !before.is_empty() {
             std::fs::write(&path, before).unwrap();
         }
-        let diff = compute_hunks(SourcePair {
-            old: SourceVersion::new(before.as_bytes().to_vec(), Representation::Raw).unwrap(),
-            new: SourceVersion::new(after.as_bytes().to_vec(), Representation::Raw).unwrap(),
-        });
-        let mut patch = Vec::new();
-        write_file_header("a/source name 雪.txt", "b/source name 雪.txt", &mut patch).unwrap();
-        if before.is_empty() {
-            patch.extend_from_slice(b"new file mode 100644\n");
-        } else if after.is_empty() {
-            patch.extend_from_slice(b"deleted file mode 100644\n");
-        }
-        write_unified(
-            &diff,
-            if before.is_empty() {
-                "/dev/null"
-            } else {
-                "a/source name 雪.txt"
-            },
-            if after.is_empty() {
-                "/dev/null"
-            } else {
-                "b/source name 雪.txt"
-            },
-            3,
-            &mut patch,
-        )
-        .unwrap();
+        let patch = unified_patch(before, after);
         for reverse in [false, true] {
-            let mut command = Command::new("git");
-            command.arg("apply").arg("--whitespace=nowarn");
-            if reverse {
-                command.arg("--reverse");
-            }
-            let mut child = command
-                .current_dir(directory.path())
-                .stdin(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            child.stdin.take().unwrap().write_all(&patch).unwrap();
-            let output = child.wait_with_output().unwrap();
-            assert!(
-                output.status.success(),
-                "reverse={reverse}, before={before:?}, after={after:?}: {}\n{}",
-                String::from_utf8_lossy(&output.stderr),
-                String::from_utf8_lossy(&patch)
-            );
+            git_apply(directory.path(), &patch, reverse);
             let expected = if reverse { before } else { after };
             if expected.is_empty() {
                 assert!(!path.exists());

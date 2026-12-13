@@ -1087,8 +1087,7 @@ fn report_score(session: &RunSession);
     }
 
     /// Validate provided Algorithms without inferring classification from baseline file identity.
-    #[test]
-    fn behavior_classification_belongs_to_the_authored_block() {
+    fn renamed_design(algorithm: &str, change: &str) -> DeclarationDesign {
         let mut design = DeclarationDesign::scratch(std::collections::BTreeMap::from([(
             "renamed.rs".into(),
             "pub fn existing();\npub fn modified();\npub fn unchanged();\n".into(),
@@ -1107,23 +1106,21 @@ fn report_score(session: &RunSession);
         design.parsed_mut().unwrap().proposed_calls.insert(
             "renamed.rs".into(),
             vec![
-                body("existing", "return none"),
+                body("existing", algorithm),
                 FunctionBody {
                     owner: "modified".into(),
-                    behavior: Some(FunctionBehavior::Change(
-                        "- return old\n+ return new".into(),
-                    )),
+                    behavior: Some(FunctionBehavior::Change(change.into())),
                 },
             ],
         );
-        assert!(validate_behaviors(&design).unwrap().is_empty());
         design
-            .parsed_mut()
-            .unwrap()
-            .proposed_calls
-            .get_mut("renamed.rs")
-            .unwrap()[1]
-            .behavior = Some(FunctionBehavior::Change(String::new()));
+    }
+
+    #[test]
+    fn behavior_classification_belongs_to_the_authored_block() {
+        let valid = renamed_design("return none", "- return old\n+ return new");
+        assert!(validate_behaviors(&valid).unwrap().is_empty());
+        let design = renamed_design("return none", "");
         assert!(
             validate_behaviors(&design)
                 .unwrap()
@@ -1133,21 +1130,11 @@ fn report_score(session: &RunSession);
                         && diagnostic.reference == "modified"
                 )
         );
-        design
-            .parsed_mut()
-            .unwrap()
-            .proposed_calls
-            .get_mut("renamed.rs")
-            .unwrap()[1]
-            .behavior = Some(FunctionBehavior::Change(
-            "Preserve the caller contract.".into(),
-        ));
-        design
-            .parsed_mut()
-            .unwrap()
-            .proposed_calls
-            .get_mut("renamed.rs")
-            .unwrap()[0] = body("existing", "prose is not a statement");
+    }
+
+    #[test]
+    fn invalid_algorithm_and_prose_change_report_their_own_syntax_errors() {
+        let design = renamed_design("prose is not a statement", "Preserve the caller contract.");
         let diagnostics = validate_behaviors(&design).unwrap();
         assert!(!diagnostics.is_empty());
         assert!(

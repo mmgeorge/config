@@ -53,6 +53,7 @@ A file that must reload itself in a fresh editor starts a child with `MiniTest.n
 
 | Helper | Use |
 | --- | --- |
+| `isolation.lua` | Use `isolation.drain_scheduled_work()` before checking that a queued callback had no effect. It runs pending `vim.schedule` callbacks and the work they schedule. For a positive outcome wait for the specific condition. Drive timers with a mock clock. |
 | `wait.lua` | `wait_until(condition, message, { timeout_ms, errors, context })` polls every 5 ms for at most 1000 ms by default and fails with `message`. It fails fast when the `errors` list is non-empty and appends `context()` to the failure. Keep `timeout_ms` at or below 4000, because each case is killed at five seconds. |
 | `buffer.lua` | It reads and writes whole buffers through `lines`, `text`, and `set`, reads one-based rows through `line`, creates `scratch` buffers, and finds the row containing some text through `find_row`. Files with a local `buffer` variable load it as `buffer_support`. |
 | `keymap.lua` | `invoke` runs a mapping's Lua callback in the current window, resolving a buffer-local mapping in `buffer`. `get` asserts that a mapping exists, `find` returns nil when it does not, and `feed` types keys through `vim.keycode`. |

@@ -119,7 +119,13 @@ async fn stop_requires_an_explicit_resume_and_keeps_queued_text_in_recall_only()
     let store = &test.store;
     client.hold_turn(session).await?;
     let queue = client.queue(session, "queued", "Keep this queued").await?;
-    assert!(queue["messages"].as_array().context("missing queue")?.iter().any(|input| input["id"] == "queued"));
+    assert!(
+        queue["messages"]
+            .as_array()
+            .context("missing queue")?
+            .iter()
+            .any(|input| input["id"] == "queued")
+    );
     let stopped = client
         .call(Some(session), "session.active.stop", json!({}))
         .await?;
@@ -130,7 +136,8 @@ async fn stop_requires_an_explicit_resume_and_keeps_queued_text_in_recall_only()
     let exchanges = store.list_exchange(session)?;
     assert_eq!(exchanges.len(), 1);
     assert_eq!(exchanges[0].state(), ExchangeState::Cancelled);
-    client.state(session)
+    client
+        .state(session)
         .await
         .expect_err("a late read must not reopen a stopped session");
     let listed = client
@@ -214,7 +221,8 @@ async fn continue_without_a_workflow_rejects_the_latest_exchange() -> Result<()>
     test.chat("An ordinary prompt").await?;
     let session = &test.session;
     let store = &test.store;
-    let result = test.client
+    let result = test
+        .client
         .request(
             Some(session),
             "session.active.question.continue",

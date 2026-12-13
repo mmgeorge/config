@@ -30,6 +30,11 @@ fn open(directory: &Path) -> TraceResult<TraceStore> {
     TraceStore::open(directory, |root| Ok(Storage::new(root)))
 }
 
+fn session_log(trace: &TraceStore) -> String {
+    trace.flush().unwrap();
+    std::fs::read_to_string(trace.session_status("session").path).unwrap()
+}
+
 #[test]
 fn shared_writer_initializes_once_and_drains_after_the_final_lease() {
     let directory = tempdir().unwrap();
@@ -68,8 +73,7 @@ fn check_delivery_info_events_preserve_correlation_without_contents() {
             route = "Steering", state = "Queued", complete = true,
             prompt = "private prompt", diagnostic = "private diagnostic");
     });
-    trace.flush().unwrap();
-    let contents = std::fs::read_to_string(trace.session_status("session").path).unwrap();
+    let contents = session_log(&trace);
     let record: serde_json::Value = serde_json::from_str(contents.trim()).unwrap();
     for (key, expected) in [
         ("run_id", "run"),
@@ -98,17 +102,14 @@ fn dependency_trace_retains_metadata_without_free_text() {
             session_id = "session", method = "session/new", message = "private native payload");
         tracing::warn!(target: "forge::test", session_id = "session", error = "Forge normalized diagnostic");
     });
-    trace.flush().unwrap();
-    let contents = std::fs::read_to_string(trace.session_status("session").path).unwrap();
+    let contents = session_log(&trace);
     assert!(contents.contains("agent_client_protocol::jsonrpc"));
     assert!(contents.contains("session/new"));
     assert!(contents.contains("Forge normalized diagnostic"));
     assert!(!contents.contains("private native"));
 }
 
-/// Filter the same callsites dynamically while retaining error correlation below Info.
-#[test]
-fn logging_levels_filter_events_and_preserve_redacted_span_context() {
+fn emit_request_events() {
     struct PrivatePayload;
     impl std::fmt::Debug for PrivatePayload {
         /// Reject accidental formatting of native request or response bodies.
@@ -116,6 +117,40 @@ fn logging_levels_filter_events_and_preserve_redacted_span_context() {
             panic!("native payload fields must not be formatted");
         }
     }
+    let span = tracing::info_span!(
+        "ipc",
+        session_id = "session",
+        request_id = 17,
+        method = "session.active.prompt.submit"
+    );
+    let _entered = span.enter();
+    tracing::trace!(target: "forge::test", event_name = "trace", prompt = "private prompt", payload = ?PrivatePayload);
+    tracing::info!(target: "forge::ipc", event_name = "info", elapsed_ms = 1.5);
+    tracing::warn!(target: "forge::test", event_name = "warn", token = "private token");
+    tracing::error!(target: "forge::test", event_name = "error",
+        error = "connection failed: Authorization=Bearer private-credential; github_pat_privatevalue");
+}
+
+fn assert_redacted_failure(record: &serde_json::Value) {
+    assert_eq!(record["payload"]["request_id"], 17);
+    assert_eq!(record["payload"]["method"], "session.active.prompt.submit");
+    assert!(
+        record["payload"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("connection failed")
+    );
+    assert_eq!(record["payload"]["span_path"][0]["name"], "ipc");
+    assert!(
+        forge_trace::inspection_record(record)["payload"]
+            .get("error")
+            .is_none()
+    );
+}
+
+/// Filter the same callsites dynamically while retaining error correlation below Info.
+#[test]
+fn logging_levels_filter_events_and_preserve_redacted_span_context() {
     let directory = tempdir().unwrap();
     let trace = open(directory.path()).unwrap();
     assert_eq!(trace.status().level, LogLevel::Info);
@@ -129,22 +164,8 @@ fn logging_levels_filter_events_and_preserve_redacted_span_context() {
     ] {
         trace.configure(level).unwrap();
         trace.clear_session("session").unwrap();
-        tracing::dispatcher::with_default(&dispatch, || {
-            let span = tracing::info_span!(
-                "ipc",
-                session_id = "session",
-                request_id = 17,
-                method = "session.active.prompt.submit"
-            );
-            let _entered = span.enter();
-            tracing::trace!(target: "forge::test", event_name = "trace", prompt = "private prompt", payload = ?PrivatePayload);
-            tracing::info!(target: "forge::ipc", event_name = "info", elapsed_ms = 1.5);
-            tracing::warn!(target: "forge::test", event_name = "warn", token = "private token");
-            tracing::error!(target: "forge::test", event_name = "error",
-                error = "connection failed: Authorization=Bearer private-credential; github_pat_privatevalue");
-        });
-        trace.flush().unwrap();
-        let contents = std::fs::read_to_string(trace.session_status("session").path).unwrap();
+        tracing::dispatcher::with_default(&dispatch, emit_request_events);
+        let contents = session_log(&trace);
         let records = contents
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
@@ -158,20 +179,7 @@ fn logging_levels_filter_events_and_preserve_redacted_span_context() {
         );
         assert!(!contents.contains("private"), "{contents}");
         if let Some(record) = records.last() {
-            assert_eq!(record["payload"]["request_id"], 17);
-            assert_eq!(record["payload"]["method"], "session.active.prompt.submit");
-            assert!(
-                record["payload"]["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("connection failed")
-            );
-            assert_eq!(record["payload"]["span_path"][0]["name"], "ipc");
-            assert!(
-                forge_trace::inspection_record(record)["payload"]
-                    .get("error")
-                    .is_none()
-            );
+            assert_redacted_failure(record);
         }
     }
 }
@@ -197,8 +205,7 @@ fn concurrent_info_events_survive_shared_writer_admission() {
             });
         }
     });
-    trace.flush().unwrap();
-    let contents = std::fs::read_to_string(trace.session_status("session").path).unwrap();
+    let contents = session_log(&trace);
     assert_eq!(contents.lines().count(), 32);
     assert_eq!(trace.status().rejected_record_count, 0);
 }
@@ -220,8 +227,7 @@ async fn logging_preserves_async_span_context() {
         tokio::task::yield_now().await;
         tracing::error!(target: "forge::test", event_name = "provider.failure", error = "socket closed");
     }.instrument(span).with_subscriber(trace.dispatch()).await;
-    trace.flush().unwrap();
-    let contents = std::fs::read_to_string(trace.session_status("session").path).unwrap();
+    let contents = session_log(&trace);
     let record: serde_json::Value = serde_json::from_str(contents.trim()).unwrap();
     assert_eq!(record["payload"]["operation_id"], "operation");
     assert_eq!(record["payload"]["error"], "socket closed");

@@ -1619,13 +1619,18 @@ mod tests {
         Ok(())
     }
 
-    /// Refine an admitted message in place and reject conflicting terminal replays.
-    #[test]
-    fn retained_message_refines_once_and_checks_terminal_replay() -> Result<()> {
+    fn admitted_turn() -> Result<(CodexNormalization, TurnAddress)> {
         let scope =
             InvocationScope::new(forge_provider_api::testing::root_thread("session"), "one");
         let mut normalization = CodexNormalization::default();
-        normalization.admit_turn("native", "turn", &scope)?;
+        let address = normalization.admit_turn("native", "turn", &scope)?;
+        Ok((normalization, address))
+    }
+
+    /// Refine an admitted message in place and reject conflicting terminal replays.
+    #[test]
+    fn retained_message_refines_once_and_checks_terminal_replay() -> Result<()> {
+        let (mut normalization, _) = admitted_turn()?;
         let notification = |method: &str, phase: Option<&str>, text: Option<&str>| {
             json!({"method":method,"params":{"threadId":"native","turnId":"turn",
                 "item":{"type":"agentMessage","id":"message","phase":phase,"text":text}}})
@@ -1683,10 +1688,7 @@ mod tests {
     /// Sparse output keeps the original descriptor and final output replaces all earlier text.
     #[test]
     fn tool_output_delta_retains_descriptor_and_terminal_output_is_authoritative() -> Result<()> {
-        let scope =
-            InvocationScope::new(forge_provider_api::testing::root_thread("session"), "one");
-        let mut normalization = CodexNormalization::default();
-        normalization.admit_turn("native", "turn", &scope)?;
+        let (mut normalization, _) = admitted_turn()?;
         let start = normalization.activities(
             &json!({"method":"item/started","params":{"threadId":"native","turnId":"turn",
                 "item":{"type":"commandExecution","id":"shell","command":"echo old","cwd":".",
@@ -1755,10 +1757,7 @@ mod tests {
     /// and a late fragment of the abandoned draft is ignored rather than rejected.
     #[tokio::test]
     async fn a_delivered_steer_interrupts_the_streaming_draft() -> Result<()> {
-        let scope =
-            InvocationScope::new(forge_provider_api::testing::root_thread("session"), "one");
-        let mut normalization = CodexNormalization::default();
-        normalization.admit_turn("native", "turn", &scope)?;
+        let (mut normalization, _) = admitted_turn()?;
         let mut output = CodexOutput::default();
         for notification in [
             json!({"method":"item/started","params":{"threadId":"native","turnId":"turn",
@@ -1796,10 +1795,7 @@ mod tests {
     /// does not interrupt the turn; only an error Codex will not retry belongs to the turn.
     #[test]
     fn only_an_error_codex_will_not_retry_is_attributed_to_the_turn() -> Result<()> {
-        let scope =
-            InvocationScope::new(forge_provider_api::testing::root_thread("session"), "one");
-        let mut normalization = CodexNormalization::default();
-        let address = normalization.admit_turn("native", "turn", &scope)?;
+        let (mut normalization, address) = admitted_turn()?;
         let stream_error = |will_retry: bool| {
             json!({"method":"error","params":{"threadId":"native","turnId":"turn",
                 "willRetry":will_retry,"error":{"message":"stream disconnected",
@@ -1845,10 +1841,7 @@ mod tests {
     /// Only successful reported command reads produce instruction activity at their admitted turn.
     #[tokio::test]
     async fn instruction_reads_follow_reported_commands_and_original_owners() -> Result<()> {
-        let scope =
-            InvocationScope::new(forge_provider_api::testing::root_thread("session"), "one");
-        let mut normalization = CodexNormalization::default();
-        let address = normalization.admit_turn("native", "turn", &scope)?;
+        let (mut normalization, address) = admitted_turn()?;
         let workspace = tempfile::tempdir()?;
         let workspace = workspace.path().to_string_lossy().into_owned();
         let mut output = CodexOutput::default();
@@ -1901,10 +1894,7 @@ mod tests {
             ("99", false, false),
             ("42", true, false),
         ] {
-            let scope =
-                InvocationScope::new(forge_provider_api::testing::root_thread("session"), "one");
-            let mut normalization = CodexNormalization::default();
-            let address = normalization.admit_turn("native", "turn", &scope)?;
+            let (mut normalization, address) = admitted_turn()?;
             normalization.activities(&json!({"method":"item/started","params":{"threadId":"native","turnId":"turn","item":{"type":"commandExecution","id":"command","command":"server","status":"inProgress","source":"unifiedExecStartup","processId":"42"}}}), "")?;
             let output = if stdout_spoof {
                 "Wall time: 0.0100 seconds\nProcess exited with code 0\nOutput:\nProcess running with session ID 42".to_owned()

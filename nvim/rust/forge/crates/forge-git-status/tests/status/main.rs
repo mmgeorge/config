@@ -745,10 +745,20 @@ async fn count_pages_separate_staged_and_worktree_sources_and_reject_stale_handl
     assert_eq!(page[0].target.id, staged.id);
 }
 
+async fn load_counts(
+    service: &StatusService,
+    document: &DocumentId,
+    file: &StatusFile,
+) -> StatusStatistics {
+    let target = forge_git_status::protocol::CountTarget {
+        id: file.id,
+        generation: file.generation,
+    };
+    service.line_counts(document, vec![target]).await.unwrap()[0].stats
+}
+
 #[tokio::test]
 async fn collapsed_stage_move_keeps_requested_counts() {
-    use forge_git_status::protocol::CountTarget;
-
     let exact = StatusStatistics::Exact {
         added: 1,
         deleted: 1,
@@ -761,17 +771,7 @@ async fn collapsed_stage_move_keeps_requested_counts() {
             .await
             .unwrap();
         let unstaged = file(&snapshot, "sample.txt", Some(StatusSection::Unstaged));
-        let counts = service
-            .line_counts(
-                &id,
-                vec![CountTarget {
-                    id: unstaged.id,
-                    generation: unstaged.generation,
-                }],
-            )
-            .await
-            .unwrap();
-        assert_eq!(counts[0].stats, exact);
+        assert_eq!(load_counts(&service, &id, unstaged).await, exact);
         assert_eq!(
             service.snapshot(&id).await.unwrap().revision,
             snapshot.revision
@@ -817,31 +817,19 @@ async fn collapsed_stage_move_keeps_requested_counts() {
 #[tokio::test]
 async fn collapsed_stage_move_expires_counts_when_git_stages_different_bytes() {
     use forge_git::{RepositoryPath, writer::GitWriteAction};
-    use forge_git_status::protocol::CountTarget;
-
     let (directory, service, store, writer) = fixture().await;
     let root = directory.path();
     let id = DocumentId("changed-stage-counts".into());
     let snapshot = service.open(id.clone(), root.to_owned()).await.unwrap();
     let unstaged = file(&snapshot, "sample.txt", Some(StatusSection::Unstaged));
-    let counts = service
-        .line_counts(
-            &id,
-            vec![CountTarget {
-                id: unstaged.id,
-                generation: unstaged.generation,
-            }],
-        )
-        .await
-        .unwrap();
+    let original = load_counts(&service, &id, unstaged).await;
     assert_eq!(
-        counts[0].stats,
+        original,
         StatusStatistics::Exact {
             added: 1,
             deleted: 1
         }
     );
-
     let repository = store.open(root.to_owned()).await.unwrap().unwrap();
     let blocker = writer
         .reserve(
@@ -858,7 +846,7 @@ async fn collapsed_stage_move_expires_counts_when_git_stages_different_bytes() {
     let predicted = service.snapshot(&id).await.unwrap();
     assert_eq!(
         file(&predicted, "sample.txt", Some(StatusSection::Staged)).stats,
-        counts[0].stats
+        original
     );
     std::fs::write(root.join("sample.txt"), "new\nsecond line\n").unwrap();
     drop(blocker);
@@ -868,18 +856,8 @@ async fn collapsed_stage_move_expires_counts_when_git_stages_different_bytes() {
     let settled = service.snapshot(&id).await.unwrap();
     let staged = file(&settled, "sample.txt", Some(StatusSection::Staged));
     assert_eq!(staged.stats, StatusStatistics::Unknown);
-    let counts = service
-        .line_counts(
-            &id,
-            vec![CountTarget {
-                id: staged.id,
-                generation: staged.generation,
-            }],
-        )
-        .await
-        .unwrap();
     assert_eq!(
-        counts[0].stats,
+        load_counts(&service, &id, staged).await,
         StatusStatistics::Exact {
             added: 2,
             deleted: 1
@@ -1137,35 +1115,6 @@ async fn linked_status_diff_controls_publish_matching_bodies_and_protocol_fixtur
         );
     }
     let current = service.snapshot(&initial.document).await.unwrap();
-    let inherited = service
-        .open_comparison(
-            DocumentId("inherited-controls".into()),
-            directory.path().to_owned(),
-            forge_git::revision::comparison::ComparisonRequest {
-                reference: "HEAD".into(),
-                head: None,
-                worktree: false,
-                path: None,
-            },
-            current.diff_view,
-        )
-        .await
-        .unwrap();
-    assert_eq!(inherited.diff_view, current.diff_view);
-    let inherited_body = service
-        .demand(input(&inherited, "sample.rs", 1, "demand"))
-        .await
-        .unwrap()
-        .snapshot
-        .unwrap();
-    assert!(
-        inherited_body
-            .block
-            .iter()
-            .any(|block| !block.metadata.section.is_empty())
-    );
-    assert!(!rows(&inherited_body).join("\n").contains("hidden"));
-    assert!(service.close(&inherited.document));
     let public_full = service
         .change_diff_views(
             input(&current, "sample.rs", 5, "toggle_presentation"),
@@ -1188,11 +1137,61 @@ async fn linked_status_diff_controls_publish_matching_bodies_and_protocol_fixtur
             rows(&body(&service, &snapshot, file(&snapshot, "sample.rs", None)).await).join("\n");
         assert!(text.contains("private_"), "{text}");
     }
+    let fixture = serde_json::json!({
+        "initial": initial, "child_initial": child_initial, "full": [parent_full, child_full],
+        "semantic": semantic, "expanded": expanded, "public": public, "public_full": public_full, "all_full": all_full,
+    });
+    forge_test_support::protocol::assert_matches_recording("status-semantic.json", &fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn comparison_inherits_semantic_visibility_from_status() {
+    use forge_diff::visibility::DiffVisibility;
+    use forge_diff_view::view::{DiffPresentation, DiffViewOptions};
+    let (directory, service, _, _, _) = semantic_status_fixture(false).await;
+    let options = DiffViewOptions {
+        presentation: DiffPresentation::Semantic,
+        visibility: DiffVisibility::Public,
+    };
+    let inherited = service
+        .open_comparison(
+            DocumentId("inherited-controls".into()),
+            directory.path().to_owned(),
+            forge_git::revision::comparison::ComparisonRequest {
+                reference: "HEAD".into(),
+                head: None,
+                worktree: false,
+                path: None,
+            },
+            options,
+        )
+        .await
+        .unwrap();
+    assert_eq!(inherited.diff_view, options);
+    let inherited_body = service
+        .demand(input(&inherited, "sample.rs", 1, "demand"))
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap();
+    assert!(
+        inherited_body
+            .block
+            .iter()
+            .any(|block| !block.metadata.section.is_empty())
+    );
+    assert!(!rows(&inherited_body).join("\n").contains("hidden"));
+    assert!(service.close(&inherited.document));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_linked_document_cannot_partially_change_visibility() {
+    let (_directory, service, initial, _, _) = semantic_status_fixture(false).await;
     let current = service.snapshot(&initial.document).await.unwrap();
     assert!(
         service
             .change_diff_views(
-                input(&current, "sample.rs", 7, "toggle_visibility"),
+                input(&current, "sample.rs", 1, "toggle_visibility"),
                 vec![DocumentId("missing-related".into())]
             )
             .await
@@ -1202,9 +1201,4 @@ async fn linked_status_diff_controls_publish_matching_bodies_and_protocol_fixtur
         service.snapshot(&initial.document).await.unwrap().diff_view,
         current.diff_view
     );
-    let fixture = serde_json::json!({
-        "initial": initial, "child_initial": child_initial, "full": [parent_full, child_full],
-        "semantic": semantic, "expanded": expanded, "public": public, "public_full": public_full, "all_full": all_full,
-    });
-    forge_test_support::protocol::assert_matches_recording("status-semantic.json", &fixture);
 }

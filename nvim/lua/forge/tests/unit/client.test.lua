@@ -130,7 +130,7 @@ T["admission_queue"] = function()
   for index = 1, 5 do control("reentrant-queued-" .. index) end
   respond(writes[offset + 1])
   respond(writes[offset + 2])
-  vim.wait(50, function() return false end, 1)
+  wait_until(function() return #writes >= offset + 257 end, "registry lookup never reached the host")
   local active = 0
   for _, pending in pairs(client._client.pending) do
     if pending.admitted ~= false then active = active + 1 end
@@ -911,7 +911,7 @@ T["result_transfer"] = function()
   settled()
   assert(errors == 0 and received.body == body)
   complete(count, #encoded)
-  vim.wait(10, function() return false end, 1)
+  isolation.drain_scheduled_work()
   assert(calls == 1, "late completion duplicated a callback")
 
   start()
@@ -1139,12 +1139,13 @@ local function exit_inside_frame_recovers(windows)
   local client = require("forge.client")
   local builder = require("forge.builder")
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
-  local original_has = stub(vim.fn, "has", function(feature)
+  local original_has = vim.fn.has
+  stub(vim.fn, "has", function(feature)
     if feature == "win32" then return windows and 1 or 0 end
     return original_has(feature)
   end)
-  local original_system = stub(vim, "system", function(command, options, on_exit)
-    if command[1] ~= "taskkill" then return original_system(command, options, on_exit) end
+  stub(vim, "system", function(command, _, on_exit)
+    assert(command[1] == "taskkill", "unexpected process " .. vim.inspect(command))
     vim.schedule(function() on_exit({ code = 128, stdout = "", stderr = "ERROR: process not found" }) end)
     return { kill = function() end }
   end)

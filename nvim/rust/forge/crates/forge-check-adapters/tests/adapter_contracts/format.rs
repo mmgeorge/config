@@ -30,61 +30,18 @@ fn operation_and_coverage_determine_format_outcomes() {
     let dirty = r#"{"event":"file","path":"src/a.rs","status":"unformatted"}"#;
     let changed = r#"{"event":"file","path":"src/a.rs","status":"changed"}"#;
     let plan = r#"{"event":"plan","files":["src/a.rs","src/b.rs"]}"#;
+    use CheckState::{ConfigurationError, Failed, Passed};
+    use FormatOperation::{Apply, Check};
     for (operation, lines, exit, expected) in [
-        (
-            FormatOperation::Check,
-            vec![clean, complete],
-            0,
-            CheckState::Passed,
-        ),
-        (
-            FormatOperation::Apply,
-            vec![changed, complete],
-            0,
-            CheckState::Passed,
-        ),
-        (
-            FormatOperation::Check,
-            vec![dirty, complete],
-            0,
-            CheckState::Failed,
-        ),
-        (
-            FormatOperation::Check,
-            vec![clean, complete],
-            1,
-            CheckState::Failed,
-        ),
-        (
-            FormatOperation::Check,
-            vec![plan, clean, complete],
-            0,
-            CheckState::Failed,
-        ),
-        (
-            FormatOperation::Check,
-            vec![changed, complete],
-            0,
-            CheckState::ConfigurationError,
-        ),
-        (
-            FormatOperation::Apply,
-            vec![dirty, complete],
-            0,
-            CheckState::ConfigurationError,
-        ),
-        (
-            FormatOperation::Check,
-            vec![clean],
-            0,
-            CheckState::ConfigurationError,
-        ),
-        (
-            FormatOperation::Check,
-            vec![],
-            0,
-            CheckState::ConfigurationError,
-        ),
+        (Check, vec![clean, complete], 0, Passed),
+        (Apply, vec![changed, complete], 0, Passed),
+        (Check, vec![dirty, complete], 0, Failed),
+        (Check, vec![clean, complete], 1, Failed),
+        (Check, vec![plan, clean, complete], 0, Failed),
+        (Check, vec![changed, complete], 0, ConfigurationError),
+        (Apply, vec![dirty, complete], 0, ConfigurationError),
+        (Check, vec![clean], 0, ConfigurationError),
+        (Check, vec![], 0, ConfigurationError),
     ] {
         assert_eq!(
             result(operation, &lines, exit, false).state(),
@@ -92,6 +49,12 @@ fn operation_and_coverage_determine_format_outcomes() {
             "{operation:?} {lines:?}"
         );
     }
+}
+
+#[test]
+fn interrupted_format_keeps_reported_status_and_leaves_missing_files_unknown() {
+    let plan = r#"{"event":"plan","files":["src/a.rs","src/b.rs"]}"#;
+    let clean = r#"{"event":"file","path":"src/a.rs","status":"formatted"}"#;
     let interrupted = result(FormatOperation::Check, &[plan, clean], 1, true);
     assert_eq!(interrupted.state(), CheckState::Interrupted);
     assert_eq!(interrupted.files[0].status, Some(FormatStatus::Formatted));

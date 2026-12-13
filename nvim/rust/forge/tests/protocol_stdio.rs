@@ -187,3 +187,60 @@ async fn eof_cancels_active_producers_before_waiting_for_output_drainage() {
         "{cancelled}"
     );
 }
+
+async fn markdown_after_handshake(method: &str, params: Value) -> Value {
+    let mut host = HostProcess::start().await;
+    host.send(json!({"id":2,"method":method,"params":params}))
+        .await;
+    let response = host.response(2).await;
+    assert!(response.get("error").is_none(), "{response}");
+    host.send(json!({"id":3,"method":"host.shutdown","params":{}}))
+        .await;
+    let shutdown = host.read(false).await;
+    assert_eq!(shutdown["id"], 3);
+    assert!(host.process.wait().await.unwrap().success());
+    response["result"].clone()
+}
+
+#[tokio::test]
+async fn markdown_preview_uses_only_the_host_handshake() {
+    let result = markdown_after_handshake(
+        "markdown.preview",
+        json!({
+            "id": "preview:test", "generation": 9,
+            "source": "**See** [label](https://example.test) for $x^2$",
+            "width": { "columns": 40, "tabstop": 8 },
+        }),
+    )
+    .await;
+    assert_eq!(result["generation"], 9);
+    assert_eq!(result["block"]["id"], "preview:test");
+    assert_eq!(result["block"]["text"], json!(["See label for x^2"]));
+    assert_eq!(result["link"][0]["destination"], "https://example.test");
+    assert_eq!(
+        result["block"]["metadata"]["target"][0]["id"],
+        result["link"][0]["target"]
+    );
+}
+
+#[tokio::test]
+async fn markdown_source_style_uses_only_the_host_handshake() {
+    let result = markdown_after_handshake(
+        "markdown.source_style",
+        json!({
+            "id": "description:test", "generation": 7, "source": "# Title\nbody"
+        }),
+    )
+    .await;
+    assert_eq!(result["generation"], 7);
+    assert_eq!(result["block"]["id"], "description:test");
+    assert_eq!(result["block"]["text"], json!(["# Title", "body"]));
+    assert!(
+        result["block"]["metadata"]["conceal"]
+            .as_array()
+            .is_some_and(|conceal| conceal
+                .iter()
+                .any(|mark| mark["range"]["start"]["row"] == 0)),
+        "{result}"
+    );
+}

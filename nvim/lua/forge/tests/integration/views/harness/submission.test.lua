@@ -129,7 +129,8 @@ readline.createInterface({input:process.stdin}).on('line', line => {
       assert(#vim.fn.readfile(sent) == 1, "the provider received another prompt after losing the reply")
       local failed = assert(vim.iter(snapshot.messages):find(function(message) return message.delivery == "failed" end))
       local failure_text = failed.error or ""
-      assert(failure_text:find("provider TurnStart failed: Protocol", 1, true), failure_text)
+      -- The provider can report a sanitized transport message or its failure kind.
+      assert(failure_text:match("^provider TurnStart failed: %S"), failure_text)
       assert(not failure_text:find("session/prompt", 1, true), "native protocol detail escaped normalization: " .. failure_text)
       local status = state.presentation.status_view.buffer
       wait_until(function()

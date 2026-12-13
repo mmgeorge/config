@@ -217,7 +217,11 @@ async fn stopping_an_unsent_goal_resume_does_not_consume_future_attempts() -> Re
     test.shutdown().await
 }
 
-async fn connected_provider() -> Result<(Test, Arc<forge_test::provider::EventFixtureProvider>, Arc<AtomicUsize>)> {
+async fn connected_provider() -> Result<(
+    Test,
+    Arc<forge_test::provider::EventFixtureProvider>,
+    Arc<AtomicUsize>,
+)> {
     let providers = crate::MockProvider::default();
     let native = forge_test::provider::EventFixtureProvider::new(
         descriptor(),
@@ -252,7 +256,10 @@ async fn startup_and_first_prompt_share_one_native_binding() -> Result<()> {
         tokio::task::yield_now().await;
     }
     assert!(test.store.list_exchange(&test.session)?.is_empty());
-    assert_eq!(test.chat("Open the conversation").await?.state(), ExchangeState::Complete);
+    assert_eq!(
+        test.chat("Open the conversation").await?.state(),
+        ExchangeState::Complete
+    );
     assert_eq!(opens.load(Ordering::Acquire), 1);
     test.shutdown().await
 }
@@ -276,8 +283,12 @@ async fn idle_stop_keeps_terminal_updates_and_native_warnings_attached() -> Resu
             )),
         })
         .await?;
-    test.client.wait_for_frame(|event| event["payload"]["kind"] == "terminals_changed"
-        && event.to_string().contains("held-terminal")).await?;
+    test.client
+        .wait_for_frame(|event| {
+            event["payload"]["kind"] == "terminals_changed"
+                && event.to_string().contains("held-terminal")
+        })
+        .await?;
     test.client.cancel_turn(&test.session).await?;
     let tag = "Still attached after Stop";
     native_events
@@ -327,8 +338,17 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
     let submission = test.submit("Keep this submitted request").await?;
     // Complete submission before failing the provider's observation stream.
     release.notify_one();
-    test.client.wait_for_frame(|event| event.to_string().contains("native lifecycle observation is unavailable")).await?;
-    assert_eq!(test.settled(&submission).await?.state(), ExchangeState::Failed);
+    test.client
+        .wait_for_frame(|event| {
+            event
+                .to_string()
+                .contains("native lifecycle observation is unavailable")
+        })
+        .await?;
+    assert_eq!(
+        test.settled(&submission).await?.state(),
+        ExchangeState::Failed
+    );
     // The exchange close commits before the owner retracts the delivery.
     loop {
         let state = test.client.state(&test.session).await?;
@@ -352,14 +372,15 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
 }
 
 use forge_provider_api::{
-        FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
-        ProviderPhase,
-    };
+    FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
+    ProviderPhase,
+};
 
 fn configuration_provider() -> Result<Arc<forge_test::provider::EventFixtureProvider>> {
-    crate::with_models(forge_test::provider::EventFixtureProvider::new(descriptor(), |_, _, _, _| async {
-        panic!("model configuration must not dispatch a native prompt")
-    }))
+    crate::with_models(forge_test::provider::EventFixtureProvider::new(
+        descriptor(),
+        |_, _, _, _| async { panic!("model configuration must not dispatch a native prompt") },
+    ))
 }
 
 #[tokio::test]
@@ -411,19 +432,25 @@ async fn failed_catalog_preserves_settings_and_allows_a_retry() -> Result<()> {
     test.client
         .call(owner, "session.active.configure", change)
         .await?;
-    assert_eq!(test.client.state(&test.session).await?["session"]["effort"], "high");
+    assert_eq!(
+        test.client.state(&test.session).await?["session"]["effort"],
+        "high"
+    );
     test.shutdown().await
 }
 
 #[tokio::test]
-async fn rejected_configuration_preserves_settings_and_labels_an_invalidated_binding() -> Result<()> {
+async fn rejected_configuration_preserves_settings_and_labels_an_invalidated_binding() -> Result<()>
+{
     let providers = crate::MockProvider::default();
     let native = configuration_provider()?;
     providers.session(native.clone());
     let mut test = Test::new().provider(providers).await?;
     let owner = Some(test.session.as_str());
     let change = json!({"model":"fixture-model","effort":"high","session_policy":true});
-    test.client.call(owner, "session.active.configure", change).await?;
+    test.client
+        .call(owner, "session.active.configure", change)
+        .await?;
     for (disposition, message, code, reminder) in [
         (
             FailureDisposition::Unchanged,

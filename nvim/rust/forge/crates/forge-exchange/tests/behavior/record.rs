@@ -1,5 +1,7 @@
 use super::completed_event;
-use forge_exchange::turn::test_support::{NativeEvent, ObserveEvent as _, item_event, turn_event};
+use forge_exchange::turn::test_support::{
+    self, NativeEvent, ObserveEvent as _, item_event, turn_event,
+};
 use forge_exchange::*;
 use forge_provider_api::{
     AgentMessageRole, InspectableArguments, ItemCompletion, ItemEvent, ItemStart, ToolCompletion,
@@ -27,6 +29,44 @@ fn interaction() -> Exchange {
     exchange
 }
 
+fn started(name: &str) -> (Exchange, forge_provider_api::TurnAddress) {
+    let mut exchange = interaction();
+    exchange.resume(1).unwrap();
+    let address = running_turn(&mut exchange, name, 1);
+    (exchange, address)
+}
+
+fn finish_turn(exchange: &mut Exchange, address: &forge_provider_api::TurnAddress, at: i64) {
+    let outcome = forge_exchange::turn::TurnOutcome::Completed {
+        stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+    };
+    assert!(
+        exchange
+            .observe_event(&completed_event(address, outcome, at), at)
+            .unwrap()
+    );
+}
+
+fn completed_response(
+    exchange: &mut Exchange,
+    address: &forge_provider_api::TurnAddress,
+    id: &str,
+    text: &str,
+    at: i64,
+    pending: &[&str],
+) -> anyhow::Result<()> {
+    let NativeEvent { scope, event } =
+        test_support::message(address, id, Some(AgentMessageRole::Response), text);
+    exchange.observe_provider_evidence(
+        &scope,
+        &event,
+        at,
+        pending.iter().map(|id| (*id).to_owned()).collect(),
+    )?;
+    exchange.observe_event(&test_support::message_completed(address, id, text), at)?;
+    Ok(())
+}
+
 /// Reject a start at both writer failure boundaries and retry under the same invocation.
 #[test]
 fn rejected_start_restores_stop_flags_and_turn_indexes() -> anyhow::Result<()> {
@@ -34,7 +74,7 @@ fn rejected_start_restores_stop_flags_and_turn_indexes() -> anyhow::Result<()> {
     exchange.resume(1)?;
     exchange.cancellation_requested = true;
     exchange.stop_unrecorded_provider_work = true;
-    let address = forge_exchange::turn::test_support::address(&exchange, "first");
+    let address = test_support::address(&exchange, "first");
     let start = forge_provider_api::turn::TurnStarted::new(2);
     let before = serde_json::to_value(&exchange)?;
     for result in [
@@ -78,9 +118,8 @@ fn rejected_start_restores_stop_flags_and_turn_indexes() -> anyhow::Result<()> {
 /// editor exit ends that later turn, because the user cancelled nothing it did.
 #[test]
 fn new_turn_clears_the_cancellation_of_the_previous_turn() {
-    use forge_exchange::turn::TurnOutcome;
     let mut exchange = interaction();
-    let first = forge_exchange::turn::test_support::address(&exchange, "first");
+    let first = test_support::address(&exchange, "first");
     exchange.start_turn(first.clone(), 10).unwrap();
     exchange.cancellation_requested = true;
     exchange.start_turn(first.clone(), 10).unwrap();
@@ -88,19 +127,9 @@ fn new_turn_clears_the_cancellation_of_the_previous_turn() {
         exchange.cancellation_requested,
         "repeating the running turn's start forgot its cancellation"
     );
-    let completed = completed_event(
-        &first,
-        TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-        },
-        20,
-    );
-    assert!(exchange.observe_event(&completed, 20).unwrap());
+    finish_turn(&mut exchange, &first, 20);
     exchange
-        .start_turn(
-            forge_exchange::turn::test_support::address(&exchange, "second"),
-            30,
-        )
+        .start_turn(test_support::address(&exchange, "second"), 30)
         .unwrap();
     assert!(
         !exchange.cancellation_requested,
@@ -112,21 +141,22 @@ fn new_turn_clears_the_cancellation_of_the_previous_turn() {
 #[test]
 fn finalizing_exchange_retains_acknowledged_input_without_reopening() {
     let mut exchange = interaction();
-    let invocation = forge_exchange::turn::test_support::address(&exchange, "first").scope;
+    let invocation = test_support::address(&exchange, "first").scope;
     exchange.resume(10).unwrap();
     exchange
         .begin_finalization(ExchangeOutcome::Complete, 30)
         .unwrap();
-    let prompt = exchange
-        .append_acknowledged_input(
+    let acknowledge = |exchange: &mut Exchange, id: &str, text: &str, at| {
+        exchange.append_acknowledged_input(
             &invocation,
-            Some("late-steering".into()),
+            Some(id.into()),
             None,
-            InputIntent::user_text("accepted".into()),
-            "accepted".into(),
-            40,
+            InputIntent::user_text(text.into()),
+            text.into(),
+            at,
         )
-        .unwrap();
+    };
+    let prompt = acknowledge(&mut exchange, "late-steering", "accepted", 40).unwrap();
     assert_eq!(prompt.id, "late-steering");
     assert_eq!(exchange.state(), ExchangeState::Finalizing);
     assert_eq!(exchange.elapsed(100), 20);
@@ -137,31 +167,9 @@ fn finalizing_exchange_retains_acknowledged_input_without_reopening() {
     );
     exchange.finish(ExchangeOutcome::Complete, 60).unwrap();
     let node_count = exchange.node_list.len();
-    assert!(
-        exchange
-            .append_acknowledged_input(
-                &invocation,
-                Some("late-steering".into()),
-                None,
-                InputIntent::user_text("accepted".into()),
-                "accepted".into(),
-                70,
-            )
-            .is_ok()
-    );
+    assert!(acknowledge(&mut exchange, "late-steering", "accepted", 70).is_ok());
     assert_eq!(exchange.node_list.len(), node_count);
-    assert!(
-        exchange
-            .append_acknowledged_input(
-                &invocation,
-                Some("after-terminal".into()),
-                None,
-                InputIntent::user_text("late".into()),
-                "late".into(),
-                70,
-            )
-            .is_err()
-    );
+    assert!(acknowledge(&mut exchange, "after-terminal", "late", 70).is_err());
     assert_eq!(exchange.state(), ExchangeState::Complete);
 }
 
@@ -175,7 +183,7 @@ fn running_turn(
     name: &str,
     now_ms: i64,
 ) -> forge_provider_api::TurnAddress {
-    let address = forge_exchange::turn::test_support::address(exchange, name);
+    let address = test_support::address(exchange, name);
     let started = turn_event(
         &address,
         forge_provider_api::TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(now_ms)),
@@ -261,30 +269,15 @@ fn consumption(exchange: &Exchange, id: &str) -> InputConsumption {
 #[test]
 fn pending_checks_keep_steering_with_the_request_until_the_complete_results() -> anyhow::Result<()>
 {
-    let mut exchange = interaction();
-    exchange.resume(1)?;
-    let original = running_turn(&mut exchange, "original", 1);
-    let response = |exchange: &mut Exchange, address, id, text, pending| -> anyhow::Result<()> {
-        let NativeEvent { scope, event } = forge_exchange::turn::test_support::message(
-            address,
-            id,
-            Some(AgentMessageRole::Response),
-            text,
-        );
-        exchange.observe_provider_evidence(&scope, &event, 2, pending)?;
-        exchange.observe_event(
-            &forge_exchange::turn::test_support::message_completed(address, id, text),
-            2,
-        )?;
-        Ok(())
-    };
-    let runs = vec!["build".to_owned(), "test".to_owned()];
-    response(
+    let (mut exchange, original) = started("original");
+    let runs = ["build", "test"];
+    completed_response(
         &mut exchange,
         &original,
         "waiting",
         "Waiting for results",
-        runs.clone(),
+        2,
+        &runs,
     )?;
     assert!(exchange.response().is_none());
     let steer = submission("steer");
@@ -304,31 +297,24 @@ fn pending_checks_keep_steering_with_the_request_until_the_complete_results() ->
         },
     };
     exchange.append_input(delivery(false), "Partial results".into(), 5)?;
-    response(
+    completed_response(
         &mut exchange,
         &original,
         "partial",
         "Test still running",
-        runs.clone(),
+        2,
+        &runs,
     )?;
     assert!(exchange.response().is_none());
-    exchange.observe_event(
-        &completed_event(
-            &original,
-            forge_exchange::turn::TurnOutcome::Completed {
-                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-            },
-            6,
-        ),
-        6,
-    )?;
+    finish_turn(&mut exchange, &original, 6);
     let continuation = running_turn(&mut exchange, "continuation", 7);
-    response(
+    completed_response(
         &mut exchange,
         &continuation,
         "answer",
         "Completed work",
-        runs,
+        2,
+        &runs,
     )?;
     assert!(exchange.response().is_none());
     exchange.append_dispatched_input(
@@ -346,23 +332,14 @@ fn pending_checks_keep_steering_with_the_request_until_the_complete_results() ->
 
 #[test]
 fn replaced_response_yields_to_the_first_streaming_text() -> anyhow::Result<()> {
-    use forge_exchange::turn::test_support;
-
-    let mut exchange = interaction();
-    exchange.resume(1)?;
-    let original = running_turn(&mut exchange, "original", 1);
-    exchange.observe_event(
-        &test_support::message(
-            &original,
-            "answer",
-            Some(AgentMessageRole::Response),
-            "Original response",
-        ),
+    let (mut exchange, original) = started("original");
+    completed_response(
+        &mut exchange,
+        &original,
+        "answer",
+        "Original response",
         2,
-    )?;
-    exchange.observe_event(
-        &test_support::message_completed(&original, "answer", "Original response"),
-        2,
+        &[],
     )?;
     assert_eq!(exchange.response().unwrap().1.text(), "Original response");
 
@@ -392,11 +369,7 @@ fn replaced_response_yields_to_the_first_streaming_text() -> anyhow::Result<()> 
 
 #[test]
 fn continuation_keeps_the_previous_answer_until_its_checks_arrive() -> anyhow::Result<()> {
-    use forge_exchange::turn::test_support;
-
-    let mut exchange = interaction();
-    exchange.resume(1)?;
-    let first = running_turn(&mut exchange, "first", 1);
+    let (mut exchange, first) = started("first");
     let result = |run: &str, complete| InputIntent::User {
         content: forge_exchange::input::UserInputContent::CheckResult {
             result: Box::new(forge_provider_api::forge::CheckResult {
@@ -410,29 +383,15 @@ fn continuation_keeps_the_previous_answer_until_its_checks_arrive() -> anyhow::R
         },
     };
     exchange.append_input(result("first-build", true), "First results".into(), 2)?;
-    exchange.observe_event(
-        &test_support::message(
-            &first,
-            "first-answer",
-            Some(AgentMessageRole::Response),
-            "First answer",
-        ),
+    completed_response(
+        &mut exchange,
+        &first,
+        "first-answer",
+        "First answer",
         3,
+        &[],
     )?;
-    exchange.observe_event(
-        &test_support::message_completed(&first, "first-answer", "First answer"),
-        3,
-    )?;
-    exchange.observe_event(
-        &completed_event(
-            &first,
-            forge_exchange::turn::TurnOutcome::Completed {
-                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-            },
-            4,
-        ),
-        4,
-    )?;
+    finish_turn(&mut exchange, &first, 4);
     let second = running_turn(&mut exchange, "second", 5);
     exchange.append_dispatched_input(
         &second.scope,
@@ -469,10 +428,8 @@ fn continuation_keeps_the_previous_answer_until_its_checks_arrive() -> anyhow::R
 /// Keep a deferred steer's prompt ahead of the continuation's already published output.
 #[test]
 fn dispatched_steer_precedes_output_that_arrived_before_acknowledgement() {
-    let mut exchange = interaction();
-    exchange.resume(1).unwrap();
-    let original = running_turn(&mut exchange, "original", 1);
-    forge_exchange::turn::test_support::tool(
+    let (mut exchange, original) = started("original");
+    test_support::tool(
         &mut exchange,
         &original,
         "background",
@@ -488,35 +445,20 @@ fn dispatched_steer_precedes_output_that_arrived_before_acknowledgement() {
         1,
     )
     .unwrap();
-    let original_response = forge_exchange::turn::test_support::message(
-        &original,
-        "original-response",
-        Some(AgentMessageRole::Response),
-        "Original response",
-    );
-    assert!(exchange.observe_event(&original_response, 2).unwrap());
-    let original_response_completed = forge_exchange::turn::test_support::message_completed(
+    completed_response(
+        &mut exchange,
         &original,
         "original-response",
         "Original response",
-    );
-    assert!(
-        exchange
-            .observe_event(&original_response_completed, 2)
-            .unwrap()
-    );
+        2,
+        &[],
+    )
+    .unwrap();
     let mut expected_rows = displayed(&exchange);
-    let original_finished = completed_event(
-        &original,
-        forge_exchange::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-        },
-        3,
-    );
-    assert!(exchange.observe_event(&original_finished, 3).unwrap());
+    finish_turn(&mut exchange, &original, 3);
 
     let continuation = running_turn(&mut exchange, "continuation", 4);
-    let continuation_commentary = forge_exchange::turn::test_support::message(
+    let continuation_commentary = test_support::message(
         &continuation,
         "continuation-progress",
         Some(AgentMessageRole::Commentary),
@@ -565,9 +507,7 @@ fn dispatched_steer_precedes_output_that_arrived_before_acknowledgement() {
 /// Only the matching replacement echo confirms the steer; neither echo creates a user row.
 #[test]
 fn replacement_echo_confirms_the_existing_steer() {
-    let mut exchange = interaction();
-    exchange.resume(1).unwrap();
-    let first = running_turn(&mut exchange, "first", 1);
+    let (mut exchange, first) = started("first");
     let prompt = acknowledge(&mut exchange, &first, &submission("steer"), 2);
     exchange.pause_for_restart(3).unwrap();
     exchange.resume(4).unwrap();
@@ -616,11 +556,9 @@ fn replacement_echo_confirms_the_existing_steer() {
 /// Acknowledgement waits for consumption, and the echo places the row where it arrived.
 #[test]
 fn steering_echo_consumes_acknowledged_input_at_its_position() {
-    let mut exchange = interaction();
-    exchange.resume(1).unwrap();
-    let address = running_turn(&mut exchange, "first", 1);
+    let (mut exchange, address) = started("first");
     let steer = submission("steer");
-    let before = forge_exchange::turn::test_support::message(
+    let before = test_support::message(
         &address,
         "before",
         Some(AgentMessageRole::Commentary),
@@ -659,7 +597,7 @@ fn steering_echo_consumes_acknowledged_input_at_its_position() {
         consumption(&exchange, &prompt.id),
         InputConsumption::Consumed
     );
-    let after = forge_exchange::turn::test_support::message(
+    let after = test_support::message(
         &address,
         "after",
         Some(AgentMessageRole::Response),
@@ -697,10 +635,8 @@ fn steering_echo_consumes_acknowledged_input_at_its_position() {
 /// the reasoning paragraph written before it.
 #[test]
 fn tools_after_a_steering_message_are_owned_after_it() {
-    let mut exchange = interaction();
-    exchange.resume(1).unwrap();
-    let address = running_turn(&mut exchange, "first", 1);
-    let before = forge_exchange::turn::test_support::message(
+    let (mut exchange, address) = started("first");
+    let before = test_support::message(
         &address,
         "before",
         Some(AgentMessageRole::Commentary),
@@ -708,34 +644,17 @@ fn tools_after_a_steering_message_are_owned_after_it() {
     );
     assert!(exchange.observe_event(&before, 2).unwrap());
     let start = |name: &str| {
-        forge_provider_api::ItemStart::CommandExecution(forge_provider_api::ToolDescriptor {
-            semantics: Default::default(),
+        ItemStart::CommandExecution(ToolDescriptor {
             name: name.into(),
             title: name.into(),
-            arguments: forge_provider_api::InspectableArguments::new(serde_json::json!({})),
+            ..descriptor()
         })
     };
-    forge_exchange::turn::test_support::tool(
-        &mut exchange,
-        &address,
-        "earlier",
-        start("earlier"),
-        [],
-        3,
-    )
-    .unwrap();
+    test_support::tool(&mut exchange, &address, "earlier", start("earlier"), [], 3).unwrap();
     let steer = submission("steer");
     let prompt = acknowledge(&mut exchange, &address, &steer, 4);
     observe(&mut exchange, &echo(&address, "echo", &steer), 5);
-    forge_exchange::turn::test_support::tool(
-        &mut exchange,
-        &address,
-        "later",
-        start("later"),
-        [],
-        6,
-    )
-    .unwrap();
+    test_support::tool(&mut exchange, &address, "later", start("later"), [], 6).unwrap();
     let owner = |tool_id: &str| {
         exchange
             .entry
@@ -792,9 +711,7 @@ fn rejected_first_tool_event_leaves_the_item_unadmitted() -> anyhow::Result<()> 
 /// Reject each durable transition and verify that its retry still changes the original call.
 #[test]
 fn rejected_tool_lifecycle_restores_call_timing_and_counters() -> anyhow::Result<()> {
-    let mut exchange = interaction();
-    exchange.resume(1)?;
-    let turn = running_turn(&mut exchange, "first", 1);
+    let (mut exchange, turn) = started("first");
     let call = forge_exchange::turn::ToolAddress {
         turn,
         item_id: forge_provider_api::ItemId::new("command")?,
@@ -855,9 +772,7 @@ fn running_tool_index_preserves_ties_and_detached_owners_after_reload() -> anyho
     use forge_provider_api::ToolOutcome;
     use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
 
-    let mut exchange = interaction();
-    exchange.resume(1)?;
-    let address = running_turn(&mut exchange, "first", 1);
+    let (mut exchange, address) = started("first");
     let tool_event = |id, event| item_event(&address, id, ItemEvent::Tool { event });
     for (id, title) in [("earlier", "Earlier"), ("later", "Later")] {
         exchange.observe_event(
@@ -948,11 +863,9 @@ fn compaction_projection_updates_one_retained_source_row() -> anyhow::Result<()>
 
 #[test]
 fn unacknowledged_echo_preserves_order_after_reload() -> anyhow::Result<()> {
-    let mut exchange = interaction();
-    exchange.resume(1)?;
-    let address = running_turn(&mut exchange, "first", 1);
+    let (mut exchange, address) = started("first");
     exchange.observe_event(
-        &forge_exchange::turn::test_support::message(
+        &test_support::message(
             &address,
             "answer",
             Some(AgentMessageRole::Response),
@@ -961,7 +874,7 @@ fn unacknowledged_echo_preserves_order_after_reload() -> anyhow::Result<()> {
         2,
     )?;
     exchange.observe_event(
-        &forge_exchange::turn::test_support::message_completed(&address, "answer", "First answer"),
+        &test_support::message_completed(&address, "answer", "First answer"),
         3,
     )?;
     let first = submission("first-steer");
@@ -986,30 +899,20 @@ fn unacknowledged_echo_preserves_order_after_reload() -> anyhow::Result<()> {
 /// An echo that precedes acknowledgement reserves the input's position, even past completion.
 #[test]
 fn early_echo_anchors_acknowledgement_before_later_output() {
-    let mut exchange = interaction();
-    exchange.resume(1).unwrap();
-    let address = running_turn(&mut exchange, "first", 1);
+    let (mut exchange, address) = started("first");
     let steer = submission("steer");
     let early = observe(&mut exchange, &echo(&address, "echo", &steer), 2);
     assert!(consumed_input(early).is_none());
-    let after = forge_exchange::turn::test_support::message(
+    let after = test_support::message(
         &address,
         "after",
         Some(AgentMessageRole::Response),
         "Short form",
     );
     assert!(exchange.observe_event(&after, 3).unwrap());
-    let completed =
-        forge_exchange::turn::test_support::message_completed(&address, "after", "Short form");
+    let completed = test_support::message_completed(&address, "after", "Short form");
     assert!(exchange.observe_event(&completed, 3).unwrap());
-    let completed = completed_event(
-        &address,
-        forge_exchange::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-        },
-        4,
-    );
-    assert!(exchange.observe_event(&completed, 4).unwrap());
+    finish_turn(&mut exchange, &address, 4);
     assert!(
         displayed(&exchange)
             .iter()
@@ -1080,13 +983,10 @@ fn rejected_question_feedback_restores_the_input_tail() -> anyhow::Result<()> {
 #[test]
 fn stop_receipt_owns_only_messages_still_streaming() -> anyhow::Result<()> {
     use forge_exchange::turn::MessageState;
-    use forge_provider_api::{AgentMessageRole, ItemCompletion, MessageCompletion, MessageOutcome};
 
-    let mut exchange = interaction();
-    exchange.resume(1)?;
-    let address = running_turn(&mut exchange, "first", 1);
+    let (mut exchange, address) = started("first");
     exchange.observe_event(
-        &forge_exchange::turn::test_support::message(
+        &test_support::message(
             &address,
             "complete",
             Some(AgentMessageRole::Response),
@@ -1095,18 +995,11 @@ fn stop_receipt_owns_only_messages_still_streaming() -> anyhow::Result<()> {
         2,
     )?;
     exchange.observe_event(
-        &item_event(
-            &address,
-            "complete",
-            ItemEvent::Completed(ItemCompletion::AgentMessage(MessageCompletion {
-                text: "Complete answer".to_owned().into(),
-                outcome: MessageOutcome::Completed,
-            })),
-        ),
+        &test_support::message_completed(&address, "complete", "Complete answer"),
         3,
     )?;
     exchange.observe_event(
-        &forge_exchange::turn::test_support::message(&address, "streaming", None, "Draft"),
+        &test_support::message(&address, "streaming", None, "Draft"),
         4,
     )?;
     exchange.cancellation_requested = true;
@@ -1130,9 +1023,7 @@ fn stop_receipt_owns_only_messages_still_streaming() -> anyhow::Result<()> {
 #[test]
 fn checkpoint_finish_restores_running_execution_on_commit_failure() -> anyhow::Result<()> {
     let running = || -> anyhow::Result<Exchange> {
-        let mut exchange = interaction();
-        exchange.resume(1)?;
-        let address = running_turn(&mut exchange, "first", 1);
+        let (mut exchange, address) = started("first");
         exchange.observe_event(
             &item_event(
                 &address,
@@ -1152,7 +1043,7 @@ fn checkpoint_finish_restores_running_execution_on_commit_failure() -> anyhow::R
             3,
         )?;
         exchange.observe_event(
-            &forge_exchange::turn::test_support::message(&address, "prose", None, "Pending answer"),
+            &test_support::message(&address, "prose", None, "Pending answer"),
             4,
         )?;
         Ok(exchange)
@@ -1199,9 +1090,7 @@ fn covered_input_without_echo_waits_until_settlement() {
         },
         forge_exchange::turn::TurnOutcome::Interrupted,
     ] {
-        let mut exchange = interaction();
-        exchange.resume(1).unwrap();
-        let address = running_turn(&mut exchange, "first", 1);
+        let (mut exchange, address) = started("first");
         let prompt = acknowledge(&mut exchange, &address, &submission("steer"), 2);
         let completed = completed_event(&address, outcome, 3);
         assert!(exchange.observe_event(&completed, 3).unwrap());
@@ -1221,9 +1110,7 @@ fn covered_input_without_echo_waits_until_settlement() {
         assert!(displayed(&exchange).contains(&prompt.id));
     }
     // A failed exchange settles a still-running turn and its awaiting input together.
-    let mut exchange = interaction();
-    exchange.resume(1).unwrap();
-    let address = running_turn(&mut exchange, "first", 1);
+    let (mut exchange, address) = started("first");
     let prompt = acknowledge(&mut exchange, &address, &submission("steer"), 2);
     exchange.finish(ExchangeOutcome::Failed, 3).unwrap();
     assert_eq!(
@@ -1235,20 +1122,18 @@ fn covered_input_without_echo_waits_until_settlement() {
 /// Evidence from another invocation or turn cannot consume or position an input.
 #[test]
 fn foreign_evidence_cannot_consume_input() {
-    let mut exchange = interaction();
-    exchange.resume(1).unwrap();
-    let first = running_turn(&mut exchange, "first", 1);
+    let (mut exchange, first) = started("first");
     let steer = submission("steer");
     let prompt = acknowledge(&mut exchange, &first, &steer, 2);
     // A turn the exchange never admitted reports nothing.
-    let unknown = forge_exchange::turn::test_support::address(&exchange, "unknown");
+    let unknown = test_support::address(&exchange, "unknown");
     assert!(matches!(
         observe(&mut exchange, &echo(&unknown, "echo", &steer), 3),
         ExchangeChange::Unchanged
     ));
     let mut foreign = interaction();
     foreign.id = "interaction-two".into();
-    let foreign_address = forge_exchange::turn::test_support::address(&foreign, "first");
+    let foreign_address = test_support::address(&foreign, "first");
     assert!(matches!(
         observe(&mut exchange, &echo(&foreign_address, "echo", &steer), 3),
         ExchangeChange::Unchanged
@@ -1269,9 +1154,7 @@ fn foreign_evidence_cannot_consume_input() {
 #[test]
 fn rejected_instruction_read_restores_indexes_and_elapsed_time() -> anyhow::Result<()> {
     use forge_exchange::ReadEvidence;
-    let mut exchange = interaction();
-    exchange.resume(1)?;
-    let address = running_turn(&mut exchange, "first", 1);
+    let (mut exchange, address) = started("first");
     let read = forge_provider_api::InstructionRead {
         path: "D:/work/AGENTS.md".into(),
         file_name: "AGENTS.md".into(),
@@ -1306,13 +1189,11 @@ fn rejected_instruction_read_restores_indexes_and_elapsed_time() -> anyhow::Resu
 
 #[test]
 fn failed_native_echo_admission_restores_steering_and_source_order() -> anyhow::Result<()> {
-    let mut exchange = interaction();
-    exchange.resume(1)?;
-    let address = running_turn(&mut exchange, "first", 1);
+    let (mut exchange, address) = started("first");
     let pending = submission("pending");
     let prompt = acknowledge(&mut exchange, &address, &pending, 2);
     exchange.observe_event(
-        &forge_exchange::turn::test_support::message(&address, "later", None, "Later content"),
+        &test_support::message(&address, "later", None, "Later content"),
         3,
     )?;
     let before = serde_json::to_value(&exchange)?;
@@ -1364,9 +1245,7 @@ fn failed_native_echo_admission_restores_steering_and_source_order() -> anyhow::
 /// Recovery closes consumption evidence, so late acknowledgement cannot recreate waiting state.
 #[test]
 fn closed_consumption_settles_late_acknowledgement() {
-    let mut exchange = interaction();
-    exchange.resume(1).unwrap();
-    let address = running_turn(&mut exchange, "first", 1);
+    let (mut exchange, address) = started("first");
     let waiting = acknowledge(&mut exchange, &address, &submission("waiting"), 2);
     exchange
         .begin_finalization(ExchangeOutcome::Complete, 3)
@@ -1469,9 +1348,7 @@ fn streamed_native_input(
 /// Harness did not author keeps its row.
 #[test]
 fn harness_authored_input_echoed_after_its_start_draws_no_row() {
-    let mut exchange = interaction();
-    exchange.resume(1).unwrap();
-    let address = running_turn(&mut exchange, "first", 1);
+    let (mut exchange, address) = started("first");
     let continuation = forge_provider_api::forge::TurnInput::child_continuation(vec![
         forge_provider_api::forge::AgentResult {
             agent: "/root/code-explorer-1".into(),
@@ -1518,9 +1395,7 @@ fn harness_authored_input_echoed_after_its_start_draws_no_row() {
 #[test]
 fn identical_steers_require_distinct_submission_evidence() {
     for identified in [true, false] {
-        let mut exchange = interaction();
-        exchange.resume(1).unwrap();
-        let address = running_turn(&mut exchange, "invocation", 1);
+        let (mut exchange, address) = started("invocation");
         let first_id = submission("first");
         let first = acknowledge(&mut exchange, &address, &first_id, 2);
         observe(&mut exchange, &echo(&address, "echo-one", &first_id), 2);
@@ -1549,9 +1424,7 @@ fn identical_steers_require_distinct_submission_evidence() {
 #[test]
 fn unattributed_steering_echo_remains_visible() {
     for streamed in [false, true] {
-        let mut exchange = interaction();
-        exchange.resume(1).unwrap();
-        let address = running_turn(&mut exchange, "first", 1);
+        let (mut exchange, address) = started("first");
         let prompt = acknowledge(&mut exchange, &address, &submission("steer"), 2);
         if streamed {
             streamed_native_input(&mut exchange, &address, "echo", "prefer the short form");
@@ -1587,14 +1460,7 @@ fn unattributed_steering_echo_remains_visible() {
             InputConsumption::Unconfirmed
         );
         assert_eq!(displayed(&exchange).len(), 1, "streamed={streamed}");
-        let completed = completed_event(
-            &address,
-            forge_exchange::turn::TurnOutcome::Completed {
-                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-            },
-            4,
-        );
-        assert!(exchange.observe_event(&completed, 4).unwrap());
+        finish_turn(&mut exchange, &address, 4);
         exchange.finish(ExchangeOutcome::Complete, 5).unwrap();
         assert_eq!(displayed(&exchange).len(), 2, "streamed={streamed}");
     }

@@ -131,7 +131,9 @@ T["status_context"] = function()
   closed_about = owner.about
   owner.close()
   local closed_presentations = #presentation
-  vim.wait(150, function() return false end, 5)
+  local frame = frames.about
+  advance()
+  eq(frames.about, frame)
   assert(#presentation == closed_presentations, "closed Status kept animating")
   assert(not owner.pr_timer, "closed Status retained its mock PR timer")
   generation[generation_count + 1]({ state = "ready", message = "late message" })

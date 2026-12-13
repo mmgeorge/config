@@ -37,18 +37,10 @@ fn file_header_fits_path_and_counts_in_display_cells() -> Result<(), ContractErr
     Ok(())
 }
 
-#[test]
-fn split_membership_preserves_order_and_scopes_commands_and_anchors() {
-    use forge_buffer::{change::ChangeLine, identity::*, region::*};
-    use forge_diff_view::view::{
-        action::*,
-        anchor::*,
-        grouping::{DiffGrouping, Listing},
-        model::*,
-        projection::PageRequest,
-    };
-
-    let mut view = DiffView {
+fn review_view() -> DiffView {
+    use forge_buffer::{identity::*, region::*};
+    use forge_diff_view::view::model::*;
+    DiffView {
         instance: DiffViewInstance {
             document: DocumentId("review".into()),
             id: DiffViewInstanceId("changes".into()),
@@ -68,11 +60,27 @@ fn split_membership_preserves_order_and_scopes_commands_and_anchors() {
             },
         },
         expansion: Default::default(),
-    };
-    let version = FileVersion {
+    }
+}
+
+fn file_version() -> forge_diff_view::view::model::FileVersion {
+    use forge_diff_view::view::model::*;
+    FileVersion {
         file: FileId("file".into()),
         comparison: ComparisonId("pair".into()),
+    }
+}
+
+#[test]
+fn split_membership_keeps_section_order_and_marks_duplicate_anchors_ambiguous() {
+    use forge_buffer::change::ChangeLine;
+    use forge_diff_view::view::{
+        anchor::*,
+        grouping::{DiffGrouping, Listing},
+        model::*,
     };
+    let view = review_view();
+    let version = file_version();
     for membership in [
         Membership::Lines(vec![ChangeLine::After(1)]),
         Membership::Subjects(vec![SubjectId("definition".into())]),
@@ -121,68 +129,103 @@ fn split_membership_preserves_order_and_scopes_commands_and_anchors() {
                     cursor: None,
                 })
                 .unwrap();
+            assert_eq!(files.files[0].membership, file.membership);
             let placement = FilePlacement {
                 file: version.file.clone(),
                 section: section.id,
             };
-            let node = NodeState::new(
-                FoldId(placement.section.0.clone()),
-                NodeKind::File,
-                NodeDisplay::Heading,
-            );
-            let request = PageRequest {
-                view: view.stamp(),
-                placement: placement.clone(),
-                version: version.clone(),
-                membership: file.membership.clone(),
-                loaded_rows: 0,
-                node: NodeRef {
-                    id: node.id.clone(),
-                    generation: node.generation,
-                },
-                layout: view.region.layout.clone(),
-                limits: forge_diff_view::view::page_limits(),
-            };
-            assert!(view.accepts(&request, &node, &placement, &files.files[0]));
-            view.region.layout.indent_cells += 1;
-            assert!(!view.accepts(&request, &node, &placement, &files.files[0]));
-            view.region.layout.indent_cells -= 1;
             let block = BlockId(placement.section.0.clone());
-            anchors.attach("line", placement.clone(), block.clone());
-            let selection = Selection {
-                request: SelectionRequest {
-                    instance: view.instance.clone(),
-                    revision: DocumentRevision(1),
-                    first: block.clone(),
-                    last: block,
-                    mode: SelectionMode::Node,
-                },
-                items: vec![SelectedFile {
-                    placement,
-                    version: version.clone(),
-                    changes: vec![],
-                    subjects: vec![],
-                    source: None,
-                }],
-            };
-            let commands = Commands {
-                instance: &view.instance,
-                revision: DocumentRevision(1),
-                authorized: &|item| item.version == version,
-                commands: &|_| vec!["pin"],
-                dispatch: &|_, _| Ok(ActionResult::Unchanged),
-            };
-            assert!(commands.execute(selection.clone(), "stage").is_err());
-            assert!(matches!(
-                commands.execute(selection, "pin"),
-                Ok(ActionResult::Unchanged)
-            ));
+            anchors.attach("line", placement, block);
         }
         assert_eq!(
             anchors.resolve(&view.instance, &"line"),
             Resolution::Detached(DetachReason::Ambiguous)
         );
     }
+}
+
+#[test]
+fn changed_layout_rejects_a_page_for_the_previous_indent() {
+    use forge_buffer::change::ChangeLine;
+    use forge_diff_view::view::{model::*, projection::PageRequest};
+    let mut view = review_view();
+    let version = file_version();
+    let membership = Membership::Lines(vec![ChangeLine::After(1)]);
+    let file = DiffFile {
+        version: version.clone(),
+        path: "a.lua".into(),
+        previous_path: None,
+        label: FileLabel::Text("Changed".into()),
+        counts: None,
+        membership,
+        fold: InitialFold::Fixed,
+    };
+    let placement = FilePlacement {
+        file: version.file.clone(),
+        section: SectionId("viewed".into()),
+    };
+    let node = NodeState::new(
+        FoldId(placement.section.0.clone()),
+        NodeKind::File,
+        NodeDisplay::Heading,
+    );
+    let request = PageRequest {
+        view: view.stamp(),
+        placement: placement.clone(),
+        version: version.clone(),
+        membership: file.membership.clone(),
+        loaded_rows: 0,
+        node: NodeRef {
+            id: node.id.clone(),
+            generation: node.generation,
+        },
+        layout: view.region.layout.clone(),
+        limits: forge_diff_view::view::page_limits(),
+    };
+    assert!(view.accepts(&request, &node, &placement, &file));
+    view.region.layout.indent_cells += 1;
+    assert!(!view.accepts(&request, &node, &placement, &file));
+}
+
+#[test]
+fn review_commands_reject_stage_and_allow_pin() {
+    use forge_buffer::identity::*;
+    use forge_diff_view::view::{action::*, model::*};
+    let view = review_view();
+    let version = file_version();
+    let placement = FilePlacement {
+        file: version.file.clone(),
+        section: SectionId("viewed".into()),
+    };
+    let block = BlockId(placement.section.0.clone());
+    let selection = Selection {
+        request: SelectionRequest {
+            instance: view.instance.clone(),
+            revision: DocumentRevision(1),
+            first: block.clone(),
+            last: block,
+            mode: SelectionMode::Node,
+        },
+        items: vec![SelectedFile {
+            placement,
+            version: version.clone(),
+            changes: vec![],
+            subjects: vec![],
+            source: None,
+        }],
+    };
+    let commands = Commands {
+        instance: &view.instance,
+        revision: DocumentRevision(1),
+        authorized: &|item| item.version == version,
+        commands: &|_| vec!["pin"],
+        dispatch: &|_, _| Ok(ActionResult::Unchanged),
+    };
+    assert!(commands.execute(selection.clone(), "stage").is_err());
+    assert!(matches!(
+        commands.execute(selection, "pin"),
+        Ok(ActionResult::Unchanged)
+    ));
 }
 
 #[test]

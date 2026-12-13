@@ -146,8 +146,14 @@ impl GithubRemote for Remote {
     }
 }
 
-#[tokio::test]
-async fn notification_actions_reject_stale_input_and_keep_uncertain_read_receipts() {
+struct Inbox {
+    _directory: tempfile::TempDir,
+    service: NotificationDocumentService,
+    remote: Arc<Remote>,
+    input: DocumentInput,
+}
+
+async fn inbox() -> Inbox {
     let directory = tempfile::tempdir().unwrap();
     let github = GithubService::default();
     github
@@ -178,7 +184,7 @@ async fn notification_actions_reject_stale_input_and_keep_uncertain_read_receipt
         .find(|block| block.id.0 == "notification:9007199254740993")
         .unwrap();
     let target = &header.metadata.target[0];
-    let mut input = DocumentInput {
+    let input = DocumentInput {
         document: document.clone(),
         revision: snapshot.revision,
         view,
@@ -188,13 +194,36 @@ async fn notification_actions_reject_stale_input_and_keep_uncertain_read_receipt
         position: target.range.start,
         target: Some(target.id.clone()),
     };
+    Inbox {
+        _directory: directory,
+        service,
+        remote,
+        input,
+    }
+}
+
+#[tokio::test]
+async fn opening_a_notification_rejects_replayed_input() {
+    let inbox = inbox().await;
+    let service = &inbox.service;
+    let input = inbox.input;
     let effect = service.act(input.clone()).await.unwrap().effect.unwrap();
     assert_eq!(effect.input, input);
     assert_eq!(effect.number, Some(7));
     assert!(service.act(input.clone()).await.is_err());
+}
 
+#[tokio::test]
+async fn notification_actions_reject_stale_input_and_keep_uncertain_read_receipts() {
+    let Inbox {
+        _directory,
+        service,
+        remote,
+        mut input,
+    } = inbox().await;
+    let document = input.document.clone();
     input.action = "expand".into();
-    input.sequence = InputSequence(2);
+    input.sequence = InputSequence(1);
     let expanded = service.act(input.clone()).await.unwrap().patch.unwrap();
     assert!(
         service
@@ -205,7 +234,7 @@ async fn notification_actions_reject_stale_input_and_keep_uncertain_read_receipt
             .any(|block| block.text.row(0) == Some("  Issue description"))
     );
     input.action = "save".into();
-    input.sequence = InputSequence(3);
+    input.sequence = InputSequence(2);
     assert!(service.act(input.clone()).await.is_err());
     assert_eq!(remote.writes.load(Ordering::SeqCst), 0);
     input.revision = expanded.next;

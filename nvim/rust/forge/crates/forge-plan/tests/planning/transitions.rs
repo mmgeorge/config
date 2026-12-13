@@ -73,7 +73,7 @@ fn review_cycle_distinguishes_retained_and_consumed_questions() -> anyhow::Resul
 }
 
 #[test]
-fn failure_allows_cancellation_but_terminal_decisions_cannot_reopen() -> anyhow::Result<()> {
+fn transition_failure_clears_questions_and_still_allows_cancellation() -> anyhow::Result<()> {
     let failure = State::AwaitingInput.transition(Event::TransitionFailed, 1, None)?;
     assert_eq!(
         failure,
@@ -89,6 +89,11 @@ fn failure_allows_cancellation_but_terminal_decisions_cannot_reopen() -> anyhow:
             clear_elicitation: true
         }
     );
+    Ok(())
+}
+
+#[test]
+fn terminal_decisions_cannot_reopen() {
     for state in [State::Accepted, State::Rejected, State::Cancelled] {
         for event in [
             Event::ChecksConfigured,
@@ -109,5 +114,4 @@ fn failure_allows_cancellation_but_terminal_decisions_cannot_reopen() -> anyhow:
             );
         }
     }
-    Ok(())
 }

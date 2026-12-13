@@ -3,32 +3,28 @@ use anyhow::Result;
 use forge_exchange::turn::test_support::{NativeEvent, ObserveEvent as _};
 use forge_exchange::{Exchange, ExchangeNode, InputIntent};
 
-#[test]
-fn check_result_dependents_follow_message_eligibility_and_source_order() -> Result<()> {
-    use forge_exchange::turn::test_support;
-    use forge_provider_api::{
-        AgentMessageRole, ItemEvent, MessageClassification, MessageItemEvent,
-    };
+use forge_exchange::turn::test_support;
+use forge_provider_api::{
+    AgentMessageRole, ItemEvent, MessageClassification, MessageItemEvent, TurnAddress,
+};
 
-    fn dependent_text<'exchange>(
-        exchange: &'exchange Exchange,
-        input: &str,
-    ) -> Vec<&'exchange str> {
-        let handle = exchange
-            .content_node(input)
-            .expect("retained result delivery");
-        exchange
-            .check_result_dependents(handle)
-            .into_iter()
-            .map(|node| {
-                exchange
-                    .message_for_node(node)
-                    .expect("dependent message")
-                    .text()
-            })
-            .collect()
-    }
+fn dependent_text<'exchange>(exchange: &'exchange Exchange, input: &str) -> Vec<&'exchange str> {
+    let handle = exchange
+        .content_node(input)
+        .expect("retained result delivery");
+    exchange
+        .check_result_dependents(handle)
+        .into_iter()
+        .map(|node| {
+            exchange
+                .message_for_node(node)
+                .expect("dependent message")
+                .text()
+        })
+        .collect()
+}
 
+fn messages_awaiting_checks() -> Result<(Exchange, TurnAddress)> {
     let mut exchange = forge_exchange::test_support::running_exchange("check-dependencies");
     let address = test_support::address(&exchange, "native");
     exchange.start_turn(address.clone(), 30)?;
@@ -56,6 +52,10 @@ fn check_result_dependents_follow_message_eligibility_and_source_order() -> Resu
             runs.into_iter().map(str::to_owned).collect(),
         )?;
     }
+    Ok((exchange, address))
+}
+
+fn deliver_checks(exchange: &mut Exchange, runs: &[(&str, bool)], at: i64) -> Result<String> {
     let result = |run: &str, complete| forge_provider_api::forge::CheckResult {
         run_id: run.to_owned(),
         exchange_id: "check-dependencies".into(),
@@ -63,19 +63,27 @@ fn check_result_dependents_follow_message_eligibility_and_source_order() -> Resu
         complete,
         checks: Vec::new(),
     };
-    let delivery_id = exchange
-        .append_input(
-            InputIntent::User {
-                content: forge_exchange::input::UserInputContent::CheckResult {
-                    result: Box::new(result("build", true)),
-                    additional_results: vec![result("test", true), result("lint", false)],
-                },
-            },
-            "Received check results".into(),
-            32,
-        )?
+    let mut results = runs.iter().map(|(run, complete)| result(run, *complete));
+    let intent = InputIntent::User {
+        content: forge_exchange::input::UserInputContent::CheckResult {
+            result: Box::new(results.next().expect("check result required")),
+            additional_results: results.collect(),
+        },
+    };
+    Ok(exchange
+        .append_input(intent, "Received check results".into(), at)?
         .id
-        .clone();
+        .clone())
+}
+
+#[test]
+fn check_result_dependents_follow_message_eligibility_and_source_order() -> Result<()> {
+    let (mut exchange, address) = messages_awaiting_checks()?;
+    let delivery_id = deliver_checks(
+        &mut exchange,
+        &[("build", true), ("test", true), ("lint", false)],
+        32,
+    )?;
     assert_eq!(dependent_text(&exchange, &delivery_id), ["Answer", "Draft"]);
     assert!(exchange.check_delivery_changes_previous_boundary(
         exchange.content_node(&delivery_id).expect("first delivery")
@@ -103,19 +111,7 @@ fn check_result_dependents_follow_message_eligibility_and_source_order() -> Resu
     let reopened: Exchange = serde_json::from_value(serde_json::to_value(&exchange)?)?;
     assert_eq!(dependent_text(&reopened, &delivery_id), ["Later answer"]);
 
-    let next_delivery_id = exchange
-        .append_input(
-            InputIntent::User {
-                content: forge_exchange::input::UserInputContent::CheckResult {
-                    result: Box::new(result("lint", true)),
-                    additional_results: Vec::new(),
-                },
-            },
-            "Received more results".into(),
-            36,
-        )?
-        .id
-        .clone();
+    let next_delivery_id = deliver_checks(&mut exchange, &[("lint", true)], 36)?;
     for input in [delivery_id, next_delivery_id] {
         let handle = exchange.content_node(&input).expect("retained delivery");
         assert!(!exchange.check_delivery_changes_previous_boundary(handle));

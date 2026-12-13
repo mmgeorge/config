@@ -260,6 +260,57 @@ async fn yolo_restores_sandbox_only_where_supported() -> Result<()> {
 /// Preserve the full saved transcript and its inline formatting in session previews.
 #[tokio::test]
 async fn session_preview_preserves_structured_history() -> Result<()> {
+    let snapshot = saved_preview().await?;
+    snapshot.validate()?;
+    let blocks = &snapshot.block;
+    let lines = blocks
+        .iter()
+        .flat_map(|block| block.text.rows())
+        .collect::<Vec<_>>();
+    assert!(lines.iter().any(|line| line.ends_with("earlier row 1")));
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("Mock response: latest row 1"))
+    );
+    assert_eq!(
+        lines.last().copied(),
+        Some(format!("latest row 150 {}", "λ".repeat(1001)).as_str())
+    );
+    assert!(blocks.iter().any(|block| {
+        block.metadata.transcript_exchange.is_some()
+            && block
+                .metadata
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.marker.as_ref())
+                .is_some()
+    }));
+    assert!(blocks.iter().any(highlights_reply));
+    Ok(())
+}
+
+fn highlights_reply(block: &forge_buffer::block::BufferBlock) -> bool {
+    block
+        .metadata
+        .decoration
+        .iter()
+        .chain(&block.metadata.visible_decoration)
+        .any(|span| {
+            let start = span.range.start;
+            let end = span.range.end;
+            span.capture == "@markup.strong.markdown_inline"
+                && start.row == end.row
+                && block
+                    .text
+                    .rows()
+                    .nth(start.row)
+                    .and_then(|line| line.get(start.column..end.column))
+                    == Some("highlighted reply")
+        })
+}
+
+async fn saved_preview() -> Result<forge_buffer::patch::BufferSnapshot> {
     let workspace = tempfile::tempdir()?;
     let data = tempfile::tempdir()?;
     let mut broker = open(request(workspace.path(), data.path()), 100)?;
@@ -297,53 +348,13 @@ async fn session_preview_preserves_structured_history() -> Result<()> {
         })
         .await;
     assert!(preview.response.error().is_none());
-    let snapshot: forge_buffer::patch::BufferSnapshot =
-        serde_json::from_value(preview.response.result().unwrap().clone()).unwrap();
-    snapshot.validate()?;
-    let blocks = &snapshot.block;
-    let lines = blocks
-        .iter()
-        .flat_map(|block| block.text.rows())
-        .collect::<Vec<_>>();
-    assert!(lines.iter().any(|line| line.ends_with("earlier row 1")));
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.contains("Mock response: latest row 1"))
-    );
-    assert_eq!(
-        lines.last().copied(),
-        Some(format!("latest row 150 {}", "λ".repeat(1001)).as_str())
-    );
-    assert!(blocks.iter().any(|block| {
-        block.metadata.transcript_exchange.is_some()
-            && block
-                .metadata
-                .layout
-                .as_ref()
-                .and_then(|layout| layout.marker.as_ref())
-                .is_some()
-    }));
-    assert!(blocks.iter().any(|block| {
-        block
-            .metadata
-            .decoration
-            .iter()
-            .chain(&block.metadata.visible_decoration)
-            .any(|span| {
-                let start = span.range.start;
-                let end = span.range.end;
-                span.capture == "@markup.strong.markdown_inline"
-                    && start.row == end.row
-                    && block
-                        .text
-                        .rows()
-                        .nth(start.row)
-                        .and_then(|line| line.get(start.column..end.column))
-                        == Some("highlighted reply")
-            })
-    }));
-    Ok(())
+    Ok(serde_json::from_value(
+        preview
+            .response
+            .result()
+            .context("missing preview")?
+            .clone(),
+    )?)
 }
 
 /// Refuse review edits outside the task command owner that records them.

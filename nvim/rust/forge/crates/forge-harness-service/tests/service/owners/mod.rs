@@ -2,10 +2,13 @@
 use super::{Client, descriptor, settled};
 use anyhow::{Context, Result};
 use forge_harness::buffer::session::PresentationRequest;
-use forge_test::{Test, provider::{EventFixtureProvider, HeldTurn, held_provider}};
-use tokio::sync::mpsc::{self, UnboundedReceiver};
+use forge_test::{
+    Test,
+    provider::{EventFixtureProvider, HeldTurn, held_provider},
+};
 use serde_json::json;
 use std::time::Duration;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 mod approval;
 mod dispatch;
@@ -40,8 +43,13 @@ struct EchoOnInterrupt {
 }
 
 /// Report a previously accepted steer during collection, after the interrupt was requested.
-async fn echo_on_interrupt(descriptor: forge_provider_api::ProviderDescriptor) -> Result<EchoOnInterrupt> {
-    use forge_provider_api::{CoveredInput, ItemEvent, ItemId, ItemStart, ProviderEvent, UserMessageStart, turn::TurnOutcome};
+async fn echo_on_interrupt(
+    descriptor: forge_provider_api::ProviderDescriptor,
+) -> Result<EchoOnInterrupt> {
+    use forge_provider_api::{
+        CoveredInput, ItemEvent, ItemId, ItemStart, ProviderEvent, UserMessageStart,
+        turn::TurnOutcome,
+    };
     use std::sync::{Arc, Mutex};
     let (started, mut starts) = mpsc::unbounded_channel();
     let (steered, mut steers) = mpsc::unbounded_channel();
@@ -49,43 +57,59 @@ async fn echo_on_interrupt(descriptor: forge_provider_api::ProviderDescriptor) -
     let receipt = Arc::new(Mutex::new(None::<CoveredInput>));
     let pending = receipt.clone();
     let first = std::sync::atomic::AtomicBool::new(true);
-    let native = EventFixtureProvider::new(descriptor, move |request, sink, start, mut cancelled| {
-        let started = started.clone();
-        let pending = pending.clone();
-        let echoed = echoed.clone();
-        let opening = first.swap(false, std::sync::atomic::Ordering::AcqRel);
-        async move {
-            start.observed(1).await?;
-            let _ = started.send(request.clone());
-            if !opening {
-                return Ok(forge_test::provider::native_result(&request, normal_completion()));
+    let native =
+        EventFixtureProvider::new(descriptor, move |request, sink, start, mut cancelled| {
+            let started = started.clone();
+            let pending = pending.clone();
+            let echoed = echoed.clone();
+            let opening = first.swap(false, std::sync::atomic::Ordering::AcqRel);
+            async move {
+                start.observed(1).await?;
+                let _ = started.send(request.clone());
+                if !opening {
+                    return Ok(forge_test::provider::native_result(
+                        &request,
+                        normal_completion(),
+                    ));
+                }
+                let _ = cancelled.wait_for(|flag| *flag).await;
+                let accepted = pending
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("steer reached native turn");
+                sink.send_wait(forge_test::provider::activity(ProviderEvent::Item {
+                    thread_id: request.thread_id.clone(),
+                    turn_id: request.turn_id.clone(),
+                    item_id: ItemId::new("echo")?,
+                    event: ItemEvent::Started(ItemStart::UserMessage(UserMessageStart {
+                        text: "Use the verified approach".into(),
+                        submission_id: Some(accepted.submission_id().clone()),
+                    })),
+                })?)
+                .await?;
+                let _ = echoed.send(());
+                let mut inputs = request.input_coverage();
+                inputs.push(accepted);
+                Ok(forge_provider_api::TurnResult::new(
+                    TurnOutcome::Interrupted,
+                    2,
+                    None,
+                    inputs,
+                    Vec::new(),
+                    None,
+                )
+                .expect("opening and steer coverage"))
             }
-            let _ = cancelled.wait_for(|flag| *flag).await;
-            let accepted = pending.lock().unwrap().take().expect("steer reached native turn");
-            sink.send_wait(forge_test::provider::activity(ProviderEvent::Item {
-                thread_id: request.thread_id.clone(),
-                turn_id: request.turn_id.clone(),
-                item_id: ItemId::new("echo")?,
-                event: ItemEvent::Started(ItemStart::UserMessage(UserMessageStart {
-                    text: "Use the verified approach".into(),
-                    submission_id: Some(accepted.submission_id().clone()),
-                })),
-            })?).await?;
-            let _ = echoed.send(());
-            let mut inputs = request.input_coverage();
-            inputs.push(accepted);
-            Ok(forge_provider_api::TurnResult::new(
-                TurnOutcome::Interrupted, 2, None, inputs, Vec::new(), None,
-            ).expect("opening and steer coverage"))
-        }
-    });
+        });
     native.with_steering(move |request| {
         let receipt = receipt.clone();
         let steered = steered.clone();
         async move {
             let delivery = request.delivery.receipt().expect("steer receipt");
             *receipt.lock().unwrap() = Some(CoveredInput::new(
-                delivery.id().clone(), delivery.attempt_id()?,
+                delivery.id().clone(),
+                delivery.attempt_id()?,
             ));
             let _ = steered.send(());
             Ok(())
@@ -96,10 +120,17 @@ async fn echo_on_interrupt(descriptor: forge_provider_api::ProviderDescriptor) -
     let mut test = Test::new().provider(providers).await?;
     test.submit("Opening request").await?;
     let opening = starts.recv().await.context("opening did not start")?;
-    test.client.submit(&test.session, "echoed-steer", "Use the verified approach").await?;
+    test.client
+        .submit(&test.session, "echoed-steer", "Use the verified approach")
+        .await?;
     steers.recv().await.context("steer never arrived")?;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    Ok(EchoOnInterrupt { test, starts, echoes, opening })
+    Ok(EchoOnInterrupt {
+        test,
+        starts,
+        echoes,
+        opening,
+    })
 }
 
 async fn pending_cancellation(test: &Test) -> Result<String> {

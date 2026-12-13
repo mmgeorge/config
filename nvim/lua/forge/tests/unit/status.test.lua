@@ -272,7 +272,7 @@ T["native"] = function()
     assert(mapping.lhs ~= "D", "disabled buffer keymap was installed")
   end
   status.demand(state)
-  vim.wait(30, function() return false end, 5)
+  isolation.drain_scheduled_work()
   assert(deliveries == 2)
   vim.api.nvim_win_set_cursor(0, { 5, 0 })
   vim.cmd("normal! Vj")

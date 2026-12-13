@@ -119,7 +119,7 @@ fn rejects_old_maps_and_distinguishes_empty_lists() -> Result<()> {
 }
 
 #[test]
-fn case_addresses_and_format_operations_do_not_widen() -> Result<()> {
+fn case_address_accepts_file_and_name_but_rejects_a_conflicting_id() -> Result<()> {
     let both = json!({"check":"tests","operation":"run","select":{
         "type":"case","id":"case-id","path":"test.rs","name":"case"
     }});
@@ -132,6 +132,11 @@ fn case_addresses_and_format_operations_do_not_widen() -> Result<()> {
         exact.select,
         Selector::Case(CaseAddress::InFile { .. })
     ));
+    Ok(())
+}
+
+#[test]
+fn format_check_requires_a_file_selector_and_does_not_imply_fix() -> Result<()> {
     let missing_file = json!({"checks":[{"name":"format","command":{"type":"format","check":{
         "select":[{"type":"all","argv":["formatter","--check"]}]
     }}}]});
@@ -222,16 +227,7 @@ fn case_ids_and_check_specific_filters_bind_literal_arguments() -> Result<()> {
 }
 
 #[test]
-fn validation_checks_categories_and_launcher_before_execution() {
-    let defaults = AdapterConfig::RustNextest(RustNextestOptions::default());
-    defaults.validate(CheckCategory::Test).unwrap();
-    assert_eq!(
-        defaults
-            .validate(CheckCategory::Build)
-            .unwrap_err()
-            .to_string(),
-        "adapter protocol error: rust_nextest requires the test category"
-    );
+fn script_launchers_reject_empty_programs_and_nul_arguments() {
     for command in [
         vec![],
         vec![" ".into()],
@@ -246,6 +242,19 @@ fn validation_checks_categories_and_launcher_before_execution() {
             "adapter protocol error: script command requires a nonempty executable and NUL-free arguments"
         );
     }
+}
+
+#[test]
+fn nextest_rejects_incompatible_categories_and_invalid_target_patterns() {
+    let defaults = AdapterConfig::RustNextest(RustNextestOptions::default());
+    defaults.validate(CheckCategory::Test).unwrap();
+    assert_eq!(
+        defaults
+            .validate(CheckCategory::Build)
+            .unwrap_err()
+            .to_string(),
+        "adapter protocol error: rust_nextest requires the test category"
+    );
     let invalid = AdapterConfig::RustNextest(RustNextestOptions {
         cargo_args: vec!["--bin=[".into()],
         ..Default::default()

@@ -4,8 +4,12 @@ use forge_harness::{
     exchange::{Exchange, ExchangeState},
     storage::SqliteStore,
 };
-use forge_test::{Test, checks::Command, provider::{ChildPrompt, HeldTurn, activity, address, call_tool, held_provider, message, step}};
 use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
+use forge_test::{
+    Test,
+    checks::Command,
+    provider::{ChildPrompt, HeldTurn, activity, address, call_tool, held_provider, message, step},
+};
 const COMPLETED: TurnOutcome = TurnOutcome::Completed {
     stop_reason: TurnCompletionReason::Normal,
 };
@@ -64,8 +68,18 @@ async fn separate_check_results_keep_one_exchange_open_across_three_turns() -> R
     assert_eq!(exchange.id, original.id);
     assert_eq!(exchange.state(), ExchangeState::Complete);
     assert_eq!(exchange.turn.len(), 3);
-    assert_eq!(exchange.response().context("missing final response")?.1.text(), "Saw both checks");
-    assert!(test.store.has_exchange_summary(&test.session, &exchange.id)?);
+    assert_eq!(
+        exchange
+            .response()
+            .context("missing final response")?
+            .1
+            .text(),
+        "Saw both checks"
+    );
+    assert!(
+        test.store
+            .has_exchange_summary(&test.session, &exchange.id)?
+    );
     test.shutdown().await
 }
 
@@ -104,13 +118,17 @@ async fn check_result_continues_while_the_parent_waits_for_a_child() -> Result<(
     assert_eq!(exchange.id, parent_id);
     assert_eq!(exchange.state(), ExchangeState::Complete);
     assert_eq!(exchange.turn.len(), 3);
-    assert!(exchange.turn[1].messages().iter().any(|message|
-        message.text() == "The check passed. I am waiting for the child."
-    ));
+    assert!(
+        exchange.turn[1]
+            .messages()
+            .iter()
+            .any(|message| message.text() == "The check passed. I am waiting for the child.")
+    );
     test.shutdown().await
 }
 
-async fn parent_with_pending_child() -> Result<(Test, mpsc::UnboundedReceiver<HeldTurn>, String, ChildPrompt)> {
+async fn parent_with_pending_child()
+-> Result<(Test, mpsc::UnboundedReceiver<HeldTurn>, String, ChildPrompt)> {
     let providers = crate::MockProvider::default();
     let (provider, mut turns) = held_provider(super::descriptor());
     let (offered, mut offers) = mpsc::unbounded_channel();

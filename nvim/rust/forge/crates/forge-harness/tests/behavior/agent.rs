@@ -3,74 +3,70 @@ use forge_harness::provider::ThreadOwner;
 use serde_json::json;
 
 /// Reject invalid tool requests before they can reach the agent coordinator.
-#[tokio::test]
-async fn tool_authority_rejects_children_foreign_roots_disabled_and_expired_turns() {
+#[test]
+fn only_the_owning_root_can_open_an_agent_tool_scope() {
     let coordinator = AgentCoordinator::new("session".into());
     let child = ThreadOwner::new(
         "session".into(),
         forge_provider_api::AgentId::new("child").unwrap(),
     )
-    .expect("registered session and agent identities are nonempty");
-    assert!(AgentToolScope::new(child, "parent".into(), coordinator.clone()).is_err());
-    assert!(
-        AgentToolScope::new(
-            ThreadOwner::root("foreign"),
-            "parent".into(),
-            coordinator.clone()
-        )
-        .is_err()
-    );
+    .unwrap();
+    for owner in [child, ThreadOwner::root("foreign")] {
+        assert!(AgentToolScope::new(owner, "parent".into(), coordinator.clone()).is_err());
+    }
+}
+
+#[tokio::test]
+async fn agent_tools_reject_invalid_limits_and_forged_owners_before_dispatch() {
+    let coordinator = AgentCoordinator::new("session".into());
+    coordinator.set_enabled(true);
+    let (scope, _lease) = AgentToolScope::new(
+        ThreadOwner::root("session"),
+        "parent".into(),
+        coordinator.clone(),
+    )
+    .unwrap();
+    assert!(scope.available());
+    for (tool, arguments) in [
+        ("agent_activity", json!({"target":"child","limit":0})),
+        ("agent_activity", json!({"target":"child","limit":21})),
+        ("agent_tool_output", json!({"call_ref":"foreign","limit":0})),
+        (
+            "agent_tool_output",
+            json!({"call_ref":"foreign","limit":32001}),
+        ),
+        (
+            "agent_spawn",
+            json!({"profile":"worker","text":"task","execution_owner":{"session_id":"foreign"}}),
+        ),
+    ] {
+        assert!(
+            scope.invoke(tool, &arguments).await.is_err(),
+            "{tool} accepted {arguments}"
+        );
+    }
+    assert!(coordinator.try_receive().is_none());
+}
+
+#[tokio::test]
+async fn reenabling_tools_restores_only_a_live_turn() {
+    let coordinator = AgentCoordinator::new("session".into());
     let (scope, lease) = AgentToolScope::new(
         ThreadOwner::root("session"),
         "parent".into(),
         coordinator.clone(),
     )
     .unwrap();
-    assert!(scope.invoke("agent_list", json!({})).await.is_err());
-    assert!(
-        scope
-            .invoke("agent_activity", json!({"target":"child"}))
-            .await
-            .is_err()
-    );
-    assert!(
-        scope
-            .invoke("agent_tool_output", json!({"call_ref":"foreign"}))
-            .await
-            .is_err()
-    );
+    for (tool, arguments) in [
+        ("agent_list", json!({})),
+        ("agent_activity", json!({"target":"child"})),
+        ("agent_tool_output", json!({"call_ref":"foreign"})),
+    ] {
+        assert!(scope.invoke(tool, arguments).await.is_err(), "{tool}");
+    }
     assert!(coordinator.try_receive().is_none());
     coordinator.set_enabled(true);
     assert!(scope.available());
-    for limit in [0, 21] {
-        assert!(
-            scope
-                .invoke("agent_activity", json!({"target":"child","limit":limit}))
-                .await
-                .is_err()
-        );
-    }
-    for limit in [0, 32001] {
-        assert!(
-            scope
-                .invoke(
-                    "agent_tool_output",
-                    json!({"call_ref":"foreign","limit":limit})
-                )
-                .await
-                .is_err()
-        );
-    }
-    assert!(
-        scope
-            .invoke(
-                "agent_spawn",
-                json!({"profile":"worker","text":"task","execution_owner":{"session_id":"foreign"}})
-            )
-            .await
-            .is_err()
-    );
-    assert!(coordinator.try_receive().is_none());
     coordinator.set_enabled(false);
     assert!(!scope.available());
     assert!(
@@ -90,10 +86,7 @@ async fn tool_authority_rejects_children_foreign_roots_disabled_and_expired_turn
     );
     assert!(coordinator.try_receive().is_none());
     coordinator.set_enabled(true);
-    assert!(
-        scope.available(),
-        "reenabling must restore the same live root scope"
-    );
+    assert!(scope.available());
     drop(lease);
     assert!(!scope.available());
     assert!(scope.invoke("agent_list", json!({})).await.is_err());

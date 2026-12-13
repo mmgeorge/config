@@ -9,8 +9,8 @@
 --
 -- `errors` is a list that asynchronous code appends failures to, such as a notification capture;
 -- the wait fails as soon as it is non-empty instead of running out its timeout. `context` adds
--- diagnostic text to the failure. A wait that checks that something does not happen within a
--- period measures that period on purpose; it calls `vim.wait` directly instead.
+-- diagnostic text to the failure. For a negative assertion, run the relevant scheduled work
+-- or advance a mock clock before inspecting the result.
 local default_timeout_ms = 1000
 local poll_interval_ms = 5
 

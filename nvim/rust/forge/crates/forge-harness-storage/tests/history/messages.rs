@@ -4,7 +4,6 @@ use forge_provider_api::{
     AgentMessageStart, ItemCompletion, ItemEvent, ItemId, ItemStart, MessageCompletion,
     MessageOutcome,
 };
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 use anyhow::Result;
 use forge_exchange::{
@@ -18,64 +17,7 @@ use rusqlite::Connection;
 #[test]
 fn message_writes_only_the_completed_body_without_selects() -> Result<()> {
     let mut connection = database()?;
-    let provider_item = ItemId::new("native-message")?;
-    let mut message = Message::from_provider_start(
-        "1",
-        1,
-        &provider_item,
-        &ItemStart::AgentMessage(AgentMessageStart {
-            text: "aé".to_owned().into(),
-            classification: MessageClassification::Known(AgentMessageRole::Response),
-        }),
-        Vec::new(),
-        17,
-    )?;
-    let item_id = message.id().to_owned();
-    let owner = MessageOwner {
-        turn: forge_harness_storage::turn::TurnOwner {
-            session_id: "session",
-            exchange_id: "1",
-            turn_id: "1",
-        },
-        item_id: &item_id,
-    };
-    let deny_select = |request: AuthContext<'_>| match request.action {
-        AuthAction::Select => Authorization::Deny,
-        _ => Authorization::Allow,
-    };
-    connection.authorizer(Some(deny_select))?;
-    let transaction = connection.transaction()?;
-    owner.open_entity(&transaction, &message)?;
-    transaction.commit()?;
-    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
-
-    let partial: Option<String> =
-        connection.query_row("SELECT body FROM exchange_text", [], |row| row.get(0))?;
-    assert_eq!(partial, None);
-
-    connection.authorizer(Some(deny_select))?;
-    let transaction = connection.transaction()?;
-    message.record_provider_lifecycle(
-        &ItemEvent::Completed(ItemCompletion::AgentMessage(MessageCompletion {
-            text: "終".to_owned().into(),
-            outcome: MessageOutcome::Completed,
-        })),
-        Vec::new(),
-    )?;
-    owner.update_entity(
-        &transaction,
-        21,
-        MessagePredecessor {
-            bytes: 7,
-            sequence: 1,
-            state: MessageState::Streaming,
-        },
-        &message,
-        false,
-    )?;
-    transaction.commit()?;
-    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
-
+    let item_id = store_completed_message(&mut connection)?;
     let saved: (i64, i64, i64, i64, i64, String) = connection.query_row(
         "SELECT display_at_ms, kind, state, text_end_byte, finished_at_ms,
                 stream_id
@@ -115,6 +57,64 @@ fn message_writes_only_the_completed_body_without_selects() -> Result<()> {
     assert_eq!(message.state(), MessageState::Completed);
     assert_eq!(message.role(), Some(AgentMessageRole::Response));
     Ok(())
+}
+
+fn store_completed_message(connection: &mut Connection) -> Result<String> {
+    let provider_item = ItemId::new("native-message")?;
+    let mut message = Message::from_provider_start(
+        "1",
+        1,
+        &provider_item,
+        &ItemStart::AgentMessage(AgentMessageStart {
+            text: "aé".to_owned().into(),
+            classification: MessageClassification::Known(AgentMessageRole::Response),
+        }),
+        Vec::new(),
+        17,
+    )?;
+    let item_id = message.id().to_owned();
+    let owner = MessageOwner {
+        turn: forge_harness_storage::turn::TurnOwner {
+            session_id: "session",
+            exchange_id: "1",
+            turn_id: "1",
+        },
+        item_id: &item_id,
+    };
+    super::deny_selects(connection)?;
+    let transaction = connection.transaction()?;
+    owner.open_entity(&transaction, &message)?;
+    transaction.commit()?;
+    super::allow_reads(connection)?;
+
+    let partial: Option<String> =
+        connection.query_row("SELECT body FROM exchange_text", [], |row| row.get(0))?;
+    assert_eq!(partial, None);
+
+    super::deny_selects(connection)?;
+    let transaction = connection.transaction()?;
+    message.record_provider_lifecycle(
+        &ItemEvent::Completed(ItemCompletion::AgentMessage(MessageCompletion {
+            text: "終".to_owned().into(),
+            outcome: MessageOutcome::Completed,
+        })),
+        Vec::new(),
+    )?;
+    owner.update_entity(
+        &transaction,
+        21,
+        MessagePredecessor {
+            bytes: 7,
+            sequence: 1,
+            state: MessageState::Streaming,
+        },
+        &message,
+        false,
+    )?;
+    transaction.commit()?;
+    super::allow_reads(connection)?;
+
+    Ok(item_id)
 }
 
 fn database() -> Result<Connection> {

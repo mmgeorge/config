@@ -6,7 +6,9 @@ use forge_test::provider::step;
 const COMMAND: &str = "session.active.command.apply";
 const ACCEPT: &str = "session.active.plan.accept";
 fn plan_workspace(state: &forge_test::TestState, session: &str) -> std::path::PathBuf {
-    forge_harness_storage::state::directory(&state.path().join("data")).join("plan-workspaces").join(session)
+    forge_harness_storage::state::directory(&state.path().join("data"))
+        .join("plan-workspaces")
+        .join(session)
 }
 
 async fn accept(client: &mut Client, session: &str, plan: &PlanRecord) -> Result<()> {
@@ -335,7 +337,13 @@ async fn delegated_implementation_reuses_the_worker_and_accepted_snapshot() -> R
     let session = &test.session;
     let store = &test.store;
     let client = &mut test.client;
-    client.call(Some(session), "session.active.configure", json!({"subagent_tools":true})).await?;
+    client
+        .call(
+            Some(session),
+            "session.active.configure",
+            json!({"subagent_tools":true}),
+        )
+        .await?;
     let mut children = test.providers.hold_children();
     client
         .provider(session)
@@ -385,8 +393,7 @@ async fn planner_submits_an_uncaptured_workspace_with_wildcard_exports() -> Resu
     let session = &test.session;
     let store = &test.store;
     let client = &mut test.client;
-    let workspace = plan_workspace(&test.state, session)
-        .join(&plan.id);
+    let workspace = plan_workspace(&test.state, session).join(&plan.id);
     client.provider(session).turn([
         step::write_file(workspace.join("files/Cargo.toml"), "[workspace]\nmembers = []\n"),
         step::write_file(workspace.join("files/engine/src/lib.rs"), "pub use bridge::AppDefinition;\npub use runtime::{executor::*, fetch::*, macros::*};\n"),
@@ -441,8 +448,7 @@ async fn revised_plan(automatic: bool) -> Result<()> {
         PlanState::AwaitingReview
     );
     assert_eq!(store.list_exchange(session)?.len(), 1);
-    let workspace = plan_workspace(&test.state, session)
-        .join(&plan.id);
+    let workspace = plan_workspace(&test.state, session).join(&plan.id);
     client.provider(session).turn([
         step::write_file(workspace.join("docs/overview.md"), "# Rename the callable\n\n## Objective\nRename the callable.\n\n## Design\nApply the rename at its owning boundary.\n"),
         step::tool("plan_submit", json!({"plan_id":plan.id})),

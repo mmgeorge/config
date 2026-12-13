@@ -219,6 +219,48 @@ mod tests {
 
     #[test]
     fn health_compares_saved_output_by_model_and_recorded_tier() -> Result<()> {
+        let (connection, now) = timing_history()?;
+        let report = model_performance(&connection, "current", now)?;
+        let [group] = report.as_slice() else {
+            anyhow::bail!("only the tier recorded in this session should be compared");
+        };
+        assert_eq!(group.group.service_tier.as_deref(), Some("fast"));
+        assert_eq!(group.group.thinking.as_deref(), Some("medium"));
+        assert_eq!(group.session.first_output_ms, Some(40));
+        assert_eq!(group.day.first_output_ms, Some(60));
+        assert_eq!(group.week.first_output_ms, Some(80));
+        assert_eq!(group.month.first_output_ms, Some(100));
+        assert_eq!(group.session.tps, Some(50.0));
+        assert_eq!(group.day.tps, Some(65.0));
+        assert_eq!(group.week.tps, Some(65.0));
+        assert_eq!(group.month.tps, Some(50.0));
+        assert_eq!(group.session.first_tool_ms, None);
+        assert_eq!(group.week.final_output_ms, Some(180));
+        assert!(!group.native_timing_supported);
+        Ok(())
+    }
+
+    #[test]
+    fn native_throughput_excludes_turns_that_hit_the_token_limit() -> Result<()> {
+        let (connection, now) = timing_history()?;
+        connection.execute_batch(
+            "UPDATE turn SET provider = 'claude';
+             UPDATE turn SET native_model_active_ms = 1000 WHERE id = 1;
+             UPDATE turn SET native_model_active_ms = 2000 WHERE id = 2;
+             UPDATE turn SET native_model_active_ms = 500, completion_reason = '\"token_limit\"' WHERE id = 5;",
+        )?;
+        let report = model_performance(&connection, "current", now)?;
+        let [group] = report.as_slice() else {
+            anyhow::bail!("expected the selected Claude group");
+        };
+        assert!(group.native_timing_supported);
+        assert_eq!(group.session.native_tps, Some(100.0));
+        assert_eq!(group.day.native_tps, Some(70.0));
+        assert_eq!(group.month.native_tps, Some(70.0));
+        Ok(())
+    }
+
+    fn timing_history() -> Result<(rusqlite::Connection, i64)> {
         let connection = history_database()?;
         for id in ["current", "other"] {
             seed_session(&connection, id)?;
@@ -287,37 +329,6 @@ mod tests {
              UPDATE turn SET output_tokens = 200, estimated_model_active_ms = 4000 WHERE id = 5;
              UPDATE turn SET output_tokens = 999 WHERE id = 3;",
         )?;
-        let report = model_performance(&connection, "current", now)?;
-        let [group] = report.as_slice() else {
-            anyhow::bail!("only the tier recorded in this session should be compared");
-        };
-        assert_eq!(group.group.service_tier.as_deref(), Some("fast"));
-        assert_eq!(group.group.thinking.as_deref(), Some("medium"));
-        assert_eq!(group.session.first_output_ms, Some(40));
-        assert_eq!(group.day.first_output_ms, Some(60));
-        assert_eq!(group.week.first_output_ms, Some(80));
-        assert_eq!(group.month.first_output_ms, Some(100));
-        assert_eq!(group.session.tps, Some(50.0));
-        assert_eq!(group.day.tps, Some(65.0));
-        assert_eq!(group.week.tps, Some(65.0));
-        assert_eq!(group.month.tps, Some(50.0));
-        assert_eq!(group.session.first_tool_ms, None);
-        assert_eq!(group.week.final_output_ms, Some(180));
-        assert!(!group.native_timing_supported);
-        connection.execute_batch(
-            "UPDATE turn SET provider = 'claude';
-             UPDATE turn SET native_model_active_ms = 1000 WHERE id = 1;
-             UPDATE turn SET native_model_active_ms = 2000 WHERE id = 2;
-             UPDATE turn SET native_model_active_ms = 500, completion_reason = '\"token_limit\"' WHERE id = 5;",
-        )?;
-        let report = model_performance(&connection, "current", now)?;
-        let [group] = report.as_slice() else {
-            anyhow::bail!("expected the selected Claude group");
-        };
-        assert!(group.native_timing_supported);
-        assert_eq!(group.session.native_tps, Some(100.0));
-        assert_eq!(group.day.native_tps, Some(70.0));
-        assert_eq!(group.month.native_tps, Some(70.0));
-        Ok(())
+        Ok((connection, now))
     }
 }

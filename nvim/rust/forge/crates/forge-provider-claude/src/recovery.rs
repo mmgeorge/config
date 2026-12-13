@@ -382,18 +382,12 @@ mod tests {
     /// the steer, so requiring a cut failed the interrupt and every later open of the session.
     #[test]
     fn a_steer_absorbed_into_an_interrupted_step_needs_no_cut() -> anyhow::Result<()> {
-        let fixture = tempfile::tempdir()?;
-        let projects = fixture.path().join("projects");
-        let project = projects.join("workspace");
-        std::fs::create_dir_all(&project)?;
-        let session = Uuid::new_v4();
         let prompt = Uuid::new_v4();
         let reply = Uuid::new_v4();
         let tool_result = Uuid::new_v4();
         let steer = Uuid::new_v4();
         let absorbed = Uuid::new_v4();
         let marker = Uuid::new_v4();
-        let journal = RepairJournal::new(fixture.path(), projects, &session.to_string()).unwrap();
         let intent = RepairIntent {
             scope: InvocationScope::new(
                 forge_provider_api::testing::root_thread("absorbed"),
@@ -420,8 +414,10 @@ mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        std::fs::write(project.join(format!("{session}.jsonl")), transcript)?;
-        assert!(matches!(journal.status(&intent)?, RepairStatus::Clean));
+        assert!(matches!(
+            read_branch(transcript.as_bytes(), &intent)?,
+            RepairStatus::Clean
+        ));
         Ok(())
     }
 }

@@ -64,7 +64,10 @@ async fn refused_review_commands_leave_the_submitted_revision_intact() -> Result
         "{resume}"
     );
 
-    assert_eq!(store.load_plan(&plan.id)?.unwrap().user_revision, plan.user_revision);
+    assert_eq!(
+        store.load_plan(&plan.id)?.unwrap().user_revision,
+        plan.user_revision
+    );
     assert_eq!(store.list_exchange(session)?.len(), 1);
     test.shutdown().await
 }
@@ -95,7 +98,10 @@ async fn stale_acceptance_reports_changed_paths_without_revising_the_plan() -> R
         .await?;
     assert_eq!(refused["error"]["code"], "plan_stale", "{refused}");
     assert_eq!(refused["error"]["data"]["paths"], paths, "{refused}");
-    let current = test.store.load_plan(&plan.id)?.context("plan disappeared")?;
+    let current = test
+        .store
+        .load_plan(&plan.id)?
+        .context("plan disappeared")?;
     assert_eq!(current.state, PlanState::AwaitingReview);
     assert_eq!(current.user_revision, plan.user_revision);
     assert!(current.review_questions().is_none());
@@ -145,8 +151,12 @@ async fn exhaust_revision(test: &mut forge_test::Test, plan: &PlanRecord) -> Res
         "action":"request_changes","operation_id":"revise","plan_id":plan.id,"comment":"Rename the callable"
     })).await?;
     loop {
-        let current = test.store.load_plan(&plan.id)?.context("plan disappeared")?;
-        if current.user_revision > plan.user_revision && current.state == PlanState::AwaitingReview {
+        let current = test
+            .store
+            .load_plan(&plan.id)?
+            .context("plan disappeared")?;
+        if current.user_revision > plan.user_revision && current.state == PlanState::AwaitingReview
+        {
             return Ok(current);
         }
         tokio::task::yield_now().await;
@@ -184,8 +194,15 @@ async fn abandoned_revision_owns_a_separate_exchange_from_the_discussion() -> Re
     use forge_harness::{exchange::ExchangeOpening, plan::PlanLifecycleKind};
     let mut test = forge_test::Test::new().await?;
     let plan = submit_plan(&mut test).await?;
-    let rows = test.client.call(Some(&test.session), "session.exchange.list", json!({})).await?;
-    assert_eq!(rows[0]["task_command"], format!("/plan {PLAN_REQUEST}"), "{rows}");
+    let rows = test
+        .client
+        .call(Some(&test.session), "session.exchange.list", json!({}))
+        .await?;
+    assert_eq!(
+        rows[0]["task_command"],
+        format!("/plan {PLAN_REQUEST}"),
+        "{rows}"
+    );
     test.provider().respond("No changes needed.").await?;
     let previous = test.chat("Explain the proposed callable.").await?;
     exhaust_revision(&mut test, &plan).await?;
@@ -224,13 +241,18 @@ async fn abandoned_revision_owns_a_separate_exchange_from_the_discussion() -> Re
 }
 
 use forge_buffer::{
-    identity::{DocumentId, ViewId, InputSequence},
+    identity::{DocumentId, InputSequence, ViewId},
     input::DocumentInput,
     patch::BufferSnapshot,
 };
 use forge_harness::buffer::session::PresentationRequest;
 
-async fn review_snapshot(test: &forge_test::Test, plan: &PlanRecord, name: &str, revision: Option<u32>) -> Result<BufferSnapshot> {
+async fn review_snapshot(
+    test: &forge_test::Test,
+    plan: &PlanRecord,
+    name: &str,
+    revision: Option<u32>,
+) -> Result<BufferSnapshot> {
     let open = PresentationRequest::PlanOpen {
         document: DocumentId(name.into()),
         view: ViewId("plan".into()),
@@ -252,19 +274,36 @@ async fn review_snapshot(test: &forge_test::Test, plan: &PlanRecord, name: &str,
     };
 
     let client = &test.client;
-    let opened = client.service.document(Some(test.session.clone()), open, &client.sink).await?;
+    let opened = client
+        .service
+        .document(Some(test.session.clone()), open, &client.sink)
+        .await?;
     Ok(serde_json::from_value(opened["snapshot"].clone())?)
 }
 
 fn file_heading(snapshot: &BufferSnapshot, viewed: bool) -> &forge_buffer::block::BufferBlock {
-    let boundary = snapshot.block.iter().position(|block| block.id.0 == "plan:section:changes:viewed").expect("missing Viewed Changes");
-    let (index, file) = snapshot.block.iter().enumerate().find(|(_, block)| block.id.0.starts_with("plan:design:file:")).expect("missing changed file");
+    let boundary = snapshot
+        .block
+        .iter()
+        .position(|block| block.id.0 == "plan:section:changes:viewed")
+        .expect("missing Viewed Changes");
+    let (index, file) = snapshot
+        .block
+        .iter()
+        .enumerate()
+        .find(|(_, block)| block.id.0.starts_with("plan:design:file:"))
+        .expect("missing changed file");
     assert_eq!(index > boundary, viewed);
     assert!(file.text.row(0).unwrap().ends_with(" +1"));
     file
 }
 
-async fn mark_file(test: &forge_test::Test, snapshot: &BufferSnapshot, heading: &forge_buffer::block::BufferBlock, action: &str) -> Result<()> {
+async fn mark_file(
+    test: &forge_test::Test,
+    snapshot: &BufferSnapshot,
+    heading: &forge_buffer::block::BufferBlock,
+    action: &str,
+) -> Result<()> {
     let target = &heading.metadata.target[0];
     let input = DocumentInput {
         document: snapshot.document.clone(),
@@ -277,8 +316,27 @@ async fn mark_file(test: &forge_test::Test, snapshot: &BufferSnapshot, heading: 
         target: Some(target.id.clone()),
     };
     let client = &test.client;
-    client.service.document(Some(test.session.clone()), PresentationRequest::PlanAction { input, selected_blocks: None }, &client.sink).await?;
-    client.service.document(Some(test.session.clone()), PresentationRequest::PlanClose {document:snapshot.document.clone()}, &client.sink).await?;
+    client
+        .service
+        .document(
+            Some(test.session.clone()),
+            PresentationRequest::PlanAction {
+                input,
+                selected_blocks: None,
+            },
+            &client.sink,
+        )
+        .await?;
+    client
+        .service
+        .document(
+            Some(test.session.clone()),
+            PresentationRequest::PlanClose {
+                document: snapshot.document.clone(),
+            },
+            &client.sink,
+        )
+        .await?;
     Ok(())
 }
 
@@ -303,8 +361,13 @@ async fn old_review_markers_do_not_prevent_reopening_or_saving_new_progress() ->
 
     let test = forge_test::Test::new().state(state).resume(session).await?;
     let history = review_snapshot(&test, &plan, "history", Some(1)).await?;
-    assert!(history.block.iter().filter_map(|block| block.text.row(0))
-        .any(|text| text.starts_with("@@ +") && text.split_whitespace().count() == 3));
+    assert!(
+        history
+            .block
+            .iter()
+            .filter_map(|block| block.text.row(0))
+            .any(|text| text.starts_with("@@ +") && text.split_whitespace().count() == 3)
+    );
     mark_file(&test, &history, file_heading(&history, true), "unviewed").await?;
     let reopened = review_snapshot(&test, &plan, "reopened", None).await?;
     file_heading(&reopened, false);

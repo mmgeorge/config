@@ -24,8 +24,7 @@ fn fixture() -> tempfile::TempDir {
     directory
 }
 
-#[tokio::test]
-async fn counts_only_changed_sides_reuses_index_and_retains_display_analysis() {
+fn changed_sides() -> tempfile::TempDir {
     let directory = fixture();
     let root = directory.path();
     for name in ["staged", "both"] {
@@ -37,6 +36,13 @@ async fn counts_only_changed_sides_reuses_index_and_retains_display_analysis() {
     std::fs::remove_file(root.join("deleted")).unwrap();
     move_tracked(root, "renamed", "destination");
     std::fs::write(root.join("untracked"), "first\r\nlast").unwrap();
+    directory
+}
+
+#[tokio::test]
+async fn counts_only_changed_sides_and_reuses_them_without_reading_sources() {
+    let directory = changed_sides();
+    let root = directory.path();
     let store = RepositoryStore::default();
     let repository = store.open(root.to_path_buf()).await.unwrap().unwrap();
     let (observation, timing) = repository.observe_with_timing(&store).await.unwrap();
@@ -80,7 +86,30 @@ async fn counts_only_changed_sides_reuses_index_and_retains_display_analysis() {
     );
     assert_eq!(timing.line_stats_detail.unchanged_side_pairs, 0);
     assert_eq!(timing.line_stats_detail.source_reads, 12);
-    let prepared = find("both").analysis[0].as_ref().unwrap();
+    let (_, repeated) = repository.observe_with_timing(&store).await.unwrap();
+    assert_eq!(repeated.line_stats_detail.compared_pairs, 0);
+    assert_eq!(repeated.line_stats_detail.fast_count_pairs, 0);
+    assert_eq!(repeated.line_stats_detail.cache_hits, 7);
+    assert_eq!(repeated.line_stats_detail.count_cache_hits, 7);
+    assert_eq!(repeated.line_stats_detail.source_reads, 0);
+}
+
+#[tokio::test]
+async fn display_reuses_the_worktree_analysis_until_the_source_changes() {
+    let directory = fixture();
+    let root = directory.path();
+    std::fs::write(root.join("both"), "original\nstaged\n").unwrap();
+    stage(root, &["both"]);
+    std::fs::write(root.join("both"), "original\nstaged\nworktree\n").unwrap();
+    let store = RepositoryStore::default();
+    let repository = store.open(root.to_path_buf()).await.unwrap().unwrap();
+    let observation = repository.observe_with_timing(&store).await.unwrap().0;
+    let both = observation
+        .path
+        .iter()
+        .find(|path| path.change.path.raw() == b"both")
+        .unwrap();
+    let prepared = both.analysis[0].as_ref().unwrap();
     let retained = prepared.load(&repository, &store).await.unwrap().unwrap();
     assert_eq!(
         retained.source().new.bytes(),
@@ -96,14 +125,24 @@ async fn counts_only_changed_sides_reuses_index_and_retains_display_analysis() {
         .await
         .unwrap();
     assert!(std::ptr::eq(&*retained, &*displayed));
-    let (_, repeated) = repository.observe_with_timing(&store).await.unwrap();
-    assert_eq!(repeated.line_stats_detail.compared_pairs, 0);
-    assert_eq!(repeated.line_stats_detail.fast_count_pairs, 0);
-    assert_eq!(repeated.line_stats_detail.cache_hits, 7);
-    assert_eq!(repeated.line_stats_detail.count_cache_hits, 7);
-    assert_eq!(repeated.line_stats_detail.source_reads, 0);
     std::fs::write(root.join("both"), "changed after snapshot\n").unwrap();
     assert!(prepared.load(&repository, &store).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn recreation_and_repository_invalidation_retire_prepared_analysis() {
+    let directory = changed_sides();
+    let root = directory.path();
+    let store = RepositoryStore::default();
+    let repository = store.open(root.to_path_buf()).await.unwrap().unwrap();
+    let (observation, _) = repository.observe_with_timing(&store).await.unwrap();
+    let find = |name: &str| {
+        observation
+            .path
+            .iter()
+            .find(|path| path.change.path.raw() == name.as_bytes())
+            .unwrap()
+    };
     std::fs::write(root.join("deleted"), "recreated\n").unwrap();
     assert!(
         find("deleted").analysis[0]

@@ -247,9 +247,8 @@ T["repeated_section_request_keeps_the_answer_in_flight"] = function()
   assert(#notices == 0, table.concat(notices, "\n"))
 end
 
-T["presentation"] = function()
+local function presentation_requests()
   local client = require("forge.client")
-  local original_defer = vim.defer_fn
   client.host_is_accepting = function() return true end
   local requests = {}
   local input_state = require("forge.views.harness.input_state")
@@ -279,6 +278,33 @@ T["presentation"] = function()
         { id = "composer", revision = 0, range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #text } } },
       } or {} } } } }
   end
+  input_state.attach(session_state, function() end)
+  local window = vim.api.nvim_get_current_win()
+  local transcript, composer = buffer.scratch(), buffer.scratch()
+  vim.api.nvim_win_set_buf(window, transcript)
+  return requests, snapshot, window, transcript, composer, host, session_state
+end
+
+local function read_transcript(owner, requests)
+  local function refresh()
+    if not owner.syncing then owner.sync() end
+    local read
+    wait_until(function()
+      if not owner.syncing or owner.applying then return false end
+      for index = #requests, 1, -1 do
+        local params = requests[index].params
+        if params.operation == "sync" and params.document == owner.document then read = requests[index] return true end
+      end
+      return false
+    end, "sync did not dispatch a transcript read")
+    return read
+  end
+  return refresh
+end
+
+T["prompt_submission_queues_retractions_and_completes_once_after_close"] = function()
+  local input_state = require("forge.views.harness.input_state")
+  local requests, snapshot, window, transcript, composer, host, session_state = presentation_requests()
   local owner
   local prompt_submission = require("forge.views.harness.prompt_submission")
   local function submit(callback)
@@ -286,12 +312,7 @@ T["presentation"] = function()
     assert(context, failure)
     prompt_submission.start(session_state, { text = "", context = context }, callback)
   end
-  input_state.attach(session_state, function() end)
-  local transcript = buffer.scratch()
-  local composer = buffer.scratch()
   buffer.set(composer, { "draft" })
-  local window = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_buf(window, transcript)
   local attached
   owner = require("forge.views.harness.presentation").open({ session_id = "test-session",
     transcript_buffer = transcript, composer_buffer = composer, transcript_window = window,
@@ -404,10 +425,10 @@ T["presentation"] = function()
   assert(completed_after_close == 1,
     "presentation close discarded or duplicated request completion")
   assert(not vim.api.nvim_buf_is_valid(composer), "closing the workspace retained its owned composer buffer")
+end
 
-  transcript = buffer.scratch()
-  composer = buffer.scratch()
-  vim.api.nvim_win_set_buf(window, transcript)
+T["typing_during_startup_keeps_the_composer_draft"] = function()
+  local requests, snapshot, window, transcript, composer = presentation_requests()
   local rejected
   require("forge.views.harness.presentation").open({ session_id = "test-session",
     transcript_buffer = transcript, composer_buffer = composer, transcript_window = window,
@@ -423,12 +444,12 @@ T["presentation"] = function()
 
   vim.api.nvim_buf_delete(transcript, { force = true })
   vim.api.nvim_buf_delete(composer, { force = true })
+end
 
-  transcript = buffer.scratch()
-  composer = buffer.scratch()
-  vim.api.nvim_win_set_buf(window, transcript)
+T["streamed_snapshots_preserve_navigation_and_terminal_failures_keep_the_last_revision"] = function()
+  local requests, snapshot, window, transcript, composer = presentation_requests()
   local notices = {}
-  owner = require("forge.views.harness.presentation").open({ session_id = "test-session",
+  local owner = require("forge.views.harness.presentation").open({ session_id = "test-session",
     transcript_buffer = transcript, composer_buffer = composer, transcript_window = window,
     is_alive = function() return true end, notice = function(message) notices[#notices + 1] = message end,
   }, function(value, error_message) assert(value and not error_message) end)
@@ -438,21 +459,7 @@ T["presentation"] = function()
     stream.block[1].text[#stream.block[1].text + 1] = "history row " .. row
   end
   initial.callback({ transcript = stream })
-  -- Return the transcript read in flight, requesting one when none is. A displayed transcript
-  -- synchronizes at once, so a read that an earlier step started may already be waiting.
-  local function refresh()
-    if not owner.syncing then owner.sync() end
-    local read
-    wait_until(function()
-      if not owner.syncing or owner.applying then return false end
-      for index = #requests, 1, -1 do
-        local params = requests[index].params
-        if params.operation == "sync" and params.document == owner.document then read = requests[index] return true end
-      end
-      return false
-    end, "sync did not dispatch a transcript read")
-    return read
-  end
+  local refresh = read_transcript(owner, requests)
   owner.follow_tail()
   local before_stream = vim.api.nvim_win_get_cursor(window)
   stream.revision = 1
@@ -474,23 +481,6 @@ T["presentation"] = function()
   assert(vim.api.nvim_win_call(window, vim.fn.winsaveview).topline == reading_view.topline,
     "composer focus resumed following while the transcript was scrolled up")
   vim.api.nvim_win_close(composer_window, true)
-  local retry = refresh()
-  local revision = owner.transcript.revision
-  retry.callback(nil, "temporary admission contention", { code = "not_admitted" })
-  assert(not owner.failure and owner.transcript.revision == revision)
-  local previous = #requests
-  -- The discarded startup presentation's scheduled cleanup can interleave with the retry, so the
-  -- retried read is found by its document rather than taken as the newest request.
-  local retried
-  wait_until(function()
-    for index = previous + 1, #requests do
-      local params = requests[index].params
-      if params.operation == "sync" and params.document == owner.document then retried = requests[index] return true end
-    end
-    return false
-  end, "transcript read did not retry", { timeout_ms = 2000 })
-  retried.callback({ patch = {}, status = { document = owner.document .. ":status", revision = 0, block = {} } })
-  assert(not owner.failure and not owner.sync_failure, "successful retry retained its diagnostic")
   local retained_lines = buffer.lines(transcript)
   local retained_cursor = vim.api.nvim_win_get_cursor(window)
   local retained_view = vim.api.nvim_win_call(window, vim.fn.winsaveview)
@@ -510,11 +500,9 @@ T["presentation"] = function()
     and vim.deep_equal(vim.api.nvim_win_call(window, vim.fn.winsaveview), retained_view),
     "permanent projection failure moved the transcript cursor or viewport")
   assert(owner.close())
-  transcript = buffer.scratch()
-  composer = buffer.scratch()
-  vim.api.nvim_win_set_buf(window, transcript)
+end
 
-  -- A deleted session is terminal: the retry loop must stop instead of polling every second.
+local function deferred_requests()
   local deferred = {}
   vim.defer_fn = function(callback, delay)
     local timer = { callback = callback, delay = delay }
@@ -539,10 +527,16 @@ T["presentation"] = function()
     end
     return #pending
   end
+  return pending_deferred, fire_deferred
+end
+
+T["retry_stops_once_the_session_has_been_deleted"] = function()
+  local requests, snapshot, window, transcript, composer = presentation_requests()
+  local pending_deferred, fire_deferred = deferred_requests()
   local function is_retry(delay) return delay == 1000 end
   local function is_publication(delay) return delay ~= 1000 and delay ~= 30000 end
   local deleted_notices = {}
-  owner = require("forge.views.harness.presentation").open({ session_id = "test-session",
+  local owner = require("forge.views.harness.presentation").open({ session_id = "test-session",
     transcript_buffer = transcript, composer_buffer = composer, transcript_window = window,
     is_alive = function() return true end,
     notice = function(message) deleted_notices[#deleted_notices + 1] = message end,
@@ -573,19 +567,44 @@ T["presentation"] = function()
   assert(#requests == terminal_count, "deleted session dispatched further transcript reads")
   assert(#deleted_notices == 1, "deleted session flooded notifications: " .. vim.inspect(deleted_notices))
   assert(owner.close())
-  vim.defer_fn = original_defer
-  transcript = buffer.scratch()
-  composer = buffer.scratch()
-  vim.api.nvim_win_set_buf(window, transcript)
-  owner = require("forge.views.harness.presentation").open({ session_id = "test-session",
+end
+
+T["a_successful_retry_clears_the_failed_sync_diagnostic"] = function()
+  local requests, snapshot, window, transcript, composer = presentation_requests()
+  local _, fire = deferred_requests()
+  local owner = require("forge.views.harness.presentation").open({ session_id = "test-session",
+    transcript_buffer = transcript, composer_buffer = composer, transcript_window = window,
+    is_alive = function() return true end, notice = function(message) error(message) end,
+  }, function(value, error_message) assert(value and not error_message) end)
+  requests[1].callback({ transcript = snapshot(owner.document, "history") })
+  owner.sync()
+  fire(function(delay) return delay ~= 1000 and delay ~= 30000 end)
+  local retry = requests[#requests]
+  eq(retry.params.operation, "sync")
+  local revision = owner.transcript.revision
+  retry.callback(nil, "temporary admission contention", { code = "not_admitted" })
+  assert(not owner.failure and owner.transcript.revision == revision)
+  eq(fire(function(delay) return delay == 1000 end), 1)
+  local retried = requests[#requests]
+  eq(retried.params.operation, "sync")
+  retried.callback({ patch = {}, status = { document = owner.document .. ":status", revision = 0, block = {} } })
+  assert(not owner.failure and not owner.sync_failure, "successful retry retained its diagnostic")
+  owner.close()
+end
+
+T["a_collapsed_thought_requests_its_deferred_tools"] = function()
+  local requests, snapshot, window, transcript, composer = presentation_requests()
+  local owner = require("forge.views.harness.presentation").open({ session_id = "test-session",
     transcript_buffer = transcript, composer_buffer = composer, transcript_window = window,
     is_alive = function() return true end, notice = function(message) error(message) end,
   }, function(value, error_message) assert(value and not error_message) end)
   local opening = requests[#requests]
   local collapsed = snapshot(opening.params.document, "Thought with deferred tools")
-  collapsed.block[1].metadata.node = vim.deepcopy(history.block[1].metadata.node)
-  collapsed.block[1].metadata.node.default_display = "heading"
-  collapsed.block[1].metadata.node.display = "heading"
+  collapsed.block[1].metadata.node = {
+    id = "body", kind = "thought", order = 0, lifecycle = "live", more = false,
+    default_display = "heading", display = "heading", generation = 1, content_revision = 1,
+    loaded_rows = 3, loaded_bytes = #table.concat(collapsed.block[1].text, "\n"),
+  }
   opening.callback({ transcript = collapsed })
   vim.api.nvim_win_set_cursor(window, { 1, 0 })
   assert(owner.toggle_heading(window), "collapsed thought without materialized fold ranges did not open")
@@ -594,11 +613,11 @@ T["presentation"] = function()
     and expansion.action == "set_expansion" and expansion.expanded,
     "deferred thought did not request its owned activity")
   assert(owner.close())
+end
 
-  transcript = buffer.scratch()
-  composer = buffer.scratch()
-  vim.api.nvim_win_set_buf(window, transcript)
-  owner = require("forge.views.harness.presentation").open({ session_id = "test-session",
+T["prompt_insertion_keeps_the_retained_response_and_separator"] = function()
+  local requests, snapshot, window, transcript, composer = presentation_requests()
+  local owner = require("forge.views.harness.presentation").open({ session_id = "test-session",
     transcript_buffer = transcript, composer_buffer = composer, transcript_window = window,
     is_alive = function() return true end, notice = function(message) error(message) end,
   }, function(value, error_message) assert(value and not error_message) end)
@@ -607,6 +626,7 @@ T["presentation"] = function()
   history.block[2] = { id = "tail", text = { "" },
     metadata = { target = {}, decoration = {}, editable_region = {} } }
   retained_opening.callback({ transcript = history })
+  local refresh = read_transcript(owner, requests)
   refresh().callback({ patch = { {
     document = owner.document, base = 0, next = 1, base_rows = 2, next_rows = 4,
     base_blocks = 2, next_blocks = 2,
@@ -618,18 +638,18 @@ T["presentation"] = function()
   MiniTest.expect.equality(vim.api.nvim_buf_get_lines(transcript, 0, -1, false),
     { "retained response", "", "new prompt", "Working" })
   assert(owner.close())
+end
 
-  transcript = buffer.scratch()
-  composer = buffer.scratch()
-  vim.api.nvim_win_set_buf(window, transcript)
+T["idle_resizing_preserves_cursor_focus_and_transcript_revision"] = function()
+  local requests, snapshot, window, transcript, composer = presentation_requests()
   vim.cmd("belowright 3split")
   local composer_window = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(composer_window, composer)
-  owner = require("forge.views.harness.presentation").open({ session_id = "test-session",
+  local owner = require("forge.views.harness.presentation").open({ session_id = "test-session",
     transcript_buffer = transcript, composer_buffer = composer, transcript_window = window,
     is_alive = function() return true end, notice = function(message) error(message) end,
   }, function(value, error_message) assert(value and not error_message) end)
-  opening = requests[#requests]
+  local opening = requests[#requests]
   local idle = snapshot(opening.params.document, "")
   idle.block[1].text = {}
   idle.block[1].metadata.status = nil
@@ -1347,7 +1367,8 @@ T["select_agent_reveals_the_addressed_exchange_after_sync"] = function()
   eq(fixture.notices, {})
 end
 
-T["transcript_follow"] = function()
+local function transcript_history()
+  local history = { revision = 0 }
   local client = require("forge.client")
   local request_list = {}
   client.host_is_accepting = function() return true end
@@ -1360,7 +1381,7 @@ T["transcript_follow"] = function()
     request_list[#request_list + 1] = { params = params, callback = callback }
   end
 
-  local completion_blocks = {}
+  history.blocks = {}
   local function snapshot(document, revision, line_list)
     local block_list = {}
     for row, line in ipairs(line_list) do
@@ -1370,7 +1391,7 @@ T["transcript_follow"] = function()
         block_list[#block_list].metadata.status = { row = 0, animated = true }
       end
     end
-    vim.list_extend(block_list, vim.deepcopy(completion_blocks))
+    vim.list_extend(block_list, vim.deepcopy(history.blocks))
     return { document = document, revision = revision, block = block_list }
   end
 
@@ -1398,10 +1419,9 @@ T["transcript_follow"] = function()
   assert(vim.api.nvim_get_current_win() == composer_window, "opening stole composer focus")
   assert(vim.api.nvim_win_get_cursor(window)[1] == #line_list, "opening did not position the initial tail")
 
-  local revision = 0
   local function await_publication()
     wait_until(function()
-      return owner.failure or owner.transcript.revision == revision and not owner.applying
+      return owner.failure or owner.transcript.revision == history.revision and not owner.applying
     end, owner.transcript.diagnostic or "transcript publication did not finish")
     assert(not owner.failure, owner.failure)
     assert(owner.transcript.status == "Applied", owner.transcript.diagnostic)
@@ -1414,88 +1434,40 @@ T["transcript_follow"] = function()
       applying = owner.applying, syncing = owner.syncing }))
     return table.remove(request_list)
   end
-  local function refresh()
-    local pending = take_refresh()
-    revision = revision + 1
-    pending.callback({ snapshot = snapshot(opening.params.document, revision, line_list) })
+  local function publish(pending)
+    history.revision = history.revision + 1
+    pending.callback({ snapshot = snapshot(opening.params.document, history.revision, line_list) })
     await_publication()
+  end
+  local function refresh()
+    publish(take_refresh())
   end
   local function expect_position(target_window, expected, label)
     local actual = vim.api.nvim_win_get_cursor(target_window)
     assert(vim.deep_equal(actual, expected), label .. ": " .. vim.inspect(actual))
   end
 
-  vim.api.nvim_win_set_cursor(window, { #line_list, 4 })
-  local thought_cursor = vim.api.nvim_win_get_cursor(window)
-  line_list[#line_list] = "Inspecting the current thought and its updated status"
-  refresh()
-  expect_position(window, thought_cursor, "thought snapshot moved the cursor to its end")
-  assert(vim.api.nvim_get_current_win() == composer_window, "thought snapshot stole composer focus")
+  local function open_sibling()
+    local second_window = vim.api.nvim_open_win(transcript, false, { split = "right" })
+    owner.refresh_views()
+    wait_until(function() return #request_list > 0 end, "missing second view request")
+    local view_request = table.remove(request_list)
+    eq(view_request.params.operation, "open_view")
+    view_request.callback({})
+    return second_window
+  end
+  history.window, history.composer_window, history.transcript = window, composer_window, transcript
+  history.owner, history.request_list, history.open_sibling = owner, request_list, open_sibling
+  history.refresh, history.take_refresh, history.await_publication = refresh, take_refresh, await_publication
+  history.publish, history.lines, history.expect_position = publish, line_list, expect_position
+  return history
+end
 
-  local pending = take_refresh()
-  line_list[#line_list] = string.rep("wrapped thought ", 80) .. "end"
-  revision = revision + 1
-  pending.callback({ patch = { {
-    document = opening.params.document, base = revision - 1, next = revision,
-    base_rows = #line_list, next_rows = #line_list, base_blocks = #line_list, next_blocks = #line_list,
-    block_edit = {}, removed_block = {},
-    text_edit = { { start_row = #line_list - 1, removed_rows = 1, text = { line_list[#line_list] } } },
-    metadata_edit = { { block = "row:" .. #line_list, row_count = 1,
-      metadata = { target = {}, decoration = {}, editable_region = {} } } },
-  } } })
-  expect_position(window, thought_cursor, "wrapped thought patch moved the cursor")
-
-  owner.follow_tail()
-  local previous_tail = vim.api.nvim_win_get_cursor(window)
-  line_list[#line_list + 1] = "new output after the thought"
-  refresh()
-  expect_position(window, previous_tail, "append resumed automatic following")
-
-  vim.api.nvim_set_current_win(window)
-  vim.api.nvim_win_set_cursor(window, { 12, 4 })
-  vim.cmd("normal! zt")
-  local reading_view = vim.fn.winsaveview()
-  line_list[#line_list] = "updated background output"
-  refresh()
-  expect_position(window, { 12, 4 }, "focused history cursor moved")
-  assert(vim.fn.winsaveview().topline == reading_view.topline, "history viewport moved")
-
-  pending = take_refresh()
-  vim.api.nvim_win_set_cursor(window, { 15, 5 })
-  vim.api.nvim_set_current_win(composer_window)
-  revision = revision + 1
-  pending.callback({ snapshot = snapshot(opening.params.document, revision, line_list) })
-  expect_position(window, { 15, 5 }, "delayed response lost movement before publication")
-
-  local second_window = vim.api.nvim_open_win(transcript, false, { split = "right" })
-  owner.refresh_views()
-  wait_until(function() return #request_list > 0 end, "missing second view request")
-  local view_request = table.remove(request_list)
-  eq(view_request.params.operation, "open_view")
-  view_request.callback({})
-  vim.api.nvim_win_set_cursor(second_window, { #line_list, 3 })
-  line_list[#line_list] = "updated output shown in both windows"
-  refresh()
-  expect_position(window, { 15, 5 }, "sibling publication moved the history cursor")
-  expect_position(second_window, { #line_list, 3 }, "sibling publication moved the tail cursor")
-  pending = take_refresh()
-  pending.callback({ patch = {} })
-  expect_position(window, { 15, 5 }, "empty refresh moved the history cursor")
-  expect_position(second_window, { #line_list, 3 }, "empty refresh moved the tail cursor")
-  assert(vim.api.nvim_get_current_win() == composer_window, "refresh changed focused window")
-
-  pending = take_refresh()
-  revision = revision + 1
-  pending.callback({ patch = { {
-    document = opening.params.document, base = revision - 1, next = revision,
-    base_rows = #line_list, next_rows = #line_list, base_blocks = #line_list, next_blocks = #line_list,
-    block_edit = {}, removed_block = {}, text_edit = {},
-    metadata_edit = { { block = "row:61", row_count = 1,
-      metadata = { target = {}, decoration = {}, editable_region = {}, status = { row = 0, animated = false } } } },
-  } } })
-  expect_position(window, { 15, 5 }, "status metadata moved the history cursor")
-  expect_position(second_window, { #line_list, 3 }, "status metadata moved the tail cursor")
-
+local function live_transcript()
+  local history = transcript_history()
+  local window, transcript, composer_window = history.window, history.transcript, history.composer_window
+  local second_window = history.open_sibling()
+  local line_list, refresh = history.lines, history.refresh
   local layout = require("forge.views.harness.layout")
   vim.api.nvim_win_set_config(second_window, { relative = "editor", row = 0, col = 0,
     width = 30, height = 3, style = "minimal" })
@@ -1507,7 +1479,7 @@ T["transcript_follow"] = function()
   ---@param identity string
   ---@param lines string[]
   local function begin_response(identity, lines)
-    completion_blocks = {
+    history.blocks = {
       { id = identity .. ":prompt", text = { "Prompt for " .. identity }, metadata = {
         target = {}, decoration = {}, editable_region = {},
         node = { id = identity .. ":prompt", kind = "message", lifecycle = "settled", display = "full",
@@ -1534,7 +1506,7 @@ T["transcript_follow"] = function()
   end
 
   local function finish_response()
-    completion_blocks[2].metadata.node.lifecycle = "settled"
+    history.blocks[2].metadata.node.lifecycle = "settled"
     refresh()
   end
 
@@ -1560,203 +1532,318 @@ T["transcript_follow"] = function()
     assert(vim.api.nvim_get_current_win() == composer_window, label .. ": focus changed")
   end
 
-  begin_response("live-progress", { "Running tool" })
-  completion_blocks[3].metadata.node.kind = "tool"
-  completion_blocks[3].metadata.node.parent = completion_blocks[2].metadata.node.id
-  completion_blocks[3].metadata.layout = nil
-  refresh()
-  expect_revealed("live tool without a response did not follow from the composer")
-  expect_position(window, { vim.api.nvim_buf_line_count(transcript), #"Running tool" - 1 },
-    "live tool did not position the tail")
-  vim.api.nvim_win_set_cursor(window, { 12, 4 })
-  pending = take_refresh()
-  pending.callback({ patch = {} })
-  expect_position(window, { 12, 4 }, "unchanged publication replayed live following")
+  history.begin_response, history.finish_response = begin_response, finish_response
+  history.expect_prompt_at_top, history.expect_revealed = expect_prompt_at_top, expect_revealed
+  history.second_window = second_window
+  return history
+end
 
-  pending = take_refresh()
-  vim.api.nvim_set_current_win(window)
+T["thought_updates_and_appends_leave_the_cursor_in_place"] = function()
+  local history = transcript_history()
+  vim.api.nvim_win_set_cursor(history.window, { #history.lines, 4 })
+  local thought_cursor = vim.api.nvim_win_get_cursor(history.window)
+  history.lines[#history.lines] = "Inspecting the current thought and its updated status"
+  history.refresh()
+  history.expect_position(history.window, thought_cursor, "thought snapshot moved the cursor to its end")
+  assert(vim.api.nvim_get_current_win() == history.composer_window, "thought snapshot stole composer focus")
+
+  local pending = history.take_refresh()
+  history.lines[#history.lines] = string.rep("wrapped thought ", 80) .. "end"
+  history.revision = history.revision + 1
+  pending.callback({ patch = { {
+    document = history.owner.document, base = history.revision - 1, next = history.revision,
+    base_rows = #history.lines, next_rows = #history.lines, base_blocks = #history.lines, next_blocks = #history.lines,
+    block_edit = {}, removed_block = {},
+    text_edit = { { start_row = #history.lines - 1, removed_rows = 1, text = { history.lines[#history.lines] } } },
+    metadata_edit = { { block = "row:" .. #history.lines, row_count = 1,
+      metadata = { target = {}, decoration = {}, editable_region = {} } } },
+  } } })
+  history.expect_position(history.window, thought_cursor, "wrapped thought patch moved the cursor")
+
+  history.owner.follow_tail()
+  local previous_tail = vim.api.nvim_win_get_cursor(history.window)
+  history.lines[#history.lines + 1] = "new output after the thought"
+  history.refresh()
+  history.expect_position(history.window, previous_tail, "append resumed automatic following")
+end
+
+T["history_navigation_wins_over_in_flight_publication"] = function()
+  local history = transcript_history()
+  vim.api.nvim_set_current_win(history.window)
+  vim.api.nvim_win_set_cursor(history.window, { 12, 4 })
+  vim.cmd("normal! zt")
+  local reading_view = vim.fn.winsaveview()
+  history.lines[#history.lines] = "updated background output"
+  history.refresh()
+  history.expect_position(history.window, { 12, 4 }, "focused history cursor moved")
+  assert(vim.fn.winsaveview().topline == reading_view.topline, "history viewport moved")
+
+  local pending = history.take_refresh()
+  vim.api.nvim_win_set_cursor(history.window, { 15, 5 })
+  vim.api.nvim_set_current_win(history.composer_window)
+  history.publish(pending)
+  history.expect_position(history.window, { 15, 5 }, "delayed response lost movement before publication")
+end
+
+T["each_transcript_window_keeps_its_own_reading_position"] = function()
+  local history = transcript_history()
+  history.second_window = history.open_sibling()
+  vim.api.nvim_win_set_cursor(history.window, { 15, 5 })
+  vim.api.nvim_win_set_cursor(history.second_window, { #history.lines, 3 })
+  history.lines[#history.lines] = "updated output shown in both windows"
+  history.refresh()
+  history.expect_position(history.window, { 15, 5 }, "sibling publication moved the history cursor")
+  history.expect_position(history.second_window, { #history.lines, 3 }, "sibling publication moved the tail cursor")
+  local pending = history.take_refresh()
+  pending.callback({ patch = {} })
+  history.expect_position(history.window, { 15, 5 }, "empty refresh moved the history cursor")
+  history.expect_position(history.second_window, { #history.lines, 3 }, "empty refresh moved the tail cursor")
+  assert(vim.api.nvim_get_current_win() == history.composer_window, "refresh changed focused window")
+
+  pending = history.take_refresh()
+  history.revision = history.revision + 1
+  pending.callback({ patch = { {
+    document = history.owner.document, base = history.revision - 1, next = history.revision,
+    base_rows = #history.lines, next_rows = #history.lines, base_blocks = #history.lines, next_blocks = #history.lines,
+    block_edit = {}, removed_block = {}, text_edit = {},
+    metadata_edit = { { block = "row:61", row_count = 1,
+      metadata = { target = {}, decoration = {}, editable_region = {}, status = { row = 0, animated = false } } } },
+  } } })
+  history.expect_position(history.window, { 15, 5 }, "status metadata moved the history cursor")
+  history.expect_position(history.second_window, { #history.lines, 3 }, "status metadata moved the tail cursor")
+end
+
+local function running_tool()
+  local history = live_transcript()
+  history.begin_response("live-progress", { "Running tool" })
+  history.blocks[3].metadata.node.kind = "tool"
+  history.blocks[3].metadata.node.parent = history.blocks[2].metadata.node.id
+  history.blocks[3].metadata.layout = nil
+  history.refresh()
+  return history
+end
+
+T["live_progress_respects_selection_and_publication_time_focus"] = function()
+  local history = running_tool()
+  history.expect_revealed("live tool without a response did not follow from the composer")
+  history.expect_position(history.window, { vim.api.nvim_buf_line_count(history.transcript), #"Running tool" - 1 },
+    "live tool did not position the tail")
+  vim.api.nvim_win_set_cursor(history.window, { 12, 4 })
+  local pending = history.take_refresh()
+  pending.callback({ patch = {} })
+  history.expect_position(history.window, { 12, 4 }, "unchanged publication replayed live following")
+
+  pending = history.take_refresh()
+  vim.api.nvim_set_current_win(history.window)
   vim.cmd("normal! vll")
-  local progress_cursor, progress_anchor = vim.api.nvim_win_get_cursor(window), vim.fn.getpos("v")
+  local progress_cursor, progress_anchor = vim.api.nvim_win_get_cursor(history.window), vim.fn.getpos("v")
   local progress_view = vim.fn.winsaveview()
-  completion_blocks[3].text = { "Running tool with more output" }
-  revision = revision + 1
-  pending.callback({ snapshot = snapshot(opening.params.document, revision, line_list) })
-  await_publication()
-  expect_position(window, progress_cursor, "live update ignored transcript focus at publication")
+  history.blocks[3].text = { "Running tool with more output" }
+  history.publish(pending)
+  history.expect_position(history.window, progress_cursor, "live update ignored transcript focus at publication")
   assert(vim.fn.mode() == "v" and vim.deep_equal(vim.fn.getpos("v"), progress_anchor),
     "live following changed the reading selection")
   assert(vim.fn.winsaveview().topline == progress_view.topline, "live following moved the focused viewport")
   vim.cmd("normal! \27")
 
-  pending = take_refresh()
-  vim.api.nvim_set_current_win(composer_window)
-  completion_blocks[3].text = { "Tool finished", "Next tool is running", string.rep("output ", 20) .. "end" }
-  revision = revision + 1
-  pending.callback({ snapshot = snapshot(opening.params.document, revision, line_list) })
-  await_publication()
-  expect_revealed("live following used request-time rather than publication-time focus")
-  assert(vim.api.nvim_win_get_cursor(second_window)[1] == vim.api.nvim_buf_line_count(transcript),
+  pending = history.take_refresh()
+  vim.api.nvim_set_current_win(history.composer_window)
+  history.blocks[3].text = { "Tool finished", "Next tool is running", string.rep("output ", 20) .. "end" }
+  history.publish(pending)
+  history.expect_revealed("live following used request-time rather than publication-time focus")
+  assert(vim.api.nvim_win_get_cursor(history.second_window)[1] == vim.api.nvim_buf_line_count(history.transcript),
     "live following omitted the sibling transcript window")
+end
 
+T["permission_popups_keep_the_follow_policy_of_the_originating_window"] = function()
+  local history = running_tool()
   -- A permission review opened over the composer mid-stream takes focus; the tail must keep following.
-  vim.api.nvim_win_set_cursor(window, { 12, 4 })
-  vim.api.nvim_set_current_win(composer_window)
+  vim.api.nvim_win_set_cursor(history.window, { 12, 4 })
+  vim.api.nvim_set_current_win(history.composer_window)
   local popup = vim.api.nvim_open_win(buffer.scratch(), true, { relative = "editor",
     row = 1, col = 1, width = 20, height = 2, style = "minimal" })
-  completion_blocks[3].text = { "Tool finished", "Permission requested", string.rep("detail ", 20) .. "end" }
-  refresh()
+  history.blocks[3].text = { "Tool finished", "Permission requested", string.rep("detail ", 20) .. "end" }
+  history.refresh()
   assert(vim.api.nvim_get_current_win() == popup, "live following stole focus from the permission popup")
-  assert(vim.api.nvim_win_get_cursor(window)[1] == vim.api.nvim_buf_line_count(transcript),
+  assert(vim.api.nvim_win_get_cursor(history.window)[1] == vim.api.nvim_buf_line_count(history.transcript),
     "a focused popup over the composer stopped live following")
   vim.api.nvim_win_close(popup, true)
-  vim.api.nvim_set_current_win(window)
-  vim.api.nvim_win_set_cursor(window, { 12, 4 })
+  vim.api.nvim_set_current_win(history.window)
+  vim.api.nvim_win_set_cursor(history.window, { 12, 4 })
   popup = vim.api.nvim_open_win(buffer.scratch(), true, { relative = "editor",
     row = 1, col = 1, width = 20, height = 2, style = "minimal" })
-  completion_blocks[3].text[2] = "Permission granted"
-  refresh()
-  expect_position(window, { 12, 4 }, "a popup opened from transcript history pulled the reader to the tail")
+  history.blocks[3].text[2] = "Permission granted"
+  history.refresh()
+  history.expect_position(history.window, { 12, 4 }, "a popup opened from transcript history pulled the reader to the tail")
   vim.api.nvim_win_close(popup, true)
-  vim.api.nvim_set_current_win(composer_window)
-  begin_response("short", { "First response line", "Last response line" })
-  expect_position(window, { 12, 4 }, "streaming response moved history")
-  finish_response()
-  expect_revealed("completion outside transcript did not reveal the response from history")
-  vim.api.nvim_win_set_cursor(window, { 12, 4 })
-  refresh()
-  expect_position(window, { 12, 4 }, "repeated completion replayed reveal")
+  vim.api.nvim_set_current_win(history.composer_window)
+end
 
-  begin_response("focused", { "Response while selecting" })
-  pending = take_refresh()
-  vim.api.nvim_set_current_win(window)
+T["a_short_completion_reveals_the_answer_only_once"] = function()
+  local history = live_transcript()
+  history.begin_response("short", { "First response line", "Last response line" })
+  history.expect_position(history.window, { 12, 4 }, "streaming response moved history")
+  history.finish_response()
+  history.expect_revealed("completion outside transcript did not reveal the response from history")
+  vim.api.nvim_win_set_cursor(history.window, { 12, 4 })
+  history.refresh()
+  history.expect_position(history.window, { 12, 4 }, "repeated completion replayed reveal")
+end
+
+T["leaving_the_transcript_does_not_replay_a_reveal_skipped_for_selection"] = function()
+  local history = live_transcript()
+  history.begin_response("focused", { "Response while selecting" })
+  local pending = history.take_refresh()
+  vim.api.nvim_set_current_win(history.window)
   vim.cmd("normal! vll")
-  local selected_cursor, selected_anchor = vim.api.nvim_win_get_cursor(window), vim.fn.getpos("v")
+  local selected_cursor, selected_anchor = vim.api.nvim_win_get_cursor(history.window), vim.fn.getpos("v")
   local selected_view = vim.fn.winsaveview()
-  completion_blocks[2].metadata.node.lifecycle = "settled"
-  revision = revision + 1
-  pending.callback({ snapshot = snapshot(opening.params.document, revision, line_list) })
-  await_publication()
-  expect_position(window, selected_cursor, "completion moved focused selection")
+  history.blocks[2].metadata.node.lifecycle = "settled"
+  history.publish(pending)
+  history.expect_position(history.window, selected_cursor, "completion moved focused selection")
   assert(vim.fn.mode() == "v" and vim.deep_equal(vim.fn.getpos("v"), selected_anchor),
     "completion changed the selection anchor or mode")
   assert(vim.fn.winsaveview().topline == selected_view.topline, "completion moved focused viewport")
   vim.cmd("normal! \27")
-  vim.api.nvim_set_current_win(composer_window)
-  refresh()
-  expect_position(window, selected_cursor, "leaving transcript retried a skipped reveal")
+  vim.api.nvim_set_current_win(history.composer_window)
+  history.refresh()
+  history.expect_position(history.window, selected_cursor, "leaving transcript retried a skipped reveal")
+end
 
-  begin_response("focus-left", { "Focus changed before publication" })
-  vim.api.nvim_set_current_win(window)
-  pending = take_refresh()
-  vim.api.nvim_set_current_win(composer_window)
-  completion_blocks[2].metadata.node.lifecycle = "settled"
-  revision = revision + 1
-  pending.callback({ snapshot = snapshot(opening.params.document, revision, line_list) })
-  await_publication()
-  expect_revealed("completion used request-time focus instead of publication-time focus")
+T["a_completion_reveals_after_focus_moves_to_the_composer"] = function()
+  local history = live_transcript()
+  history.begin_response("focus-left", { "Focus changed before publication" })
+  vim.api.nvim_set_current_win(history.window)
+  local pending = history.take_refresh()
+  vim.api.nvim_set_current_win(history.composer_window)
+  history.blocks[2].metadata.node.lifecycle = "settled"
+  history.publish(pending)
+  history.expect_revealed("completion used request-time focus instead of publication-time focus")
+end
 
-  local height = vim.api.nvim_win_get_height(window) - 1
+T["response_height_uses_each_window_height"] = function()
+  local history = live_transcript()
+  local height = vim.api.nvim_win_get_height(history.window) - 1
   local exact = {}
   for row = 1, height - 2 do exact[row] = "Response line " .. row end
-  begin_response("exact-fit", exact)
-  finish_response()
-  expect_revealed("exact-height response did not fit")
-  expect_prompt_at_top(second_window, "small sibling window did not reveal its prompt")
+  history.begin_response("exact-fit", exact)
+  history.finish_response()
+  history.expect_revealed("exact-height response did not fit")
+  history.expect_prompt_at_top(history.second_window, "small sibling window did not reveal its prompt")
 
   exact[#exact + 1] = "One row beyond the available height"
-  begin_response("one-row-over", exact)
-  finish_response()
-  expect_prompt_at_top(window, "exchange one row taller than the window hid its prompt")
+  history.begin_response("one-row-over", exact)
+  history.finish_response()
+  history.expect_prompt_at_top(history.window, "exchange one row taller than the window hid its prompt")
+end
 
+T["long_completions_reveal_the_prompt_once_in_each_window"] = function()
+  local history = live_transcript()
   local long_response = {}
   for row = 1, 100 do long_response[row] = "Response line " .. row end
-  vim.wo[window].scrolloff = 3
-  begin_response("long", long_response)
-  finish_response()
-  expect_prompt_at_top(window, "100-line response did not start at its prompt")
-  expect_prompt_at_top(second_window, "100-line response did not respect sibling geometry")
-  vim.api.nvim_win_set_cursor(window, { 12, 4 })
-  refresh()
-  expect_position(window, { 12, 4 }, "repeated long completion replayed reveal")
+  vim.wo[history.window].scrolloff = 3
+  history.begin_response("long", long_response)
+  history.finish_response()
+  history.expect_prompt_at_top(history.window, "100-line response did not start at its prompt")
+  history.expect_prompt_at_top(history.second_window, "100-line response did not respect sibling geometry")
+  vim.api.nvim_win_set_cursor(history.window, { 12, 4 })
+  history.refresh()
+  history.expect_position(history.window, { 12, 4 }, "repeated long completion replayed reveal")
+end
 
-  -- Steering consumed after a long answer starts a new reply; completion must reveal that reply
-  -- from its steering row rather than return the reader to the original prompt.
-  begin_response("steered", long_response)
-  local steering_row = #line_list + 1 + 1 + #long_response + 1
-  table.insert(completion_blocks, { id = "steered:steering", text = { "make it short" }, metadata = {
+T["a_steered_completion_reveals_the_new_reply_instead_of_the_original_prompt"] = function()
+  local history = live_transcript()
+  local long_response = {}
+  for row = 1, 100 do long_response[row] = "Response line " .. row end
+  history.begin_response("steered", long_response)
+  local steering_row = #history.lines + 1 + 1 + #long_response + 1
+  table.insert(history.blocks, { id = "steered:steering", text = { "make it short" }, metadata = {
     target = {}, decoration = {}, editable_region = {},
     node = { id = "steered:steering", kind = "message", lifecycle = "settled", display = "full",
       default_display = "full", generation = 1, more = false, content_revision = 1,
       loaded_rows = 1, loaded_bytes = 13, order = 2 },
     layout = { indent = 2, marker = { text = "*", capture = "ForgeHarnessPrompt" } },
   } })
-  table.insert(completion_blocks, { id = "steered:reply", text = { "Short reply" }, metadata = {
+  table.insert(history.blocks, { id = "steered:reply", text = { "Short reply" }, metadata = {
     target = {}, decoration = {}, editable_region = {},
     node = { id = "steered:reply", kind = "message", lifecycle = "settled", display = "full",
       default_display = "full", generation = 1, more = false, content_revision = 1,
       loaded_rows = 1, loaded_bytes = 11, order = 3 },
     layout = { indent = 2, marker = { text = "*", capture = "ForgeHarnessResponse" } },
   } })
-  finish_response()
+  history.finish_response()
   vim.cmd("redraw")
-  vim.api.nvim_win_call(window, function()
-    assert(vim.fn.line("w0") <= steering_row and vim.fn.line("w$") == vim.api.nvim_buf_line_count(transcript),
+  vim.api.nvim_win_call(history.window, function()
+    assert(vim.fn.line("w0") <= steering_row and vim.fn.line("w$") == vim.api.nvim_buf_line_count(history.transcript),
       "steered completion hid the reply to the steering: " .. vim.inspect(vim.fn.winsaveview()))
   end)
+end
 
-  begin_response("too-tall", { string.rep("wrapped response ", vim.api.nvim_win_get_width(window) * height) })
-  finish_response()
-  expect_prompt_at_top(window, "oversized wrapped response did not start at its prompt")
+T["wrapped_responses_that_overflow_start_at_the_prompt"] = function()
+  local history = live_transcript()
+  local height = vim.api.nvim_win_get_height(history.window) - 1
+  history.begin_response("too-tall", { string.rep("wrapped response ", vim.api.nvim_win_get_width(history.window) * height) })
+  history.finish_response()
+  history.expect_prompt_at_top(history.window, "oversized wrapped response did not start at its prompt")
+end
 
-  begin_response("folded", { "Preview of a longer response" })
-  completion_blocks[3].metadata.node.display = "preview"
-  completion_blocks[3].metadata.node.more = true
-  finish_response()
-  expect_position(window, { 12, 4 }, "folded response was mistaken for a complete response")
+T["folded_previews_do_not_trigger_a_completion_reveal"] = function()
+  local history = live_transcript()
+  history.begin_response("folded", { "Preview of a longer response" })
+  history.blocks[3].metadata.node.display = "preview"
+  history.blocks[3].metadata.node.more = true
+  history.finish_response()
+  history.expect_position(history.window, { 12, 4 }, "folded response was mistaken for a complete response")
+end
 
-  begin_response("metadata-only", { "Response was already streamed" })
-  completion_blocks[2].metadata.node.lifecycle = "settled"
-  pending = take_refresh()
-  revision = revision + 1
-  local count = vim.api.nvim_buf_line_count(transcript)
+T["metadata_only_completion_reveals_the_streamed_answer"] = function()
+  local history = live_transcript()
+  history.begin_response("metadata-only", { "Response was already streamed" })
+  history.blocks[2].metadata.node.lifecycle = "settled"
+  local pending = history.take_refresh()
+  history.revision = history.revision + 1
+  local count = vim.api.nvim_buf_line_count(history.transcript)
   pending.callback({ patch = { {
-    document = opening.params.document, base = revision - 1, next = revision,
-    base_rows = count, next_rows = count, base_blocks = #line_list + 3, next_blocks = #line_list + 3,
+    document = history.owner.document, base = history.revision - 1, next = history.revision,
+    base_rows = count, next_rows = count, base_blocks = #history.lines + 3, next_blocks = #history.lines + 3,
     block_edit = {}, removed_block = {}, text_edit = {},
-    metadata_edit = { { block = completion_blocks[2].id, row_count = 1, metadata = completion_blocks[2].metadata } },
+    metadata_edit = { { block = history.blocks[2].id, row_count = 1, metadata = history.blocks[2].metadata } },
   } } })
-  await_publication()
-  expect_revealed("metadata-only completion did not reveal the streamed answer")
+  history.await_publication()
+  history.expect_revealed("metadata-only completion did not reveal the streamed answer")
+end
 
-  begin_response("switched", { "Historical response in another timeline" })
-  owner.select_agent("child")
+T["switching_timelines_cannot_replay_old_completions"] = function()
+  local history = live_transcript()
+  history.begin_response("switched", { "Historical response in another timeline" })
+  history.owner.select_agent("child")
   wait_until(function()
-    local request = request_list[#request_list]
+    local request = history.request_list[#history.request_list]
     if request and request.params.operation == "select_agent" then return true end
     if request and request.params.operation == "sync" then
-      table.remove(request_list).callback({ patch = {} })
+      table.remove(history.request_list).callback({ patch = {} })
     end
     return false
   end, "missing timeline selection")
-  local selection_request = table.remove(request_list)
+  local selection_request = table.remove(history.request_list)
   eq(selection_request.params.operation, "select_agent")
   selection_request.callback({})
-  finish_response()
-  expect_position(window, { 12, 4 }, "switching timelines replayed historical completion")
-  refresh()
-  expect_position(window, { 12, 4 }, "switched history was not baselined")
+  history.finish_response()
+  history.expect_position(history.window, { 12, 4 }, "switching timelines replayed historical completion")
+  history.refresh()
+  history.expect_position(history.window, { 12, 4 }, "switched history was not baselined")
 
-  vim.api.nvim_win_close(second_window, true)
-  assert(owner.close())
+  vim.api.nvim_win_close(history.second_window, true)
+  assert(history.owner.close())
 end
 
-T["update_scheduling"] = function()
+local function scheduled_transcript()
   local client = require("forge.client")
   local perf = require("forge.infra.perf")
-  local measured_patch
+  local fixture = {}
   perf.enabled = function(scope) return scope == "harness" end
   perf.event = function(_, event, fields)
-    if event == "ui.buffer.patch" then measured_patch = perf.payload(fields) end
+    if event == "ui.buffer.patch" then fixture.measured_patch = perf.payload(fields) end
   end
   local requests, notices = {}, {}
   client.host_is_accepting = function() return true end
@@ -1766,21 +1853,19 @@ T["update_scheduling"] = function()
     callback = dofile("nvim/lua/forge/tests/support/presentation_status.lua")(params, callback)
     requests[#requests + 1] = { params = params, callback = callback }
   end
-  local owner, publications
-  local function open()
-    publications = 0
-    local transcript, composer = buffer.scratch(), buffer.scratch()
-    local window = vim.api.nvim_get_current_win()
-    vim.api.nvim_win_set_buf(window, transcript)
-    owner = require("forge.views.harness.presentation").open({ session_id = "scheduled",
-      transcript_buffer = transcript, composer_buffer = composer, transcript_window = window,
-      is_alive = function() return true end, notice = function(message) notices[#notices + 1] = message end,
-      on_update = function() publications = publications + 1 end,
-    }, function(value, failure) assert(value and not failure, failure) end)
-    requests[#requests].callback({ transcript = { document = owner.document, revision = 0,
-      block = { { id = "body", text = { "initial" },
-        metadata = { target = {}, decoration = {}, editable_region = {} } } } } })
-  end
+  local owner
+  fixture.publications = 0
+  local transcript, composer = buffer.scratch(), buffer.scratch()
+  local window = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_buf(window, transcript)
+  owner = require("forge.views.harness.presentation").open({ session_id = "scheduled",
+    transcript_buffer = transcript, composer_buffer = composer, transcript_window = window,
+    is_alive = function() return true end, notice = function(message) notices[#notices + 1] = message end,
+    on_update = function() fixture.publications = fixture.publications + 1 end,
+  }, function(value, failure) assert(value and not failure, failure) end)
+  requests[#requests].callback({ transcript = { document = owner.document, revision = 0,
+    block = { { id = "body", text = { "initial" },
+      metadata = { target = {}, decoration = {}, editable_region = {} } } } } })
   local function refresh()
     local count = #requests
     owner.sync()
@@ -1803,9 +1888,15 @@ T["update_scheduling"] = function()
       text_edit = { { start_row = 0, removed_rows = 1, text = { "update " .. (base + 1) } } },
       block_edit = {}, removed_block = {}, metadata_edit = {} }
   end
-  -- A transcript outside the current tab page synchronizes once a second, and at once when its
-  -- tab page is entered.
-  open()
+  fixture.requests, fixture.notices, fixture.owner = requests, notices, owner
+  fixture.refresh, fixture.snapshot, fixture.patch = refresh, snapshot, patch
+  MiniTest.finally(function() if not owner.closed then pcall(owner.close) end end)
+  return fixture
+end
+
+T["entering_a_hidden_transcript_cancels_its_delayed_sync"] = function()
+  local fixture = scheduled_transcript()
+  local owner, requests, refresh = fixture.owner, fixture.requests, fixture.refresh
   refresh().callback({ patch = {} })
   wait_until(function() return not owner.syncing end, "the settling refresh did not complete")
   local defer, delays, timers = vim.defer_fn, {}, {}
@@ -1845,9 +1936,11 @@ T["update_scheduling"] = function()
   requests[#requests].callback({ patch = {} })
   vim.cmd.tabonly()
   owner.close()
-  requests[#requests].callback({})
+end
 
-  open()
+T["snapshot_preparation_yields_before_one_atomic_publication"] = function()
+  local fixture = scheduled_transcript()
+  local owner, requests, refresh, snapshot = fixture.owner, fixture.requests, fixture.refresh, fixture.snapshot
   local pending = refresh()
   local observed_revision
   vim.schedule(function()
@@ -1866,7 +1959,7 @@ T["update_scheduling"] = function()
   assert(#requests == count, "a second sync overtook pending buffer updates")
   wait_until(function() return owner.transcript.revision == 50 end, "snapshot preparation stalled", { timeout_ms = 3000 })
   assert(observed_revision == 0, "queued editor work waited for preparation to finish")
-  assert(publications == 1, "preparation notified before its atomic publication")
+  assert(fixture.publications == 1, "preparation notified before its atomic publication")
   local timing = owner.transcript.update_timing
   assert(timing.slices > 1, "snapshot preparation used one unbounded callback")
   assert(timing.maximum_prepare_ms < 50, "snapshot preparation exceeded the per-slice budget")
@@ -1879,9 +1972,11 @@ T["update_scheduling"] = function()
   MiniTest.expect.equality(completed, { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 })
   assert(not owner.syncing and not owner.applying)
   owner.close()
-  requests[#requests].callback({})
+end
 
-  open()
+T["closing_a_view_cancels_pending_snapshot_preparation"] = function()
+  local fixture = scheduled_transcript()
+  local owner, requests, refresh, snapshot = fixture.owner, fixture.requests, fixture.refresh, fixture.snapshot
   refresh().callback({ snapshot = snapshot(50) })
   assert(owner.transcript.update_pending and owner.transcript.revision == 0)
   local closed = owner
@@ -1890,9 +1985,12 @@ T["update_scheduling"] = function()
   wait_until(function() return not closed.transcript.update_pending end, "closed view retained an update job")
   assert(closed.transcript.revision == closed_revision, "preparation published after its view closed")
   assert(requests[#requests].params.operation == "close", "closing remained blocked behind buffer updates")
-  requests[#requests].callback({})
+end
 
-  open()
+T["snapshot_preparation_cannot_publish_across_host_replacement"] = function()
+  local client = require("forge.client")
+  local fixture = scheduled_transcript()
+  local owner, refresh, snapshot = fixture.owner, fixture.refresh, fixture.snapshot
   refresh().callback({ snapshot = snapshot(50) })
   assert(owner.transcript.update_pending and owner.transcript.revision == 0)
   local replaced_revision, previous_generation = owner.transcript.revision, client.host_get_generation
@@ -1904,11 +2002,15 @@ T["update_scheduling"] = function()
     "host replacement changed the last committed text")
   owner.close()
   client.host_get_generation = previous_generation
+end
 
-  open()
+T["a_bad_patch_preserves_steering_state_until_snapshot_recovery"] = function()
+  local fixture = scheduled_transcript()
+  local owner, requests, notices = fixture.owner, fixture.requests, fixture.notices
+  local refresh, patch = fixture.refresh, fixture.patch
   refresh().callback({ patch = { patch(0) } })
   for _, name in ipairs({ "preflight_ms", "text_ms", "metadata_ms", "view_capture_ms", "view_restore_ms" }) do
-    assert(type(measured_patch[name]) == "number", "patch diagnostics omitted " .. name)
+    assert(type(fixture.measured_patch[name]) == "number", "patch diagnostics omitted " .. name)
   end
   local status_id = owner.document .. ":status"
   refresh().callback({ patch = {}, can_interrupt_steering = true,

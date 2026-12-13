@@ -5,7 +5,7 @@ use forge_tools::{
 
 /// Advertise availability once, using the same instruction as the rejection.
 #[test]
-fn toolsets_follow_the_visible_catalog() {
+fn advertisement_adds_the_unavailable_requirement_only_once() {
     let catalog = Catalog.definition_list();
     for name in [
         "lsp_definition",
@@ -34,6 +34,11 @@ fn toolsets_follow_the_visible_catalog() {
         assert!(advertised.description.ends_with(requirement), "{name}");
         assert_eq!(advertised.description.matches(requirement).count(), 1);
     }
+}
+
+#[test]
+fn toolsets_follow_the_visible_catalog() {
+    let catalog = Catalog.definition_list();
     assert!(list(&[]).iter().all(|toolset| !toolset.enabled));
     for (name, expected) in [
         ("lsp_definition", "lsp_*"),

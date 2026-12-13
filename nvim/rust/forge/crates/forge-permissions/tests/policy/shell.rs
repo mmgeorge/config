@@ -1,7 +1,7 @@
+use super::command_request;
 use forge_permissions::command::normalize_command_in;
 use forge_permissions::document::{PermissionDecision, parse_permission_document};
-use forge_permissions::matcher::{CompiledPermissionDocument, PermissionRequest, PermissionTarget};
-use forge_provider_api::approval::ApprovalMode;
+use forge_permissions::matcher::{CompiledPermissionDocument, PermissionTarget};
 use forge_shell::shell::*;
 
 fn policy(default: &str, probe: &str) -> CompiledPermissionDocument {
@@ -14,6 +14,9 @@ fn policy(default: &str, probe: &str) -> CompiledPermissionDocument {
 
 fn check_matrix(shell: CommandShell, fixture_list: &[&str]) {
     let mut failure_list = Vec::new();
+    let allow = policy("allow", "allow");
+    let deny = policy("allow", "deny");
+    let ask = policy("allow", "ask");
     for fixture in fixture_list {
         let source = fixture.replace("CHECK", "probe");
         let parsed = normalize_command_in(&source, shell);
@@ -28,21 +31,11 @@ fn check_matrix(shell: CommandShell, fixture_list: &[&str]) {
                 "source coordinates lost their executable occurrence: {source}"
             );
         }
-        let request = PermissionRequest {
-            id: "matrix".into(),
-            provider: forge_provider_api::ProviderId::new("test")
-                .expect("static provider identity is valid"),
-            subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-            reason: None,
-            target_list: vec![PermissionTarget::Command {
-                command: source.clone(),
-                shell: Some(shell),
-            }],
-        };
-        let allowed = policy("allow", "allow").evaluate(&request).unwrap();
-        let denied = policy("allow", "deny").evaluate(&request).unwrap();
-        let asked = policy("allow", "ask").evaluate(&request).unwrap();
-        if parsed.failure.is_some() || allowed.decision != PermissionDecision::Allow
+        let request = command_request(&source, shell);
+        let allowed = allow.evaluate(&request).unwrap();
+        let denied = deny.evaluate(&request).unwrap();
+        let asked = ask.evaluate(&request).unwrap();
+        if allowed.decision != PermissionDecision::Allow
             || denied.decision != PermissionDecision::Deny || asked.decision != PermissionDecision::Ask
             || asked.pending_target_list.is_empty()
             || !asked.pending_target_list.iter().all(|target| matches!(target,
@@ -60,22 +53,10 @@ fn check_matrix(shell: CommandShell, fixture_list: &[&str]) {
 
 fn reject_matrix(shell: CommandShell, fixture_list: &[&str]) {
     let mut failure_list = Vec::new();
+    let policy = policy("allow", "allow");
     for source in fixture_list {
-        let request = PermissionRequest {
-            id: "matrix".into(),
-            provider: forge_provider_api::ProviderId::new("test")
-                .expect("static provider identity is valid"),
-            subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-            reason: None,
-            target_list: vec![PermissionTarget::Command {
-                command: (*source).into(),
-                shell: Some(shell),
-            }],
-        };
-        for mode in [ApprovalMode::Ask, ApprovalMode::Deny, ApprovalMode::Allow] {
-            if policy("allow", "allow").evaluate(&request).is_ok() {
-                failure_list.push(format!("{mode:?}: {source}"));
-            }
+        if policy.evaluate(&command_request(source, shell)).is_ok() {
+            failure_list.push(*source);
         }
     }
     assert!(
@@ -258,17 +239,7 @@ fn wrapper_denials_and_body_denials_cannot_be_bypassed() {
         ),
         (CommandShell::Nushell, "[1] | each {|x| probe $x }", "each"),
     ] {
-        let request = PermissionRequest {
-            id: "wrapper".into(),
-            provider: forge_provider_api::ProviderId::new("test")
-                .expect("static provider identity is valid"),
-            subject: forge_provider_api::permissions::PermissionSubject::Unattached,
-            reason: None,
-            target_list: vec![PermissionTarget::Command {
-                command: source.into(),
-                shell: Some(shell),
-            }],
-        };
+        let request = command_request(source, shell);
         let document = serde_json::json!({"permission":{"bash":{"probe *":"allow"}}});
         let compiled = CompiledPermissionDocument::compile(
             parse_permission_document(&document.to_string()).unwrap(),

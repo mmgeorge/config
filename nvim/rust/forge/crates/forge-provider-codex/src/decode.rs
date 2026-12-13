@@ -962,24 +962,28 @@ mod tests {
         .unwrap();
         assert_eq!(call.name, "repository_status");
         assert_eq!(call.id.as_str(), "call");
-        assert!(
-            super::dynamic_tool_call(serde_json::json!({
-                "tool":"repository_status", "arguments":{}, "callId":""
-            }))
-            .is_err()
-        );
         assert_eq!(call.arguments.as_ref(), &serde_json::json!({"offset":0}));
-        assert!(
-            super::dynamic_tool_call(serde_json::json!({
-                "name":"repository_status", "arguments":{}
-            }))
-            .is_err()
-        );
         for success in [true, false] {
             assert_eq!(
                 super::dynamic_tool_response("result".into(), success),
                 serde_json::json!({"contentItems":[{"type":"inputText","text":"result"}],"success":success})
             );
+        }
+    }
+
+    #[test]
+    fn dynamic_tool_call_rejects_missing_identity_and_mcp_style_names() {
+        let valid = serde_json::json!({
+            "tool":"repository_status", "arguments":{}, "callId":"call",
+            "threadId":"thread", "turnId":"turn"
+        });
+        let mut missing_id = valid.clone();
+        missing_id["callId"] = serde_json::json!("");
+        let mut wrong_field = valid;
+        let name = wrong_field.as_object_mut().unwrap().remove("tool").unwrap();
+        wrong_field["name"] = name;
+        for invalid in [missing_id, wrong_field] {
+            assert!(super::dynamic_tool_call(invalid).is_err());
         }
     }
 }

@@ -489,10 +489,21 @@ local function focus_source(scene, literal)
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = scene.review.buf })
 end
 
+-- Register cleanup before the host installs its request mock. MiniTest runs finalizers in
+-- registration order, so plan_close goes to the fixture while its client is still attached.
+---@param options PlanReviewHostOptions
+local function start_review_host(options)
+  MiniTest.finally(function()
+    local session = package.loaded["forge.session"]
+    local review = session and session.harness.plan_review
+    if review and review.owner then pcall(review.owner.close, true) end
+  end)
+  return dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start(options)
+end
+
 ---@param use_harness_controller? boolean
 local function question_review(use_harness_controller, freshness)
-  local plan_review_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua")
-  local plan_host = plan_review_host.start({
+  local plan_host = start_review_host({
     lines = question_plan_lines, use_harness_controller = use_harness_controller, freshness = freshness,
   })
   local scene = { host = plan_host, review = plan_host.open(), notices = notify.capture() }
@@ -524,7 +535,7 @@ T["Plan Ask sends to a fork and excludes its prompts from plan annotations"] = f
 end
 
 T["Plan feedback captures a saved walkthrough discussion through the selected answer"] = function()
-  local host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
+  local host = start_review_host({
     lines = { "pub fn requested_change();", "Walkthrough" },
     block_id = { "plan:source:1", "plan:walkthrough:1" },
     walkthrough = { [2] = { heading = "1/1 Ownership", body = "This path owns the resource." } },
@@ -563,7 +574,7 @@ T["Plan feedback captures a saved walkthrough discussion through the selected an
 end
 
 T["Plan feedback keeps the composer open on a failed save and retries the same draft"] = function()
-  local host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
+  local host = start_review_host({
     lines = { "pub fn requested_change();" },
     block_id = { "plan:source:1" },
   })
@@ -891,8 +902,7 @@ end
 -- Presses made while a visibility toggle awaits its reply collapse to their parity, and every
 -- reply's patch keeps the editor on the host's document revision.
 T["rapid visibility toggles converge on the parity of the presses"] = function()
-  local plan_review_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua")
-  local plan_host = plan_review_host.start({ lines = { "pub struct Sample;", "pub fn sample();" } })
+  local plan_host = start_review_host({ lines = { "pub struct Sample;", "pub fn sample();" } })
   local review = plan_host.open()
   local notices = notify.capture()
   local completed = 0
@@ -989,8 +999,7 @@ T["a check toggle raises no notice and does not reload the review"] = function()
 end
 
 T["a rename shows its preview before applying and raises no notice"] = function()
-  local plan_review_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua")
-  local plan_host = plan_review_host.start({ lines = { "pub struct Sample;", "pub fn sample() -> Sample;" },
+  local plan_host = start_review_host({ lines = { "pub struct Sample;", "pub fn sample() -> Sample;" },
     rename = { symbol = "sample", name = "Sample", existing_names = { "Sample" }, preview = {
       { block = "plan:1", column = 11, length = 6 }, { block = "plan:2", column = 19, length = 6 } } } })
   local review = plan_host.open()
@@ -1036,8 +1045,7 @@ end
 -- preview, those the workspace file declares as well as those the plan adds, so a colliding name
 -- is refused when it is entered, before any confirmation asks the reviewer to decide.
 T["a rename to a name that already exists in its scope is refused before confirmation"] = function()
-  local plan_review_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua")
-  local plan_host = plan_review_host.start({ lines = { "pub fn share();", "pub fn sample();" },
+  local plan_host = start_review_host({ lines = { "pub fn share();", "pub fn sample();" },
     rename = { symbol = "sample", name = "sample", existing_names = { "sample", "share" }, preview = {
       { block = "plan:2", column = 7, length = 6 } } } })
   local review = plan_host.open()
@@ -1062,8 +1070,7 @@ end
 -- not record that ending Insert mode as the mode to return to: whichever way the reviewer answers,
 -- the review is left in Normal mode.
 T["closing the rename confirmation leaves the review in Normal mode"] = function()
-  local plan_review_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua")
-  local plan_host = plan_review_host.start({ lines = { "pub struct Sample;", "pub fn sample() -> Sample;" },
+  local plan_host = start_review_host({ lines = { "pub struct Sample;", "pub fn sample() -> Sample;" },
     rename = { symbol = "sample", name = "Sample", existing_names = { "Sample" }, preview = {
       { block = "plan:1", column = 11, length = 6 } } } })
   local review = plan_host.open()
@@ -1206,8 +1213,7 @@ end
 -- from there opens the review in a new tab that copies the transcript's window options. The review
 -- presents its text at the same column however it was opened.
 T["reopening a review from the transcript keeps the text column"] = function()
-  local plan_review_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua")
-  local plan_host = plan_review_host.start({ lines = question_plan_lines })
+  local plan_host = start_review_host({ lines = question_plan_lines })
   local transcript = vim.api.nvim_get_current_win()
   vim.wo[transcript].signcolumn, vim.wo[transcript].statuscolumn = "yes:1", "%s"
   vim.cmd("split")
@@ -1233,8 +1239,7 @@ end
 -- restores the columns of the last window that showed it; after a reopen from the transcript, a
 -- reopen from the composer drew the transcript's two-cell sign column in front of the review.
 T["reopening a review with a saved comment keeps the text column"] = function()
-  local plan_review_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua")
-  local plan_host = plan_review_host.start({ lines = question_plan_lines })
+  local plan_host = start_review_host({ lines = question_plan_lines })
   local transcript = vim.api.nvim_get_current_win()
   vim.wo[transcript].signcolumn, vim.wo[transcript].statuscolumn = "yes:1", "%s"
   vim.cmd("split")

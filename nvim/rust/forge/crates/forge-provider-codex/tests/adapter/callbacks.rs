@@ -19,18 +19,12 @@ impl ProviderTools for UnreachableChildCallbacks {
 /// Native delegation metadata cannot authorize the child's native callback.
 #[tokio::test]
 async fn native_child_host_callback_is_rejected() {
-    let (provider, session, mut events, mut socket) =
-        open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+    let (provider, session, mut events, mut socket) = open_durable().await;
     let mut input = request(&session);
     input.provider_tools = Arc::new(UnreachableChildCallbacks);
     start(&provider, &session, &mut socket, input, "parent").await;
     send(&mut socket, json!({"method":"item/completed","params":{"threadId":"compaction-thread","turnId":"parent","item":{"type":"subAgentActivity","id":"delegation","kind":"started","agentThreadId":"native-child"}}})).await;
-    answer_native_request(
-        &mut socket,
-        "thread/backgroundTerminals/list",
-        json!({"result":{"data":[]}}),
-    )
-    .await;
+    no_background_terminals(&mut socket).await;
     send(&mut socket, json!({"id":10,"method":"item/tool/call","params":{"threadId":"native-child","turnId":"child-turn","callId":"child-call","tool":"lsp_rename","arguments":{}}})).await;
     let response = receive(&mut socket).await;
     assert_eq!(response["id"], 10);
@@ -96,12 +90,7 @@ async fn command_results(
         json!({"method":"item/completed","params":command_item(command,"declined")}),
     )
     .await;
-    answer_native_request(
-        socket,
-        "thread/backgroundTerminals/list",
-        json!({"result":{"data":[]}}),
-    )
-    .await;
+    no_background_terminals(socket).await;
     send(socket, json!({"method":"turn/completed","params":{"threadId":"compaction-thread","turn":{"id":"native-turn","status":"completed"}}})).await;
     let mut results = Vec::new();
     loop {
@@ -132,12 +121,7 @@ async fn begin_command(socket: &mut Socket, events: &mut ProviderEventStream, co
         json!({"method":"item/started","params":command_item(command,"inProgress")}),
     )
     .await;
-    answer_native_request(
-        socket,
-        "thread/backgroundTerminals/list",
-        json!({"result":{"data":[]}}),
-    )
-    .await;
+    no_background_terminals(socket).await;
     loop {
         if let ProviderEvent::Item {
             event: ItemEvent::Started(_),
@@ -169,8 +153,7 @@ async fn approval(socket: &mut Socket, command: &str) {
 /// approval the user was never asked for.
 #[tokio::test]
 async fn host_denial_reason_reaches_the_model_and_the_declined_command() {
-    let (provider, session, mut events, mut socket) =
-        open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+    let (provider, session, mut events, mut socket) = open_durable().await;
     let mut input = request(&session);
     input.permissions = Arc::new(ReasonedDenial);
     start(&provider, &session, &mut socket, input, "native-turn").await;
@@ -200,8 +183,7 @@ async fn host_denial_reason_reaches_the_model_and_the_declined_command() {
 async fn tool_callback_cancellation_preserves_observation() {
     use futures_util::StreamExt;
 
-    let (provider, session, mut events, mut socket) =
-        open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+    let (provider, session, mut events, mut socket) = open_durable().await;
     let mut request = request(&session);
     request.permissions = Arc::new(CancelledApproval);
     request
@@ -232,8 +214,7 @@ async fn tool_callback_cancellation_preserves_observation() {
 /// answered that the command "was denied before it ran", which nobody had done.
 #[tokio::test]
 async fn approval_cancelled_by_a_stop_leaves_the_declined_command_cancelled() {
-    let (provider, session, mut events, mut socket) =
-        open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+    let (provider, session, mut events, mut socket) = open_durable().await;
     let mut input = request(&session);
     input.permissions = Arc::new(CancelledApproval);
     start(&provider, &session, &mut socket, input, "native-turn").await;
@@ -252,8 +233,7 @@ async fn approval_cancelled_by_a_stop_leaves_the_declined_command_cancelled() {
 /// Codex can include a foreground command in its terminal list around a native interrupt.
 #[tokio::test]
 async fn terminal_inventory_omits_commands_of_unfinished_turns() {
-    let (provider, session, mut events, mut socket) =
-        open(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+    let (provider, session, mut events, mut socket) = open_durable().await;
     start(
         &provider,
         &session,

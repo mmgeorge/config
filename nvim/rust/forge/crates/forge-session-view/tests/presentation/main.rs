@@ -160,6 +160,14 @@ fn live_entries_shift_later_edits_and_release_replaced_history() -> Result<()> {
     Ok(())
 }
 
+fn projected_entries(entries: Vec<TranscriptEntry>) -> Result<(TranscriptDocument, SectionProjection)> {
+    let mut source = TranscriptDocument::initialize(
+        DocumentId("source".into()), "session".into(), 0, entries,
+    )?;
+    let view = SectionProjection::new(&mut source, DocumentId("view".into()))?;
+    Ok((source, view))
+}
+
 #[test]
 fn updating_a_message_preview_does_not_reproject_its_siblings() -> Result<()> {
     let reply = BlockId("reply".into());
@@ -177,23 +185,17 @@ fn updating_a_message_preview_does_not_reproject_its_siblings() -> Result<()> {
         forge_transcript::message::prepare(&mut block, &width)?;
         Ok(block)
     };
-    let mut source = TranscriptDocument::initialize(
-        DocumentId("source".into()),
-        "session".into(),
-        0,
-        vec![TranscriptEntry {
-            id: "entry".into(),
-            block: vec![
-                BufferBlock {
-                    id: sibling.clone(),
-                    text: BufferText::from_rows(["Source sibling"])?,
-                    metadata: Default::default(),
-                },
-                reply_block("first\nsecond\nthird\nfourth")?,
-            ],
-        }],
-    )?;
-    let mut view = SectionProjection::new(&mut source, DocumentId("view".into()))?;
+    let (mut source, mut view) = projected_entries(vec![TranscriptEntry {
+        id: "entry".into(),
+        block: vec![
+            BufferBlock {
+                id: sibling.clone(),
+                text: BufferText::from_rows(["Source sibling"])?,
+                metadata: Default::default(),
+            },
+            reply_block("first\nsecond\nthird\nfourth")?,
+        ],
+    }])?;
     assert_eq!(
         view.document
             .document
@@ -237,17 +239,11 @@ fn updating_a_message_preview_does_not_reproject_its_siblings() -> Result<()> {
 
 #[test]
 fn structural_edits_address_the_inserted_removed_and_transferred_entries() -> Result<()> {
-    let mut source = TranscriptDocument::initialize(
-        DocumentId("source".into()),
-        "session".into(),
-        0,
-        vec![
-            text_entry("stable", &["stable-block"])?,
-            text_entry("former", &["former-block", "transferred-block"])?,
-            text_entry("deleted", &["deleted-block"])?,
-        ],
-    )?;
-    let mut view = SectionProjection::new(&mut source, DocumentId("view".into()))?;
+    let (mut source, mut view) = projected_entries(vec![
+        text_entry("stable", &["stable-block"])?,
+        text_entry("former", &["former-block", "transferred-block"])?,
+        text_entry("deleted", &["deleted-block"])?,
+    ])?;
     let stable_id = BlockId("stable-block".into());
     let mut stable = view
         .document
@@ -317,17 +313,11 @@ fn structural_edits_address_the_inserted_removed_and_transferred_entries() -> Re
 
 #[test]
 fn replacing_a_scope_reorders_indexed_loaded_entries() -> Result<()> {
-    let mut source = TranscriptDocument::initialize(
-        DocumentId("source".into()),
-        "session".into(),
-        0,
-        vec![
-            text_entry("first", &["first-block"])?,
-            text_entry("removed", &["removed-block"])?,
-            text_entry("second", &["second-block"])?,
-        ],
-    )?;
-    let mut view = SectionProjection::new(&mut source, DocumentId("view".into()))?;
+    let (mut source, mut view) = projected_entries(vec![
+        text_entry("first", &["first-block"])?,
+        text_entry("removed", &["removed-block"])?,
+        text_entry("second", &["second-block"])?,
+    ])?;
 
     source.replace_scope(
         vec![
@@ -387,25 +377,29 @@ fn laid_out_block(id: &str, row: &str, indent: Option<usize>) -> Result<BufferBl
     })
 }
 
-/// Saved diff rows carry no transcript nesting, so the splice places them one level under
-/// the heading they replace the body of, wherever that heading sits.
-#[test]
-fn replacement_rows_nest_under_their_heading() -> Result<()> {
-    let mut heading = laid_out_block("changes", "▸ Changed 1 file +1 -0", Some(4))?;
-    heading.metadata.fold.push(FoldRange {
+fn heading_fold(id: &str, end: &str) -> FoldRange {
+    FoldRange {
         collapsed_suffix: None,
         heading_start: None,
-        id: FoldId("changes".into()),
+        id: FoldId(id.into()),
         start: TextPosition { row: 0, column: 0 },
         end: BlockAnchor {
-            block: BlockId("changes:body".into()),
+            block: BlockId(end.into()),
             position: TextPosition { row: 1, column: 0 },
         },
         closed: false,
         collapse_children: false,
         expand_children: false,
         heading_marker: false,
-    });
+    }
+}
+
+/// Saved diff rows carry no transcript nesting, so the splice places them one level under
+/// the heading they replace the body of, wherever that heading sits.
+#[test]
+fn replacement_rows_nest_under_their_heading() -> Result<()> {
+    let mut heading = laid_out_block("changes", "▸ Changed 1 file +1 -0", Some(4))?;
+    heading.metadata.fold.push(heading_fold("changes", "changes:body"));
     let mut block = vec![
         heading,
         laid_out_block("changes:body", "Created notes/wave.txt +1 -0", Some(6))?,
@@ -479,20 +473,7 @@ fn replacement_rows_nest_under_their_heading() -> Result<()> {
 fn grouped_diff_replacements_keep_siblings_and_rebase_the_enclosing_fold() -> Result<()> {
     fn folded(id: &str, end: &str) -> Result<BufferBlock> {
         let mut block = laid_out_block(id, id, Some(2))?;
-        block.metadata.fold.push(FoldRange {
-            collapsed_suffix: None,
-            heading_start: None,
-            id: FoldId(id.into()),
-            start: TextPosition { row: 0, column: 0 },
-            end: BlockAnchor {
-                block: BlockId(end.into()),
-                position: TextPosition { row: 1, column: 0 },
-            },
-            closed: false,
-            collapse_children: false,
-            expand_children: false,
-            heading_marker: false,
-        });
+        block.metadata.fold.push(heading_fold(id, end));
         Ok(block)
     }
 

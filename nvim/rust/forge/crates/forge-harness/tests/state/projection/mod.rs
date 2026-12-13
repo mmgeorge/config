@@ -202,106 +202,13 @@ fn agents_summary_names_a_child_run_twice_once() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A configuration change restarts the delegating turn and cancels its children, and the
-/// restarted turn may delegate again before the user stops it. The Agents summary withheld
-/// every cancelled child while any collection ran, so it blanked during the restart, and the
-/// later stop removed the children the restart had cancelled and shortened the heading's
-/// span. Each frame now keeps every row the one before it showed, and only the children the
-/// stop itself cancels wait for the exchange to settle.
+/// Restarted children stay visible while a later Stop waits for its own children to settle.
 #[test]
-fn the_agents_summary_keeps_every_row_it_showed_through_a_restart_and_a_stop() -> anyhow::Result<()>
-{
+fn agent_summary_retains_finished_children_across_restart_and_stop() -> Result<()> {
     use forge_harness::exchange::{ExchangeCollection, ExchangeOutcome};
-    fn parent_mut(entry: &mut TimelineEntry) -> &mut Exchange {
-        let TimelineEntry::Exchange { exchange, .. } = entry else {
-            unreachable!("the fixture owns its parent exchange");
-        };
-        exchange
-    }
-    fn delegate(entry: &mut TimelineEntry, run_id: &str, at_ms: i64) -> anyhow::Result<()> {
-        let TimelineEntry::Exchange {
-            exchange: parent,
-            agent_by_id,
-            ..
-        } = entry
-        else {
-            unreachable!("the fixture owns its parent exchange");
-        };
-        assert!(parent.append_delegation(run_id, &format!("call-{run_id}"), "explore", at_ms)?);
-        let Some(forge_harness::exchange::ExchangeNode::AgentReference { agent: delegation }) =
-            parent.node_list.last()
-        else {
-            unreachable!("delegation appends a reference")
-        };
-        let mut child =
-            forge_exchange::test_support::running_exchange(&delegation.child_exchange_id);
-        child.created_at_ms = at_ms;
-        agent_by_id.insert(
-            run_id.to_owned(),
-            TimelineEntry::AgentLifecycle {
-                id: run_id.to_owned(),
-                created_at_ms: at_ms,
-                run: Box::new(child_agent(run_id, run_id)),
-                exchange: vec![child],
-                agent: Vec::new(),
-            },
-        );
-        Ok(())
-    }
-    fn finish_child(
-        entry: &mut TimelineEntry,
-        run_id: &str,
-        outcome: ExchangeOutcome,
-        at_ms: i64,
-    ) -> anyhow::Result<()> {
-        let TimelineEntry::Exchange { agent_by_id, .. } = entry else {
-            unreachable!("the fixture owns its parent exchange");
-        };
-        let Some(TimelineEntry::AgentLifecycle { exchange, .. }) = agent_by_id.get_mut(run_id)
-        else {
-            unreachable!("the fixture owns its delegated exchange");
-        };
-        exchange[0].finish(outcome, at_ms)
-    }
-    fn frame(entry: &TimelineEntry, now_ms: i64) -> Vec<String> {
-        project_at(entry, &WidthProfile::default(), now_ms)
-            .expect("the parent projects")
-            .entry
-            .block
-            .iter()
-            .filter(|block| block.id.0.starts_with("parent:agents"))
-            .flat_map(|block| block.text.wire_rows())
-            .map(str::to_owned)
-            .collect()
-    }
-    let leaf_names = |rows: &[String]| -> Vec<String> {
-        rows.iter()
-            .filter(|row| row.starts_with("✓ ") || row.starts_with("✗ "))
-            .filter_map(|row| row.split(" │ ").next()?.split(" · ").nth(1))
-            .map(str::to_owned)
-            .collect()
-    };
-    let heading_seconds = |rows: &[String]| -> u64 {
-        rows.first()
-            .and_then(|heading| heading.split(" │ ").next())
-            .and_then(|heading| heading.rsplit(" · ").next())
-            .and_then(|span| span.trim_end_matches('s').parse().ok())
-            .unwrap_or_default()
-    };
-
-    let mut parent = forge_exchange::test_support::running_exchange("parent");
-    parent.start_turn(
-        forge_exchange::turn::test_support::address(&parent, "first"),
-        0,
-    )?;
-    let mut entry = TimelineEntry::Exchange {
-        id: parent.id.clone(),
-        created_at_ms: parent.created_at_ms,
-        exchange: parent.into(),
-        agent_by_id: HashMap::new(),
-    };
-    delegate(&mut entry, "explorer-1", 100)?;
-    delegate(&mut entry, "explorer-2", 200)?;
+    let mut entry = delegating_exchange(&[], &[])?;
+    delegate(&mut entry, "explorer-1", "explorer-1", 100)?;
+    delegate(&mut entry, "explorer-2", "explorer-2", 200)?;
     assert!(
         frame(&entry, 250).is_empty(),
         "running children have no result rows"
@@ -320,8 +227,8 @@ fn the_agents_summary_keeps_every_row_it_showed_through_a_restart_and_a_stop() -
         forge_exchange::turn::test_support::address(parent, "second"),
         2_000,
     )?;
-    delegate(&mut entry, "explorer-3", 2_100)?;
-    delegate(&mut entry, "explorer-4", 2_200)?;
+    delegate(&mut entry, "explorer-3", "explorer-3", 2_100)?;
+    delegate(&mut entry, "explorer-4", "explorer-4", 2_200)?;
     finish_child(&mut entry, "explorer-4", ExchangeOutcome::Complete, 4_000)?;
     frames.push(("the restarted turn runs", frame(&entry, 5_000)));
     let parent = parent_mut(&mut entry);
@@ -364,6 +271,86 @@ fn the_agents_summary_keeps_every_row_it_showed_through_a_restart_and_a_stop() -
     Ok(())
 }
 
+fn parent_mut(entry: &mut TimelineEntry) -> &mut Exchange {
+    let TimelineEntry::Exchange { exchange, .. } = entry else {
+        unreachable!("the fixture owns its parent exchange");
+    };
+    exchange
+}
+fn delegate(
+    entry: &mut TimelineEntry,
+    run_id: &str,
+    task_name: &str,
+    at_ms: i64,
+) -> anyhow::Result<()> {
+    let TimelineEntry::Exchange {
+        exchange: parent,
+        agent_by_id,
+        ..
+    } = entry
+    else {
+        unreachable!("the fixture owns its parent exchange");
+    };
+    assert!(parent.append_delegation(run_id, &format!("call-{run_id}"), "explore", at_ms)?);
+    let Some(forge_harness::exchange::ExchangeNode::AgentReference { agent: delegation }) =
+        parent.node_list.last()
+    else {
+        unreachable!("delegation appends a reference")
+    };
+    let mut child = forge_exchange::test_support::running_exchange(&delegation.child_exchange_id);
+    child.created_at_ms = at_ms;
+    agent_by_id.insert(
+        run_id.to_owned(),
+        TimelineEntry::AgentLifecycle {
+            id: run_id.to_owned(),
+            created_at_ms: at_ms,
+            run: Box::new(child_agent(run_id, task_name)),
+            exchange: vec![child],
+            agent: Vec::new(),
+        },
+    );
+    Ok(())
+}
+fn finish_child(
+    entry: &mut TimelineEntry,
+    run_id: &str,
+    outcome: forge_harness::exchange::ExchangeOutcome,
+    at_ms: i64,
+) -> anyhow::Result<()> {
+    let TimelineEntry::Exchange { agent_by_id, .. } = entry else {
+        unreachable!("the fixture owns its parent exchange");
+    };
+    let Some(TimelineEntry::AgentLifecycle { exchange, .. }) = agent_by_id.get_mut(run_id) else {
+        unreachable!("the fixture owns its delegated exchange");
+    };
+    exchange[0].finish(outcome, at_ms)
+}
+fn frame(entry: &TimelineEntry, now_ms: i64) -> Vec<String> {
+    project_at(entry, &WidthProfile::default(), now_ms)
+        .expect("the parent projects")
+        .entry
+        .block
+        .iter()
+        .filter(|block| block.id.0.starts_with("parent:agents"))
+        .flat_map(|block| block.text.wire_rows())
+        .map(str::to_owned)
+        .collect()
+}
+fn leaf_names(rows: &[String]) -> Vec<String> {
+    rows.iter()
+        .filter(|row| row.starts_with("✓ ") || row.starts_with("✗ "))
+        .filter_map(|row| row.split(" │ ").next()?.split(" · ").nth(1))
+        .map(str::to_owned)
+        .collect()
+}
+fn heading_seconds(rows: &[String]) -> u64 {
+    rows.first()
+        .and_then(|heading| heading.split(" │ ").next())
+        .and_then(|heading| heading.rsplit(" · ").next())
+        .and_then(|span| span.trim_end_matches('s').parse().ok())
+        .unwrap_or_default()
+}
+
 fn project_at(entry: &TimelineEntry, width: &WidthProfile, now_ms: i64) -> Result<ProjectedEntry> {
     project(
         entry,
@@ -402,38 +389,20 @@ fn delegating_exchange(
     let mut parent = forge_exchange::test_support::running_exchange("parent");
     let address = forge_exchange::turn::test_support::address(&parent, "turn");
     parent.start_turn(address, 0)?;
-    let mut agent_by_id = HashMap::new();
-    for (index, (task_name, outcome)) in task_names.iter().zip(child_outcome).enumerate() {
-        let run_id = format!("child-{index}");
-        assert!(parent.append_delegation(&run_id, &format!("call-{index}"), "explore", 40)?);
-        let Some(forge_harness::exchange::ExchangeNode::AgentReference { agent: delegation }) =
-            parent.node_list.last()
-        else {
-            unreachable!("delegation appends a reference")
-        };
-        let mut child =
-            forge_exchange::test_support::running_exchange(&delegation.child_exchange_id);
-        child.created_at_ms = 50 + index as i64;
-        if let Some(outcome) = outcome {
-            child.finish(*outcome, 5_000)?;
-        }
-        agent_by_id.insert(
-            run_id.clone(),
-            TimelineEntry::AgentLifecycle {
-                id: run_id.clone(),
-                created_at_ms: 50 + index as i64,
-                run: Box::new(child_agent(&run_id, task_name)),
-                exchange: vec![child],
-                agent: Vec::new(),
-            },
-        );
-    }
-    Ok(TimelineEntry::Exchange {
+    let mut entry = TimelineEntry::Exchange {
         id: parent.id.clone(),
         created_at_ms: parent.created_at_ms,
         exchange: parent.into(),
-        agent_by_id,
-    })
+        agent_by_id: HashMap::new(),
+    };
+    for (index, (task_name, outcome)) in task_names.iter().zip(child_outcome).enumerate() {
+        let run_id = format!("child-{index}");
+        delegate(&mut entry, &run_id, task_name, 50 + index as i64)?;
+        if let Some(outcome) = outcome {
+            finish_child(&mut entry, &run_id, *outcome, 5_000)?;
+        }
+    }
+    Ok(entry)
 }
 
 #[test]

@@ -260,6 +260,17 @@ impl Fixture {
     }
 }
 
+async fn launch_background(shell: &Arc<ShellSession>) -> NativeToolResult {
+    shell
+        .execute(
+            "outer-call",
+            command_tool(),
+            json!({"command":"fixture command","description":"fixture","mode":"async"}),
+        )
+        .await
+        .unwrap()
+}
+
 /// Answer a rejected shell permission as Copilot runtime 1.0.103 does.
 ///
 /// Its recorded `tool.execution_complete` events report a rejection that carries feedback as
@@ -282,15 +293,7 @@ fn native_rejection(feedback: Option<&str>) -> Value {
 #[tokio::test]
 async fn cleanup_does_not_require_command_metadata() {
     let fixture = Fixture::new(PermissionResponse::Allow, false, false).await;
-    fixture
-        .shell
-        .execute(
-            "outer-call",
-            command_tool(),
-            json!({"command":"fixture command","description":"fixture","mode":"async"}),
-        )
-        .await
-        .unwrap();
+    launch_background(&fixture.shell).await;
     let task_id = {
         let mut tasks = fixture.tasks.lock().unwrap();
         tasks[0].as_object_mut().unwrap().remove("command");
@@ -324,15 +327,7 @@ async fn cleanup_reports_missing_identity_and_can_retry() {
         (Some(" \t"), "terminal identity is invalid"),
     ] {
         let fixture = Fixture::new(PermissionResponse::Allow, false, false).await;
-        fixture
-            .shell
-            .execute(
-                "outer-call",
-                command_tool(),
-                json!({"command":"fixture command","description":"fixture","mode":"async"}),
-            )
-            .await
-            .unwrap();
+        launch_background(&fixture.shell).await;
         let task_id = fixture.tasks.lock().unwrap()[0]
             .as_object_mut()
             .unwrap()
@@ -359,15 +354,7 @@ async fn paused_shell_routes_exact_permission_and_denial() {
     ] {
         let allowed = matches!(decision, PermissionResponse::Allow);
         let fixture = Fixture::new(decision, false, true).await;
-        let result = fixture
-            .shell
-            .execute(
-                "outer-call",
-                command_tool(),
-                json!({"command":"fixture command","description":"fixture","mode":"async"}),
-            )
-            .await
-            .unwrap();
+        let result = launch_background(&fixture.shell).await;
         assert!(
             result.result_type
                 == if allowed {
@@ -407,14 +394,7 @@ async fn rejected_launch_keeps_later_launches_available() {
         (PermissionResponse::Cancelled, "rejected"),
     ] {
         let fixture = Fixture::new(decision, false, true).await;
-        let launch = || {
-            fixture.shell.execute(
-                "outer-call",
-                command_tool(),
-                json!({"command":"fixture command","description":"fixture","mode":"async"}),
-            )
-        };
-        let rejected = launch().await.unwrap();
+        let rejected = launch_background(&fixture.shell).await;
         let delivered = serde_json::to_value(rejected.into_sdk()).unwrap();
         assert_eq!(delivered["resultType"], kind);
         let text = delivered["textResultForLlm"].as_str().unwrap();
@@ -429,7 +409,7 @@ async fn rejected_launch_keeps_later_launches_available() {
             );
         }
         assert_eq!(delivered["error"], delivered["textResultForLlm"]);
-        launch().await.unwrap();
+        launch_background(&fixture.shell).await;
         assert_eq!(
             fixture.callbacks.permissions.lock().unwrap().len(),
             2,
@@ -458,19 +438,11 @@ async fn paused_shell_cancel_during_permission_rejects_late_approval() {
         .store(true, Ordering::SeqCst);
     let mut authorizing = fixture.callbacks.authorizing.subscribe();
     let shell = fixture.shell.clone();
-    let call = tokio::spawn(async move {
-        shell
-            .execute(
-                "outer-call",
-                command_tool(),
-                json!({"command":"fixture command","description":"fixture","mode":"async"}),
-            )
-            .await
-    });
+    let call = tokio::spawn(async move { launch_background(&shell).await });
     authorizing.wait_for(|pending| *pending).await.unwrap();
     fixture.callbacks.cancelled.store(true, Ordering::SeqCst);
     fixture.callbacks.release_permission.send_replace(true);
-    let result = call.await.unwrap().unwrap();
+    let result = call.await.unwrap();
     assert!(result.result_type == NativeOutcome::Rejected);
     let requests = fixture.finish().await;
     let decision = requests

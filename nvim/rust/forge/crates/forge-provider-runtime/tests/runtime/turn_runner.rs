@@ -72,28 +72,14 @@ async fn cleanup_failure_retains_native_result_and_fences_without_completion() {
                 .into(),
         ),
     ));
-    let (turn, mut stream) = fixture(driver.clone());
+    let (turn, stream) = fixture(driver.clone());
     driver.cleanup_release.notify_one();
     assert!(turn.join().await.is_err());
     assert_eq!(
         turn.native_result().await.unwrap().unwrap().outcome(),
         TurnOutcome::Interrupted
     );
-    assert!(matches!(
-        stream.recv().await.unwrap().unwrap().event,
-        ProviderEvent::Turn {
-            event: TurnEvent::Started(_),
-            ..
-        }
-    ));
-    assert!(matches!(
-        stream.recv().await.unwrap().unwrap().event,
-        ProviderEvent::Provider {
-            event: forge_provider_api::ProviderConnectionEvent::Unavailable(_),
-            ..
-        }
-    ));
-    assert!(stream.recv().await.is_err());
+    assert_fenced(stream).await;
 }
 
 /// Keep the run failure first when collection independently fails.
@@ -111,7 +97,7 @@ async fn provider_error_message_survives_collection_and_fencing() {
         )),
         Some(ProviderError::from_failure(cleanup, Some("cleanup".into()))),
     ));
-    let (turn, mut stream) = fixture(driver.clone());
+    let (turn, stream) = fixture(driver.clone());
     driver.cleanup_release.notify_one();
     let Err(ProviderError::Combined { primary, secondary }) = turn.join().await else {
         panic!("expected run and collection failures");
@@ -121,6 +107,14 @@ async fn provider_error_message_survives_collection_and_fencing() {
     assert_eq!(secondary.len(), 1);
     assert_eq!(secondary[0].primary_failure(), Some(&cleanup));
     assert_eq!(secondary[0].message(), Some("cleanup"));
+    let notice = assert_fenced(stream).await;
+    assert_eq!(notice.failure, failure);
+    assert_eq!(notice.message.as_str(), "original Ω");
+}
+
+async fn assert_fenced(
+    mut stream: forge_provider_api::ProviderEventStream,
+) -> forge_provider_api::ProviderUnavailable {
     assert!(matches!(
         stream.recv().await.unwrap().unwrap().event,
         ProviderEvent::Turn {
@@ -134,9 +128,8 @@ async fn provider_error_message_survives_collection_and_fencing() {
     else {
         panic!("expected an unavailable notice");
     };
-    assert_eq!(notice.failure, failure);
-    assert_eq!(notice.message.as_str(), "original Ω");
     assert!(stream.recv().await.is_err());
+    notice
 }
 
 /// An interrupt reports a turn collected when it stopped cleanly or never reached the provider.

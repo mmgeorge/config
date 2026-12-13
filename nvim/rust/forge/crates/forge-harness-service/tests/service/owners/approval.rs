@@ -1,17 +1,21 @@
 //! Deadlines and policy choices must reach both the provider and the editor.
 use super::{
-    Client, Context, Duration, EventFixtureProvider, Result, descriptor, json, normal_completion, settled,
+    Client, Context, Duration, EventFixtureProvider, Result, descriptor, json, normal_completion,
+    settled,
 };
 use anyhow::ensure;
 use forge_harness::exchange::{Exchange, ExchangeState};
+use forge_harness::provider::{
+    ApprovalDecisionSource, ApprovalScope, PermissionApprovalEvent, PermissionApprovalResolution,
+    PermissionDecision,
+};
 use forge_provider_api::permissions::{
     PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
 };
-use forge_harness::provider::{
-    ApprovalScope, ApprovalDecisionSource, PermissionApprovalEvent, PermissionApprovalResolution,
-    PermissionDecision,
+use forge_provider_api::{
+    AdapterActivityWriter, ItemId, PromptRequest, ProviderError, ToolOutcome, forge::TurnKind,
+    turn::TurnOutcome,
 };
-use forge_provider_api::{AdapterActivityWriter, ItemId, PromptRequest, ProviderError, ToolOutcome, turn::TurnOutcome, forge::TurnKind};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -80,7 +84,9 @@ async fn run_command_requesting(
 }
 
 fn command_event(
-    request: &PromptRequest, item_id: &ItemId, event: forge_provider_api::ItemEvent,
+    request: &PromptRequest,
+    item_id: &ItemId,
+    event: forge_provider_api::ItemEvent,
 ) -> forge_provider_api::AdapterActivity {
     forge_provider_api::AdapterActivity::Item {
         thread_id: request.thread_id.clone(),
@@ -91,9 +97,13 @@ fn command_event(
 }
 
 async fn start_command(
-    request: &PromptRequest, sink: &AdapterActivityWriter, item_id: &ItemId,
+    request: &PromptRequest,
+    sink: &AdapterActivityWriter,
+    item_id: &ItemId,
 ) -> Result<(), ProviderError> {
-    use forge_provider_api::{ItemEvent, ItemStart, ToolDescriptor, ToolItemEvent, InspectableArguments};
+    use forge_provider_api::{
+        InspectableArguments, ItemEvent, ItemStart, ToolDescriptor, ToolItemEvent,
+    };
     let command = ToolDescriptor {
         semantics: Default::default(),
         name: "shell".into(),
@@ -102,26 +112,37 @@ async fn start_command(
     };
     for event in [
         ItemEvent::Started(ItemStart::CommandExecution(command)),
-        ItemEvent::Tool { event: ToolItemEvent::ExecutionStarted },
+        ItemEvent::Tool {
+            event: ToolItemEvent::ExecutionStarted,
+        },
     ] {
-        sink.send_wait(command_event(request, item_id, event)).await?;
+        sink.send_wait(command_event(request, item_id, event))
+            .await?;
     }
     Ok(())
 }
 
 async fn finish_command(
-    request: &PromptRequest, sink: &AdapterActivityWriter, item_id: &ItemId, outcome: ToolOutcome,
+    request: &PromptRequest,
+    sink: &AdapterActivityWriter,
+    item_id: &ItemId,
+    outcome: ToolOutcome,
 ) -> Result<(), ProviderError> {
-    use forge_provider_api::{ItemEvent, ItemCompletion, ToolCompletion};
+    use forge_provider_api::{ItemCompletion, ItemEvent, ToolCompletion};
     let event = ItemEvent::Completed(ItemCompletion::CommandExecution(ToolCompletion {
-        outcome, descriptor: None, output: None, changes: Default::default(),
+        outcome,
+        descriptor: None,
+        output: None,
+        changes: Default::default(),
     }));
-    sink.send_wait(command_event(request, item_id, event)).await?;
+    sink.send_wait(command_event(request, item_id, event))
+        .await?;
     Ok(())
 }
 
 fn completed_turn(
-    request: &PromptRequest, steered: Vec<forge_provider_api::CoveredInput>,
+    request: &PromptRequest,
+    steered: Vec<forge_provider_api::CoveredInput>,
 ) -> Result<forge_provider_api::TurnResult, ProviderError> {
     finished_turn(request, steered, normal_completion())
 }
@@ -147,14 +168,18 @@ fn finished_turn(
 }
 
 async fn wait_for_approval(client: &mut Client) -> Result<()> {
-    client.wait_for_frame(|frame| {
-        frame["payload"]["kind"] == "approval_requested" || frame["event"] == "approval_requested"
-    }).await?;
+    client
+        .wait_for_frame(|frame| {
+            frame["payload"]["kind"] == "approval_requested"
+                || frame["event"] == "approval_requested"
+        })
+        .await?;
     Ok(())
 }
 
 fn resolution(exchange: &Exchange) -> Result<&PermissionApprovalResolution> {
-    let [PermissionApprovalEvent::Resolved(decision)] = exchange.approval_resolution.as_slice() else {
+    let [PermissionApprovalEvent::Resolved(decision)] = exchange.approval_resolution.as_slice()
+    else {
         anyhow::bail!("expected one decision: {:?}", exchange.approval_resolution);
     };
     Ok(decision)
@@ -172,8 +197,8 @@ async fn run_expiring_approval(
     let client = &mut test.client;
     tokio::time::sleep(Duration::from_secs(3600)).await;
     let mut kinds = Vec::new();
-    while let Ok(kind) = continuations.try_recv() {
-        kinds.push(kind);
+    while let Ok(input) = continuations.try_recv() {
+        kinds.push(input.kind().clone());
     }
     let exchanges = test.store.list_exchange(session)?;
     let rows = client
@@ -195,12 +220,23 @@ async fn approval_expiring_inside_a_completed_turn_starts_no_continuation() -> R
     };
     assert_eq!(exchange.state(), ExchangeState::Complete);
     let decision = resolution(exchange)?;
-    assert!(matches!(decision.targets[0].source, ApprovalDecisionSource::Timeout));
-    assert!(matches!(&decision.scope, ApprovalScope::Item { item_id, .. } if item_id.as_str() == COMMAND_ITEM));
+    assert!(matches!(
+        decision.targets[0].source,
+        ApprovalDecisionSource::Timeout
+    ));
+    assert!(
+        matches!(&decision.scope, ApprovalScope::Item { item_id, .. } if item_id.as_str() == COMMAND_ITEM)
+    );
 
-    let row = |text: &str| rows.iter().position(|row| row.contains(text))
-        .with_context(|| format!("missing {text:?} in {rows:#?}"));
-    assert!(row("Approval-gated fixture command")? < row("An approval timed out")?, "{rows:#?}");
+    let row = |text: &str| {
+        rows.iter()
+            .position(|row| row.contains(text))
+            .with_context(|| format!("missing {text:?} in {rows:#?}"))
+    };
+    assert!(
+        row("Approval-gated fixture command")? < row("An approval timed out")?,
+        "{rows:#?}"
+    );
     Ok(())
 }
 
@@ -238,20 +274,37 @@ async fn interrupted_turn_continues_with_guidance_that_forbids_other_routes() ->
 #[tokio::test(start_paused = true)]
 async fn steering_preserves_pending_approval_until_the_selected_mode_decides_it() -> Result<()> {
     let (response, _) = resolve_pending("allow").await?;
-    assert!(matches!(response, PermissionResponse::Allow), "{response:?}");
+    assert!(
+        matches!(response, PermissionResponse::Allow),
+        "{response:?}"
+    );
 
     let (response, exchange) = resolve_pending("deny").await?;
-    let PermissionResponse::Deny { reason: Some(reason) } = &response else {
+    let PermissionResponse::Deny {
+        reason: Some(reason),
+    } = &response
+    else {
         anyhow::bail!("expected a denial with a reason: {response:?}");
     };
     assert!(reason.contains("current approval mode denies"), "{reason}");
-    assert!(reason.contains(forge_provider_api::forge::REJECT_ALL_GUIDANCE), "{reason}");
+    assert!(
+        reason.contains(forge_provider_api::forge::REJECT_ALL_GUIDANCE),
+        "{reason}"
+    );
     let recorded = &resolution(&exchange)?.targets[0];
-    assert!(matches!(recorded.source, ApprovalDecisionSource::ApprovalMode));
+    assert!(matches!(
+        recorded.source,
+        ApprovalDecisionSource::ApprovalMode
+    ));
     let PermissionDecision::Deny { reason, .. } = &recorded.decision else {
         anyhow::bail!("expected a saved denial: {recorded:?}");
     };
-    assert!(reason.as_str().contains("denies requests that need confirmation"), "{recorded:?}");
+    assert!(
+        reason
+            .as_str()
+            .contains("denies requests that need confirmation"),
+        "{recorded:?}"
+    );
     Ok(())
 }
 
@@ -338,14 +391,20 @@ async fn resolve_pending(mode: &str) -> Result<(PermissionResponse, Exchange)> {
 #[tokio::test(start_paused = true)]
 async fn tool_watchdog_reports_one_timeout_and_returns_to_idle() -> Result<()> {
     let providers = crate::MockProvider::default();
-    let native = EventFixtureProvider::new(descriptor(), |request, sink, start, mut cancelled| async move {
-        start.observed(1).await?;
-        let item = ItemId::new("held-command").expect("valid command ID");
-        start_command(&request, &sink, &item).await?;
-        cancelled.wait_for(|flag| *flag).await.map_err(|_| ProviderError::Cancelled)?;
-        finish_command(&request, &sink, &item, ToolOutcome::Interrupted).await?;
-        finished_turn(&request, vec![], TurnOutcome::Interrupted)
-    });
+    let native = EventFixtureProvider::new(
+        descriptor(),
+        |request, sink, start, mut cancelled| async move {
+            start.observed(1).await?;
+            let item = ItemId::new("held-command").expect("valid command ID");
+            start_command(&request, &sink, &item).await?;
+            cancelled
+                .wait_for(|flag| *flag)
+                .await
+                .map_err(|_| ProviderError::Cancelled)?;
+            finish_command(&request, &sink, &item, ToolOutcome::Interrupted).await?;
+            finished_turn(&request, vec![], TurnOutcome::Interrupted)
+        },
+    );
     providers.session(crate::with_models(native)?);
     let mut test = forge_test::Test::new().provider(providers).await?;
     let prompt = test.submit("Run the held command").await?;
@@ -356,7 +415,10 @@ async fn tool_watchdog_reports_one_timeout_and_returns_to_idle() -> Result<()> {
     assert_eq!(exchange.tool_timeout.len(), 1);
     assert_eq!(exchange.tool_timeout[0].item_id.as_str(), "held-command");
     let text = test.client.transcript(&test.session).await?;
-    assert!(text.contains("Approval-gated fixture command") && text.contains("timed out after 10m"), "{text}");
+    assert!(
+        text.contains("Approval-gated fixture command") && text.contains("timed out after 10m"),
+        "{text}"
+    );
     test.shutdown().await
 }
 
@@ -383,9 +445,23 @@ async fn timeout_notices_before_idle(client: &mut Client) -> Result<usize> {
     Ok(notices)
 }
 
+// A queued prompt can carry the timeout notice instead of a standalone continuation.
+fn reports_expiry(input: &forge_provider_api::forge::TurnInput) -> bool {
+    matches!(input.kind(), TurnKind::PermissionTimeout { .. })
+        || input.notices().iter().any(|notice| {
+            matches!(
+                notice,
+                forge_provider_api::forge::Notice::PermissionTimeout { .. }
+            )
+        })
+}
+
 async fn expiring_approval(
     first_outcome: TurnOutcome,
-) -> Result<(forge_test::Test, tokio::sync::mpsc::UnboundedReceiver<TurnKind>)> {
+) -> Result<(
+    forge_test::Test,
+    tokio::sync::mpsc::UnboundedReceiver<forge_provider_api::forge::TurnInput>,
+)> {
     let providers = crate::MockProvider::default();
     let (delivered, deliveries) = tokio::sync::mpsc::unbounded_channel();
     let runs = Arc::new(AtomicUsize::new(0));
@@ -410,7 +486,7 @@ async fn expiring_approval(
                         first_outcome,
                     );
                 } else {
-                    let _ = delivered.send(request.input.kind().clone());
+                    let _ = delivered.send(request.input.clone());
                     // Keep later turns open long enough for queued input to steer into them.
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
@@ -420,7 +496,7 @@ async fn expiring_approval(
         })
         .with_pre_dispatch(move |request| {
             async move {
-                if matches!(request.input.kind(), TurnKind::PermissionTimeout { .. }) {
+                if reports_expiry(&request.input) {
                     // Hold the continuation before its send, where the readiness change lands.
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
@@ -439,7 +515,7 @@ async fn expiring_approval(
                         ),
                     );
                 }
-                let _ = delivered.send(request.input.kind().clone());
+                let _ = delivered.send(request.input.clone());
                 Ok(())
             }
         });
@@ -461,13 +537,23 @@ async fn approval_expiry_continuation_does_not_lose_a_queued_follow_up() -> Resu
     while let Ok(input) = deliveries.try_recv() {
         inputs.push(input);
     }
-    assert!(inputs.iter().any(|kind| matches!(kind, TurnKind::PermissionTimeout { .. })), "{inputs:?}");
-    let prompts = inputs.iter().filter_map(|kind| match kind {
-        TurnKind::UserMessage { input: forge_provider_api::PromptInput::Text(text) } => Some(text.as_str()),
-        _ => None,
-    }).collect::<Vec<_>>();
+    assert!(inputs.iter().any(reports_expiry), "{inputs:?}");
+    let prompts = inputs
+        .iter()
+        .filter_map(|input| match input.kind() {
+            TurnKind::UserMessage {
+                input: forge_provider_api::PromptInput::Text(text),
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
     assert_eq!(prompts, [follow_up], "{inputs:?}");
-    assert!(test.store.list_exchange(&test.session)?.iter().all(|exchange| exchange.is_finished()));
+    assert!(
+        test.store
+            .list_exchange(&test.session)?
+            .iter()
+            .all(|exchange| exchange.is_finished())
+    );
     test.shutdown().await
 }
 

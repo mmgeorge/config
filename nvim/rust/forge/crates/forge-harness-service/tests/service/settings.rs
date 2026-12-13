@@ -1,6 +1,6 @@
 use super::{Client, initialize, service};
 use anyhow::{Context, Result};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Duration;
 
 /// A feature edit is visible immediately but takes effect only on the next host launch.
@@ -56,9 +56,29 @@ async fn provider_features_are_validated_and_frozen_until_restart() -> Result<()
     Ok(())
 }
 
-/// Editing defaults creates no conversation and preserves choices in open sessions.
+async fn set_defaults(
+    client: &mut Client,
+    revision: &Value,
+    desired: Value,
+    provider: Value,
+) -> Result<()> {
+    let saved = client
+        .call(
+            None,
+            "settings.update",
+            json!({
+                "scope":"global", "expected_revision":revision, "desired":desired
+            }),
+        )
+        .await?;
+    client.call(None, "settings.update", json!({
+        "provider":"mock", "expected_revision":saved["revision"], "provider_settings":provider
+    })).await?;
+    Ok(())
+}
+
 #[tokio::test]
-async fn newer_global_defaults_supersede_workspace_choices_only_for_new_sessions() -> Result<()> {
+async fn defaults_configured_before_opening_apply_to_the_first_session() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let host = service();
     host.initialize_services(1, initialize(&fixture)?).await?;
@@ -71,26 +91,13 @@ async fn newer_global_defaults_supersede_workspace_choices_only_for_new_sessions
         )
         .await?;
     assert!(defaults["model_catalog"]["models"].is_array());
-    let saved = client
-        .call(
-            None,
-            "settings.update",
-            json!({
-                "scope":"global","expected_revision":defaults["revision"],
-                "desired":{"approval_mode":"deny","subagent_limit":12,"show_token_usage":false}
-            }),
-        )
-        .await?;
-    client
-        .call(
-            None,
-            "settings.update",
-            json!({
-                "provider":"mock","expected_revision":saved["revision"],
-                "provider_settings":{"model":"mock-model","effort":"low"}
-            }),
-        )
-        .await?;
+    set_defaults(
+        &mut client,
+        &defaults["revision"],
+        json!({"approval_mode":"deny","subagent_limit":12,"show_token_usage":false}),
+        json!({"model":"mock-model","effort":"low"}),
+    )
+    .await?;
     let sessions = client
         .call(None, "session.list", json!({"scope":"all"}))
         .await?;
@@ -102,14 +109,29 @@ async fn newer_global_defaults_supersede_workspace_choices_only_for_new_sessions
     assert_eq!(initial["session"]["approval_mode"], "deny");
     assert_eq!(initial["session"]["model"], "mock-model");
     assert_eq!(initial["session"]["effort"], "low");
-    let session = initial["session"]["id"]
-        .as_str()
-        .context("missing session ID")?;
+    host.sessions.shutdown(Duration::from_secs(5)).await
+}
+
+#[tokio::test]
+async fn newer_global_defaults_supersede_workspace_choices_only_for_new_sessions() -> Result<()> {
+    let mut test = forge_test::Test::new().await?;
+    let client = &mut test.client;
+    let session = test.session.as_str();
+    let defaults = client
+        .call(None, "settings.get", json!({"provider":"mock"}))
+        .await?;
+    set_defaults(
+        client,
+        &defaults["revision"],
+        json!({"approval_mode":"deny"}),
+        json!({"effort":"low"}),
+    )
+    .await?;
     client
         .call(
             Some(session),
             "session.active.configure",
-            json!({"effort":"high"}),
+            json!({"approval_mode":"deny","effort":"high"}),
         )
         .await?;
     let inherited = client.call(Some(session), "session.new", json!({})).await?;
@@ -118,26 +140,13 @@ async fn newer_global_defaults_supersede_workspace_choices_only_for_new_sessions
         .call(None, "settings.get", json!({"provider":"mock"}))
         .await?;
     assert_eq!(global["provider"]["effort"], "low");
-    let saved = client
-        .call(
-            None,
-            "settings.update",
-            json!({
-                "scope":"global","expected_revision":global["revision"],
-                "desired":{"approval_mode":"ask","subagent_limit":20}
-            }),
-        )
-        .await?;
-    client
-        .call(
-            None,
-            "settings.update",
-            json!({
-                "provider":"mock","expected_revision":saved["revision"],
-                "provider_settings":{"effort":"medium"}
-            }),
-        )
-        .await?;
+    set_defaults(
+        client,
+        &global["revision"],
+        json!({"approval_mode":"ask","subagent_limit":20}),
+        json!({"effort":"medium"}),
+    )
+    .await?;
     let resumed = client
         .call(
             Some(session),
@@ -151,21 +160,15 @@ async fn newer_global_defaults_supersede_workspace_choices_only_for_new_sessions
     assert_eq!(next["subagent_limit"], 20);
     assert_eq!(next["session"]["approval_mode"], "ask");
     assert_eq!(next["session"]["effort"], "medium");
-    host.sessions.shutdown(Duration::from_secs(5)).await?;
-    Ok(())
+    test.shutdown().await
 }
 
 /// Mixed dialog and slash-command edits must preserve the session's own timeout and write scope.
 #[tokio::test]
 async fn session_overrides_survive_permission_changes_without_changing_defaults() -> Result<()> {
-    let fixture = tempfile::tempdir()?;
-    let host = service();
-    let opened = host.open_session(1, initialize(&fixture)?).await?;
-    let initial = opened.result().context("missing initial snapshot")?;
-    let id = initial["session"]["id"]
-        .as_str()
-        .context("missing session ID")?;
-    let mut client = Client::new(&host);
+    let mut test = forge_test::Test::new().await?;
+    let client = &mut test.client;
+    let id = test.session.as_str();
     let session = Some(id);
     let timeout = json!({"amount":45,"unit":"s"});
     client
@@ -231,6 +234,5 @@ async fn session_overrides_survive_permission_changes_without_changing_defaults(
         .call(Some(sibling_id), "settings.get", json!({}))
         .await?;
     assert!(other["desired"]["approval_timeout"].is_null());
-    host.sessions.shutdown(Duration::from_secs(5)).await?;
-    Ok(())
+    test.shutdown().await
 }

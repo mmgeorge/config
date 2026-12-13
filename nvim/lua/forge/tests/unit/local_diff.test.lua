@@ -40,7 +40,7 @@ T["native"] = function()
   wait_until(function() return opened == 7 end, "collected close did not admit the queued preview")
   local_diff.close(root .. "/sample7.txt")
   held_open()
-  vim.wait(20, function() return false end, 5)
+  isolation.drain_scheduled_work()
   assert(not vim.api.nvim_buf_is_valid(last), "late response recreated a closed preview")
   assert(vim.api.nvim_get_current_buf() == origin, "late response replaced the origin")
 end

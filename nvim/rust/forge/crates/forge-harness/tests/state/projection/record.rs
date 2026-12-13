@@ -4,63 +4,42 @@ use forge_exchange::{
 };
 
 #[test]
-fn provider_turn_identity_survives_steering_and_rejects_late_tools() {
-    use forge_exchange::turn::test_support::{item_event, turn_event};
-    use forge_exchange::turn::{TurnOutcome, TurnState};
-    use forge_provider_api::{
-        AgentMessageRole, InspectableArguments, ItemCompletion, ItemEvent, ItemStart,
-        ToolCompletion, ToolDescriptor, ToolItemEvent, TurnEvent,
-    };
-    let mut exchange = forge_exchange::test_support::running_exchange("interaction-one");
-    exchange.created_at_ms = 1;
-    exchange.clock = ExchangeClock::Paused { elapsed_ms: 0 };
-    let address = forge_exchange::turn::test_support::address(&exchange, "first");
-    let mut event = turn_event(
-        &address.clone(),
-        TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(10)),
-    );
-    assert!(exchange.observe_event(&event, 10).unwrap());
-    event = forge_exchange::turn::test_support::message(
-        &address,
-        "message-one",
-        Some(AgentMessageRole::Commentary),
-        "Before steering",
-    );
-    assert!(exchange.observe_event(&event, 10).unwrap());
-    exchange
-        .append_input(
-            InputIntent::user_text("include enterprise URLs".into()),
-            "include enterprise URLs".into(),
-            11,
-        )
-        .unwrap();
-    event = forge_exchange::turn::test_support::message(
-        &address,
-        "message-two",
-        Some(AgentMessageRole::Response),
-        "After steering",
-    );
-    assert!(exchange.observe_event(&event, 11).unwrap());
-    assert_eq!(exchange.turn[0].messages().len(), 2);
-    assert_eq!(
-        exchange.turn[0].messages()[0].provider_id(),
-        &forge_provider_api::ItemId::new("message-one").unwrap()
-    );
-    assert_eq!(
-        exchange.turn[0].messages()[0].delivery(),
-        forge_exchange::turn::MessageDelivery::Commentary
-    );
-    assert_eq!(exchange.turn[0].messages()[1].text(), "After steering");
-    assert_eq!(
-        exchange.turn[0].messages()[1].provider_id(),
-        &forge_provider_api::ItemId::new("message-two").unwrap()
-    );
-    assert_eq!(
-        exchange.turn[0].messages()[1].delivery(),
-        forge_exchange::turn::MessageDelivery::Final
-    );
+fn steering_keeps_both_messages_on_the_same_provider_turn() {
+    use forge_exchange::turn::MessageDelivery;
+    let (exchange, _) = steered_turn();
     assert_eq!(exchange.turn.len(), 1);
-    let first_id = exchange.turn[0].id().to_owned();
+    let messages = exchange.turn[0].messages();
+    assert_eq!(messages.len(), 2);
+    for (message, id, text, delivery) in [
+        (
+            &messages[0],
+            "message-one",
+            "Before steering",
+            MessageDelivery::Commentary,
+        ),
+        (
+            &messages[1],
+            "message-two",
+            "After steering",
+            MessageDelivery::Final,
+        ),
+    ] {
+        assert_eq!(
+            message.provider_id(),
+            &forge_provider_api::ItemId::new(id).unwrap()
+        );
+        assert_eq!(message.text(), text);
+        assert_eq!(message.delivery(), delivery);
+    }
+}
+
+#[test]
+fn edits_after_steering_keep_their_original_attribution_and_navigation() {
+    use forge_provider_api::{
+        InspectableArguments, ItemCompletion, ItemEvent, ItemStart, ToolCompletion, ToolDescriptor,
+        ToolItemEvent,
+    };
+    let (mut exchange, address) = steered_turn();
     let path = format!(
         "D:/editor/state/v{}/plan-workspaces/session/plan/files/src/edit.rs",
         forge_harness::storage::state::VERSION
@@ -113,6 +92,15 @@ fn provider_turn_identity_survives_steering_and_rejects_late_tools() {
     );
     assert_eq!(exchange.tools_for_turn(exchange.turn[0].id()).count(), 1);
     assert_edit_navigation(&exchange, &path);
+}
+
+#[test]
+fn completed_turn_rejects_late_tools_and_cannot_be_reused() {
+    use forge_exchange::turn::test_support::{item_event, turn_event};
+    use forge_exchange::turn::{TurnOutcome, TurnState};
+    use forge_provider_api::{ItemEvent, ToolItemEvent, TurnEvent};
+    let (mut exchange, address) = started_turn();
+    let first_id = exchange.turn[0].id().to_owned();
     let result = forge_provider_api::TurnResult::new(
         TurnOutcome::Completed {
             stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
@@ -127,9 +115,9 @@ fn provider_turn_identity_survives_steering_and_rejects_late_tools() {
     let completed =
         forge_provider_runtime::test_fixtures::completed_turn(address.scope.clone(), result)
             .unwrap();
-    event = turn_event(&address, TurnEvent::Completed(completed));
+    let event = turn_event(&address, TurnEvent::Completed(completed));
     assert!(exchange.observe_event(&event, 20).unwrap());
-    event = item_event(
+    let event = item_event(
         &address,
         "late",
         ItemEvent::Tool {
@@ -162,6 +150,48 @@ fn provider_turn_identity_survives_steering_and_rejects_late_tools() {
             outcome: TurnOutcome::Interrupted
         }
     );
+}
+
+fn started_turn() -> (forge_exchange::Exchange, forge_provider_api::TurnAddress) {
+    use forge_exchange::turn::test_support::turn_event;
+    use forge_provider_api::TurnEvent;
+    let mut exchange = forge_exchange::test_support::running_exchange("interaction-one");
+    exchange.created_at_ms = 1;
+    exchange.clock = ExchangeClock::Paused { elapsed_ms: 0 };
+    let address = forge_exchange::turn::test_support::address(&exchange, "first");
+    let event = turn_event(
+        &address,
+        TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(10)),
+    );
+    assert!(exchange.observe_event(&event, 10).unwrap());
+    (exchange, address)
+}
+
+fn steered_turn() -> (forge_exchange::Exchange, forge_provider_api::TurnAddress) {
+    use forge_provider_api::AgentMessageRole;
+    let (mut exchange, address) = started_turn();
+    let event = forge_exchange::turn::test_support::message(
+        &address,
+        "message-one",
+        Some(AgentMessageRole::Commentary),
+        "Before steering",
+    );
+    assert!(exchange.observe_event(&event, 10).unwrap());
+    exchange
+        .append_input(
+            InputIntent::user_text("include enterprise URLs".into()),
+            "include enterprise URLs".into(),
+            11,
+        )
+        .unwrap();
+    let event = forge_exchange::turn::test_support::message(
+        &address,
+        "message-two",
+        Some(AgentMessageRole::Response),
+        "After steering",
+    );
+    assert!(exchange.observe_event(&event, 11).unwrap());
+    (exchange, address)
 }
 
 /// Session-relative labels must retain their original jump targets across storage.

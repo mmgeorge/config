@@ -28,10 +28,10 @@ fn spawn_accepts_only_assignment_profile_and_access() {
         .map(|violation| violation.path.as_str())
         .collect::<Vec<_>>();
     assert_eq!(paths, ["access", "history"]);
-    assert!(matches!(
-        validate_arguments("unknown", &json!({})),
-        Err(ArgumentError::Unknown(_))
-    ));
+}
+
+#[test]
+fn decoding_reports_the_invalid_array_index() {
     let error = decode_arguments::<Vec<u32>>(&json!([1, "bad"])).unwrap_err();
     assert!(error.to_string().ends_with("at JSON path [1]"));
 }

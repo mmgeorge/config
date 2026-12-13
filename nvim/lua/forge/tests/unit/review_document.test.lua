@@ -251,20 +251,16 @@ T["review_operation_queue"] = function()
   wait_until(function() return not state.lifecycle_running end, "retained lifecycle transition did not settle")
 end
 
-T["document"] = function()
+local function review_host()
   stub_description_markdown()
   local adapter = require("forge.review_document")
-  local editable = require("forge.editable")
-  local fallback_review = 0
-  vim.keymap.set("n", "or", function() fallback_review = fallback_review + 1 end)
+  local host = { fallback_review = 0, pending = {}, closed = {}, save_count = 0,
+    comment_request = {}, action_request = {}, lifecycle_request = {},
+    section_request = {}, materialize_count = 0, errors = {} }
+  vim.keymap.set("n", "or", function() host.fallback_review = host.fallback_review + 1 end)
   MiniTest.finally(function() pcall(vim.keymap.del, "n", "or") end)
-  local pending, closed, save_count = {}, {}, 0
   local revision, current = 0, "initial"
   local restored_sequence = 100
-  local comment_request = {}
-  local action_request = {}
-  local lifecycle_request = {}
-  local hold_action, delayed_action = false, nil
   local diff_view = { visibility = "all", presentation = "full" }
   local function metadata(text, accepted)
     return { target = { { id = "body-action", range = {
@@ -278,32 +274,26 @@ T["document"] = function()
     return { document = document, revision = revision,
       block = { { id = "body", text = { current }, metadata = metadata(current, revision) } } }
   end
-  local delayed_open
-  local delayed_discovery, discovery_request
-  local hold_materialize, delayed_materialize, materialize_count = false, nil, 0
-  local section_request = {}
-  local delayed_header, header_request
-  local hold_header = true
   adapter._set_runner_for_test(function(method, params, callback)
     if method == "github.review.document.open" then
       if not params.target then
-        discovery_request = params
-        if params.number == 9 then delayed_discovery = callback
+        host.discovery_request = params
+        if params.number == 9 then host.delayed_discovery = callback
         else callback({ document = "review-discovered" }) end
-      elseif params.target.number == 8 then delayed_open = callback
+      elseif params.target.number == 8 then host.delayed_open = callback
       else callback({ document = "review-adapter" }) end
     elseif method == "github.actor.get" then callback({ login = "viewer" })
     elseif method == "github.review.document.header.load" then
-      header_request = params
-      if hold_header then hold_header = false delayed_header = callback else callback({ ready = true }) end
+      host.header_request = params
+      if host.hold_header then host.hold_header = false host.delayed_header = callback else callback({ ready = true }) end
     elseif method == "github.review.document.render" then
-      materialize_count = materialize_count + 1
-      if hold_materialize then
-        hold_materialize = false
-        delayed_materialize = function() callback({ snapshot = snapshot(params.document), patch = vim.NIL }) end
+      host.materialize_count = host.materialize_count + 1
+      if host.hold_materialize then
+        host.hold_materialize = false
+        host.delayed_materialize = function() callback({ snapshot = snapshot(params.document), patch = vim.NIL }) end
       else callback({ snapshot = snapshot(params.document), patch = vim.NIL }) end
     elseif method == "github.review.document.load" then
-      section_request[#section_request + 1] = params.document
+      host.section_request[#host.section_request + 1] = params.document
       callback({ diagnostic = {} })
     elseif method == "review.region_edit" then error("typing sent a per-edit request")
     elseif method == "github.review.document.view.set" then callback(vim.NIL)
@@ -319,10 +309,10 @@ T["document"] = function()
           } } },
           block_edit = { { start_block = 1, removed_blocks = 0, inserted = { "thread-continuation" } } } } })
     elseif method == "github.review.document.input.apply" then
-      action_request[#action_request + 1] = params.input
-      if hold_action then
-        hold_action = false
-        delayed_action = function()
+      host.action_request[#host.action_request + 1] = params.input
+      if host.hold_action then
+        host.hold_action = false
+        host.delayed_action = function()
           local effect = vim.deepcopy(params.input)
           effect.id, effect.kind, effect.position = "review-test-focus", "cursor", { row = 0, column = 0 }
           callback({ patch = {}, effect = effect, diagnostic = vim.NIL })
@@ -336,11 +326,11 @@ T["document"] = function()
         callback({ patch = {}, effect = vim.NIL, diagnostic = vim.NIL, diff_view = vim.deepcopy(diff_view) })
       end
     elseif method == "github.review.document.transition" then
-      lifecycle_request[#lifecycle_request + 1] = params.desired
+      host.lifecycle_request[#host.lifecycle_request + 1] = params.desired
       callback({ lifecycle = { state = params.desired == "CLOSED" and "CLOSED" or "OPEN", is_draft = params.desired == "DRAFT" },
         recovery = vim.NIL, fresh_required = false })
     elseif method == "github.review.document.lifecycle.reconcile" then
-      lifecycle_request[#lifecycle_request + 1] = "reconcile"
+      host.lifecycle_request[#host.lifecycle_request + 1] = "reconcile"
       callback({ lifecycle = { state = "OPEN", is_draft = false }, recovery = vim.NIL, fresh_required = false })
     elseif method == "github.review.document.batch.begin" then
       callback({ mode = "batched", viewed_file = {}, snapshot = {},
@@ -356,25 +346,46 @@ T["document"] = function()
       callback({ submission = { mode = "batched", viewed_file = {}, snapshot = {}, outcome = "confirmed", operation_id = vim.NIL,
         draft = { revision = "rev-2", summary = "", comment = {} } }, fresh_required = false })
     elseif method == "github.review.document.save" then
-      save_count = save_count + 1
-      pending[#pending + 1] = { capture = vim.deepcopy(params.capture), callback = callback }
+      host.save_count = host.save_count + 1
+      host.pending[#host.pending + 1] = { capture = vim.deepcopy(params.capture), callback = callback }
     elseif method == "github.review.document.comment" then
-      comment_request[#comment_request + 1] = params.command
+      host.comment_request[#host.comment_request + 1] = params.command
       if params.capture and params.capture[1] then current = params.capture[1].text end
       local parent = params.command.parent
       callback({ snapshot = { comment = parent and 2 or 1, parent = parent, region = "body", text = current }, patch = vim.NIL })
-    elseif method == "github.review.document.close" then closed[#closed + 1] = params.document callback({ closed = true })
+    elseif method == "github.review.document.close" then host.closed[#host.closed + 1] = params.document callback({ closed = true })
     else error("unexpected route " .. method) end
   end)
-  local errors = {}
+  function host.confirm(index)
+    local selected = assert(host.pending[index])
+    local captured = assert(selected.capture[1])
+    current, revision = captured.text, revision + 1
+    selected.callback({ snapshot = { uncertain = false, field = {
+      { region = "body", baseline = current, text = current, revision = captured.base + 1 },
+    } }, remote = { outcome = "confirmed" } })
+  end
+  return adapter, host
+end
+
+local function overview()
+  local adapter, host = review_host()
+  host.hold_header = true
   local origin = vim.api.nvim_get_current_buf()
   local state = adapter.open({ directory = vim.fn.getcwd(), target = { number = 7 },
-    on_error = function(message) errors[#errors + 1] = message end })
-  wait_until(function() return delayed_header ~= nil end, "review open did not request header metadata")
+    on_error = function(message) host.errors[#host.errors + 1] = message end })
+  wait_until(function() return host.delayed_header ~= nil end, "review open did not request header metadata")
   assert(vim.api.nvim_get_current_buf() == origin and not state.shown and not state.replica,
     "review displayed before required header metadata arrived")
-  delayed_header({ ready = true })
+  host.delayed_header({ ready = true })
   wait_until(function() return state.shown end, "native presentation did not open")
+  MiniTest.finally(function()
+    if state.active then pcall(adapter.close, state) end
+  end)
+  return adapter, state, host
+end
+
+T["overview_browse_works_from_editable_fields"] = function()
+  local _, state, host = overview()
   assert(vim.wo.wrap and vim.wo.linebreak and not vim.wo.breakindent and vim.wo.statuscolumn == "",
     "PR header did not retain native wrapping without a margin")
   assert(vim.fn.maparg("S", "n", false, true).buffer ~= 1, "overview exposed batched viewed action")
@@ -385,9 +396,12 @@ T["document"] = function()
     assert(browse.buffer == 1, "editable PR field lost its browse mapping")
     browse.callback()
     wait_until(function() return not state.action_running end, "browse action did not settle")
-    assert(action_request[#action_request].action == "browse", "browse invoked generic row activation")
+    assert(host.action_request[#host.action_request].action == "browse", "browse invoked generic row activation")
   end
-  action_request = {}
+end
+
+T["busy_diff_controls_coalesce_each_toggle_independently"] = function()
+  local adapter, state, host = overview()
   local visibility_map = keymap.get("ov")
   local presentation_map = keymap.get("ox")
   assert(visibility_map.buffer == 1 and presentation_map.buffer == 1,
@@ -402,38 +416,45 @@ T["document"] = function()
   visibility_map.callback()
   visibility_map.callback()
   presentation_map.callback()
-  assert(#action_request == 2, "busy controls started overlapping requests")
+  assert(#host.action_request == 2, "busy controls started overlapping requests")
   state.action_running = false
   assert(adapter.drain_diff_controls(state))
   wait_until(function() return not state.action_running end, "coalesced diff controls did not settle")
-  assert(#action_request == 3 and action_request[3].action == "toggle_presentation",
+  assert(#host.action_request == 3 and host.action_request[3].action == "toggle_presentation",
     "busy controls did not coalesce independent toggle parity")
   assert(state.diff_view.visibility == "public" and state.diff_view.presentation == "full")
   state.lifecycle_running = true
   visibility_map.callback()
   visibility_map.callback()
   presentation_map.callback()
-  assert(#action_request == 3, "diff controls overlapped a native mutation")
+  assert(#host.action_request == 3, "diff controls overlapped a native mutation")
   state.lifecycle_running = false
   assert(adapter.drain_diff_controls(state))
   wait_until(function() return not state.action_running end, "diff controls deferred behind a mutation did not settle")
-  assert(#action_request == 4 and state.diff_view.presentation == "semantic")
-  action_request = {}
-  wait_until(function() return #section_request == 1 end,
+  assert(#host.action_request == 4 and state.diff_view.presentation == "semantic")
+end
+
+T["updated_comparison_reloads_sections_but_title_changes_do_not"] = function()
+  local adapter, state, host = overview()
+  wait_until(function() return #host.section_request == 1 end,
     "native review did not request Rust-owned initial loading")
   local shared_snapshot = { id = "PR_shared", number = 7, title = "Refreshed title" }
   adapter.refresh_snapshot(state, shared_snapshot)
   wait_until(function() return not state.snapshot_refreshing and not state.rendering end, "shared snapshot refresh did not settle")
-  assert(vim.deep_equal(header_request.initial, shared_snapshot), "status refresh did not supply its shared snapshot")
-  assert(#section_request == 1, "an unchanged comparison reloaded the PR sections")
-  hold_header = true
+  assert(vim.deep_equal(host.header_request.initial, shared_snapshot), "status refresh did not supply its shared snapshot")
+  assert(#host.section_request == 1, "an unchanged comparison reloaded the PR sections")
+  host.hold_header = true
   local updated_snapshot = vim.tbl_extend("force", shared_snapshot, { headRefOid = string.rep("a", 40) })
   adapter.refresh_snapshot(state, updated_snapshot)
-  wait_until(function() return not hold_header end, "updated comparison did not request the header")
-  delayed_header({ ready = true, comparison_changed = true })
+  wait_until(function() return not host.hold_header end, "updated comparison did not request the header")
+  host.delayed_header({ ready = true, comparison_changed = true })
   wait_until(function()
-    return #section_request == 2 and not state.initial_section_loading and not state.rendering
-  end, "updated comparison did not reload its file and commit inventory")
+    return #host.section_request == 2 and not state.initial_section_loading and not state.rendering
+  end, "updated comparison did not reload files and commits")
+end
+
+T["comment_recovery_only_resolves_on_confirmation"] = function()
+  local _, state, host = overview()
   for _, key in ipairs({ "<C-S>", "<Tab>", "gR", "q" }) do
     assert(keymap.get(key).buffer == 1, "native review omitted " .. key .. " action")
   end
@@ -442,13 +463,16 @@ T["document"] = function()
   eq(vim.bo.filetype, "ForgeReviewRecovery")
   eq(buffer.line(0, 1), "o  Observe remote state")
   keymap.invoke("q")
-  assert(#comment_request == 0 and state.comment_by_region.body.uncertain)
+  assert(#host.comment_request == 0 and state.comment_by_region.body.uncertain)
   keymap.invoke("gR")
   keymap.invoke("r")
   wait_until(function() return not state.comment_running end, "comment recovery did not settle")
-  assert(comment_request[1].operation == "recover" and comment_request[1].comment == 1)
-  eq(comment_request[1].resolution.resolution, "not_dispatched")
-  comment_request = {}
+  assert(host.comment_request[1].operation == "recover" and host.comment_request[1].comment == 1)
+  eq(host.comment_request[1].resolution.resolution, "not_dispatched")
+end
+
+T["escaping_submission_recovery_preserves_the_pending_submission"] = function()
+  local _, state = overview()
   state.submission_recovery = "unresolved-submission"
   keymap.invoke("gB")
   eq(buffer.line(0, 1), "l  Link confirmed review ID")
@@ -456,6 +480,10 @@ T["document"] = function()
   eq(state.submission_recovery, "unresolved-submission")
   state.submission_recovery = nil
   assert(vim.fn.maparg("l", "n", false, true).buffer ~= 1, "l must retain cursor movement, not open a lifecycle picker")
+end
+
+T["starting_review_from_editable_text_keeps_native_editing"] = function()
+  local adapter, state, host = overview()
   assert(state.replica.fold.record["fixture:body"].fold.closed,
     "native review did not retain the stable default fold metadata")
   vim.api.nvim_win_set_cursor(state.window, { 1, 0 })
@@ -463,7 +491,7 @@ T["document"] = function()
   eq(adapter.editable_region(state), "body")
   keymap.feed("or")
   wait_until(function() return state.mode == "batched" and not state.batched_running end, "or did not start review from editable text")
-  eq(fallback_review, 0)
+  eq(host.fallback_review, 0)
   assert(vim.fn.maparg("S", "n", false, true).buffer ~= 1, "viewed action overrides native editing")
   assert(vim.fn.maparg("or", "n", false, true).buffer ~= 1, "batched review retained overview start action")
   local viewed = false
@@ -472,6 +500,12 @@ T["document"] = function()
     viewed = true
   end))
   wait_until(function() return viewed and state.mode == "batched" end, "viewed state did not settle")
+end
+
+T["review_verdict_cancel_returns_focus_then_uncertain_submission_can_recover"] = function()
+  local adapter, state = overview()
+  keymap.feed("or")
+  wait_until(function() return state.mode == "batched" and not state.batched_running end, "or did not start review from editable text")
   local submitted = false
   state.notice = function() end
   local review_window = vim.api.nvim_get_current_win()
@@ -495,66 +529,78 @@ T["document"] = function()
     recovered = true
   end))
   wait_until(function() return recovered and state.submission_recovery == nil end, "submission recovery did not settle")
+end
+
+T["draft_transition_reconciles_with_the_remote_lifecycle"] = function()
+  local adapter, state, host = overview()
   local transitioned = false
   assert(adapter.transition(state, "draft", function(delivery, failure)
     assert(not failure and delivery.lifecycle.is_draft)
     transitioned = true
   end))
   wait_until(function() return transitioned end, "native lifecycle transition did not settle")
-  assert(lifecycle_request[1] == "DRAFT", "lifecycle transition changed the selected target")
+  assert(host.lifecycle_request[1] == "DRAFT", "lifecycle transition changed the selected target")
   local reconciled = false
   assert(adapter.reconcile_lifecycle(state, function(delivery, failure)
     assert(not failure and delivery.lifecycle.state == "OPEN")
     reconciled = true
   end))
   wait_until(function() return reconciled end, "native lifecycle reconciliation did not settle")
-  eq(lifecycle_request[2], "reconcile")
-  hold_materialize = true
-  local before_refresh = materialize_count
+  eq(host.lifecycle_request[2], "reconcile")
+end
+
+T["overlapping_review_refreshes_keep_the_newest_request"] = function()
+  local adapter, state, host = overview()
+  host.hold_materialize = true
+  local before_refresh = host.materialize_count
   adapter.refresh(state)
   adapter.refresh(state)
-  assert(materialize_count == before_refresh + 1, "overlapping refresh was not coalesced")
-  delayed_materialize()
-  wait_until(function() return materialize_count == before_refresh + 2 and not state.rendering end,
+  assert(host.materialize_count == before_refresh + 1, "overlapping refresh was not coalesced")
+  host.delayed_materialize()
+  wait_until(function() return host.materialize_count == before_refresh + 2 and not state.rendering end,
     "newer section refresh was lost behind an unchanged presentation")
+end
+
+local function editable_overview()
+  local adapter, state, host = overview()
+  local editable = require("forge.editable")
   local function type_text(text)
     vim.bo[state.replica.buffer].modifiable = true
     local previous = buffer.line(state.replica.buffer, 1)
     vim.api.nvim_buf_set_text(state.replica.buffer, 0, 0, 0, #previous, { text })
     editable.capture(state.replica.editable, "body")
   end
-  local function confirm(index)
-    local selected = assert(pending[index])
-    local captured = assert(selected.capture[1])
-    current, revision = captured.text, revision + 1
-    selected.callback({ snapshot = { uncertain = false, field = {
-      { region = "body", baseline = current, text = current, revision = captured.base + 1 },
-    } }, remote = { outcome = "confirmed" } })
-  end
-  -- PR field saves belong to Overview; Review's save key saves the summary locally.
-  state.mode = "overview"
-  state.fields = { { region = "body", baseline = current, text = current, revision = 0 } }
+  state.fields = { { region = "body", baseline = "initial", text = "initial", revision = 0 } }
+  return adapter, state, host, type_text, editable
+end
+
+T["queued_review_save_retains_its_capture_when_the_user_types_again"] = function()
+  local adapter, state, host, type_text, editable = editable_overview()
   type_text("first")
-  assert(#pending == 0, "typing sent a per-edit request")
+  assert(#host.pending == 0, "typing sent a per-edit request")
   assert(editable.capture_draft(state.replica.editable)[1].sequence > 100,
     "restored durable capture sequence was not adopted")
   adapter.save(state)
-  assert(save_count == 1 and #pending == 1)
+  assert(host.save_count == 1 and #host.pending == 1)
   type_text("queued")
   adapter.save(state)
-  assert(save_count == 1, "queued save overlapped publication")
+  assert(host.save_count == 1, "queued save overlapped publication")
   type_text("newer")
-  confirm(1)
-  wait_until(function() return save_count == 2 end, "save completion did not dispatch the queued save")
-  assert(pending[2].capture[1].text == "queued", "queued save recaptured later typing")
-  confirm(2)
+  host.confirm(1)
+  wait_until(function() return host.save_count == 2 end, "save completion did not dispatch the queued save")
+  assert(host.pending[2].capture[1].text == "queued", "queued save recaptured later typing")
+  host.confirm(2)
   wait_until(function() return not state.saving end, "queued save did not settle")
   eq(buffer.line(state.replica.buffer, 1), "newer")
   assert(vim.bo[state.replica.buffer].modified, "queued completion cleared newer typing")
   adapter.save(state)
-  confirm(3)
+  host.confirm(3)
   wait_until(function() return not state.saving and not state.rendering end, "explicit save did not settle")
   assert(not vim.bo[state.replica.buffer].modified)
+end
+
+T["saving_a_comment_uses_the_latest_body_without_dispatching_activation"] = function()
+  local adapter, state, host, type_text = editable_overview()
   type_text("comment capture")
   vim.api.nvim_win_set_cursor(state.window, { 1, 0 })
   assert(not adapter.add_comment(state), "absent local comment view created a host draft")
@@ -566,32 +612,56 @@ T["document"] = function()
       comment_delivered = true
     end))
   wait_until(function() return comment_delivered end, "comment save did not deliver")
-  assert(#action_request == 0, "comment save dispatched generic activation")
-  eq(comment_request[1].action, "save")
-  hold_action = true
+  assert(#host.action_request == 0, "comment save dispatched generic activation")
+  eq(host.comment_request[1].action, "save")
+end
+
+T["a_delayed_native_focus_effect_cannot_move_a_newer_cursor"] = function()
+  local adapter, state, host = overview()
+  host.hold_action = true
   assert(adapter.activate(state), vim.inspect({ active = state.active, view_ready = state.view_ready,
     running = state.action_running, pending = state.activation_pending, cursor = vim.api.nvim_win_get_cursor(state.window),
-    errors = errors }))
-  assert(delayed_action)
+    errors = host.errors }))
+  assert(host.delayed_action)
   vim.api.nvim_win_set_cursor(state.window, { 1, 2 })
-  delayed_action()
+  host.delayed_action()
   wait_until(function() return not state.action_running end, "late native focus action did not settle")
   assert(vim.api.nvim_win_get_cursor(state.window)[2] == 2, "late native focus moved a newer user cursor")
+end
+
+T["closing_hides_a_local_draft_until_the_buffer_is_deleted"] = function()
+  local adapter, state, host, type_text, editable = editable_overview()
   type_text("close with accepted text")
-  assert(#pending == 3, "typing sent a request before close")
+  assert(#host.pending == 0, "typing sent a request before close")
   adapter.close(state)
-  assert(state.active and state.hidden and #closed == 0, "close discarded a local draft")
+  assert(state.active and state.hidden and #host.closed == 0, "close discarded a local draft")
   eq(editable.capture_draft(state.replica.editable)[1].text, "close with accepted text")
   vim.api.nvim_buf_delete(state.replica.buffer, { force = true })
   wait_until(function() return not state.active end, "deleting the hidden review buffer did not close the document")
-  eq(closed[1], "review-adapter")
-  assert(#errors == 0, table.concat(errors, "\n"))
+  eq(host.closed[1], "review-adapter")
+  assert(#host.errors == 0, table.concat(host.errors, "\n"))
+end
+
+T["late_open_and_discovery_release_their_remote_documents"] = function()
+  local adapter, host = review_host()
   local closing = adapter.open({ directory = vim.fn.getcwd(), target = { number = 8 }, on_error = error })
   assert(vim.api.nvim_get_current_buf() == closing.origin and not closing.shown,
     "review displayed before the remote response")
   adapter.close(closing)
-  delayed_open({ document = "late-review" })
-  wait_until(function() return closed[2] == "late-review" end, "late native open leaked its document")
+  host.delayed_open({ document = "late-review" })
+  wait_until(function() return host.closed[1] == "late-review" end, "late native open leaked its document")
+  local repository = { hostname = "github.example", owner = "owner", name = "repo" }
+  local current = true
+  local late = adapter.open({ directory = vim.fn.getcwd(), repository = repository, number = 9,
+    is_current = function() return current end, on_error = error })
+  current = false
+  host.delayed_discovery({ document = "late-discovered" })
+  wait_until(function() return host.closed[2] == "late-discovered" end, "superseded native discovery leaked its document")
+  assert(not late.active and not late.shown)
+end
+
+T["cached_review_retains_loaded_thread_and_survives_failed_revalidation"] = function()
+  local adapter, host = review_host()
   local repository = { hostname = "github.example", owner = "owner", name = "repo" }
   local cache = require("github.repo_cache")
   local previous_hostname = cache.hostname
@@ -599,66 +669,59 @@ T["document"] = function()
   repository.hostname = "changed.example"
   cache.hostname = function() return "unrelated.example" end
   wait_until(function() return discovered.shown end, "captured host was replaced by ambient hostname")
-  eq(discovery_request.repository.hostname, "github.example")
-  local before_thread = materialize_count
+  eq(host.discovery_request.repository.hostname, "github.example")
+  local before_thread = host.materialize_count
   local thread_loaded = false
   adapter.read_thread(discovered, "THREAD_1", "next", function(delivery, failure)
     assert(not failure and delivery.thread.loaded_comments == 2)
     thread_loaded = true
   end)
   wait_until(function() return thread_loaded end, "thread continuation did not load")
-  assert(materialize_count == before_thread, "thread continuation re-materialized the entire document")
+  assert(host.materialize_count == before_thread, "thread continuation re-materialized the entire document")
   eq(buffer.line(discovered.replica.buffer, 2), "next thread comment")
   vim.api.nvim_win_set_cursor(discovered.window, { 2, 0 })
-  local browse_count = #action_request
+  local browse_count = #host.action_request
   keymap.invoke("b")
-  wait_until(function() return #action_request == browse_count + 1 end, "browse on plain text did not dispatch")
-  assert(action_request[#action_request].action == "browse" and not action_request[#action_request].target,
+  wait_until(function() return #host.action_request == browse_count + 1 end, "browse on plain text did not dispatch")
+  assert(host.action_request[#host.action_request].action == "browse" and not host.action_request[#host.action_request].target,
     "browse on plain text required an interactive row target")
   cache.hostname = previous_hostname
   adapter.close(discovered)
-  assert(discovered.hidden and discovered.active and not closed[3], "close discarded cached PR state")
+  assert(discovered.hidden and discovered.active and not host.closed[1], "close discarded cached PR state")
   eq(vim.api.nvim_get_current_buf(), discovered.origin)
   local cached_view_id = discovered.closed_view.id
   local cached_buffer = discovered.replica.buffer
-  local old_request = discovery_request
-  hold_header = true
+  local old_request = host.discovery_request
+  host.hold_header = true
   local reopened = adapter.open({ directory = vim.fn.getcwd(),
     repository = { hostname = "github.example", owner = "owner", name = "repo" }, number = 7, on_error = error })
   assert(reopened == discovered and vim.api.nvim_get_current_buf() == cached_buffer,
     "cached PR did not reopen synchronously")
-  assert(discovery_request == old_request, "cached PR repeated document discovery")
+  assert(host.discovery_request == old_request, "cached PR repeated document discovery")
   assert(reopened.view.id == cached_view_id, "cache reopen leaked a native view")
   assert(buffer.line(cached_buffer, 2) == "next thread comment",
     "cached PR lost loaded sections")
   wait_until(function() return reopened.revalidating end, "cached PR reopen did not start revalidation")
-  delayed_header({ ready = true })
+  host.delayed_header({ ready = true })
   wait_until(function() return not reopened.revalidating end, "cached PR revalidation did not settle")
   adapter.close(reopened)
   local refresh_failure
-  hold_header = true
+  host.hold_header = true
   local stale = adapter.open({ directory = vim.fn.getcwd(),
     repository = { hostname = "github.example", owner = "owner", name = "repo" }, number = 7,
     on_error = function(message) refresh_failure = message end })
   assert(stale == reopened and vim.api.nvim_get_current_buf() == cached_buffer)
-  wait_until(function() return not hold_header end, "stale reopen did not request header metadata")
-  delayed_header(nil, "refresh unavailable")
+  wait_until(function() return not host.hold_header end, "stale reopen did not request header metadata")
+  host.delayed_header(nil, "refresh unavailable")
   wait_until(function() return not stale.revalidating end, "failed revalidation did not settle")
   assert(refresh_failure == "refresh unavailable" and stale.active,
     "refresh failure discarded cached PR or omitted notification")
   adapter.close(stale)
   vim.api.nvim_buf_delete(cached_buffer, { force = true })
-  wait_until(function() return closed[3] == "review-discovered" end, "deleting the cached buffer did not close the discovered document")
-  local current = true
-  local late = adapter.open({ directory = vim.fn.getcwd(), repository = repository, number = 9,
-    is_current = function() return current end, on_error = error })
-  current = false
-  delayed_discovery({ document = "late-discovered" })
-  wait_until(function() return closed[4] == "late-discovered" end, "superseded native discovery leaked its document")
-  assert(not late.active and not late.shown)
+  wait_until(function() return host.closed[1] == "review-discovered" end, "deleting the cached buffer did not close the discovered document")
 end
 
-T["editing"] = function()
+local function editing_review()
   stub_description_markdown()
   local adapter = require("forge.review_document")
   dofile("nvim/lua/forge/tests/support/stub.lua")(require("forge.text.service"), "initialize", function() end)
@@ -671,9 +734,9 @@ T["editing"] = function()
   })
   local cache = require("github.repo_cache")
   local index = require("github.issue_index")
-  local warmed_users, warmed_issues, saves, actions = 0, 0, 0, 0
-  cache.ensure_metadata = function(_, repo) assert(repo == "owner/repo") warmed_users = warmed_users + 1 end
-  index.ensure_repo = function(_, repo) assert(repo == "owner/repo") warmed_issues = warmed_issues + 1 end
+  local edit = { warmed_users = 0, warmed_issues = 0, saves = 0, actions = 0 }
+  cache.ensure_metadata = function(_, repo) assert(repo == "owner/repo") edit.warmed_users = edit.warmed_users + 1 end
+  index.ensure_repo = function(_, repo) assert(repo == "owner/repo") edit.warmed_issues = edit.warmed_issues + 1 end
   cache.contributors = function(repo) assert(repo == "owner/repo") return { { login = "alice", name = "Alice" }, { login = "viewer" } } end
   index.search = function(repo, query)
     assert(repo == "owner/repo" and query == "issue")
@@ -706,19 +769,18 @@ T["editing"] = function()
       block("label:body", "Description:"), field_block(field[3]), block("checks", "Checks:"),
     } }
   end
-  local save_callback, reconcile_callback
   adapter._set_runner_for_test(function(method, params, callback)
     if method == "github.review.document.open" then callback({ document = "editing", field = vim.deepcopy(field) })
     elseif method == "github.actor.get" then callback({ login = "viewer" })
-    elseif method == "github.review.document.reconcile" then reconcile_callback = callback
+    elseif method == "github.review.document.reconcile" then edit.reconcile = callback
     elseif method == "github.review.document.header.load" then callback({ ready = true })
     elseif method == "github.review.document.render" then callback({ snapshot = snapshot(), field = vim.deepcopy(field) })
     elseif method == "github.review.document.view.set" or method == "github.review.document.close" then callback({})
     elseif method == "github.review.document.load" then callback({ diagnostic = {} })
-    elseif method == "github.review.document.input.apply" then actions = actions + 1 error("editable text dispatched an action")
+    elseif method == "github.review.document.input.apply" then edit.actions = edit.actions + 1 error("editable text dispatched an action")
     elseif method == "review.region_edit" then error("typing sent a per-edit request")
     elseif method == "github.review.document.save" then
-      saves = saves + 1
+      edit.saves = edit.saves + 1
       assert(#(params.capture or {}) > 0, "explicit save omitted its field capture")
       local before_capture = vim.deepcopy(field)
       for _, captured in ipairs(params.capture or {}) do
@@ -728,9 +790,12 @@ T["editing"] = function()
         selected.text, selected.sequence, selected.revision = captured.text, captured.sequence, captured.base + 1
       end
       local captured = vim.deepcopy(field)
-      save_callback = function(failure, outcome)
-        if failure then field = before_capture callback(nil, failure) return end
-        if outcome == "missing" then field = before_capture callback({}) return end
+      edit.saved = function(failure, outcome)
+        if failure or outcome == "missing" then
+          field = before_capture
+          if failure then callback(nil, failure) else callback({}) end
+          return
+        end
         outcome = outcome or "confirmed"
         if outcome == "confirmed" then
           for position, value in ipairs(field) do value.baseline = captured[position].text end
@@ -745,7 +810,7 @@ T["editing"] = function()
     repository = { hostname = cache.hostname(), owner = "owner", name = "repo" },
     on_error = function(message) errors[#errors + 1] = message end })
   wait_until(function() return state.shown and state.view_ready end, "editing review did not open its view")
-  assert(warmed_users == 1 and warmed_issues == 1 and cache.user_completion_enabled(state.replica.buffer))
+  assert(edit.warmed_users == 1 and edit.warmed_issues == 1 and cache.user_completion_enabled(state.replica.buffer))
   local function cursor(row, column)
     vim.api.nvim_win_set_cursor(0, { row, column or 0 })
     vim.api.nvim_exec_autocmds("CursorMoved", { buffer = state.replica.buffer })
@@ -777,6 +842,30 @@ T["editing"] = function()
     table.sort(result)
     return result
   end
+  local function completion(row, text, source)
+    cursor(row)
+    keys("$a " .. text .. " <Esc>")
+    local line = vim.api.nvim_get_current_line()
+    vim.api.nvim_win_set_cursor(0, { row, #line - 1 })
+    assert(source:enabled(), "completion source disabled in editable field")
+    local result
+    source:get_completions({}, function(value) result = value end)
+    wait_until(function() return result ~= nil end, "completion source did not answer")
+    return result.items
+  end
+  edit.completion, edit.state, edit.adapter = completion, state, adapter
+  edit.fields = function() return vim.deepcopy(field) end
+  edit.cursor, edit.keys, edit.markers, edit.errors = cursor, keys, marker_rows, errors
+  MiniTest.finally(function()
+    pcall(adapter.close, state)
+    pcall(vim.api.nvim_buf_delete, state.replica.buffer, { force = true })
+  end)
+  return edit
+end
+
+T["active_field_marker_disappears_without_dirtying_unchanged_text"] = function()
+  local edit = editing_review()
+  local cursor, keys, state, marker_rows = edit.cursor, edit.keys, edit.state, edit.markers
   assert(vim.wo.virtualedit == "", "review enabled cursor movement past field text")
   assert(vim.fn.maparg("i", "n", false, true).buffer ~= 1, "review overrides normal-mode i")
   for _, entry in ipairs({ { row = 1, label = "Title" }, { row = 3, label = "Review" } }) do
@@ -810,6 +899,11 @@ T["editing"] = function()
     assert(not insert_failure, insert_failure)
     assert(entered and #marker_rows() == 0, "unchanged field retained editing marker")
   end
+end
+
+T["backspace_cannot_join_a_field_to_read_only_metadata"] = function()
+  local edit = editing_review()
+  local cursor, keys, state, marker_rows, errors = edit.cursor, edit.keys, edit.state, edit.markers, edit.errors
   cursor(1)
   assert(vim.bo.modifiable)
   vim.opt.backspace = { "indent", "eol", "start" }
@@ -825,6 +919,11 @@ T["editing"] = function()
     assert(#marker_rows() == 0 and not vim.bo.modified, "rejected edit left an unchanged field dirty")
     assert(table.remove(errors) == "edit crosses a read-only boundary", vim.inspect(errors))
   end
+end
+
+T["rejected_save_restores_markers_for_every_submitted_field"] = function()
+  local edit = editing_review()
+  local cursor, keys, state, adapter, marker_rows, errors = edit.cursor, edit.keys, edit.state, edit.adapter, edit.markers, edit.errors
   cursor(1)
   keys("A changed<CR><Esc>")
   assert(vim.api.nvim_get_current_line() == "PR title changed", "title accepted a newline or remained locked")
@@ -846,56 +945,83 @@ T["editing"] = function()
   cursor(6)
   keys("<C-S>")
   assert(not vim.bo.modified and #marker_rows() == 0, "save waited for GitHub before clearing markers")
-  wait_until(function() return saves == 1 end, "explicit save was not dispatched")
+  wait_until(function() return edit.saves == 1 end, "explicit save was not dispatched")
   assert(state.saving and not state.pending_operation, "in-flight save was not retained locally")
   adapter.refresh(state)
   assert(state.refresh_pending and not state.rendering, "refresh raced a pending save")
-  save_callback("injected save rejection")
+  edit.saved("injected save rejection")
   wait_until(function() return not state.saving and not state.rendering end, "rejected save did not settle")
   assert(vim.bo.modified and #marker_rows() == 3, "rejection cleared unsaved state")
+  eq(errors, { "injected save rejection" })
+end
+
+T["save_completion_keeps_newer_typing_until_insert_mode_save"] = function()
+  local edit = editing_review()
+  local cursor, keys, state, marker_rows, errors = edit.cursor, edit.keys, edit.state, edit.markers, edit.errors
+  cursor(1)
+  keys("A changed<Esc>")
   keys("<C-S>")
   assert(not vim.bo.modified and #marker_rows() == 0)
-  wait_until(function() return saves == 2 end, "second save was not dispatched")
+  wait_until(function() return edit.saves == 1 end, "save was not dispatched")
   cursor(1)
   keys("A newer<Esc>")
   assert(vim.bo.modified and vim.deep_equal(marker_rows(), { 1 }), "new typing stayed optimistically clean")
-  save_callback()
-  wait_until(function() return not state.saving and not state.rendering end, "second save did not settle")
+  edit.saved()
+  wait_until(function() return not state.saving and not state.rendering end, "save did not settle")
   assert(vim.bo.modified and vim.deep_equal(marker_rows(), { 1 }), vim.inspect({
     message = "save cleared text typed after submission", modified = vim.bo.modified,
     marker = marker_rows(), text = buffer.lines(state.replica.buffer), field = state.fields, errors = errors,
   }))
   keys("A<C-S><Esc>")
-  wait_until(function() return saves == 3 end, "insert-mode save was not dispatched")
-  save_callback()
+  wait_until(function() return edit.saves == 2 end, "insert-mode save was not dispatched")
+  edit.saved()
   wait_until(function() return not vim.bo.modified and #marker_rows() == 0 end, "insert-mode save did not clear markers")
+end
+
+T["write_clears_submitted_markers_before_the_host_answers"] = function()
+  local edit = editing_review()
+  local cursor, keys, state, marker_rows = edit.cursor, edit.keys, edit.state, edit.markers
+  cursor(1)
   keys("A write<Esc>")
   vim.cmd("write")
   assert(not vim.bo.modified and #marker_rows() == 0, ":w waited for its response")
-  wait_until(function() return saves == 4 end, ":write save was not dispatched")
-  save_callback()
+  wait_until(function() return edit.saves == 1 end, ":write save was not dispatched")
+  edit.saved()
   wait_until(function() return not vim.bo.modified and #marker_rows() == 0 end, ":write save did not clear markers")
   wait_until(function() return not state.saving and not state.reconciling end, ":write save did not settle")
+end
+
+T["queued_saves_coalesce_and_keep_newer_unsaved_typing"] = function()
+  local edit = editing_review()
+  local cursor, keys, state, adapter, marker_rows = edit.cursor, edit.keys, edit.state, edit.adapter, edit.markers
+  cursor(1)
   keys("A delayed<Esc>")
   adapter.save(state)
   assert(not vim.bo.modified and #marker_rows() == 0, "explicit capture did not clear its submitted markers")
   assert(state.saving and not state.pending_operation)
-  wait_until(function() return saves == 5 end, "delayed save was not dispatched")
+  wait_until(function() return edit.saves == 1 end, "delayed save was not dispatched")
   adapter.save(state)
-  assert(saves == 5 and not state.pending_operation, "unchanged save duplicated an in-flight request")
+  assert(edit.saves == 1 and not state.pending_operation, "unchanged save duplicated an in-flight request")
   keys("A queued<Esc>")
   adapter.save(state)
-  assert(state.pending_operation and saves == 5 and not vim.bo.modified and #marker_rows() == 0)
+  assert(state.pending_operation and edit.saves == 1 and not vim.bo.modified and #marker_rows() == 0)
   keys("A latest<Esc>")
   adapter.save(state)
-  assert(state.pending_operation and saves == 5 and not vim.bo.modified)
-  save_callback()
-  wait_until(function() return saves == 6 end, "queued save was dropped")
+  assert(state.pending_operation and edit.saves == 1 and not vim.bo.modified)
+  edit.saved()
+  wait_until(function() return edit.saves == 2 end, "queued save was dropped")
   assert(not vim.bo.modified and #marker_rows() == 0, "older completion restored queued markers")
   keys("A unsaved<Esc>")
-  save_callback()
+  edit.saved()
   wait_until(function() return not state.saving and not state.reconciling end, "queued save did not settle")
   assert(vim.bo.modified and vim.deep_equal(marker_rows(), { 1 }), "queued completion cleared newer typing")
+end
+
+T["queued_capture_survives_rejection_and_uncertain_outcome_recovery"] = function()
+  local edit = editing_review()
+  local cursor, keys, state, adapter, marker_rows, errors = edit.cursor, edit.keys, edit.state, edit.adapter, edit.markers, edit.errors
+  cursor(1)
+  keys("A changed<Esc>")
   for _, outcome in ipairs({ "rejected", "outcome_unknown", "missing" }) do
     adapter.save(state)
     assert(not vim.bo.modified and #marker_rows() == 0)
@@ -903,41 +1029,56 @@ T["editing"] = function()
     keys("A retry<Esc>")
     adapter.save(state)
     assert(state.pending_operation and not vim.bo.modified)
-    local before = saves
-    save_callback(nil, outcome)
+    local before = edit.saves
+    edit.saved(nil, outcome)
     if outcome == "outcome_unknown" then
-      wait_until(function() return reconcile_callback ~= nil end, "uncertain save did not start reconciliation")
+      wait_until(function() return edit.reconcile ~= nil end, "uncertain save did not start reconciliation")
       assert(state.save_recovering and vim.bo.modifiable, "recovery disabled native editing")
-      reconcile_callback(nil, "injected observation failure")
+      edit.reconcile(nil, "injected observation failure")
       wait_until(function() return not state.save_recovering end, "failed reconciliation did not settle")
       assert(state.save_uncertain and vim.bo.modifiable, "failed recovery disabled editing")
-      reconcile_callback = nil
+      edit.reconcile = nil
       keys("A pending recovery<Esc>")
       local recovery_capture = vim.api.nvim_get_current_line()
       adapter.save(state)
       assert(state.pending_operation.text.title == recovery_capture, "save during recovery lost its explicit capture")
-      wait_until(function() return reconcile_callback ~= nil end, "explicit save did not retry field recovery")
-      reconcile_callback({ field = vim.deepcopy(field), uncertain = false })
+      wait_until(function() return edit.reconcile ~= nil end, "explicit save did not retry field recovery")
+      edit.reconcile({ field = edit.fields(), uncertain = false })
       wait_until(function() return not state.save_recovering end, "retried reconciliation did not settle")
     end
-    wait_until(function() return saves == before + 1 end, "explicit queued capture was discarded")
+    wait_until(function() return edit.saves == before + 1 end, "explicit queued capture was discarded")
     assert(state.saving and not state.pending_operation)
     keys("A retained<Esc>")
-    save_callback()
+    edit.saved()
     wait_until(function() return not state.saving and not state.reconciling end, "retried save did not settle")
     assert(vim.bo.modified and vim.deep_equal(marker_rows(), { 1 }), "failure lost unsaved state")
   end
+  eq(errors, { "Review save was rejected", "injected observation failure. Press gR to retry recovery. Your edits are retained.",
+    "Missing native review save result" })
+end
+
+T["rollback_reconciliation_preserves_local_text"] = function()
+  local edit = editing_review()
+  local cursor, keys, state, adapter, marker_rows = edit.cursor, edit.keys, edit.state, edit.adapter, edit.markers
+  cursor(1)
   keys("A rollback<Esc>")
   local retained_recovery_text = vim.api.nvim_get_current_line()
   adapter.save(state)
   wait_until(function() return state.saving ~= nil end, "rollback save was not dispatched")
-  reconcile_callback = nil
-  save_callback(nil, "outcome_unknown")
-  wait_until(function() return reconcile_callback ~= nil end, "rollback save did not start reconciliation")
-  reconcile_callback({ field = vim.deepcopy(field), uncertain = false })
+  edit.reconcile = nil
+  edit.saved(nil, "outcome_unknown")
+  wait_until(function() return edit.reconcile ~= nil end, "rollback save did not start reconciliation")
+  edit.reconcile({ field = edit.fields(), uncertain = false })
   wait_until(function() return not state.save_recovering end, "rollback reconciliation did not settle")
   assert(vim.api.nvim_get_current_line() == retained_recovery_text, "save recovery replaced locally owned text")
   assert(vim.bo.modified and vim.deep_equal(marker_rows(), { 1 }))
+end
+
+T["save_preserves_blank_lines_in_the_description"] = function()
+  local edit = editing_review()
+  local cursor, keys, state, adapter, marker_rows = edit.cursor, edit.keys, edit.state, edit.adapter, edit.markers
+  cursor(5)
+  keys("ASecond line<Esc>")
   cursor(6)
   keys("$a<CR><CR><Esc>")
   local description_anchor = state.replica.editable.native.anchor.body
@@ -954,35 +1095,36 @@ T["editing"] = function()
   assert(table.concat(vim.api.nvim_buf_get_text(state.replica.buffer, anchor.start.row, anchor.start.column,
     anchor.finish.row, anchor.finish.column, {}), "\n") == description, "save changed trailing description rows")
   wait_until(function() return state.saving ~= nil end, "trailing-row save was not dispatched")
-  assert(field[3].text == description and description:find("\nSecond line", 1, true), "save changed internal paragraphs")
-  save_callback()
+  assert(edit.fields()[3].text == description and description:find("\nSecond line", 1, true), "save changed internal paragraphs")
+  edit.saved()
   wait_until(function() return not state.saving and not state.reconciling end, "trailing-row save did not settle")
-  local function completion(row, text, source)
-    cursor(row)
-    keys("$a " .. text .. " <Esc>")
-    local line = vim.api.nvim_get_current_line()
-    vim.api.nvim_win_set_cursor(0, { row, #line - 1 })
-    assert(source:enabled(), "completion source disabled in editable field")
-    local result
-    source:get_completions({}, function(value) result = value end)
-    wait_until(function() return result ~= nil end, "completion source did not answer")
-    return result.items
-  end
+end
+
+T["reviewer_completion_excludes_self_only_from_the_reviewer_field"] = function()
+  local edit = editing_review()
+  local cursor, keys, state, adapter, errors, completion = edit.cursor, edit.keys, edit.state, edit.adapter, edit.errors, edit.completion
   local users = require("forge.views.pr.reviewer_source").new()
   eq(completion(1, "@al", users)[1].textEdit.newText, "@alice")
   assert(#completion(1, "@vi", users) == 2, "self mention was hidden outside reviewer input")
   assert(#completion(3, "@al", users) == 1, "self reviewer remained selectable")
   cursor(3)
   keys("A @ViEwEr<Esc>")
-  local before_self = saves
+  local before_self = edit.saves
   adapter.save(state)
-  assert(saves == before_self and not state.pending_operation and vim.bo.modified, "self reviewer was submitted")
-  eq(completion(6, "@al", users)[1].textEdit.newText, "@alice")
+  assert(edit.saves == before_self and not state.pending_operation and vim.bo.modified, "self reviewer was submitted")
+  eq(errors, { "You cannot request a review from yourself (@viewer)" })
+end
+
+T["accepted_mentions_and_issues_delete_as_one_unit_but_manual_text_does_not"] = function()
+  local edit = editing_review()
+  local cursor, keys, state, completion = edit.cursor, edit.keys, edit.state, edit.completion
+  local users = require("forge.views.pr.reviewer_source").new()
+  eq(completion(5, "@al", users)[1].textEdit.newText, "@alice")
   local issues = require("github.issue_source").new()
-  eq(completion(6, "#issue", issues)[1].textEdit.newText, "#42")
+  eq(completion(5, "#issue", issues)[1].textEdit.newText, "#42")
   vim.opt.backspace = { "indent", "eol", "start" }
   local function accept(source, query, expected)
-    local item = completion(6, query, source)[1]
+    local item = completion(5, query, source)[1]
     local range = item.textEdit.range
     local prefix = vim.api.nvim_get_current_line():sub(1, range.start.character)
     local buffer_id = state.replica.buffer
@@ -999,25 +1141,29 @@ T["editing"] = function()
     state.mode = mode
     state.bind_commands()
     local prefix = accept(issues, "#issue", "#42")
-    cursor(6, #prefix + 3)
+    cursor(5, #prefix + 3)
     keys("i<BS><Esc>")
     eq(vim.api.nvim_get_current_line(), prefix .. " ")
     keys("u")
     eq(vim.api.nvim_get_current_line(), prefix .. "#42 ")
 
     prefix = accept(users, "@al", "@alice")
-    cursor(6, #prefix + 5)
+    cursor(5, #prefix + 5)
     keys("q")
     eq(vim.api.nvim_get_current_line(), prefix .. " ")
   end
   local body_before_typing = vim.api.nvim_get_current_line()
   keys("$a#123<BS><Esc>")
   eq(vim.api.nvim_get_current_line(), body_before_typing .. "#12")
-  assert(warmed_users == 1 and warmed_issues == 1, "completion performed another remote refresh")
-  assert(actions == 0 and vim.deep_equal(errors, { "injected save rejection", "Review save was rejected",
-    "injected observation failure. Press gR to retry recovery. Your edits are retained.",
-    "Missing native review save result", "You cannot request a review from yourself (@viewer)" }), vim.inspect(errors))
+  assert(edit.warmed_users == 1 and edit.warmed_issues == 1, "completion performed another remote refresh")
+  eq(edit.actions, 0)
   assert(require("forge.editable").suspend_generated_text(state.replica.editable), "unsaved completion text lost its local capture")
+end
+
+T["browse_distinguishes_issues_from_the_current_pull_request"] = function()
+  local edit = editing_review()
+  local cursor, keys, state = edit.cursor, edit.keys, edit.state
+  local cache = require("github.repo_cache")
   local original_open, opened = vim.ui.open, {}
   vim.ui.open = function(url) opened[#opened + 1] = url end
   local bounds = state.replica.editable.native.anchor.body
@@ -1033,10 +1179,9 @@ T["editing"] = function()
     ("https://%s/owner/repo/issues/2"):format(cache.hostname()),
     ("https://%s/owner/repo/pull/7"):format(cache.hostname()),
   })
-  eq(actions, 0)
+  eq(edit.actions, 0)
   keys("q")
   eq(vim.api.nvim_get_current_buf() == state.replica.buffer, false)
-  vim.api.nvim_buf_delete(state.replica.buffer, { force = true })
 end
 
 --- Overview attaches rendered Markdown to the PR description's `body` region,

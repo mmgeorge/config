@@ -96,10 +96,7 @@ async fn task_changes_preserve_the_chat_turn_and_start_the_next_exchange() -> Re
         test.client
             .call(Some(&test.session), "session.active.command.apply", command)
             .await?;
-        assert_eq!(
-            active_task(&mut test).await?["id"],
-            pause_id
-        );
+        assert_eq!(active_task(&mut test).await?["id"], pause_id);
         test.shutdown().await?;
     }
     Ok(())
@@ -131,10 +128,7 @@ async fn replaying_a_replaced_goal_cannot_displace_its_successor() -> Result<()>
     test.client
         .call(Some(&test.session), start, original)
         .await?;
-    assert_eq!(
-        active_task(&mut test).await?["id"],
-        replacement
-    );
+    assert_eq!(active_task(&mut test).await?["id"], replacement);
     let events = serde_json::to_string(&test.store.list_session_event(&test.session)?)?;
     assert_eq!(events.matches("Task replaced").count(), 1);
     test.client.cancel_turn(&test.session).await?;
@@ -145,7 +139,13 @@ async fn replaying_a_replaced_goal_cannot_displace_its_successor() -> Result<()>
 async fn replaying_pause_after_clear_does_not_restore_a_goal() -> Result<()> {
     let mut test = Test::new().await?;
     let hold = test.client.hold(&test.session).await?;
-    test.client.call(Some(&test.session), "session.active.goal.set", json!({"operation_id":"goal","text":"Inspect the code"})).await?;
+    test.client
+        .call(
+            Some(&test.session),
+            "session.active.goal.set",
+            json!({"operation_id":"goal","text":"Inspect the code"}),
+        )
+        .await?;
     test.client.wait(&test.session, &hold).await?;
     let pause = json!({"operation_id":"pause"});
     test.client
@@ -155,10 +155,7 @@ async fn replaying_pause_after_clear_does_not_restore_a_goal() -> Result<()> {
             pause.clone(),
         )
         .await?;
-    assert_eq!(
-        active_task(&mut test).await?["status"],
-        "paused"
-    );
+    assert_eq!(active_task(&mut test).await?["status"], "paused");
     let chat = test.client.hold_turn(&test.session).await?;
     let state = test.client.state(&test.session).await?;
     assert_eq!(state["status"]["kind"], "working");

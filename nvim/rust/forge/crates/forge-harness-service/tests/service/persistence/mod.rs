@@ -48,22 +48,50 @@ async fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() 
 async fn resources_isolate_unavailable_servers_and_keep_launch_credentials_private() -> Result<()> {
     use forge_provider_api::session::McpTransport;
     let catalog = forge_test::provider::catalog();
-    for registration in catalog.descriptors().into_iter().filter(|entry| entry.selectable) {
+    for registration in catalog
+        .descriptors()
+        .into_iter()
+        .filter(|entry| entry.selectable)
+    {
         let root = tempfile::tempdir()?;
         let (mut client, session, launch) = resource_session(&root, &registration.id).await?;
-        assert!(launch.skills.iter().any(|item| item.name == "shared" && item.enabled));
-        let selected = launch.mcp.iter().find(|server| server.name == "selected")
+        assert!(
+            launch
+                .skills
+                .iter()
+                .any(|item| item.name == "shared" && item.enabled)
+        );
+        let selected = launch
+            .mcp
+            .iter()
+            .find(|server| server.name == "selected")
             .context("selected server missing")?;
-        assert!(matches!(&selected.transport, McpTransport::Stdio { environment, .. }
-            if environment.get("TOKEN").map(String::as_str) == Some("private-fixture")));
+        assert!(
+            matches!(&selected.transport, McpTransport::Stdio { environment, .. }
+            if environment.get("TOKEN").map(String::as_str) == Some("private-fixture"))
+        );
         assert!(!launch.mcp.iter().any(|server| server.name == "missing"));
 
-        let status = client.call(Some(&session), "session.active.provider.mcp.list", json!({})).await?;
+        let status = client
+            .call(
+                Some(&session),
+                "session.active.provider.mcp.list",
+                json!({}),
+            )
+            .await?;
         assert!(!status.to_string().contains("private-fixture"));
-        let missing = status.as_array().context("missing MCP catalog")?.iter()
-            .find(|row| row["name"] == "missing").context("missing credential failure")?;
+        let missing = status
+            .as_array()
+            .context("missing MCP catalog")?
+            .iter()
+            .find(|row| row["name"] == "missing")
+            .context("missing credential failure")?;
         assert_eq!(missing["status"], "unavailable");
-        client.service.sessions.shutdown(Duration::from_secs(2)).await?;
+        client
+            .service
+            .sessions
+            .shutdown(Duration::from_secs(2))
+            .await?;
     }
     Ok(())
 }
@@ -96,8 +124,7 @@ async fn antigravity_rejects_legacy_sse_and_freezes_resources_at_open() -> Resul
             .await
             .unwrap_err();
         assert!(
-            format!("{error:#}")
-                .contains("unsupported provider capability: ResourceSelection"),
+            format!("{error:#}").contains("unsupported provider capability: ResourceSelection"),
             "{error:#}"
         );
     }
@@ -119,15 +146,29 @@ async fn antigravity_rejects_legacy_sse_and_freezes_resources_at_open() -> Resul
             .iter()
             .any(|row| row["name"] == "supported" && row["enabled"] == true)
     );
-    let legacy = catalog.as_array().context("missing MCP catalog")?.iter()
-        .find(|row| row["name"] == "legacy").context("missing SSE warning")?;
+    let legacy = catalog
+        .as_array()
+        .context("missing MCP catalog")?
+        .iter()
+        .find(|row| row["name"] == "legacy")
+        .context("missing SSE warning")?;
     assert_eq!(legacy["status"], "unavailable");
     assert!(legacy["status_detail"].to_string().contains("legacy SSE"));
-    client.service.sessions.shutdown(Duration::from_secs(2)).await
+    client
+        .service
+        .sessions
+        .shutdown(Duration::from_secs(2))
+        .await
 }
 
-async fn resource_session(root: &tempfile::TempDir, id: &forge_provider_api::ProviderId)
-    -> Result<(Client, String, forge_provider_api::session::ResourceSelection)> {
+async fn resource_session(
+    root: &tempfile::TempDir,
+    id: &forge_provider_api::ProviderId,
+) -> Result<(
+    Client,
+    String,
+    forge_provider_api::session::ResourceSelection,
+)> {
     use forge_test::provider::EventFixtureProvider;
     let providers = crate::MockProvider::default();
     let catalog = forge_test::provider::catalog();
@@ -155,14 +196,13 @@ async fn resource_session(root: &tempfile::TempDir, id: &forge_provider_api::Pro
     let mut options = initialize(root)?;
     options.provider.kind = id.clone();
     let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
-    let native =
-        EventFixtureProvider::new(catalog.descriptor(id)?, |_, _, _, _| async {
-            Err(forge_provider_api::ProviderError::Cancelled)
-        })
-        .with_session_open(move |request| {
-            let _ = sent.send(request.configuration.resources);
-            async { Ok(()) }
-        });
+    let native = EventFixtureProvider::new(catalog.descriptor(id)?, |_, _, _, _| async {
+        Err(forge_provider_api::ProviderError::Cancelled)
+    })
+    .with_session_open(move |request| {
+        let _ = sent.send(request.configuration.resources);
+        async { Ok(()) }
+    });
     providers.session(crate::with_models(native)?);
     let host = crate::service_with(&providers);
     let client = Client::new(&host);
@@ -265,21 +305,21 @@ fn streamed_history() -> Result<[forge_provider_api::testing::TestPromptStep; 6]
         None,
     )?;
     Ok([
-            TestPromptStep::UnclassifiedMessageStart {
-                item: "intro".into(),
-                text: "Inspect ".into(),
-            },
-            TestPromptStep::MessageDelta {
-                item: "intro".into(),
-                text: "the source.".into(),
-            },
-            TestPromptStep::MessageCompletion {
-                item: "intro".into(),
-                content: TestMessageContent::Commentary,
-            },
-            read_file("source.rs"),
-            TestPromptStep::Usage { report },
-            response("The answer is 終."),
+        TestPromptStep::UnclassifiedMessageStart {
+            item: "intro".into(),
+            text: "Inspect ".into(),
+        },
+        TestPromptStep::MessageDelta {
+            item: "intro".into(),
+            text: "the source.".into(),
+        },
+        TestPromptStep::MessageCompletion {
+            item: "intro".into(),
+            content: TestMessageContent::Commentary,
+        },
+        read_file("source.rs"),
+        TestPromptStep::Usage { report },
+        response("The answer is 終."),
     ])
 }
 

@@ -76,29 +76,18 @@ async fn local_lfs_diff_uses_shared_and_configured_storage_without_filters() {
             );
         }
     }
-    let canonical = ready(
-        repository
-            .content(&store, request(ContentSource::Object(old_object)))
-            .await
-            .unwrap()
-            .value,
-    );
+    let canonical =
+        ready(read_source(&repository, &store, ContentSource::Object(old_object)).await);
     assert_eq!(canonical.source.text(), old);
     assert_eq!(
         canonical.source.identity().representation,
         Representation::GitCanonical
     );
-    let canonical_worktree = repository
-        .content(
-            &store,
-            request(ContentSource::Worktree {
-                path: path("source.ts"),
-                conversion: forge_git::content::WorktreeConversion::GitCanonical,
-            }),
-        )
-        .await
-        .unwrap()
-        .value;
+    let worktree = ContentSource::Worktree {
+        path: path("source.ts"),
+        conversion: forge_git::content::WorktreeConversion::GitCanonical,
+    };
+    let canonical_worktree = read_source(&repository, &store, worktree).await;
     assert!(matches!(
         canonical_worktree,
         ContentResult::Unavailable(ContentUnavailable::ExternalFilter)
@@ -172,6 +161,16 @@ async fn local_lfs_diff_reports_unavailable_and_invalid_payloads() {
             "{scenario}: {error:#}"
         );
     }
+}
+
+#[tokio::test]
+async fn empty_lfs_payload_and_missing_side_render_as_empty_text() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let local = init_repository(root);
+    fs::write(root.join(".gitattributes"), "*.ts filter=lfs -text\n").unwrap();
+    let store = RepositoryStore::default();
+    let repository = store.open(root.to_owned()).await.unwrap().unwrap();
     let (empty, _) = support::lfs_pointer(&root.join(".git/lfs"), b"");
     let object = local.write_blob(empty.as_bytes()).unwrap().detach();
     let source = repository
@@ -185,6 +184,25 @@ async fn local_lfs_diff_reports_unavailable_and_invalid_payloads() {
         .value
         .unwrap();
     assert!(source.old.text().is_empty() && source.new.text().is_empty());
+}
+
+async fn read_source(
+    repository: &std::sync::Arc<forge_git::repository::RepositoryState>,
+    store: &RepositoryStore,
+    source: ContentSource,
+) -> ContentResult {
+    repository
+        .content(store, request(source))
+        .await
+        .unwrap()
+        .value
+}
+
+fn raw_worktree(name: &str) -> ContentSource {
+    ContentSource::Worktree {
+        path: path(name),
+        conversion: forge_git::content::WorktreeConversion::Raw,
+    }
 }
 
 #[tokio::test]
@@ -202,39 +220,13 @@ async fn staged_unstaged_and_head_sources_remain_distinct() {
     fs::write(root.join("tracked"), b"worktree without newline").unwrap();
     let store = RepositoryStore::default();
     let repository = store.open(root.to_path_buf()).await.unwrap().unwrap();
-    let head = ready(
-        repository
-            .content(&store, request(ContentSource::Object(head)))
-            .await
-            .unwrap()
-            .value,
-    );
-    let index = ready(
-        repository
-            .content(
-                &store,
-                request(ContentSource::IndexStage {
-                    path: path("tracked"),
-                    stage: IndexStage::Normal,
-                }),
-            )
-            .await
-            .unwrap()
-            .value,
-    );
-    let worktree = ready(
-        repository
-            .content(
-                &store,
-                request(ContentSource::Worktree {
-                    path: path("tracked"),
-                    conversion: forge_git::content::WorktreeConversion::Raw,
-                }),
-            )
-            .await
-            .unwrap()
-            .value,
-    );
+    let head = ready(read_source(&repository, &store, ContentSource::Object(head)).await);
+    let index = ContentSource::IndexStage {
+        path: path("tracked"),
+        stage: IndexStage::Normal,
+    };
+    let index = ready(read_source(&repository, &store, index).await);
+    let worktree = ready(read_source(&repository, &store, raw_worktree("tracked")).await);
     assert_eq!(head.source.bytes(), b"head\r\n");
     assert_eq!(index.source.bytes(), b"staged\r\n");
     assert_eq!(worktree.source.bytes(), b"worktree without newline");
@@ -262,62 +254,39 @@ async fn staged_unstaged_and_head_sources_remain_distinct() {
 }
 
 #[tokio::test]
-async fn missing_binary_encoding_size_and_source_identity_have_distinct_outcomes() {
+async fn worktree_reads_distinguish_binary_unsupported_encoding_and_absent_files() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
     init_repository(root);
     fs::write(root.join("binary"), b"a\0b").unwrap();
     fs::write(root.join("encoding"), b"a\xffb").unwrap();
-    fs::write(root.join("text"), b"original").unwrap();
     fs::create_dir(root.join("directory")).unwrap();
     let store = RepositoryStore::default();
     let repository = store.open(root.to_path_buf()).await.unwrap().unwrap();
-    for (name, expected) in [
-        ("binary", 0),
-        ("encoding", 1),
-        ("missing", 2),
-        ("directory", 3),
-    ] {
-        let result = repository
-            .content(
-                &store,
-                request(ContentSource::Worktree {
-                    path: path(name),
-                    conversion: forge_git::content::WorktreeConversion::Raw,
-                }),
-            )
-            .await
-            .unwrap()
-            .value;
-        assert!(matches!(
-            (expected, result),
-            (0, ContentResult::Binary)
-                | (
-                    1,
-                    ContentResult::Unavailable(ContentUnavailable::UnsupportedEncoding)
-                )
-                | (2, ContentResult::Missing)
-                | (3, ContentResult::Unavailable(ContentUnavailable::Directory))
-        ));
-    }
-    let original = ready(
-        repository
-            .content(
-                &store,
-                request(ContentSource::Worktree {
-                    path: path("text"),
-                    conversion: forge_git::content::WorktreeConversion::Raw,
-                }),
-            )
-            .await
-            .unwrap()
-            .value,
-    );
+    let read = |name: &str| read_source(&repository, &store, raw_worktree(name));
+    assert!(matches!(read("binary").await, ContentResult::Binary));
+    assert!(matches!(
+        read("encoding").await,
+        ContentResult::Unavailable(ContentUnavailable::UnsupportedEncoding)
+    ));
+    assert!(matches!(read("missing").await, ContentResult::Missing));
+    assert!(matches!(
+        read("directory").await,
+        ContentResult::Unavailable(ContentUnavailable::Directory)
+    ));
+}
+
+#[tokio::test]
+async fn worktree_read_rejects_replacement_after_observing_source_identity() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    init_repository(root);
+    fs::write(root.join("text"), b"original").unwrap();
+    let store = RepositoryStore::default();
+    let repository = store.open(root.to_path_buf()).await.unwrap().unwrap();
+    let original = ready(read_source(&repository, &store, raw_worktree("text")).await);
     fs::write(root.join("text"), b"replaced").unwrap();
-    let mut expected = request(ContentSource::Worktree {
-        path: path("text"),
-        conversion: forge_git::content::WorktreeConversion::Raw,
-    });
+    let mut expected = request(raw_worktree("text"));
     expected.expected = Some(original.source.identity());
     let result = repository.content(&store, expected).await.unwrap().value;
     let ContentResult::Failed(error) = result else {

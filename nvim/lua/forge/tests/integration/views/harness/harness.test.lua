@@ -2791,7 +2791,7 @@ T["stale_snapshot_preserves_pending_approval_and_dismissal"] = function()
   local timeline_window = vim.api.nvim_get_current_win()
   mock.receive("state_invalidated", {}, "native-controller")
   pending_snapshot(approval_snapshot({ permission }))
-  vim.wait(30, function() return false end, 5)
+  isolation.drain_scheduled_work()
   assert(not approval_view.is_open() and vim.api.nvim_get_current_win() == timeline_window,
     "snapshot refresh reopened a dismissed approval and stole timeline focus")
   local notice = require("forge.views.harness.health").notice(state)
@@ -4087,206 +4087,244 @@ T["prompt_selection_aligns_and_copies_the_displayed_markers"] = function()
   ]])
 end
 T["input_timeout"] = function()
-vim.o.columns = 130
-require("forge").setup({ harness = { provider = "mock" } })
-local picker = require("forge.views.picker")
-local approval = require("forge.views.harness.approval")
-local settings = require("forge.views.harness.settings")
-local controller = require("forge.views.harness.controller")
-local client = require("forge.client")
-local duration = require("forge.views.harness.duration")
-local host = { window_list = { vim.api.nvim_get_current_win() }, control_win = vim.api.nvim_get_current_win(), closed = function() end }
--- The picker measures elapsed countdown time with `vim.uv.hrtime` and redraws from a libuv
--- timer. The fixture advances that clock by hand and captures the tick instead of waiting
--- for a real second to pass.
-local original_hrtime, original_new_timer = vim.uv.hrtime, vim.uv.new_timer
-local elapsed_ns = 0
-local countdown_tick ---@type fun()?
-vim.uv.hrtime = function() return original_hrtime() + elapsed_ns end
-vim.uv.new_timer = function()
-  local timer = assert(original_new_timer())
-  return {
-    start = function(_, _, _, callback) countdown_tick = callback return 0 end,
-    stop = function() return timer:stop() end,
-    close = function() return timer:close() end,
-    is_closing = function() return timer:is_closing() end,
-  }
-end
-local seconds, microseconds = vim.uv.gettimeofday()
-local deadline = seconds * 1000 + microseconds / 1000 + 62000
-approval.open({ request_id = "timeout-request", execution_kind = "managed", deadline = { expires_at_ms = deadline }, targets = {
-  { target_id = "item", title = "Read", detail = "Inspect source", commands = {}, choices = { { choice_id = "deny_once", label = "Deny once" } } },
-} },vim.tbl_extend("force", host, { resolve = function() error("UI must not resolve the deadline") end }))
-vim.uv.new_timer = original_new_timer
-local instance = picker._state_for_test()
-local before = vim.api.nvim_buf_get_changedtick(instance.buf)
-local cursor = vim.api.nvim_win_get_cursor(instance.win)
-local function title()
-  local chunks = vim.api.nvim_win_get_config(instance.win).title
-  local text = {}
-  for _, chunk in ipairs(chunks) do text[#text + 1] = chunk[1] end
-  return table.concat(text)
-end
-assert(title():find("01:02", 1, true), title())
-assert(countdown_tick, "picker did not start its countdown timer")
-elapsed_ns = 1000 * 1000000
-countdown_tick()
--- The tick is schedule-wrapped, so the wait only drains the scheduled redraw.
-wait_until(function() return title():find("01:01", 1, true) ~= nil end, "countdown did not redraw to 01:01", { context = title })
-vim.uv.hrtime = original_hrtime
-assert(vim.api.nvim_buf_get_changedtick(instance.buf) == before, "countdown rewrote the body")
-assert(vim.deep_equal(vim.api.nvim_win_get_cursor(instance.win), cursor), "countdown moved cursor")
-local timer = instance.timer
-picker.close(false)
-assert(timer:is_closing(), "picker timer leaked")
-
-local configured = { id = "timeout-settings", provider = "mock", approval_timeout = { amount = 10, unit = "m" } }
-local state = { session = configured }
-local original_configure = controller.configure
-local saved = 0
-local deferred, pending_save
-mock_client.respond({
-  ["host.trace.status"] = { level = "none" },
-  ["settings.get"] = { provider_features = {} },
-  ["session.active.provider.model.list"] = {},
-  ["background.settings"] = function(spec, callback) callback({ revision = 0, settings = spec.params.defaults }) end,
-})
-controller.configure = function(value, completed)
-  saved = saved + 1
-  local function complete(applied)
-    if applied then for key, entry in pairs(value) do configured[key] = entry end end
-    completed(applied)
+  vim.o.columns = 130
+  require("forge").setup({ harness = { provider = "mock" } })
+  local picker = require("forge.views.picker")
+  local approval = require("forge.views.harness.approval")
+  local host = { window_list = { vim.api.nvim_get_current_win() }, control_win = vim.api.nvim_get_current_win(), closed = function() end }
+  -- The picker measures elapsed countdown time with `vim.uv.hrtime` and redraws from a libuv
+  -- timer. The fixture advances that clock by hand and captures the tick instead of waiting
+  -- for a real second to pass.
+  local original_hrtime, original_new_timer = vim.uv.hrtime, vim.uv.new_timer
+  local elapsed_ns = 0
+  local countdown_tick ---@type fun()?
+  stub(vim.uv, "hrtime", function() return original_hrtime() + elapsed_ns end)
+  stub(vim.uv, "new_timer", function()
+    local timer = assert(original_new_timer())
+    return {
+      start = function(_, _, _, callback) countdown_tick = callback return 0 end,
+      stop = function() return timer:stop() end,
+      close = function() return timer:close() end,
+      is_closing = function() return timer:is_closing() end,
+    }
+  end)
+  local seconds, microseconds = vim.uv.gettimeofday()
+  local deadline = seconds * 1000 + microseconds / 1000 + 62000
+  approval.open({ request_id = "timeout-request", execution_kind = "managed", deadline = { expires_at_ms = deadline }, targets = {
+    { target_id = "item", title = "Read", detail = "Inspect source", commands = {}, choices = { { choice_id = "deny_once", label = "Deny once" } } },
+  } },vim.tbl_extend("force", host, { resolve = function() error("UI must not resolve the deadline") end }))
+  vim.uv.new_timer = original_new_timer
+  local instance = picker._state_for_test()
+  local before = vim.api.nvim_buf_get_changedtick(instance.buf)
+  local cursor = vim.api.nvim_win_get_cursor(instance.win)
+  local function title()
+    local chunks = vim.api.nvim_win_get_config(instance.win).title
+    local text = {}
+    for _, chunk in ipairs(chunks) do text[#text + 1] = chunk[1] end
+    return table.concat(text)
   end
-  if deferred then pending_save = complete else complete(true) end
+  assert(title():find("01:02", 1, true), title())
+  assert(countdown_tick, "picker did not start its countdown timer")
+  elapsed_ns = 1000 * 1000000
+  countdown_tick()
+  -- The tick is schedule-wrapped, so the wait only drains the scheduled redraw.
+  wait_until(function() return title():find("01:01", 1, true) ~= nil end, "countdown did not redraw to 01:01", { context = title })
+  vim.uv.hrtime = original_hrtime
+  assert(vim.api.nvim_buf_get_changedtick(instance.buf) == before, "countdown rewrote the body")
+  assert(vim.deep_equal(vim.api.nvim_win_get_cursor(instance.win), cursor), "countdown moved cursor")
+  local timer = instance.timer
+  picker.close(false)
+  assert(timer:is_closing(), "picker timer leaked")
 end
-local function press(target, key)
-  keymap.invoke(key, { buffer = target })
-end
-local function edit(id)
-  local current = picker._state_for_test()
-  for page_index, page in ipairs(current.spec.page_list) do
-    for index, option in ipairs(page.option_list) do
-      if option.id == id then
-        assert(#option.fields == 1, "timeout uses separate amount and unit fields")
-        current.state.page_index = page_index
-        current.state.selected_index_by_page[page.id] = index
-        picker.update(current.spec)
-        press(current.buf, "<CR>")
-        return assert(current.field_editor)
+
+local function timeout_editor(id)
+  vim.o.columns = 130
+  require("forge").setup({ harness = { provider = "mock" } })
+  local picker = require("forge.views.picker")
+  local settings = require("forge.views.harness.settings")
+  local controller = require("forge.views.harness.controller")
+  local host = { window_list = { vim.api.nvim_get_current_win() }, control_win = vim.api.nvim_get_current_win(), closed = function() end }
+  local configured = { id = "timeout-settings", provider = "mock", approval_timeout = { amount = 10, unit = "m" } }
+  local state = { session = configured }
+  local timeout = { configured = configured, count = 0 }
+  mock_client.respond({
+    ["host.trace.status"] = { level = "none" },
+    ["settings.get"] = { provider_features = {} },
+    ["session.active.provider.model.list"] = {},
+    ["background.settings"] = function(spec, callback) callback({ revision = 0, settings = spec.params.defaults }) end,
+  })
+  stub(controller, "configure", function(value, completed)
+    timeout.count = timeout.count + 1
+    local function complete(applied)
+      if applied then for key, entry in pairs(value) do configured[key] = entry end end
+      completed(applied)
+    end
+    if timeout.defer then timeout.complete = complete else complete(true) end
+  end)
+  local function edit(id)
+    local current = picker._state_for_test()
+    for page_index, page in ipairs(current.spec.page_list) do
+      for index, option in ipairs(page.option_list) do
+        if option.id == id then
+          assert(#option.fields == 1, "timeout uses separate amount and unit fields")
+          current.state.page_index = page_index
+          current.state.selected_index_by_page[page.id] = index
+          picker.update(current.spec)
+          keymap.invoke("<CR>", { buffer = current.buf })
+          return assert(current.field_editor)
+        end
       end
     end
+    error("missing timeout " .. id)
   end
-  error("missing timeout " .. id)
+  MiniTest.finally(function() pcall(picker.close, false) end)
+  settings.open(state, host)
+  function timeout.open()
+    timeout.editor = edit(id)
+  end
+  function timeout.press(key)
+    keymap.invoke(key, { buffer = timeout.editor.buffer })
+  end
+  function timeout.shown() return buffer.line(timeout.editor.buffer, 1) end
+  timeout.open()
+  return timeout
 end
-local function shown(editor)
-  return buffer.line(editor.buffer, 1)
+
+T["cancel_timeout_edit_keeps_original_duration"] = function()
+  local timeout = timeout_editor("approval_timeout")
+  assert(timeout.shown() == "10m" and not vim.bo[timeout.editor.buffer].modifiable)
+  timeout.press("<Up>")
+  assert(timeout.shown() == "11m")
+  timeout.press("<Down>")
+  assert(timeout.shown() == "10m")
+  timeout.press("<Esc>")
+  assert(timeout.count == 0 and timeout.configured.approval_timeout.amount == 10, "cancel saved the draft")
 end
-settings.open(state, host)
-local editor = edit("approval_timeout")
-assert(shown(editor) == "10m" and not vim.bo[editor.buffer].modifiable)
-press(editor.buffer, "<Up>")
-assert(shown(editor) == "11m")
-press(editor.buffer, "<Down>")
-assert(shown(editor) == "10m")
-press(editor.buffer, "<Esc>")
-assert(saved == 0 and configured.approval_timeout.amount == 10, "cancel saved the draft")
-editor = edit("approval_timeout")
-for minute = 9, 2, -1 do
-  press(editor.buffer, "<Down>")
-  assert(shown(editor) == minute .. "m")
+
+T["approval_timeout_steps_down_to_fifteen_seconds"] = function()
+  local timeout = timeout_editor("approval_timeout")
+  for minute = 9, 2, -1 do
+    timeout.press("<Down>")
+    assert(timeout.shown() == minute .. "m")
+  end
+  for _, label in ipairs({ "60s", "45s", "30s", "15s", "15s" }) do
+    timeout.press("<Down>")
+    assert(timeout.shown() == label, "incorrect lower-bound step: " .. timeout.shown())
+  end
+  assert(timeout.count == 0, "stepping saved before confirmation")
+  timeout.press("<CR>")
+  assert(timeout.count == 1 and timeout.configured.approval_timeout.amount == 15 and timeout.configured.approval_timeout.unit == "s")
 end
-for _, label in ipairs({ "60s", "45s", "30s", "15s", "15s" }) do
-  press(editor.buffer, "<Down>")
-  assert(shown(editor) == label, "incorrect lower-bound step: " .. shown(editor))
+
+T["approval_timeout_steps_up_to_sixty_minutes"] = function()
+  local timeout = timeout_editor("approval_timeout")
+  local choices = require("forge.views.harness.duration").choices()
+  assert(#choices == 63)
+  for index = vim.fn.index(choices, "10m") + 2, #choices do
+    timeout.press("<Up>")
+    assert(timeout.shown() == choices[index], "incorrect increment at " .. choices[index])
+  end
+  timeout.press("<Up>")
+  assert(timeout.shown() == "60m", "maximum wrapped or exceeded 60 minutes")
+  timeout.press("<CR>")
+  assert(timeout.count == 1 and timeout.configured.approval_timeout.amount == 60 and timeout.configured.approval_timeout.unit == "m")
 end
-assert(saved == 0, "stepping saved before confirmation")
-press(editor.buffer, "<CR>")
-assert(saved == 1 and configured.approval_timeout.amount == 15 and configured.approval_timeout.unit == "s")
-editor = edit("approval_timeout")
-local choices = duration.choices()
-assert(#choices == 63)
-for index = 2, #choices do
-  press(editor.buffer, "<Up>")
-  assert(shown(editor) == choices[index], "incorrect increment at " .. choices[index])
+
+T["pending_timeout_rejects_input_until_retry"] = function()
+  local timeout = timeout_editor("approval_timeout")
+  timeout.press("<Down>")
+  timeout.press("<CR>")
+  assert(timeout.count == 1 and timeout.configured.approval_timeout.amount == 9 and timeout.configured.approval_timeout.unit == "m")
+  timeout.defer = true
+  timeout.open()
+  timeout.press("<Down>")
+  assert(timeout.shown() == "8m")
+  timeout.press("<CR>")
+  timeout.press("<Up>")
+  timeout.press("<Esc>")
+  assert(timeout.editor.pending and timeout.shown() == "8m" and timeout.count == 2, "pending choice changed or closed")
+  timeout.complete(false)
+  assert(not timeout.editor.pending and not vim.bo[timeout.editor.buffer].modifiable, "failed choice save enabled free text")
+  timeout.press("<Down>")
+  assert(timeout.shown() == "7m")
+  timeout.press("<CR>")
+  timeout.complete(true)
+  assert(timeout.count == 3 and timeout.configured.approval_timeout.amount == 7 and not require("forge.views.picker")._state_for_test().field_editor)
 end
-press(editor.buffer, "<Up>")
-assert(shown(editor) == "60m", "maximum wrapped or exceeded 60 minutes")
-press(editor.buffer, "<CR>")
-assert(saved == 2 and configured.approval_timeout.amount == 60 and configured.approval_timeout.unit == "m")
-configured.approval_timeout = { amount = 10, unit = "m" }
-settings.open(state, host)
-editor = edit("approval_timeout")
-press(editor.buffer, "<Down>")
-press(editor.buffer, "<CR>")
-assert(saved == 3 and configured.approval_timeout.amount == 9 and configured.approval_timeout.unit == "m")
-deferred = true
-editor = edit("approval_timeout")
-press(editor.buffer, "<Down>")
-assert(shown(editor) == "8m")
-press(editor.buffer, "<CR>")
-press(editor.buffer, "<Up>")
-press(editor.buffer, "<Esc>")
-assert(editor.pending and shown(editor) == "8m" and saved == 4, "pending choice changed or closed")
-pending_save(false)
-assert(not editor.pending and not vim.bo[editor.buffer].modifiable, "failed choice save enabled free text")
-press(editor.buffer, "<Down>")
-assert(shown(editor) == "7m")
-press(editor.buffer, "<CR>")
-pending_save(true)
-assert(saved == 5 and configured.approval_timeout.amount == 7 and not picker._state_for_test().field_editor)
-deferred = false
-editor = edit("tool_timeout")
-assert(shown(editor) == "10m", "tool and shell timeout did not default to ten minutes")
-press(editor.buffer, "<Up>")
-press(editor.buffer, "<CR>")
-assert(saved == 6 and configured.tool_timeout.amount == 11 and configured.tool_timeout.unit == "m",
-  "tool and shell deadline was not saved through the timeout editor")
-for index, choice in ipairs(choices) do
-  local value = duration.parse(choice)
-  assert(duration.render(value) == choice)
-  assert(duration.render(duration.change(value, 1)) == choices[math.min(#choices, index + 1)])
-  assert(duration.render(duration.change(value, -1)) == choices[math.max(1, index - 1)])
+
+T["tool_timeout_saves_independently_of_approval_timeout"] = function()
+  local timeout = timeout_editor("tool_timeout")
+  assert(timeout.shown() == "10m", "tool and shell timeout did not default to ten minutes")
+  timeout.press("<Up>")
+  timeout.press("<CR>")
+  assert(timeout.count == 1 and timeout.configured.tool_timeout.amount == 11 and timeout.configured.tool_timeout.unit == "m",
+    "tool and shell deadline was not saved through the timeout editor")
+  eq(timeout.configured.approval_timeout.amount, 10)
 end
-assert(duration.render({ amount = 1, unit = "m" }) == "60s")
-assert(duration.render(duration.change({ amount = 0, unit = "s" }, -1)) == "15s")
-assert(duration.render(duration.change({ amount = 10, unit = "h" }, 1)) == "60m")
-picker.close(false)
-controller.configure = original_configure
-local timeout_configuration = require("forge.views.harness.timeout_configuration")
-local timeout_state = { session = { id = "ordered-timeouts", approval_timeout = { amount = 10, unit = "m" },
-  status_thoughts = true } }
-local completions, failures = {}, {}
-local requests = mock_client.record()
-local function configure_timeout(values)
-  timeout_configuration.configure(timeout_state, values, function(applied) completions[#completions + 1] = applied end,
-    function(message) failures[#failures + 1] = message end)
+
+T["duration_choices_round_trip_and_clamp"] = function()
+  local duration = require("forge.views.harness.duration")
+  local choices = duration.choices()
+  for index, choice in ipairs(choices) do
+    local value = duration.parse(choice)
+    assert(duration.render(value) == choice)
+    assert(duration.render(duration.change(value, 1)) == choices[math.min(#choices, index + 1)])
+    assert(duration.render(duration.change(value, -1)) == choices[math.max(1, index - 1)])
+  end
+  assert(duration.render({ amount = 1, unit = "m" }) == "60s")
+  assert(duration.render(duration.change({ amount = 0, unit = "s" }, -1)) == "15s")
+  assert(duration.render(duration.change({ amount = 10, unit = "h" }, 1)) == "60m")
 end
-configure_timeout({ approval_timeout = { amount = 11, unit = "m" } })
-configure_timeout({ approval_timeout = { amount = 12, unit = "m" } })
-configure_timeout({ approval_timeout = { amount = 14, unit = "m" } })
-configure_timeout({ approval_timeout = { amount = 13, unit = "m" } })
-assert(#requests == 1, "rapid edits sent concurrent timeout writes")
-requests[1].callback({ approval_timeout = { amount = 11, unit = "m" } })
-assert(#requests == 2 and requests[2].spec.params.approval_timeout.amount == 13
-  , "pending edits lost the newest value")
-assert(timeout_state.session.approval_timeout.amount == 10, "older response replaced a pending edit")
-requests[2].callback({ approval_timeout = { amount = 13, unit = "m" } })
-assert(timeout_state.session.approval_timeout.amount == 13 and timeout_state.session.status_thoughts == true)
-assert(#completions == 4 and not vim.tbl_contains(completions, false))
-configure_timeout({ approval_timeout = { amount = 14, unit = "m" } })
-configure_timeout({ approval_timeout = { amount = 15, unit = "m" } })
-requests[3].callback(nil, "write failed")
-assert(#failures == 1 and completions[5] == false and #requests == 4, "a failed write stranded pending edits")
-requests[4].callback({ approval_timeout = { amount = 15, unit = "m" }, status_thoughts = false })
-assert(timeout_state.session.approval_timeout.amount == 15 and timeout_state.session.status_thoughts == true,
-  "timeout response overwrote another setting")
-configure_timeout({ approval_timeout = { amount = 16, unit = "m" } })
-configure_timeout({ approval_timeout = { amount = 17, unit = "m" } })
-timeout_state.session = { id = "replacement-session", approval_timeout = { amount = 10, unit = "m" } }
-requests[5].callback({ approval_timeout = { amount = 16, unit = "m" } })
-assert(#requests == 5 and timeout_state.session.approval_timeout.amount == 10,
-  "a stale timeout callback wrote to the replacement session")
-assert(completions[7] == false and completions[8] == false)
+
+local function pending_timeouts()
+  local timeout_configuration = require("forge.views.harness.timeout_configuration")
+  local timeout_state = { session = { id = "ordered-timeouts", approval_timeout = { amount = 10, unit = "m" },
+    status_thoughts = true } }
+  local completions, failures = {}, {}
+  local requests = mock_client.record()
+  local function configure_timeout(values)
+    timeout_configuration.configure(timeout_state, values, function(applied) completions[#completions + 1] = applied end,
+      function(message) failures[#failures + 1] = message end)
+  end
+  return timeout_state, requests, configure_timeout, completions, failures
+end
+
+T["rapid_timeout_edits_coalesce_to_latest_value"] = function()
+  local timeout_state, requests, configure_timeout, completions = pending_timeouts()
+  configure_timeout({ approval_timeout = { amount = 11, unit = "m" } })
+  configure_timeout({ approval_timeout = { amount = 12, unit = "m" } })
+  configure_timeout({ approval_timeout = { amount = 14, unit = "m" } })
+  configure_timeout({ approval_timeout = { amount = 13, unit = "m" } })
+  assert(#requests == 1, "rapid edits sent concurrent timeout writes")
+  requests[1].callback({ approval_timeout = { amount = 11, unit = "m" } })
+  assert(#requests == 2 and requests[2].spec.params.approval_timeout.amount == 13,
+    "pending edits lost the newest value")
+  assert(timeout_state.session.approval_timeout.amount == 10, "older response replaced a pending edit")
+  requests[2].callback({ approval_timeout = { amount = 13, unit = "m" } })
+  assert(timeout_state.session.approval_timeout.amount == 13 and timeout_state.session.status_thoughts == true)
+  assert(#completions == 4 and not vim.tbl_contains(completions, false))
+end
+
+T["failed_timeout_write_continues_with_pending_edit"] = function()
+  local timeout_state, requests, configure_timeout, completions, failures = pending_timeouts()
+  configure_timeout({ approval_timeout = { amount = 14, unit = "m" } })
+  configure_timeout({ approval_timeout = { amount = 15, unit = "m" } })
+  requests[1].callback(nil, "write failed")
+  assert(#failures == 1 and completions[1] == false and #requests == 2, "a failed write stranded pending edits")
+  requests[2].callback({ approval_timeout = { amount = 15, unit = "m" }, status_thoughts = false })
+  assert(timeout_state.session.approval_timeout.amount == 15 and timeout_state.session.status_thoughts == true,
+    "timeout response overwrote another setting")
+end
+
+T["session_replacement_rejects_pending_timeout_edits"] = function()
+  local timeout_state, requests, configure_timeout, completions = pending_timeouts()
+  configure_timeout({ approval_timeout = { amount = 16, unit = "m" } })
+  configure_timeout({ approval_timeout = { amount = 17, unit = "m" } })
+  timeout_state.session = { id = "replacement-session", approval_timeout = { amount = 10, unit = "m" } }
+  requests[1].callback({ approval_timeout = { amount = 16, unit = "m" } })
+  assert(#requests == 1 and timeout_state.session.approval_timeout.amount == 10,
+    "a stale timeout callback wrote to the replacement session")
+  assert(completions[1] == false and completions[2] == false)
 end
 T["model_pins"] = function()
 local pins = require("forge.views.harness.model_pins")
@@ -4398,132 +4436,134 @@ do
   assert(result[1].label == "third" and result[1].sortText == "000001", "model completion lost pin ordering")
 end
 end
-T["new"] = function()
-local builder = require("forge.builder")
-local client = require("forge.client")
-local forge = require("forge")
-local session = require("forge.session")
+local function session_broker()
+  local builder = require("forge.builder")
+  local client = require("forge.client")
+  local forge = require("forge")
+  local session = require("forge.session")
+  local broker = { initialize_count = 0, session_new_count = 0 }
+  local session_sequence = 0
+  local snapshot_by_id = {}
 
-local test_root = temp.directory("new")
-local crate_root = vim.fs.joinpath(test_root, "crate")
-vim.fn.mkdir(vim.fs.joinpath(crate_root, "src"), "p")
-vim.fn.writefile({ "[package]", 'name = "diff-review-harness"', 'version = "0.1.0"' },
-  vim.fs.joinpath(crate_root, "Cargo.toml"))
-vim.fn.writefile({ "fn main() {}" }, vim.fs.joinpath(crate_root, "src", "main.rs"))
-
-local initialize_count = 0
-local session_new_count = 0
-local session_sequence = 0
-local initialize_request
-local snapshot_by_id = {}
-
-local function snapshot(name)
-  session_sequence = session_sequence + 1
-  local result = {
-    session = {
-      id = "session-" .. session_sequence,
-      name = name or "",
-      workspace = vim.fn.getcwd(),
-      provider = "mock",
-      model = "mock-model",
-      provider_label = "Mock CLI",
-      resolved_model = "mock-model",
-      effort = "low",
-      approval_mode = "ask",
-      native_fork = false,
-      native_compact = true,
-    },
-    interaction = {},
-    timeline = {},
-    capability = { native_fork = false, native_compact = true },
-    no_checkpoint = false,
-    artifact = {},
-    approval = {},
-    agent = { definition = {}, run = {}, turn = {} },
-    prompt_history = {},
-  }
-  snapshot_by_id[result.session.id] = result
-  return result
-end
-
-local function emit(options, message)
-  options.stdout(nil, vim.json.encode(message) .. "\n")
-end
-
-local function mock_launcher(_, options, _)
-  local process = {}
-  function process:write(payload)
-    local request = vim.json.decode(vim.trim(payload))
-    if request.method == "host.transport.consumed" then return end
-    if request.method == "host.initialize" then
-      emit(options, { id = request.id, result = { protocol_version = require("forge.protocol").VERSION } })
-    elseif request.method == "provider.registry.list" then
-      emit(options, { id = request.id, result = dofile("nvim/lua/forge/tests/support/provider_catalog.lua").registry() })
-    elseif request.method == "text.initialize" then
-      emit(options, { id = request.id, result = {} })
-    elseif request.method == "session.active.input.get" then
-      emit(options, { id = request.id, result = { revision = 0, messages = {} } })
-    elseif request.method == "session.active.state.get" then
-      emit(options, { id = request.id, result = assert(snapshot_by_id[request.session_id]) })
-    elseif request.method == "session.initialize" then
-      initialize_count = initialize_count + 1
-      initialize_request = request
-      local initialized = request.params.session_id and assert(snapshot_by_id[request.params.session_id])
-        or snapshot(request.params.new_session_name)
-      emit(options, { id = request.id, result = initialized })
-    elseif request.method == "session.new" then
-      session_new_count = session_new_count + 1
-      if request.params.name == "fail" then
-        emit(options, { id = request.id, error = { code = "request_failed", message = "mock new-session failure" } })
-      else
-        emit(options, { id = request.id, result = snapshot(request.params.name) })
-      end
-    elseif request.method == "session.resume" then
-      emit(options, { id = request.id, result = assert(snapshot_by_id[request.params.session_id]) })
-    elseif request.method == "host.trace.configure" then
-      emit(options, { id = request.id, result = { level = request.params.level } })
-    elseif request.method == "host.shutdown" then
-      emit(options, { id = request.id, result = { shutdown = true } })
-    else
-      error("unexpected Harness request: " .. request.method)
-    end
+  local function snapshot(name)
+    session_sequence = session_sequence + 1
+    local result = {
+      session = {
+        id = "session-" .. session_sequence,
+        name = name or "",
+        workspace = vim.fn.getcwd(),
+        provider = "mock",
+        model = "mock-model",
+        provider_label = "Mock CLI",
+        resolved_model = "mock-model",
+        effort = "low",
+        approval_mode = "ask",
+        native_fork = false,
+        native_compact = true,
+      },
+      interaction = {},
+      timeline = {},
+      capability = { native_fork = false, native_compact = true },
+      no_checkpoint = false,
+      artifact = {},
+      approval = {},
+      agent = { definition = {}, run = {}, turn = {} },
+      prompt_history = {},
+    }
+    snapshot_by_id[result.session.id] = result
+    return result
   end
-  function process:kill() end
-  return process
-end
 
-MiniTest.finally(function()
-  pcall(client._host_reset_for_test)
-  pcall(builder._host_reset_for_test)
-end)
-do
+  local function emit(options, message)
+    options.stdout(nil, vim.json.encode(message) .. "\n")
+  end
+
+  local function mock_launcher(_, options, _)
+    local process = {}
+    function process:write(payload)
+      local request = vim.json.decode(vim.trim(payload))
+      if request.method == "host.transport.consumed" then return end
+      if request.method == "host.initialize" then
+        emit(options, { id = request.id, result = { protocol_version = require("forge.protocol").VERSION } })
+      elseif request.method == "provider.registry.list" then
+        emit(options, { id = request.id, result = dofile("nvim/lua/forge/tests/support/provider_catalog.lua").registry() })
+      elseif request.method == "text.initialize" then
+        emit(options, { id = request.id, result = {} })
+      elseif request.method == "session.active.input.get" then
+        emit(options, { id = request.id, result = { revision = 0, messages = {} } })
+      elseif request.method == "session.active.state.get" then
+        emit(options, { id = request.id, result = assert(snapshot_by_id[request.session_id]) })
+      elseif request.method == "session.initialize" then
+        broker.initialize_count = broker.initialize_count + 1
+        broker.initialize_request = request
+        local initialized = request.params.session_id and assert(snapshot_by_id[request.params.session_id])
+          or snapshot(request.params.new_session_name)
+        emit(options, { id = request.id, result = initialized })
+      elseif request.method == "session.new" then
+        broker.session_new_count = broker.session_new_count + 1
+        if request.params.name == "fail" then
+          emit(options, { id = request.id, error = { code = "request_failed", message = "mock new-session failure" } })
+        else
+          emit(options, { id = request.id, result = snapshot(request.params.name) })
+        end
+      elseif request.method == "session.resume" then
+        emit(options, { id = request.id, result = assert(snapshot_by_id[request.params.session_id]) })
+      elseif request.method == "host.trace.configure" then
+        emit(options, { id = request.id, result = { level = request.params.level } })
+      elseif request.method == "host.shutdown" then
+        emit(options, { id = request.id, result = { shutdown = true } })
+      else
+        error("unexpected Harness request: " .. request.method)
+      end
+    end
+    function process:kill() end
+    return process
+  end
+
+  MiniTest.finally(function()
+    pcall(client._host_reset_for_test)
+  end)
+  stub(builder, "ensure", function(callback) callback({ ok = true, path = "mock-forge" }) end)
   forge.setup({ diff_logging = false, harness_logging = false, harness = { provider = "mock" } })
-  builder._set_crate_dir_for_test(crate_root)
-  builder._set_artifact_root_for_test(vim.fs.joinpath(test_root, "artifacts"))
-  vim.fn.mkdir(vim.fs.dirname(builder.binary_path()), "p")
-  vim.fn.writefile({ "mock" }, builder.binary_path())
   client._host_set_launcher_for_test(mock_launcher)
 
-  local baseline_tab_count = vim.fn.tabpagenr("$")
-  local original_tab = vim.api.nvim_get_current_tabpage()
-  local function close_panes()
+  broker.baseline_tab_count = vim.fn.tabpagenr("$")
+  broker.original_tab = vim.api.nvim_get_current_tabpage()
+  function broker.close_panes()
     local state = session.harness
     vim.cmd("tabclose " .. vim.api.nvim_tabpage_get_number(state.timeline_tab))
   end
-  forge.new_harness_session()
-  eq(vim.fn.tabpagenr("$"), baseline_tab_count + 1,
-    { fail_reason = "cold ForgeHarnessNew should open a new tab" })
-  wait_until(function()
-    return session.harness.session and session.harness.session.id == "session-2"
-  end, "cold ForgeHarnessNew should open the session that session.new created")
-  eq(initialize_count, 1, { fail_reason = "cold ForgeHarnessNew should initialize one broker" })
-  eq(session_new_count, 1, { fail_reason = "cold ForgeHarnessNew should create its fresh session through session.new" })
-  eq(initialize_request.params.new_session_name, nil,
-    { fail_reason = "cold startup should restore the broker without naming a session; session.new owns creation" })
+  function broker.open()
+    local expected = "session-" .. (session_sequence == 0 and 2 or session_sequence + 1)
+    forge.new_harness_session()
+    wait_until(function() return session.harness.session and session.harness.session.id == expected end,
+      "session.new did not open " .. expected)
+    return session.harness
+  end
+  return broker, session
+end
 
-  local cold_tab = session.harness.timeline_tab
-  eq(cold_tab ~= original_tab, true)
-  local first = session.harness
+T["new"] = function()
+  local broker = session_broker()
+  local first = broker.open()
+  eq(vim.fn.tabpagenr("$"), broker.baseline_tab_count + 1,
+    { fail_reason = "cold ForgeHarnessNew should open a new tab" })
+  eq(broker.initialize_count, 1, { fail_reason = "cold ForgeHarnessNew should initialize one broker" })
+  eq(broker.session_new_count, 1, { fail_reason = "cold ForgeHarnessNew should create its fresh session through session.new" })
+  eq(broker.initialize_request.params.new_session_name, nil,
+    { fail_reason = "cold startup should restore the broker without naming a session. session.new owns creation" })
+  eq(first.timeline_tab ~= broker.original_tab, true)
+  local second = broker.open()
+  eq(vim.fn.tabpagenr("$"), broker.baseline_tab_count + 2,
+    { fail_reason = "warm ForgeHarnessNew should open another tab" })
+  eq(broker.initialize_count, 1, { fail_reason = "warm ForgeHarnessNew should reuse the running broker" })
+  eq(broker.session_new_count, 2, { fail_reason = "warm ForgeHarnessNew should create one broker session" })
+  eq(second.timeline_tab ~= first.timeline_tab, true)
+end
+
+T["composer_completes_and_activates_current_session"] = function()
+  local broker, session = session_broker()
+  local first = broker.open()
   vim.api.nvim_set_current_win(first.composer_win)
   buffer.set(first.composer_buf, { "/a" })
   vim.api.nvim_win_set_cursor(first.composer_win, { 1, 1 })
@@ -4536,20 +4576,16 @@ do
   buffer.set(first.composer_buf, { "/activate" })
   keymap.invoke("<C-s>", { mode = "i", window = first.composer_win })
   wait_until(function() return session.active_session_id() == "session-2" end, "composer did not activate its session")
-  forge.new_harness_session()
-  eq(vim.fn.tabpagenr("$"), baseline_tab_count + 2,
-    { fail_reason = "warm ForgeHarnessNew should open another tab" })
-  wait_until(function()
-    return session.harness.session and session.harness.session.id == "session-3"
-  end, "warm ForgeHarnessNew should complete through session.new")
-  eq(initialize_count, 1, { fail_reason = "warm ForgeHarnessNew should reuse the running broker" })
-  eq(session_new_count, 2, { fail_reason = "warm ForgeHarnessNew should create one broker session" })
-  eq(session.harness.timeline_tab ~= cold_tab, true)
-  eq(session.active_session_id(), "session-2")
+end
 
+T["switching_active_session_updates_both_winbars"] = function()
+  local broker, session = session_broker()
+  local first = broker.open()
+  keymap.invoke("oa", { window = first.transcript_win })
+  local second = broker.open()
+  eq(session.active_session_id(), "session-2")
   local second_tab = session.harness.timeline_tab
   local second_composer = session.harness.composer_win
-  local second = session.harness
   local function winbar_text(state)
     return vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
       { use_winbar = true, winid = state.transcript_win, maxwidth = 300 }).str
@@ -4567,12 +4603,16 @@ do
   vim.api.nvim_set_current_tabpage(second_tab)
   keymap.invoke("oa", { window = second_composer })
   eq(vim.api.nvim_get_current_win(), first.composer_win)
-  vim.api.nvim_set_current_tabpage(second_tab)
-  close_panes()
-  vim.cmd("tabclose " .. vim.api.nvim_tabpage_get_number(cold_tab))
+end
+
+T["active_session_reopens_after_its_tab_closes"] = function()
+  local broker, session = session_broker()
+  local first = broker.open()
+  keymap.invoke("oa", { window = first.transcript_win })
+  broker.close_panes()
   eq(session.active_session_id(), "session-2")
   assert(session.active_session_status())
-  eq(vim.fn.tabpagenr("$"), baseline_tab_count, { fail_reason = "closing Harness timelines should restore the baseline" })
+  eq(vim.fn.tabpagenr("$"), broker.baseline_tab_count, { fail_reason = "closing Harness timelines should restore the baseline" })
   local open_active = assert(vim.iter(require("plugins.forge")[1].keys):find(function(mapping)
     return mapping[1] == "oa"
   end))[2]
@@ -4587,42 +4627,51 @@ do
   eq(vim.api.nvim_get_current_win(), first.transcript_win)
   open_active()
   eq(vim.api.nvim_get_current_win(), first.composer_win)
-  close_panes()
+end
 
-  forge.new_harness_session()
-  eq(vim.fn.tabpagenr("$"), baseline_tab_count + 1,
+T["broker_creates_new_session_after_last_timeline_closes"] = function()
+  local broker = session_broker()
+  broker.open()
+  broker.close_panes()
+  broker.open()
+  eq(vim.fn.tabpagenr("$"), broker.baseline_tab_count + 1,
     { fail_reason = "ForgeHarnessNew after closing every timeline should open a new tab" })
-  wait_until(function()
-    return session.harness.session and session.harness.session.id == "session-4"
-  end, "ForgeHarnessNew should remain usable after every timeline closes")
-  eq(session_new_count, 3, { fail_reason = "ForgeHarnessNew after tab closure should reuse the running broker" })
+  eq(broker.session_new_count, 2, { fail_reason = "ForgeHarnessNew after tab closure should reuse the running broker" })
+end
 
+T["failed_session_replacement_keeps_current_tab"] = function()
+  local broker, session = session_broker()
+  broker.open()
   local successful_tab = session.harness.timeline_tab
   local errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
   require("forge.views.harness").new_session("fail", { open_mode = "current" })
-  eq(vim.fn.tabpagenr("$"), baseline_tab_count + 1,
+  eq(vim.fn.tabpagenr("$"), broker.baseline_tab_count + 1,
     { fail_reason = "a failed current-tab replacement should not add a tab" })
   wait_until(function()
     return vim.tbl_contains(errors:messages(), "mock new-session failure")
   end, "a failed ForgeHarnessNew should report its failure")
-  eq(session.harness.session.id, "session-4",
+  eq(session.harness.session.id, "session-2",
     { fail_reason = "a failed ForgeHarnessNew should preserve the current session" })
   eq(session.harness.timeline_tab, successful_tab)
   assert(vim.api.nvim_tabpage_is_valid(successful_tab),
     "a failed ForgeHarnessNew should preserve the previously active timeline")
+end
 
-  close_panes()
+T["repeated_harness_open_focuses_existing_tab"] = function()
+  local broker, session = session_broker()
+  local forge = require("forge")
+  broker.open()
+  broker.close_panes()
   forge.open_harness()
   wait_until(function()
     return session.harness.session and session.harness.initial_snapshot_pending == nil
   end, "ForgeHarness should reopen the retained session")
-  eq(vim.fn.tabpagenr("$"), baseline_tab_count + 1,
+  eq(vim.fn.tabpagenr("$"), broker.baseline_tab_count + 1,
     { fail_reason = "ForgeHarness should reopen in a new tab" })
-  eq(session.harness.timeline_tab ~= original_tab, true)
+  eq(session.harness.timeline_tab ~= broker.original_tab, true)
   forge.open_harness()
-  eq(vim.fn.tabpagenr("$"), baseline_tab_count + 1,
+  eq(vim.fn.tabpagenr("$"), broker.baseline_tab_count + 1,
     { fail_reason = "repeated ForgeHarness should focus the existing tab" })
-end
 end
 -- requires-forge-host
 T["stop_reads_idle_at_once_and_keeps_stopped_prompts_in_history"] = function()
@@ -5589,152 +5638,157 @@ require("forge.views.harness.workspace").release(state)
 if state.presentation then state.presentation.close() end
 assert(host.stop(), "fixture host did not stop")
 end
+local function session_tabs()
+  require("forge.infra.config").setup({})
+  require("forge.infra.highlights").setup()
+
+  local client = require("forge.client")
+  local controller = require("forge.views.harness.controller")
+  local navigation = require("forge.views.harness.session_navigation")
+  local picker = require("forge.views.picker")
+  local session = require("forge.session")
+
+  local workspace_path = vim.fn.getcwd()
+  local deleted_by_id = {}
+  local document_request_by_session = {}
+  local failures = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  client.host_get_generation = function() return 1 end
+  client.host_is_accepting = function() return true end
+  client.session_events_subscribe = function() return function() end end
+
+  ---@param session_id string
+  ---@return table
+  local function session_record(session_id)
+    return { id = session_id, name = session_id .. " name", provider = "mock", model = "mock",
+      approval_mode = "ask", workspace = workspace_path, created_at_ms = 1 }
+  end
+
+  ---Build a native document response for the production presentation adapter.
+  local function document_snapshot(document, text)
+    return { document = document, revision = 0, block = { { id = "body", text = { text },
+      metadata = { target = {}, decoration = {}, editable_region = {} } } } }
+  end
+
+  local listed_id_list = {}
+  client.request = function(request, callback)
+    local params = request.params or {}
+    local method = request.method
+    local result, failure, detail
+    if method == "session.active.input.get" then
+      result = { revision = 0, messages = {}, suspended = true, execution_busy = false }
+    elseif method == "session.active.health.get" then result = { responsive = true }
+    elseif method == "session.active.provider.model.list" then result = {}
+    elseif method == "session.list" then
+      result = {}
+      for _, session_id in ipairs(listed_id_list) do
+        if not deleted_by_id[session_id] then result[#result + 1] = session_record(session_id) end
+      end
+    elseif method == "session.preview" then
+      result = { document = "session-preview", revision = 0, block = {
+        { id = "preview", text = { "preview " .. params.session_id },
+          metadata = { decoration = {}, target = {}, editable_region = {} } },
+      } }
+    elseif method == "session.delete" then
+      deleted_by_id[params.session_id] = true
+      result = { deleted = params.session_id }
+    elseif method == "session.resume" then result = { session = session_record(params.session_id) }
+    elseif method == "session.active.state.get" then result = { session = session_record(request.session_id) }
+    elseif method == "text.initialize" then result = { profile = params.profile, profile_revision = 1 }
+    elseif method == "session.active.document" then
+      if params.operation ~= "close" then
+        document_request_by_session[request.session_id] = (document_request_by_session[request.session_id] or 0) + 1
+      end
+      if deleted_by_id[request.session_id] then
+        -- The host reports a deleted session's documents with its generic request failure code.
+        failure, detail = "session not found", { code = "request_failed" }
+      elseif params.operation == "open" then
+        result = { transcript = document_snapshot(params.document, request.session_id .. " transcript"),
+          status = document_snapshot(params.document .. ":status", "Waiting") }
+      elseif params.operation == "background_terminals" then result = { supported = false }
+      elseif params.operation == "sync" then
+        result = { patch = {}, status = document_snapshot(params.document .. ":status", "Waiting") }
+      elseif params.operation == "close" then result = { closed = true }
+      else result = { patch = {} } end
+    else error("Unexpected native request: " .. method) end
+    vim.schedule(function() callback(result, failure, detail) end)
+  end
+
+  ---@param state ForgeHarnessPresentationState
+  local function settled(state)
+    wait_until(function() return state.presentation and state.presentation.ready end,
+      "presentation did not become ready", { timeout_ms = 2000 })
+  end
+
+  ---Construct a session in its own tab with a real presentation.
+  ---@param session_id string
+  ---@return ForgeHarnessPresentationState
+  local function create_session(session_id)
+    local pending = navigation.begin_new(session_id)
+    local state = pending.state
+    state.ready = true
+    navigation.complete_pending(pending, { session = session_record(session_id) })
+    settled(state)
+    listed_id_list[#listed_id_list + 1] = session_id
+    return state
+  end
+
+  ---Open /sessions from `state`, filter to `session_id`, and run the `key` action.
+  ---@param state ForgeHarnessPresentationState
+  ---@param session_id string
+  ---@param key string
+  ---@param mode? "n"|"i"
+  local function picker_action(state, session_id, key, mode)
+    vim.api.nvim_set_current_win(state.composer_win)
+    controller.open_session_picker()
+    wait_until(function() return picker.is_open("sessions") end, "session picker did not open")
+    keymap.invoke("/")
+    local active_picker = picker._state_for_test()
+    buffer.set(active_picker.search_buf, { session_id })
+    vim.api.nvim_exec_autocmds("TextChangedI", { buffer = active_picker.search_buf })
+    keymap.invoke(key, { mode = mode or "i", window = mode == "n" and active_picker.win or active_picker.search_win })
+  end
+  return {
+    create = create_session, action = picker_action, registry = navigation._registry_for_test(),
+    deleted = deleted_by_id, requests = document_request_by_session, failures = failures,
+    controller = controller, session = session, picker = picker, client = client,
+  }
+end
+
 T["session_picker_tabs"] = function()
--- The session picker acts on Harness views in other tabs: deleting a session closes every view
--- that shows it, and opening a retained session in the current tab keeps that tab in place.
-require("forge.infra.config").setup({})
-require("forge.infra.highlights").setup()
-
-local client = require("forge.client")
-local controller = require("forge.views.harness.controller")
-local navigation = require("forge.views.harness.session_navigation")
-local picker = require("forge.views.picker")
-local session = require("forge.session")
-
-local workspace_path = vim.fn.getcwd()
-local deleted_by_id = {}
-local document_request_by_session = {}
-local failures = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
-client.host_get_generation = function() return 1 end
-client.host_is_accepting = function() return true end
-client.session_events_subscribe = function() return function() end end
-
----@param session_id string
----@return table
-local function session_record(session_id)
-  return { id = session_id, name = session_id .. " name", provider = "mock", model = "mock",
-    approval_mode = "ask", workspace = workspace_path, created_at_ms = 1 }
-end
-
----Build a native document response for the production presentation adapter.
-local function document_snapshot(document, text)
-  return { document = document, revision = 0, block = { { id = "body", text = { text },
-    metadata = { target = {}, decoration = {}, editable_region = {} } } } }
-end
-
-local listed_id_list = {}
-client.request = function(request, callback)
-  local params = request.params or {}
-  local method = request.method
-  local result, failure, detail
-  if method == "session.active.input.get" then
-    result = { revision = 0, messages = {}, suspended = true, execution_busy = false }
-  elseif method == "session.active.health.get" then result = { responsive = true }
-  elseif method == "session.active.provider.model.list" then result = {}
-  elseif method == "session.list" then
-    result = {}
-    for _, session_id in ipairs(listed_id_list) do
-      if not deleted_by_id[session_id] then result[#result + 1] = session_record(session_id) end
-    end
-  elseif method == "session.preview" then
-    result = { document = "session-preview", revision = 0, block = {
-      { id = "preview", text = { "preview " .. params.session_id },
-        metadata = { decoration = {}, target = {}, editable_region = {} } },
-    } }
-  elseif method == "session.delete" then
-    deleted_by_id[params.session_id] = true
-    result = { deleted = params.session_id }
-  elseif method == "session.resume" then result = { session = session_record(params.session_id) }
-  elseif method == "session.active.state.get" then result = { session = session_record(request.session_id) }
-  elseif method == "text.initialize" then result = { profile = params.profile, profile_revision = 1 }
-  elseif method == "session.active.document" then
-    if params.operation ~= "close" then
-      document_request_by_session[request.session_id] = (document_request_by_session[request.session_id] or 0) + 1
-    end
-    if deleted_by_id[request.session_id] then
-      -- The host reports a deleted session's documents with its generic request failure code.
-      failure, detail = "session not found", { code = "request_failed" }
-    elseif params.operation == "open" then
-      result = { transcript = document_snapshot(params.document, request.session_id .. " transcript"),
-        status = document_snapshot(params.document .. ":status", "Waiting") }
-    elseif params.operation == "background_terminals" then result = { supported = false }
-    elseif params.operation == "sync" then
-      result = { patch = {}, status = document_snapshot(params.document .. ":status", "Waiting") }
-    elseif params.operation == "close" then result = { closed = true }
-    else result = { patch = {} } end
-  else error("Unexpected native request: " .. method) end
-  vim.schedule(function() callback(result, failure, detail) end)
-end
-
----@param state ForgeHarnessPresentationState
-local function settled(state)
-  wait_until(function() return state.presentation and state.presentation.ready end,
-    "presentation did not become ready", { timeout_ms = 2000 })
-end
-
----Construct a session in its own tab with a real presentation.
----@param session_id string
----@return ForgeHarnessPresentationState
-local function create_session(session_id)
-  local pending = navigation.begin_new(session_id)
-  local state = pending.state
-  state.ready = true
-  navigation.complete_pending(pending, { session = session_record(session_id) })
-  settled(state)
-  listed_id_list[#listed_id_list + 1] = session_id
-  return state
-end
-
----Open /sessions from `state`, filter to `session_id`, and run the `key` action.
----@param state ForgeHarnessPresentationState
----@param session_id string
----@param key string
----@param mode? "n"|"i"
-local function picker_action(state, session_id, key, mode)
-  vim.api.nvim_set_current_win(state.composer_win)
-  controller.open_session_picker()
-  wait_until(function() return picker.is_open("sessions") end, "session picker did not open")
-  keymap.invoke("/")
-  local active_picker = picker._state_for_test()
-  buffer.set(active_picker.search_buf, { session_id })
-  vim.api.nvim_exec_autocmds("TextChangedI", { buffer = active_picker.search_buf })
-  keymap.invoke(key, { mode = mode or "i", window = mode == "n" and active_picker.win or active_picker.search_win })
-end
-
-do
-  local registry = navigation._registry_for_test()
-
-  -- Deleting a session shown in another tab closes that view instead of leaving it retrying.
-  local alpha = create_session("alpha")
-  local bravo = create_session("bravo")
+  local tabs = session_tabs()
+  local alpha = tabs.create("alpha")
+  local bravo = tabs.create("bravo")
   local bravo_tab, bravo_presentation = bravo.timeline_tab, bravo.presentation
   local bravo_buffer_list = { bravo.transcript_buf, bravo.composer_buf }
-  picker_action(alpha, "bravo", "J", "n")
-  wait_until(function() return deleted_by_id.bravo end, "picker did not delete bravo")
-  local requests_at_deletion = document_request_by_session.bravo
+  tabs.action(alpha, "bravo", "J", "n")
+  wait_until(function() return tabs.deleted.bravo end, "picker did not delete bravo")
+  local requests_at_deletion = tabs.requests.bravo
   wait_until(function() return not vim.api.nvim_tabpage_is_valid(bravo_tab) end,
     "the tab showing the deleted session stayed open")
   assert(bravo_presentation.closed, "the deleted session's presentation kept syncing")
-  assert(registry.bravo == nil and session.harness_by_id.bravo == nil, "the deleted session stayed registered")
+  assert(tabs.registry.bravo == nil and tabs.session.harness_by_id.bravo == nil, "the deleted session stayed registered")
   for _, buffer in ipairs(bravo_buffer_list) do
     assert(not vim.api.nvim_buf_is_valid(buffer), "the deleted session retained its buffer")
   end
-  assert(document_request_by_session.bravo == requests_at_deletion,
+  assert(tabs.requests.bravo == requests_at_deletion,
     "the deleted session's presentation issued document reads after deletion")
   assert(not vim.api.nvim_eval_statusline(vim.o.tabline, { use_tabline = true, maxwidth = 300 }).str:find("bravo", 1, true),
     "a tab label still names the deleted session")
-  picker.close(true)
+  tabs.picker.close(true)
+  tabs.failures:assert_none()
+end
 
-  -- Opening a session retained without a tab replaces the current tab in place.
-  local charlie = create_session("charlie")
-  local delta = create_session("delta")
+T["retained_session_replaces_current_tab_with_draft_intact"] = function()
+  local tabs = session_tabs()
+  local charlie = tabs.create("charlie")
+  local delta = tabs.create("delta")
   buffer.set(delta.composer_buf, { "delta draft" })
-  assert(require("forge.shared.view_command_set").dispatch(controller.command_set(), "close", delta))
-  assert(registry.delta == delta and vim.api.nvim_buf_is_valid(delta.composer_buf), "closing delta did not retain it")
+  assert(require("forge.shared.view_command_set").dispatch(tabs.controller.command_set(), "close", delta))
+  assert(tabs.registry.delta == delta and vim.api.nvim_buf_is_valid(delta.composer_buf), "closing delta did not retain it")
   local charlie_tab = charlie.timeline_tab
   local charlie_tab_number = vim.api.nvim_tabpage_get_number(charlie_tab)
   local tab_count = #vim.api.nvim_list_tabpages()
-  picker_action(charlie, "delta", "<CR>")
+  tabs.action(charlie, "delta", "<CR>")
   wait_until(function() return delta.presentation and delta.presentation.ready end,
     "delta did not open")
   assert(#vim.api.nvim_list_tabpages() == tab_count, "opening in the current tab changed the tab count")
@@ -5745,26 +5799,31 @@ do
   assert(vim.api.nvim_win_get_buf(delta.composer_win) == delta.composer_buf
     and buffer.line(delta.composer_buf, 1) == "delta draft",
     "the retained session lost its draft")
-  assert(session.harness == delta, "the current tab did not select the chosen session")
+  assert(tabs.session.harness == delta, "the current tab did not select the chosen session")
+  tabs.failures:assert_none()
+end
 
-  -- A session hidden by a plain `:tabclose` of its tab also opens in place of the current tab.
-  local echo = create_session("echo")
-  local foxtrot = create_session("foxtrot")
+T["session_hidden_by_tabclose_reopens_in_place"] = function()
+  local tabs = session_tabs()
+  local echo = tabs.create("echo")
+  local foxtrot = tabs.create("foxtrot")
   vim.cmd("tabclose " .. vim.api.nvim_tabpage_get_number(echo.timeline_tab))
   local foxtrot_tab = foxtrot.timeline_tab
-  tab_count = #vim.api.nvim_list_tabpages()
-  picker_action(foxtrot, "echo", "<CR>")
-  wait_until(function() return session.harness.session and session.harness.session.id == "echo" end,
+  local tab_count = #vim.api.nvim_list_tabpages()
+  tabs.action(foxtrot, "echo", "<CR>")
+  wait_until(function() return tabs.session.harness.session and tabs.session.harness.session.id == "echo" end,
     "echo did not open")
   assert(#vim.api.nvim_list_tabpages() == tab_count,
     ("opening a tab-closed session in the current tab changed the tab count from %d to %d")
       :format(tab_count, #vim.api.nvim_list_tabpages()))
   assert(vim.api.nvim_get_current_tabpage() == foxtrot_tab, "the tab-closed session opened outside the current tab")
+  tabs.failures:assert_none()
+end
 
-  -- Opening a session from the picker leaves the destination composer in Normal mode,
-  -- even when the picker interrupted typing in the source composer.
-  local golf = create_session("golf")
-  local hotel = create_session("hotel")
+T["opening_session_after_insert_leaves_composer_in_normal_mode"] = function()
+  local tabs = session_tabs()
+  local golf = tabs.create("golf")
+  local hotel = tabs.create("hotel")
   local mode_command_list = {}
   local original_cmd = vim.cmd
   vim.cmd = setmetatable({}, {
@@ -5780,30 +5839,33 @@ do
   local original_mode = vim.fn.mode
   vim.fn.mode = function() return "i" end
   vim.api.nvim_set_current_win(golf.composer_win)
-  controller.open_session_picker()
-  wait_until(function() return picker.is_open("sessions") end, "session picker did not open")
+  tabs.controller.open_session_picker()
+  wait_until(function() return tabs.picker.is_open("sessions") end, "session picker did not open")
   vim.fn.mode = original_mode
   keymap.invoke("/")
-  local hotel_picker = picker._state_for_test()
+  local hotel_picker = tabs.picker._state_for_test()
   buffer.set(hotel_picker.search_buf, { "hotel" })
   vim.api.nvim_exec_autocmds("TextChangedI", { buffer = hotel_picker.search_buf })
   mode_command_list = {}
   keymap.invoke("<CR>", { mode = "i" })
-  wait_until(function() return session.harness == hotel and not picker.is_open() end, "hotel did not open")
+  wait_until(function() return tabs.session.harness == hotel and not tabs.picker.is_open() end, "hotel did not open")
   eq(vim.api.nvim_get_current_win(), hotel.composer_win)
   eq(vim.api.nvim_get_mode().mode, "n")
   eq(vim.tbl_filter(function(entry) return entry.command:find("^startinsert") end, mode_command_list), {},
     { fail_reason = "opening the chosen session should not schedule Insert mode" })
-  vim.cmd = original_cmd
+  tabs.failures:assert_none()
+end
 
+T["session_preview_preserves_transcript_view"] = function()
+  local tabs = session_tabs()
   -- The preview draws over the transcript and leaves its window alone. Swapping the window's
   -- buffer closed the transcript's view, and the host discards a closed view's expanded sections,
   -- so closing the picker redrew the transcript with the user's expansions folded again.
-  local india = create_session("india")
-  create_session("juliet")
+  local india = tabs.create("india")
+  tabs.create("juliet")
   local view_close_count = 0
-  local request = client.request
-  client.request = function(spec, callback)
+  local request = tabs.client.request
+  tabs.client.request = function(spec, callback)
     if spec.session_id == "india" and spec.method == "session.active.document" and (spec.params or {}).operation == "close_view" then
       view_close_count = view_close_count + 1
     end
@@ -5823,13 +5885,13 @@ do
     end
   end
   local function highlight(session_id)
-    local search = picker._state_for_test().search_buf
+    local search = tabs.picker._state_for_test().search_buf
     buffer.set(search, { session_id })
     vim.api.nvim_exec_autocmds("TextChangedI", { buffer = search })
   end
   vim.api.nvim_set_current_win(india.composer_win)
-  controller.open_session_picker()
-  wait_until(function() return picker.is_open("sessions") end, "session picker did not open")
+  tabs.controller.open_session_picker()
+  wait_until(function() return tabs.picker.is_open("sessions") end, "session picker did not open")
   keymap.invoke("/")
   highlight("juliet")
   wait_until(function() return vim.deep_equal(preview_lines(), { "preview juliet" }) end,
@@ -5840,16 +5902,15 @@ do
   wait_until(function() return preview_lines() == nil end, "the current session was previewed over itself")
   highlight("juliet")
   wait_until(function() return preview_lines() ~= nil end, "the preview did not return")
-  picker.close(true)
+  tabs.picker.close(true)
   eq(preview_lines(), nil)
-  client.request = request
+  tabs.client.request = request
   vim.api.nvim_del_augroup_by_id(leave_group)
   eq({ window_buffer_list, view_close_count }, { {}, 0 })
   eq(vim.api.nvim_win_get_buf(india.transcript_win), india.transcript_buf)
   local restored_view = vim.api.nvim_win_call(india.transcript_win, vim.fn.winsaveview)
   eq({ restored_view.topline, restored_view.lnum, restored_view.col }, { india_view.topline, india_view.lnum, india_view.col })
-  failures:assert_none()
-end
+  tabs.failures:assert_none()
 end
 T["subagent_spawn_access"] = function()
   local picker = require("forge.views.picker")

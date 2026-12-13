@@ -1,7 +1,8 @@
-use super::{Client, initialize, response_for, service};
+use super::{initialize, response_for, service};
 use anyhow::{Context, Result};
-use forge_harness::{broker::prepare_new_session, session::SessionStore, storage::SqliteStore};
+use forge_harness::{broker::prepare_new_session, session::SessionStore};
 use forge_protocol::message::Request;
+use forge_test::Test;
 use serde_json::json;
 use std::time::Duration;
 
@@ -30,25 +31,9 @@ async fn initialization_reports_incomplete_current_schema() -> Result<()> {
 
 /// Validate exact creation settings without changing the source or workspace defaults.
 #[tokio::test]
-async fn session_new_validates_session_local_model() -> Result<()> {
-    let fixture = tempfile::tempdir()?;
-    let host = service();
-    let options = initialize(&fixture)?;
-    let data_root = std::path::Path::new(&options.data_root);
-    let opened = host.open_session(1, options.clone()).await?;
-    let source = opened.result().context("session did not open")?["session"]["id"]
-        .as_str()
-        .context("session identity missing")?
-        .to_owned();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "verify the service's durable writes from an independent read-only history connection"
-    )]
-    let store = SqliteStore::read_only(data_root)?;
-    let before = store.load_session(&source)?.context("source missing")?;
-    let preferences = serde_json::to_value(store.load_preference(&before.workspace, "mock")?)?;
-    let count = store.list_session(None)?.len();
-    let mut client = Client::new(&host);
+async fn invalid_model_selection_creates_no_session() -> Result<()> {
+    let mut test = Test::new().await?;
+    let count = test.store.list_session(None)?.len();
     for (params, message) in [
         (json!({"model": "missing"}), "does not offer model"),
         (
@@ -60,15 +45,24 @@ async fn session_new_validates_session_local_model() -> Result<()> {
             "reasoning_effort requires a model",
         ),
     ] {
-        let error = client
-            .request(Some(&source), "session.new", params)
+        let error = test
+            .client
+            .request(Some(&test.session), "session.new", params)
             .await
             .expect_err("invalid selection should reject creation");
         assert!(format!("{error:#}").contains(message), "{error:#}");
     }
-    assert_eq!(store.list_session(None)?.len(), count);
+    assert_eq!(test.store.list_session(None)?.len(), count);
+    test.shutdown().await
+}
 
-    let mut created = Vec::new();
+#[tokio::test]
+async fn selecting_a_model_only_changes_the_new_session() -> Result<()> {
+    let mut test = Test::new().await?;
+    let source = &test.session;
+    let store = &test.store;
+    let before = store.load_session(source)?.context("source missing")?;
+    let preferences = serde_json::to_value(store.load_preference(&before.workspace, "mock")?)?;
     for (params, model, effort) in [
         (
             json!({"model": "mock-alternate", "reasoning_effort": "high", "wait_for_provider": true}),
@@ -86,7 +80,10 @@ async fn session_new_validates_session_local_model() -> Result<()> {
             before.effort.as_str(),
         ),
     ] {
-        let response = client.call(Some(&source), "session.new", params).await?;
+        let response = test
+            .client
+            .call(Some(source), "session.new", params)
+            .await?;
         let session = &response["session"];
         assert_eq!(session["model"], model, "{response}");
         assert_eq!(session["effort"], effort, "{response}");
@@ -94,36 +91,47 @@ async fn session_new_validates_session_local_model() -> Result<()> {
         let saved = store.load_session(id)?.context("new session missing")?;
         assert_eq!(saved.model, model);
         assert_eq!(saved.effort, effort);
-        created.push(id.to_owned());
-    }
-    for scope in ["repo", "all"] {
-        let listed = client
-            .call(
-                None,
-                "session.list",
-                json!({"scope":scope,"workspace":fixture.path()}),
-            )
-            .await?;
-        let entries = listed.as_array().context("session list missing")?;
-        for id in &created {
-            assert!(
-                entries
-                    .iter()
-                    .any(|entry| entry["id"] == *id && entry["active"] == true),
-                "missing active session {id} in {scope}"
-            );
-        }
     }
     assert_eq!(
         serde_json::to_value(store.load_preference(&before.workspace, "mock")?)?,
         preferences
     );
-    let after = store.load_session(&source)?.context("source missing")?;
+    let after = store.load_session(source)?.context("source missing")?;
     assert_eq!(after.model, before.model);
     assert_eq!(after.effort, before.effort);
-    drop(store);
-    host.sessions.shutdown(Duration::from_secs(5)).await?;
-    Ok(())
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn new_sessions_are_active_in_workspace_and_global_lists() -> Result<()> {
+    let mut test = Test::new().await?;
+    let created = test
+        .client
+        .call(Some(&test.session), "session.new", json!({}))
+        .await?;
+    let child = created["session"]["id"]
+        .as_str()
+        .context("missing new session")?;
+    for scope in ["repo", "all"] {
+        let listed = test
+            .client
+            .call(
+                None,
+                "session.list",
+                json!({"scope":scope,"workspace":test.state.path()}),
+            )
+            .await?;
+        let entries = listed.as_array().context("session list missing")?;
+        for id in [test.session.as_str(), child] {
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry["id"] == id && entry["active"] == true),
+                "missing active session {id} in {scope}"
+            );
+        }
+    }
+    test.shutdown().await
 }
 
 /// Distinguish loaded sessions from saved history without treating a preview as activation.

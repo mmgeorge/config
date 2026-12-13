@@ -4,7 +4,10 @@ use super::{
 };
 use forge_harness::exchange::ExchangeState;
 use forge_provider_api::ProviderError;
-use forge_test::{Test, provider::{call_tool, step}};
+use forge_test::{
+    Test,
+    provider::{call_tool, step},
+};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
@@ -181,7 +184,11 @@ async fn model_change_waits_for_dispatch_without_sending_the_prompt_twice() -> R
 async fn shutdown_collects_an_in_flight_send() -> Result<()> {
     let (test, dispatch) = dispatch(false)?.start().await?;
     let session = &test.session;
-    let shutdown = test.client.service.sessions.shutdown(Duration::from_secs(5));
+    let shutdown = test
+        .client
+        .service
+        .sessions
+        .shutdown(Duration::from_secs(5));
     tokio::pin!(shutdown);
     tokio::select! {
         result = &mut shutdown => anyhow::bail!("shutdown returned with a pending send: {result:?}"),
@@ -210,12 +217,18 @@ async fn deferred_followup_can_start_checks() -> Result<()> {
     first.finish(normal_completion())?;
 
     let successor = turns.recv().await.context("follow-up missing")?;
-    assert_ne!(successor.request.scope.exchange_id, initial.scope.exchange_id);
+    assert_ne!(
+        successor.request.scope.exchange_id,
+        initial.scope.exchange_id
+    );
     assert_ne!(successor.request.scope.turn_id, initial.scope.turn_id);
     // An unknown check exercises admission without launching a check process.
     let missing = step::check_request("missing");
     let result = call_tool(&successor.request, "check_run", missing.clone()).await?;
-    assert!(result.to_string().contains("unknown check: missing"), "{result}");
+    assert!(
+        result.to_string().contains("unknown check: missing"),
+        "{result}"
+    );
     assert!(initial.tools.iter().any(|tool| tool.name == "check_run"));
     let stale = call_tool(&initial, "check_run", missing).await;
     assert!(stale.is_err(), "predecessor callback must remain revoked");
@@ -242,8 +255,12 @@ async fn failed_interrupt_before_dispatch_returns_the_prompt_and_accepts_new_wor
         stopped["restored_drafts"][0]["text"], "First prompt",
         "{stopped}"
     );
-    let failure = client.wait_for_frame(|frame| frame["payload"]["code"] == "stop_interrupt_failed").await?;
-    let text = failure["payload"]["text"].as_str().context("missing failure")?;
+    let failure = client
+        .wait_for_frame(|frame| frame["payload"]["code"] == "stop_interrupt_failed")
+        .await?;
+    let text = failure["payload"]["text"]
+        .as_str()
+        .context("missing failure")?;
     assert!(text.contains("restarts the provider"), "{text}");
     let after = test.chat("New prompt after Stop").await?;
     assert_eq!(after.state(), ExchangeState::Complete);
@@ -264,7 +281,8 @@ async fn corrupt_pending_receipt_rejects_prompts_with_the_recovery_cause() -> Re
     original.shutdown().await?;
     forge_test::storage::seed_malformed_pending_receipt(&state.path().join("data"), &session)?;
     let mut replacement = Test::new().state(state).resume(session.clone()).await?;
-    let response = replacement.client
+    let response = replacement
+        .client
         .request(
             Some(&session),
             "session.active.prompt.submit",
@@ -359,7 +377,10 @@ async fn stop_during_native_open_preserves_the_later_conversation() -> Result<()
     release.notify_one();
     for text in ["Second prompt", "Follow-up"] {
         assert_eq!(test.chat(text).await?.state(), ExchangeState::Complete);
-        let delivered = dispatch.prompts.try_recv().context("native delivery missing")?;
+        let delivered = dispatch
+            .prompts
+            .try_recv()
+            .context("native delivery missing")?;
         assert!(delivered.ends_with(text), "{delivered}");
     }
     assert!(dispatch.prompts.try_recv().is_err());
@@ -374,8 +395,18 @@ async fn failing_owner() -> Result<(Test, forge_test::provider::FailedRestart)> 
 }
 
 async fn resume_epoch(test: &mut Test) -> Result<String> {
-    let resumed = test.client.call(Some(&test.session), "session.resume", json!({"session_id":test.session})).await?;
-    Ok(resumed["runtime_epoch"].as_str().context("missing runtime epoch")?.to_owned())
+    let resumed = test
+        .client
+        .call(
+            Some(&test.session),
+            "session.resume",
+            json!({"session_id":test.session}),
+        )
+        .await?;
+    Ok(resumed["runtime_epoch"]
+        .as_str()
+        .context("missing runtime epoch")?
+        .to_owned())
 }
 
 #[tokio::test(start_paused = true)]
@@ -385,23 +416,38 @@ async fn resuming_a_failed_owner_invalidates_the_old_document() -> Result<()> {
     let (mut test, failure) = failing_owner().await?;
     let before = resume_epoch(&mut test).await?;
     let document = DocumentId("failed-owner".into());
-    test.client.service.document(
-        Some(test.session.clone()),
-        PresentationRequest::Open {
-            document: document.clone(), view: ViewId("editor".into()), width: Default::default(),
-        },
-        &test.client.sink,
-    ).await?;
+    test.client
+        .service
+        .document(
+            Some(test.session.clone()),
+            PresentationRequest::Open {
+                document: document.clone(),
+                view: ViewId("editor".into()),
+                width: Default::default(),
+            },
+            &test.client.sink,
+        )
+        .await?;
     test.submit("This turn fails").await?;
     failure.started.await?;
     failure.finish.send(()).unwrap();
     tokio::time::sleep(Duration::from_secs(60)).await;
 
     assert_ne!(before, resume_epoch(&mut test).await?);
-    let error = test.client.service.document(
-        Some(test.session.clone()), PresentationRequest::Snapshot { document }, &test.client.sink,
-    ).await.expect_err("replacement served the closed document");
-    assert!(format!("{error:#}").contains("session presentation is not open"), "{error:#}");
+    let error = test
+        .client
+        .service
+        .document(
+            Some(test.session.clone()),
+            PresentationRequest::Snapshot { document },
+            &test.client.sink,
+        )
+        .await
+        .expect_err("replacement served the closed document");
+    assert!(
+        format!("{error:#}").contains("session presentation is not open"),
+        "{error:#}"
+    );
     test.shutdown().await
 }
 
@@ -410,26 +456,45 @@ async fn resuming_a_failed_owner_reopens_history_without_sending_old_drafts() ->
     let (mut test, mut failure) = failing_owner().await?;
     test.submit("This turn fails").await?;
     failure.started.await?;
-    test.client.queue(&test.session, "later", "Queued follow-up").await?;
-    test.client.submit(&test.session, "auto", "Unconfirmed steering").await?;
+    test.client
+        .queue(&test.session, "later", "Queued follow-up")
+        .await?;
+    test.client
+        .submit(&test.session, "auto", "Unconfirmed steering")
+        .await?;
     failure.finish.send(()).unwrap();
     tokio::time::sleep(Duration::from_secs(60)).await;
-    let queue = test.client.call(Some(&test.session), "session.active.input.get", json!({})).await?;
+    let queue = test
+        .client
+        .call(Some(&test.session), "session.active.input.get", json!({}))
+        .await?;
     let messages = queue["messages"].as_array().context("missing queue")?;
-    assert_eq!(messages.iter().map(|item| &item["id"]).collect::<Vec<_>>(), ["auto", "later"]);
+    assert_eq!(
+        messages.iter().map(|item| &item["id"]).collect::<Vec<_>>(),
+        ["auto", "later"]
+    );
 
     resume_epoch(&mut test).await?;
     let client = &mut test.client;
-    client.service.sessions.start_provider_session(&test.session, &client.sink).await?;
+    client
+        .service
+        .sessions
+        .start_provider_session(&test.session, &client.sink)
+        .await?;
     let restored = client.transcript(&test.session).await?;
     assert!(restored.contains("This turn fails"), "{restored}");
-    let queue = client.call(Some(&test.session), "session.active.input.get", json!({})).await?;
+    let queue = client
+        .call(Some(&test.session), "session.active.input.get", json!({}))
+        .await?;
     assert_eq!(queue["messages"], json!([]), "{queue}");
 
     let prompt = "Answer after the reopen";
     assert_eq!(test.chat(prompt).await?.state(), ExchangeState::Complete);
     assert_eq!(test.store.list_exchange(&test.session)?.len(), 2);
-    let delivered = failure.resumed.try_recv().context("replacement received no prompt")?;
+    let delivered = failure
+        .resumed
+        .try_recv()
+        .context("replacement received no prompt")?;
     assert!(delivered.ends_with(prompt), "{delivered}");
     assert!(failure.resumed.try_recv().is_err());
     let transcript = test.client.transcript(&test.session).await?;

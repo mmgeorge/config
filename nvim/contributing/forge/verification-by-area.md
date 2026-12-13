@@ -18,13 +18,13 @@ On Windows, run `resolution::tests::` in `forge-shell` to check the names submit
 | Status diff questions | None | `status::diff_question_uses_active_timeline_and_follows_change` |
 | Status line staging | `--test selection partial_line` in `forge-diff` | `status::visual_stage_and_unstage_select_lines_within_a_hunk` |
 | Status stashes | `stash::tests::` in `forge-git` | `status::stash_visual_selection_updates_the_selected_existing_entry`, `status::stash_unfold_and_pop_preserve_the_saved_index_split`, `status::stash_first_transfer_saves_a_new_native_entry`, `status::stash_restore_moves_only_the_selected_lines_back`, `status::stash_drop_confirms_and_removes_the_stash_under_the_cursor`, `status::stash_drop_confirms_and_removes_only_highlighted_stashes` |
-| Transcript folds | None | `harness::message_folds` |
+| Transcript folds | None | `harness::live_tool_groups_stay_folded_until_opened`, `harness::completion_reveals_exchange_after_progress_folds` |
 | Agent LSP tools | In `forge-tools`, run `every_semantic_tool_accepts_lua_selection` and `rename_tools_accept_lua_project_selection`. In `forge-harness`, run `tools::lsp::render::tests::workspace_listing_uses_paths_and_language_keys` | `workspace::lua_workspace_uses_configured_root_without_starting_server`, `root::marker_priority_matches_editor_configuration`, `semantic::mismatched_language_fails_before_document_requests`, `lsp::lua_project_selection_reaches_only_the_configured_server` |
 | Background generation | `compaction` and `commit_message::` in `forge` | `harness::background`, `commit_settings` |
-| Configuration controls | None | `picker`, `settings::settings`, `commit_settings` |
+| Configuration controls | None | `picker`, `settings`, `commit_settings` |
 | Provider registry | Run the registry and adapter selection tests with `cargo nextest run --cargo-profile dev --locked -p forge-providers --test catalog` | `client::provider_registry_config_reload` |
 | Host session routing | In `forge-harness-service`, run `--test service` for routing, initialization, settings, queue admission, cancellation, history, tasks and plan review. Run `cancellation::conversation_undo_rewinds_native_history_and_keeps_provider_session` for the undo receipt, native rewind and subsequent prompt. The `harness_broker_stdio` suite in `forge` checks lease conflict responses. | `harness::prompt_lifecycle` |
-| Harness tab labels | None | `harness::controller_native` |
+| Harness tab labels | None | `harness::session_name_stays_in_tab_and_sandbox_status_in_winbar` |
 
 ## Input and foreground execution
 

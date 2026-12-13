@@ -1,5 +1,20 @@
 use super::*;
 
+fn compaction_frames(trigger: &str, before: u64, after: u64) -> [Value; 3] {
+    let system = |mut fields: Value| {
+        fields["type"] = json!("system");
+        fields["uuid"] = json!(uuid::Uuid::new_v4());
+        fields
+    };
+    [
+        system(json!({"subtype":"status","status":"compacting"})),
+        system(json!({"subtype":"compact_boundary","compact_metadata":{
+            "trigger":trigger,"pre_tokens":before,"post_tokens":after
+        }})),
+        system(json!({"subtype":"status","status":null,"compact_result":"success"})),
+    ]
+}
+
 /// A manual compaction's notifications and result carry the host operation identity.
 ///
 /// The adapter once named the attempt after the `/compact` input's own uuid, so the host
@@ -9,22 +24,10 @@ use super::*;
 async fn manual_compaction_reports_the_host_operation_identity() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = scripted_peer(vec![|_| {
-        let system = |fields: Value| {
-            let mut frame = json!({"type": "system", "uuid": uuid::Uuid::new_v4().to_string()});
-            frame
-                .as_object_mut()
-                .unwrap()
-                .extend(fields.as_object().unwrap().clone());
-            frame
-        };
-        vec![
-            system(json!({"subtype": "status", "status": "compacting"})),
-            system(json!({"subtype": "compact_boundary", "compact_metadata":
-                {"trigger": "manual", "pre_tokens": 62121, "post_tokens": 13787}})),
-            system(json!({"subtype": "status", "status": null, "compact_result": "success"})),
-            json!({"type": "result", "subtype": "success", "is_error": false,
-                "local_command": "compact", "uuid": uuid::Uuid::new_v4().to_string()}),
-        ]
+        let mut frames = compaction_frames("manual", 62121, 13787).to_vec();
+        frames.push(json!({"type":"result","subtype":"success","is_error":false,
+            "local_command":"compact","uuid":uuid::Uuid::new_v4()}));
+        frames
     }]);
     let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
     let context = operation_context();
@@ -71,27 +74,9 @@ async fn manual_compaction_reports_the_host_operation_identity() {
 async fn automatic_compaction_is_reported_on_the_running_turn() {
     let directory = tempfile::tempdir().unwrap();
     let launcher = scripted_peer(vec![|uuids| {
-        let system = |fields: Value| {
-            let mut frame = json!({"type": "system", "uuid": uuid::Uuid::new_v4().to_string()});
-            frame
-                .as_object_mut()
-                .unwrap()
-                .extend(fields.as_object().unwrap().clone());
-            frame
-        };
-        let mut frames = vec![
-            lifecycle(&uuids[0], "queued"),
-            lifecycle(&uuids[0], "started"),
-        ];
-        frames.extend(text_message("msg-1", &["working"]));
-        frames.extend([
-            system(json!({"subtype": "status", "status": "compacting"})),
-            system(json!({"subtype": "compact_boundary", "compact_metadata":
-                {"trigger": "auto", "pre_tokens": 972171, "post_tokens": 17495}})),
-            system(json!({"subtype": "status", "status": null, "compact_result": "success"})),
-            lifecycle(&uuids[0], "completed"),
-            result_success(),
-        ]);
+        let mut frames = first_reply(uuids);
+        frames.extend(compaction_frames("auto", 972171, 17495));
+        frames.extend([lifecycle(&uuids[0], "completed"), result_success()]);
         frames
     }]);
     let (provider, mut opened) = open(launcher, directory.path()).await;

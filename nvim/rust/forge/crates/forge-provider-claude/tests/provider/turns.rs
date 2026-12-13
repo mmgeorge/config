@@ -4,28 +4,50 @@ use super::*;
 /// only after the CLI reports the input queued.
 #[tokio::test]
 async fn prompt_streams_text_and_completes_with_a_response() {
-    use forge_provider_api::forge::{GoalTask, Task, TurnContext, TurnInput, TurnKind};
-
     let directory = tempfile::tempdir().unwrap();
     let launcher = PeerLauncher::new(|| answering_peer(&["hel", "lo"]));
-    let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
+    let (provider, mut opened) = open(launcher, directory.path()).await;
     let receipt = receipt("first");
-    let mut request = prompt_request(
+    let request = prompt_request(
         &opened.binding.id,
         "turn-1",
         receipt.clone(),
         forge_provider_api::permissions::PermissionResponse::Allow,
     );
-    request.context = TurnContext {
-        record: "k3f9".into(),
-        permissions: None,
-        aside: None,
-        agent: None,
-        task: Some(Task::Goal(GoalTask {
-            objective: "Ship.".into(),
-        })),
-        handoff: None,
-    };
+    provider
+        .turn_start(operation_context(), &opened.binding.id, request)
+        .await
+        .unwrap();
+    let (events, completed) = until_completed(&mut opened.events).await;
+    assert_eq!(streamed_text(&events), "hello");
+    assert_eq!(classifications(&events), ["Known(Response)"]);
+    assert_eq!(
+        completed.result().outcome(),
+        forge_provider_api::turn::TurnOutcome::Completed {
+            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal
+        }
+    );
+    assert!(receipt.state.lock().unwrap().accepted);
+    provider.shutdown(operation_context()).await.unwrap();
+}
+
+#[tokio::test]
+async fn plan_discussion_places_the_image_before_instructions_and_user_text() {
+    use forge_provider_api::forge::{GoalTask, Task, TurnInput, TurnKind};
+
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = PeerLauncher::new(|| answering_peer(&["hel", "lo"]));
+    let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
+    let mut request = prompt_request(
+        &opened.binding.id,
+        "turn-1",
+        receipt("first"),
+        forge_provider_api::permissions::PermissionResponse::Allow,
+    );
+    request.context.record = "k3f9".into();
+    request.context.task = Some(Task::Goal(GoalTask {
+        objective: "Ship.".into(),
+    }));
     request.input = TurnInput::new(TurnKind::PlanDiscussion {
         input: forge_provider_api::input::PromptInput::Text("why?".into()),
     });
@@ -42,17 +64,8 @@ async fn prompt_streams_text_and_completes_with_a_response() {
         .turn_start(operation_context(), &opened.binding.id, request)
         .await
         .unwrap();
-    let (events, completed) = until_completed(&mut opened.events).await;
+    until_completed(&mut opened.events).await;
 
-    assert_eq!(streamed_text(&events), "hello");
-    assert_eq!(classifications(&events), ["Known(Response)"]);
-    assert_eq!(
-        completed.result().outcome(),
-        forge_provider_api::turn::TurnOutcome::Completed {
-            stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal
-        }
-    );
-    assert!(receipt.state.lock().unwrap().accepted);
     let prompt = &launcher.frames("user")[0];
     assert_eq!(prompt["client_composed"], true);
     assert!(prompt["uuid"].is_string());
@@ -105,12 +118,7 @@ async fn context_inspection_preserves_claude_attribution() -> Result<()> {
             })
         })
     });
-    let provider =
-        ClaudeProvider::with_launcher(launcher.clone(), directory.path().join("runtime"));
-    let opened = provider
-        .thread_open(operation_context(), session_request(directory.path()))
-        .await
-        .unwrap();
+    let (provider, opened) = open(launcher.clone(), directory.path()).await;
     let report = provider
         .context_breakdown(operation_context(), &opened.binding.id)
         .await
@@ -150,25 +158,11 @@ async fn context_inspection_preserves_claude_attribution() -> Result<()> {
     Ok(())
 }
 
-/// Startup discovery runs once, and callbacks must name a prompt in the active turn.
-#[tokio::test]
-async fn initial_and_lazy_instruction_reads_keep_their_original_turn() {
-    let directory = tempfile::tempdir().unwrap();
-    let workspace = directory.path().to_string_lossy().into_owned();
-    let initial = directory
-        .path()
-        .join("CLAUDE.md")
-        .to_string_lossy()
-        .into_owned();
-    let nested = directory
-        .path()
-        .join("nested/CLAUDE.md")
-        .to_string_lossy()
-        .into_owned();
-    let launcher = PeerLauncher::new({
-        let initial = initial.clone();
-        let nested = nested.clone();
-        let workspace = workspace.clone();
+fn instruction_peer(workspace: &std::path::Path) -> Arc<PeerLauncher> {
+    PeerLauncher::new({
+        let initial = workspace.join("CLAUDE.md");
+        let nested = workspace.join("nested/CLAUDE.md");
+        let workspace = workspace.to_string_lossy().into_owned();
         move || {
             let initial = initial.clone();
             let nested = nested.clone();
@@ -214,25 +208,23 @@ async fn initial_and_lazy_instruction_reads_keep_their_original_turn() {
                 None
             })
         }
-    });
-    let (provider, mut opened) = open(launcher.clone(), directory.path()).await;
+    })
+}
+
+/// Startup discovery runs once. A hook from the previous turn must be ignored.
+#[tokio::test]
+async fn initial_and_lazy_instruction_reads_keep_their_original_turn() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path();
+    let initial = workspace.join("CLAUDE.md");
+    let nested = workspace.join("nested/CLAUDE.md");
+    let launcher = instruction_peer(workspace);
+    let (provider, mut opened) = open(launcher.clone(), workspace).await;
     for (turn, expected) in [
-        ("first", vec![initial.clone(), nested.clone()]),
-        ("second", vec![nested.clone()]),
+        ("first", vec![initial, nested.clone()]),
+        ("second", vec![nested]),
     ] {
-        provider
-            .turn_start(
-                operation_context(),
-                &opened.binding.id,
-                prompt_request(
-                    &opened.binding.id,
-                    turn,
-                    receipt(turn),
-                    forge_provider_api::permissions::PermissionResponse::Allow,
-                ),
-            )
-            .await
-            .unwrap();
+        start_prompt(&provider, &opened.binding.id, turn).await;
         let (events, _) = until_completed(&mut opened.events).await;
         let reads = events
             .iter()
@@ -244,21 +236,10 @@ async fn initial_and_lazy_instruction_reads_keep_their_original_turn() {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            reads,
-            expected
-                .into_iter()
-                .map(std::path::PathBuf::from)
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(reads, expected, "{turn}");
     }
-    let queries = launcher
-        .frames("control_request")
-        .into_iter()
-        .filter(|frame| frame["request"]["subtype"] == "get_context_usage")
-        .count();
-    // Context accounting also queries at each completion; only the extra startup query is once.
-    assert_eq!(queries, 3);
+    // One startup query and one accounting query per completed turn.
+    assert_eq!(context_queries(&launcher), 3);
     provider.shutdown(operation_context()).await.unwrap();
 }
 
@@ -412,14 +393,7 @@ async fn reply_streaming_when_a_steer_joins_is_commentary() {
     let binding = opened.binding.id.clone();
     let scope = start_prompt(&provider, &binding, "turn-1").await;
     until_message(&mut opened.events).await;
-    provider
-        .turn_steer(
-            operation_context(),
-            &binding,
-            steering_request(scope, "more"),
-        )
-        .await
-        .unwrap();
+    steer(&provider, &binding, steering_request(scope, "more")).await;
     let (events, completed) = until_completed(&mut opened.events).await;
 
     assert_eq!(

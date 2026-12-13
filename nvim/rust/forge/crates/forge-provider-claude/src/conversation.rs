@@ -1475,19 +1475,11 @@ pub(crate) fn input_blocks(
 mod quota_tests {
     use super::*;
 
-    #[test]
-    fn usage_merges_claude_partial_observations_by_window() {
+    fn rolling_windows() -> ClaudeUsage {
         let mut usage = ClaudeUsage::default();
         usage.observe_limits(
-            &json!({
-                "overageStatus": "rejected",
-                "isUsingOverage": false
-            }),
+            &json!({"overageStatus":"rejected","isUsingOverage":false}),
             10,
-        );
-        assert_eq!(
-            usage.windows.keys().copied().collect::<Vec<_>>(),
-            ["overage"]
         );
         usage.observe_limits(
             &json!({
@@ -1503,6 +1495,12 @@ mod quota_tests {
             }),
             20,
         );
+        usage
+    }
+
+    #[test]
+    fn usage_merges_claude_partial_observations_by_window() {
+        let mut usage = rolling_windows();
         usage.observe_limits(
             &json!({"rateLimitType": "five_hour", "status": "allowed_warning", "resetsAt": 100}),
             30,
@@ -1518,7 +1516,17 @@ mod quota_tests {
         assert_eq!(reading.observed_at, Some(30));
         assert_eq!(reading.groups.len(), 2);
         assert!(reading.groups[1].active);
+        let overage = reading.groups[0].windows[2]
+            .additional_usage
+            .as_ref()
+            .unwrap();
+        assert_eq!(overage.allowed, Some(false));
+        assert_eq!(overage.in_use, Some(false));
+    }
 
+    #[test]
+    fn reset_invalidates_only_the_elapsed_window() {
+        let mut usage = rolling_windows();
         let elapsed = usage.snapshot(None, None, 100).unwrap();
         assert_eq!(elapsed.groups[0].windows[0].remaining_fraction, None);
         assert_eq!(elapsed.groups[0].windows[0].resets_at, Some(100));

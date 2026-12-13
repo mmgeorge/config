@@ -16,147 +16,47 @@ use serde_json::json;
 /// Keep live output behind each tool's expansion across updates and reflow.
 #[test]
 fn live_tool_output_requires_individual_expansion() -> Result<()> {
-    use forge_buffer::node::{NodeDisplay, NodeKind};
-    use forge_provider_api::{ItemEvent, ItemStart, TextUpdate, ToolItemEvent};
-
+    use forge_provider_api::{ItemEvent, TextUpdate, ToolItemEvent};
     for agent in ["primary", "child"] {
-        let mut exchange: Exchange = serde_json::from_value(json!({
-            "id":"live-output", "session_id":"session", "agent_id":agent, "ordinal":1,
-            "prompt":"Inspect", "state":"running", "created_at_ms":0,
-            "attributed_matches_checkpoint":false, "node_list":[]
-        }))?;
-        exchange.resume(0)?;
-        let address = test_support::address(&exchange, "turn");
-        exchange.start_turn(address.clone(), 0)?;
-        for id in ["first", "latest"] {
-            test_support::tool(
-                &mut exchange,
-                &address,
-                id,
-                ItemStart::CommandExecution(forge_provider_api::ToolDescriptor {
-                    semantics: Default::default(),
-                    name: "command".into(),
-                    title: format!("Run {id}"),
-                    arguments: forge_provider_api::InspectableArguments::new(json!({})),
-                }),
-                [
-                    ItemEvent::Tool {
-                        event: ToolItemEvent::ExecutionStarted,
-                    },
-                    ItemEvent::Tool {
-                        event: ToolItemEvent::Output(TextUpdate::Replace(format!(
-                            "{id}-one\n{id}-two\n{id}-three\n{id}-four\n{id}-five"
-                        ))),
-                    },
-                ],
-                1,
-            )?;
-        }
+        let (mut exchange, address) = live_commands(agent)?;
         let mut display = forge_harness::buffer::identity::DisplayRegistry::default();
         let mut expansion = HashMap::new();
         for columns in [80, 24] {
             let width = WidthProfile {
                 columns,
-                ..WidthProfile::default()
+                ..Default::default()
             };
-            let collapsed = project(
-                ProjectionSource::Exchange(&exchange),
-                &width,
-                2,
-                false,
-                &expansion,
-                &HashMap::new(),
-                &mut display,
-            )?;
+            let mut render = |expansion: &HashMap<String, bool>| {
+                project(
+                    ProjectionSource::Exchange(&exchange),
+                    &width,
+                    2,
+                    false,
+                    expansion,
+                    &HashMap::new(),
+                    &mut display,
+                )
+            };
+            let collapsed = render(&expansion)?;
             if columns == 80 {
                 assert_eq!(
-                    collapsed
-                        .entry
-                        .block
-                        .iter()
-                        .flat_map(|block| block.text.wire_rows())
-                        .filter(|row| row.contains("Considering initial steps"))
+                    transcript_text(&collapsed)
+                        .matches("Considering initial steps")
                         .count(),
                     1
                 );
             }
-            let tools = collapsed
-                .entry
-                .block
-                .iter()
-                .filter_map(|block| {
-                    block
-                        .metadata
-                        .node
-                        .as_ref()
-                        .filter(|node| node.kind == NodeKind::Tool)
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(tools.len(), 2);
-            assert!(
-                tools
-                    .iter()
-                    .all(|node| node.display == NodeDisplay::Heading)
-            );
-            assert!(collapsed.entry.block.iter().all(|block| {
-                !block
-                    .text
-                    .wire_rows()
-                    .iter()
-                    .any(|row| row.contains("-one") || row.contains("-five"))
-            }));
-            let latest = tools.last().unwrap().id.0.clone();
-            let group = collapsed.tool.values().next().unwrap().group.clone();
-            let group_node = collapsed
-                .entry
-                .block
-                .iter()
-                .filter_map(|block| block.metadata.node.as_ref())
-                .find(|node| node.kind == NodeKind::ToolGroup)
-                .unwrap();
-            assert_eq!(group_node.display, NodeDisplay::Heading);
-            let visible = forge_harness::buffer::sections::preview(collapsed.entry)?;
-            let headings = visible
-                .block
-                .iter()
-                .filter_map(|block| {
-                    block
-                        .metadata
-                        .node
-                        .as_ref()
-                        .filter(|node| node.kind == NodeKind::Tool)
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                headings.len(),
-                0,
-                "the live group must keep its tool headings folded"
-            );
+            let (group, latest) = collapsed_tools(collapsed)?;
             expansion.insert(group.clone(), true);
             expansion.insert(latest.clone(), true);
-            let expanded = project(
-                ProjectionSource::Exchange(&exchange),
-                &width,
-                2,
-                false,
-                &expansion,
-                &HashMap::new(),
-                &mut display,
-            )?;
-            let text = expanded
-                .entry
-                .block
-                .iter()
-                .flat_map(|block| block.text.wire_rows())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let expanded = transcript_text(&render(&expansion)?);
             assert!(
-                text.contains("latest-one") && text.contains("latest-five"),
-                "{text}"
+                expanded.contains("latest-one") && expanded.contains("latest-five"),
+                "{expanded}"
             );
             assert!(
-                !text.contains("first-one"),
-                "expanding one tool exposed another: {text}"
+                !expanded.contains("first-one"),
+                "expanding one tool exposed another: {expanded}"
             );
             expansion.insert(latest, false);
             expansion.remove(&group);
@@ -178,15 +78,108 @@ fn live_tool_output_requires_individual_expansion() -> Result<()> {
             &HashMap::new(),
             &mut display,
         )?;
-        assert!(collapsed.entry.block.iter().all(|block| {
-            !block
-                .text
-                .wire_rows()
-                .iter()
-                .any(|row| row.contains("new-output") || row.contains("latest-five"))
-        }));
+        let text = transcript_text(&collapsed);
+        assert!(
+            !text.contains("new-output") && !text.contains("latest-five"),
+            "{text}"
+        );
     }
     Ok(())
+}
+
+fn transcript_text(projected: &ProjectedEntry) -> String {
+    projected
+        .entry
+        .block
+        .iter()
+        .flat_map(|block| block.text.wire_rows())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn collapsed_tools(collapsed: ProjectedEntry) -> Result<(String, String)> {
+    use forge_buffer::node::{NodeDisplay, NodeKind};
+    let nodes = || {
+        collapsed
+            .entry
+            .block
+            .iter()
+            .filter_map(|block| block.metadata.node.as_ref())
+    };
+    let tools = nodes()
+        .filter(|node| node.kind == NodeKind::Tool)
+        .collect::<Vec<_>>();
+    assert_eq!(tools.len(), 2);
+    assert!(
+        tools
+            .iter()
+            .all(|node| node.display == NodeDisplay::Heading)
+    );
+    let text = transcript_text(&collapsed);
+    assert!(!text.contains("-one") && !text.contains("-five"), "{text}");
+    let latest = tools.last().unwrap().id.0.clone();
+    let group = collapsed.tool.values().next().unwrap().group.clone();
+    let group_node = nodes()
+        .find(|node| node.kind == NodeKind::ToolGroup)
+        .unwrap();
+    assert_eq!(group_node.display, NodeDisplay::Heading);
+    let visible = forge_harness::buffer::sections::preview(collapsed.entry)?;
+    assert!(
+        !visible
+            .block
+            .iter()
+            .filter_map(|block| block.metadata.node.as_ref())
+            .any(|node| node.kind == NodeKind::Tool),
+        "the live group must keep its tool headings folded"
+    );
+    Ok((group, latest))
+}
+
+fn started_exchange(
+    id: &str,
+    agent: &str,
+    prompt: &str,
+) -> Result<(Exchange, forge_provider_api::TurnAddress)> {
+    let mut exchange = running_exchange(id);
+    exchange.agent_id = agent.into();
+    exchange.prompt = prompt.into();
+    exchange.opening = forge_exchange::ExchangeOpening::user_text(prompt.into());
+    exchange.created_at_ms = 0;
+    exchange.clock = forge_exchange::ExchangeClock::Paused { elapsed_ms: 0 };
+    exchange.resume(0)?;
+    let address = test_support::address(&exchange, "turn");
+    exchange.start_turn(address.clone(), 0)?;
+    Ok((exchange, address))
+}
+
+fn live_commands(agent: &str) -> Result<(Exchange, forge_provider_api::TurnAddress)> {
+    use forge_provider_api::{ItemEvent, ItemStart, TextUpdate, ToolItemEvent};
+    let (mut exchange, address) = started_exchange("live-output", agent, "Inspect")?;
+    for id in ["first", "latest"] {
+        test_support::tool(
+            &mut exchange,
+            &address,
+            id,
+            ItemStart::CommandExecution(forge_provider_api::ToolDescriptor {
+                semantics: Default::default(),
+                name: "command".into(),
+                title: format!("Run {id}"),
+                arguments: forge_provider_api::InspectableArguments::new(json!({})),
+            }),
+            [
+                ItemEvent::Tool {
+                    event: ToolItemEvent::ExecutionStarted,
+                },
+                ItemEvent::Tool {
+                    event: ToolItemEvent::Output(TextUpdate::Replace(format!(
+                        "{id}-one\n{id}-two\n{id}-three\n{id}-four\n{id}-five"
+                    ))),
+                },
+            ],
+            1,
+        )?;
+    }
+    Ok((exchange, address))
 }
 
 #[test]
@@ -194,14 +187,7 @@ fn denied_file_change_counts_as_denied_in_its_edits_group() -> Result<()> {
     use forge_provider_api::ItemStart;
     use forge_provider_api::ToolStatus;
 
-    let mut exchange: Exchange = serde_json::from_value(json!({
-        "id":"denied-change", "session_id":"session", "agent_id":"primary", "ordinal":1,
-        "prompt":"Edit", "state":"running", "created_at_ms":0,
-        "attributed_matches_checkpoint":false, "node_list":[]
-    }))?;
-    exchange.resume(0)?;
-    let address = test_support::address(&exchange, "turn");
-    exchange.start_turn(address.clone(), 0)?;
+    let (mut exchange, address) = started_exchange("denied-change", "primary", "Edit")?;
     let start = ItemStart::FileChange(forge_provider_api::ToolDescriptor {
         semantics: Default::default(),
         name: "apply_patch".into(),
@@ -244,14 +230,7 @@ fn tool_rows_mark_each_terminal_outcome() -> Result<()> {
         // timeout record marks it failed.
         (ToolStatus::Interrupted, "ForgeHarnessToolFailure"),
     ];
-    let mut exchange: Exchange = serde_json::from_value(json!({
-        "id":"tool-outcomes", "session_id":"session", "agent_id":"primary", "ordinal":1,
-        "prompt":"Inspect", "state":"running", "created_at_ms":0,
-        "attributed_matches_checkpoint":false, "node_list":[]
-    }))?;
-    exchange.resume(0)?;
-    let address = test_support::address(&exchange, "turn");
-    exchange.start_turn(address.clone(), 0)?;
+    let (mut exchange, address) = started_exchange("tool-outcomes", "primary", "Inspect")?;
     for (index, (status, _)) in outcomes.iter().enumerate() {
         let start = ItemStart::CommandExecution(forge_provider_api::ToolDescriptor {
             semantics: Default::default(),
@@ -313,14 +292,7 @@ fn tool_rows_mark_each_terminal_outcome() -> Result<()> {
 /// A native user item echoing a Forge submission must not repeat the admitted prompt row.
 #[test]
 fn native_echo_of_a_submission_renders_one_prompt_row() -> Result<()> {
-    let mut exchange: Exchange = serde_json::from_value(json!({
-        "id":"echo", "session_id":"session", "agent_id":"primary", "ordinal":1,
-        "prompt":"What is this repo?", "opening":{"kind":"user","content":{"kind":"user_text","text":"What is this repo?"}}, "state":"running", "created_at_ms":0,
-        "attributed_matches_checkpoint":false, "node_list":[]
-    }))?;
-    exchange.resume(0)?;
-    let address = test_support::address(&exchange, "turn");
-    exchange.start_turn(address.clone(), 0)?;
+    let (mut exchange, address) = started_exchange("echo", "primary", "What is this repo?")?;
     for event in [
         forge_provider_api::ItemEvent::Started(forge_provider_api::ItemStart::UserMessage(
             forge_provider_api::UserMessageStart {
@@ -341,13 +313,7 @@ fn native_echo_of_a_submission_renders_one_prompt_row() -> Result<()> {
     }
     assert_eq!(exchange.turn[0].messages().len(), 1);
     let projected = project_exchange_at(&exchange, 2)?;
-    let text = projected
-        .entry
-        .block
-        .iter()
-        .flat_map(|block| block.text.wire_rows())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = transcript_text(&projected);
     assert_eq!(text.matches("What is this repo?").count(), 1, "{text}");
     Ok(())
 }
@@ -355,17 +321,9 @@ fn native_echo_of_a_submission_renders_one_prompt_row() -> Result<()> {
 /// Steering waits outside the transcript, anchors never render, and unconfirmed rows keep
 /// their text without the marker that response reveal anchors on.
 #[test]
-fn steering_rows_follow_their_consumption_state() -> Result<()> {
+fn early_native_echo_is_replaced_once_when_steering_is_confirmed() -> Result<()> {
     use anyhow::Context as _;
-    let mut exchange: Exchange = serde_json::from_value(json!({
-        "id":"steered", "session_id":"session", "agent_id":"primary", "ordinal":1,
-        "prompt":"Summarize the repo", "state":"running", "created_at_ms":0,
-        "attributed_matches_checkpoint":false, "node_list":[]
-    }))?;
-    exchange.resume(0)?;
-    let address = test_support::address(&exchange, "turn");
-    exchange.start_turn(address.clone(), 0)?;
-    exchange.turn[0].record_access_label(Some("rx"));
+    let (mut exchange, address) = steering_turn()?;
     let early = forge_provider_api::SubmissionId::try_from("early".to_owned())?;
     exchange.observe_event(
         &test_support::item_event(
@@ -380,34 +338,7 @@ fn steering_rows_follow_their_consumption_state() -> Result<()> {
         ),
         1,
     )?;
-    exchange.append_acknowledged_input(
-        &address.scope,
-        Some("waiting".into()),
-        Some(forge_provider_api::SubmissionId::try_from(
-            "waiting".to_owned(),
-        )?),
-        forge_harness::exchange::InputIntent::user_text("Prefer the short form".into()),
-        "Prefer the short form".into(),
-        2,
-    )?;
-    let render = |exchange: &Exchange| project_exchange_at(exchange, 3);
-    let text = |projected: &ProjectedEntry| {
-        projected
-            .entry
-            .block
-            .iter()
-            .flat_map(|block| block.text.wire_rows())
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let live = render(&exchange)?;
-    assert!(
-        !text(&live).contains("Prefer the short form"),
-        "{}",
-        text(&live)
-    );
-    assert!(!text(&live).contains("Anchored before"), "{}", text(&live));
-
+    assert!(!transcript_text(&project_exchange_at(&exchange, 3)?).contains("Anchored before"));
     exchange.append_acknowledged_input(
         &address.scope,
         Some("confirmed".into()),
@@ -416,7 +347,7 @@ fn steering_rows_follow_their_consumption_state() -> Result<()> {
         "Anchored before acknowledgement".into(),
         3,
     )?;
-    let live = render(&exchange)?;
+    let live = project_exchange_at(&exchange, 3)?;
     let confirmed = live
         .entry
         .block
@@ -428,14 +359,30 @@ fn steering_rows_follow_their_consumption_state() -> Result<()> {
         Some("ForgeHarnessReadOnlyPrompt")
     );
 
+    exchange.finish(forge_harness::exchange::ExchangeOutcome::Interrupted, 4)?;
+    let text = transcript_text(&project_exchange_at(&exchange, 4)?);
+    assert_eq!(
+        text.lines()
+            .filter(|row| *row == "● Anchored before acknowledgement")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn consumed_steering_uses_prompt_styling() -> Result<()> {
+    use anyhow::Context as _;
+    let (mut exchange, _) = steering_turn()?;
     exchange.append_input(
         forge_harness::exchange::InputIntent::user_text("Use a short title".into()),
         "Use a short title".into(),
         3,
     )?;
-    let consumed = render(&exchange)?;
-    assert!(text(&consumed).contains("Use a short title"));
-    assert!(!text(&consumed).contains("Steering: Use a short title"));
+    let consumed = project_exchange_at(&exchange, 3)?;
+    let text = transcript_text(&consumed);
+    assert!(text.contains("Use a short title"));
+    assert!(!text.contains("Steering: Use a short title"));
     let row = consumed
         .entry
         .block
@@ -455,24 +402,33 @@ fn steering_rows_follow_their_consumption_state() -> Result<()> {
             .any(|decoration| decoration.capture == "ForgeHarnessPrompt")
     );
 
-    exchange.finish(forge_harness::exchange::ExchangeOutcome::Interrupted, 4)?;
-    let settled = render(&exchange)?;
+    Ok(())
+}
+
+#[test]
+fn interrupted_steering_exposes_the_unconfirmed_prompt_for_navigation() -> Result<()> {
+    use anyhow::Context as _;
+    let (mut exchange, address) = steering_turn()?;
+    exchange.append_acknowledged_input(
+        &address.scope,
+        Some("waiting".into()),
+        Some(forge_provider_api::SubmissionId::try_from(
+            "waiting".to_owned(),
+        )?),
+        forge_harness::exchange::InputIntent::user_text("Prefer the short form".into()),
+        "Prefer the short form".into(),
+        2,
+    )?;
     assert!(
-        text(&settled)
-            .lines()
-            .filter(|row| *row == "● Prefer the short form")
-            .count()
-            == 1,
-        "{}",
-        text(&settled)
+        !transcript_text(&project_exchange_at(&exchange, 3)?).contains("Prefer the short form")
     );
+    exchange.finish(forge_harness::exchange::ExchangeOutcome::Interrupted, 4)?;
+    let settled = project_exchange_at(&exchange, 4)?;
     assert_eq!(
-        text(&settled)
-            .lines()
-            .filter(|row| *row == "● Anchored before acknowledgement")
+        transcript_text(&settled)
+            .matches("● Prefer the short form")
             .count(),
-        1,
-        "the confirmed prompt should replace the native echo"
+        1
     );
     let row = settled
         .entry
@@ -505,20 +461,19 @@ fn steering_rows_follow_their_consumption_state() -> Result<()> {
     Ok(())
 }
 
+fn steering_turn() -> Result<(Exchange, forge_provider_api::TurnAddress)> {
+    let (mut exchange, address) = started_exchange("steered", "primary", "Summarize the repo")?;
+    exchange.turn[0].record_access_label(Some("rx"));
+    Ok((exchange, address))
+}
+
 /// A stop pauses the exchange clock, yet the newest thought it interrupts keeps its open fold
 /// until the exchange settles, so the rows the stop leaves change in place.
 #[test]
 fn a_stop_leaves_the_newest_thought_open_until_the_exchange_settles() -> Result<()> {
     use forge_provider_api::ItemStart;
     use forge_provider_api::ToolStatus;
-    let mut exchange: Exchange = serde_json::from_value(json!({
-        "id":"stopping", "session_id":"session", "agent_id":"primary", "ordinal":1,
-        "prompt":"Inspect", "state":"running", "created_at_ms":0,
-        "attributed_matches_checkpoint":false, "node_list":[]
-    }))?;
-    exchange.resume(0)?;
-    let address = test_support::address(&exchange, "turn");
-    exchange.start_turn(address.clone(), 0)?;
+    let (mut exchange, address) = started_exchange("stopping", "primary", "Inspect")?;
     exchange.observe_event(
         &test_support::message(
             &address,

@@ -27,9 +27,8 @@ async fn failed_native_copy_does_not_admit_a_fresh_child() -> Result<()> {
     });
     providers.session(crate::with_models(native.clone())?);
     let mut test = open(Test::new().provider(providers), 1).await?;
-    let prompt = test.submit("Inspect first").await?;
     assert_eq!(
-        test.settled(&prompt).await?.state(),
+        test.chat("Inspect first").await?.state(),
         ExchangeState::Complete
     );
     let failure = test
@@ -53,18 +52,21 @@ async fn failed_native_copy_does_not_admit_a_fresh_child() -> Result<()> {
     test.shutdown().await
 }
 
-#[tokio::test]
-async fn model_delegation_reports_each_interrupted_child_once() -> Result<()> {
+// A continuation can deliver child results in recovered inputs as well as the current input.
+async fn delegating_parent(
+    assignments: &'static [&'static str],
+    outcome: TurnOutcome,
+) -> Result<(Test, tokio::sync::mpsc::UnboundedReceiver<String>)> {
     let providers = crate::MockProvider::default();
-    let (sender, mut reports) = tokio::sync::mpsc::unbounded_channel();
-    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (sender, reports) = tokio::sync::mpsc::unbounded_channel();
+    let initial = std::sync::Mutex::new(Some(outcome));
     let native = EventFixtureProvider::new(descriptor(), move |request, _, start, _| {
         let sender = sender.clone();
-        let first = first.clone();
+        let initial = initial.lock().unwrap().take();
         async move {
             start.observed(1).await?;
-            if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                for text in ["Inspect client", "Inspect server"] {
+            if let Some(outcome) = initial {
+                for text in assignments {
                     call_tool(
                         &request,
                         "agent_spawn",
@@ -72,17 +74,15 @@ async fn model_delegation_reports_each_interrupted_child_once() -> Result<()> {
                     )
                     .await?;
                 }
-            } else {
-                for input in request
-                    .recovered_inputs
-                    .iter()
-                    .map(|earlier| &earlier.input)
-                    .chain(std::iter::once(&request.input))
-                {
-                    sender
-                        .send(forge_provider_api::forge::input_block(input))
-                        .unwrap();
-                }
+                return Ok(native_result(&request, outcome));
+            }
+            for input in request
+                .recovered_inputs
+                .iter()
+                .map(|prior| &prior.input)
+                .chain([&request.input])
+            {
+                let _ = sender.send(forge_provider_api::forge::input_block(input));
             }
             Ok(native_result(
                 &request,
@@ -93,11 +93,21 @@ async fn model_delegation_reports_each_interrupted_child_once() -> Result<()> {
         }
     });
     providers.session(crate::with_models(native)?);
-    let mut test = open(Test::new().provider(providers), 2).await?;
+    let test = open(Test::new().provider(providers), assignments.len() as u64).await?;
+    Ok((test, reports))
+}
+
+#[tokio::test]
+async fn model_delegation_reports_each_interrupted_child_once() -> Result<()> {
+    let (mut test, mut reports) = delegating_parent(
+        &["Inspect client", "Inspect server"],
+        TurnOutcome::Completed {
+            stop_reason: TurnCompletionReason::Normal,
+        },
+    )
+    .await?;
     let mut arrivals = test.providers.hold_children();
-    test.client
-        .submit(&test.session, "delegate", "Delegate both investigations")
-        .await?;
+    let prompt = test.submit("Delegate both investigations").await?;
     let _child = arrivals.recv().await.context("missing first child")?;
     let _sibling = arrivals.recv().await.context("missing sibling")?;
     test.client
@@ -107,12 +117,11 @@ async fn model_delegation_reports_each_interrupted_child_once() -> Result<()> {
             json!({"operation_id":"cancel"}),
         )
         .await?;
-    let parent = settled(&test.store, &test.session, 1).await?.remove(0);
-    assert_eq!(parent.state(), ExchangeState::Complete);
-    let mut delivered = String::new();
-    while let Ok(report) = reports.try_recv() {
-        delivered.push_str(&report);
-    }
+    assert_eq!(
+        test.settled(&prompt).await?.state(),
+        ExchangeState::Complete
+    );
+    let delivered: String = std::iter::from_fn(|| reports.try_recv().ok()).collect();
     assert_eq!(
         delivered.matches("Cancelled by the user").count(),
         2,
@@ -138,31 +147,15 @@ async fn model_delegation_reports_each_interrupted_child_once() -> Result<()> {
 
 #[tokio::test(start_paused = true)]
 async fn root_failure_collects_a_running_child_without_a_synthesis_turn() -> Result<()> {
-    let providers = crate::MockProvider::default();
-    let native = EventFixtureProvider::new(descriptor(), |request, _, start, _| async move {
-        start.observed(1).await?;
-        call_tool(
-            &request,
-            "agent_spawn",
-            json!({"profile":"worker","text":"Inspect client"}),
-        )
-        .await?;
-        Ok(native_result(
-            &request,
-            TurnOutcome::Failed {
-                error: forge_provider_api::ProviderFailure::new(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    forge_provider_api::ProviderFailureKind::Protocol,
-                ),
-                retry: forge_provider_api::turn::RetryDecision::NotAllowed,
-            },
-        ))
-    });
-    providers.session(crate::with_models(native)?);
-    let mut test = open(Test::new().provider(providers), 1).await?;
-    test.client
-        .submit(&test.session, "delegate", "Delegate then fail")
-        .await?;
+    use forge_provider_api::{
+        ProviderFailure, ProviderFailureKind, ProviderOperation, turn::RetryDecision,
+    };
+    let failure = TurnOutcome::Failed {
+        error: ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Protocol),
+        retry: RetryDecision::NotAllowed,
+    };
+    let (mut test, _reports) = delegating_parent(&["Inspect client"], failure).await?;
+    test.submit("Delegate then fail").await?;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let tasks = test.store.list_agent_task(&test.session)?;
     let parent = test.store.list_exchange(&test.session)?.remove(0);
@@ -300,28 +293,16 @@ async fn child_writes_obey_the_admitted_profile_even_after_parent_changes() -> R
 #[tokio::test]
 async fn cross_provider_handoff_shares_finished_history_only_on_first_assignment() -> Result<()> {
     let mut test = open(Test::new(), 1).await?;
-    let session = Some(test.session.as_str());
     test.client
         .call(
-            session,
-            "session.active.configure",
-            json!({"lsp_tools":true}),
-        )
-        .await?;
-    test.client
-        .call(
-            session,
+            Some(&test.session),
             "agent.profile.save",
             json!({"id":"builtin:worker","provider":"copilot"}),
         )
         .await?;
-    test.client
-        .submit(&test.session, "finished", "Finished discovery")
-        .await?;
-    settled(&test.store, &test.session, 1).await?;
+    test.chat("Finished discovery").await?;
     let mut arrivals = test.providers.hold_children();
-    test.client
-        .provider(&test.session)
+    test.provider()
         .turn([tool(
             "agent_spawn",
             json!({
@@ -350,7 +331,7 @@ async fn cross_provider_handoff_shares_finished_history_only_on_first_assignment
     );
     test.client
         .call(
-            session,
+            Some(&test.session),
             FOLLOWUP,
             json!({"operation_id":"continue","target":agent,"message":"Continue"}),
         )

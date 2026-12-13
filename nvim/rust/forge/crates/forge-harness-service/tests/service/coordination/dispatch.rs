@@ -1,85 +1,12 @@
 use super::*;
 use crate::descriptor;
 use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
-use forge_test::provider::EventFixtureProvider;
+use forge_test::provider::{EventFixtureProvider, HeldTurn, held_provider, recording_provider};
 
 #[tokio::test]
 async fn rejected_tool_requests_keep_their_reasons_in_the_exchange() -> Result<()> {
     let providers = crate::MockProvider::default();
-    let native = forge_test::provider::EventFixtureProvider::new(
-        descriptor(),
-        |request, sink, start, _cancelled| async move {
-            use forge_provider_api::permissions::{
-                PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
-            };
-            start.observed(1).await?;
-            for (index, command) in ["[int]1", "probe 'unfinished", "probe"].iter().enumerate() {
-                let item_id = forge_provider_api::ItemId::new(format!("command-{index}")).unwrap();
-                let event = |event| forge_provider_api::AdapterActivity::Item {
-                    thread_id: request.thread_id.clone(),
-                    turn_id: request.turn_id.clone(),
-                    item_id: item_id.clone(),
-                    event,
-                };
-                sink.send_wait(event(forge_provider_api::ItemEvent::Started(
-                    forge_provider_api::ItemStart::CommandExecution(
-                        forge_provider_api::ToolDescriptor {
-                            semantics: Default::default(),
-                            name: "shell".into(),
-                            title: command.to_string(),
-                            arguments: forge_provider_api::InspectableArguments::new(
-                                json!({"command":command}),
-                            ),
-                        },
-                    ),
-                )))
-                .await?;
-                let response = request
-                    .permissions
-                    .authorize(
-                        &request.scope,
-                        PermissionRequest {
-                            id: format!("permission-{index}"),
-                            provider: forge_test::provider::catalog().nonselectable_id().unwrap(),
-                            subject: PermissionSubject::Tool(item_id.clone()),
-                            reason: None,
-                            target_list: vec![PermissionTarget::Command {
-                                command: command.to_string(),
-                                shell: Some(
-                                    forge_harness::permissions::shell::CommandShell::PowerShell,
-                                ),
-                            }],
-                        },
-                    )
-                    .await;
-                let PermissionResponse::Deny {
-                    reason: Some(reason),
-                } = response
-                else {
-                    panic!("fixture command was not rejected: {response:?}");
-                };
-                sink.send_wait(event(forge_provider_api::ItemEvent::Completed(
-                    forge_provider_api::ItemCompletion::CommandExecution(
-                        forge_provider_api::ToolCompletion {
-                            outcome: forge_provider_api::ToolOutcome::Denied {
-                                reason: forge_provider_api::SanitizedMessage::new(reason).unwrap(),
-                            },
-                            descriptor: None,
-                            output: None,
-                            changes: Default::default(),
-                        },
-                    ),
-                )))
-                .await?;
-            }
-            Ok(forge_test::provider::native_result(
-                &request,
-                forge_provider_api::turn::TurnOutcome::Completed {
-                    stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-                },
-            ))
-        },
-    );
+    let (native, mut turns) = held_provider(descriptor());
     providers.session(crate::with_models(native)?);
     let mut test = Test::new().provider(providers).await?;
     test.client
@@ -89,21 +16,25 @@ async fn rejected_tool_requests_keep_their_reasons_in_the_exchange() -> Result<(
             json!({"approval_mode":"deny"}),
         )
         .await?;
-    test.client
-        .submit(
-            &test.session,
-            "reject",
-            "Reject unsupported and disallowed commands",
-        )
+    let prompt = test
+        .submit("Reject unsupported and disallowed commands")
         .await?;
-    let exchange = settled(&test.store, &test.session, 1).await?.remove(0);
+    let turn = turns.recv().await.context("missing command turn")?;
+    let cases = [
+        ("[int]1", "shell_command_unsupported"),
+        ("probe 'unfinished", "shell_command_parse_error"),
+        ("probe", "Denied by approval mode"),
+    ];
+    for (index, (command, _)) in cases.iter().enumerate() {
+        denied_command(&turn, index, command).await?;
+    }
+    turn.finish(TurnOutcome::Completed {
+        stop_reason: TurnCompletionReason::Normal,
+    })?;
+    let exchange = test.settled(&prompt).await?;
     assert_eq!(exchange.state(), ExchangeState::Complete);
-    assert_eq!(exchange.tools().count(), 3);
-    for ((_, tool), reason) in exchange.tools().zip([
-        "shell_command_unsupported",
-        "shell_command_parse_error",
-        "Denied by approval mode",
-    ]) {
+    assert_eq!(exchange.tools().count(), cases.len());
+    for ((_, tool), (_, reason)) in exchange.tools().zip(cases) {
         assert_eq!(tool.state(), forge_harness::turn::ToolState::Denied);
         assert!(
             tool.saved_diagnostic()
@@ -114,44 +45,95 @@ async fn rejected_tool_requests_keep_their_reasons_in_the_exchange() -> Result<(
     test.shutdown().await
 }
 
+async fn denied_command(turn: &HeldTurn, index: usize, command: &str) -> Result<()> {
+    use forge_provider_api::permissions::{
+        PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
+    };
+    use forge_provider_api::{
+        InspectableArguments, ItemCompletion, ItemEvent, ItemId, ItemStart, SanitizedMessage,
+        ToolCompletion, ToolDescriptor, ToolOutcome,
+    };
+    let id = ItemId::new(format!("command-{index}"))?;
+    let descriptor = ToolDescriptor {
+        semantics: Default::default(),
+        name: "shell".into(),
+        title: command.into(),
+        arguments: InspectableArguments::new(json!({"command":command})),
+    };
+    turn.item(
+        &id,
+        ItemEvent::Started(ItemStart::CommandExecution(descriptor)),
+    )
+    .await?;
+    let permission = PermissionRequest {
+        id: format!("permission-{index}"),
+        provider: forge_test::provider::catalog().nonselectable_id().unwrap(),
+        subject: PermissionSubject::Tool(id.clone()),
+        reason: None,
+        target_list: vec![PermissionTarget::Command {
+            command: command.into(),
+            shell: Some(forge_harness::permissions::shell::CommandShell::PowerShell),
+        }],
+    };
+    let response = turn
+        .request
+        .permissions
+        .authorize(&turn.request.scope, permission)
+        .await;
+    let PermissionResponse::Deny {
+        reason: Some(reason),
+    } = response
+    else {
+        anyhow::bail!("expected rejection for {command}: {response:?}");
+    };
+    let completion = ToolCompletion {
+        outcome: ToolOutcome::Denied {
+            reason: SanitizedMessage::new(reason)?,
+        },
+        descriptor: None,
+        output: None,
+        changes: Default::default(),
+    };
+    turn.item(
+        &id,
+        ItemEvent::Completed(ItemCompletion::CommandExecution(completion)),
+    )
+    .await?;
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct Gate {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl Gate {
+    async fn hold(self) -> Result<(), forge_provider_api::ProviderError> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn preparation_barrier_keeps_the_opening_visible_until_acceptance() -> Result<()> {
     let providers = crate::MockProvider::default();
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let native = EventFixtureProvider::new(descriptor(), |request, _, start, _| async move {
-        start.observed(1).await?;
-        Ok(forge_test::provider::native_result(
-            &request,
-            TurnOutcome::Completed {
-                stop_reason: TurnCompletionReason::Normal,
-            },
-        ))
-    })
-    .with_pre_dispatch({
-        let entered = entered.clone();
-        let release = release.clone();
-        move |_| {
-            let entered = entered.clone();
-            let release = release.clone();
-            async move {
-                entered.notify_one();
-                release.notified().await;
-                Ok(())
-            }
-        }
-    });
+    let preparation = Gate::default();
+    let gate = preparation.clone();
+    let (native, _) = recording_provider(descriptor());
+    native.with_pre_dispatch(move |_| gate.clone().hold());
     providers.session(crate::with_models(native)?);
     let mut test = Test::new().provider(providers).await?;
     let prompt = "Visible before provider preparation";
-    test.client.submit(&test.session, "start", prompt).await?;
-    entered.notified().await;
+    let input = test.submit(prompt).await?;
+    preparation.entered.notified().await;
     let opening = test.store.list_exchange(&test.session)?;
     assert_eq!(opening.len(), 1);
     assert_eq!(opening[0].prompt, prompt);
     assert_eq!(opening[0].state(), ExchangeState::Running);
-    release.notify_one();
-    let completed = settled(&test.store, &test.session, 1).await?.remove(0);
+    preparation.release.notify_one();
+    let completed = test.settled(&input).await?;
     assert_eq!(completed.id, opening[0].id);
     assert_eq!(completed.state(), ExchangeState::Complete);
     test.shutdown().await
@@ -160,21 +142,10 @@ async fn preparation_barrier_keeps_the_opening_visible_until_acceptance() -> Res
 #[tokio::test]
 async fn a_generated_title_cannot_replace_a_committed_manual_name() -> Result<()> {
     let providers = crate::MockProvider::default();
-    let native = EventFixtureProvider::new(descriptor(), |request, _, start, _| async move {
-        start.observed(1).await?;
-        Ok(forge_test::provider::native_result(
-            &request,
-            TurnOutcome::Completed {
-                stop_reason: TurnCompletionReason::Normal,
-            },
-        ))
-    });
+    let (native, _) = recording_provider(descriptor());
     providers.session(crate::with_models(native.clone())?);
     let mut test = Test::new().provider(providers).await?;
-    test.client
-        .submit(&test.session, "open", "First prompt")
-        .await?;
-    settled(&test.store, &test.session, 1).await?;
+    test.chat("First prompt").await?;
     let rename = "session.active.rename";
     test.client
         .call(
@@ -209,8 +180,8 @@ async fn a_generated_title_cannot_replace_a_committed_manual_name() -> Result<()
 #[tokio::test]
 async fn child_failure_waits_for_provider_collection() -> Result<()> {
     let mut test = open(Test::new(), 1).await?;
-    let collecting = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
+    let collection = Gate::default();
+    let gate = collection.clone();
     let native = EventFixtureProvider::new(descriptor(), |request, _, start, _| async move {
         start.observed(1).await?;
         Ok(forge_test::provider::native_result(
@@ -224,28 +195,16 @@ async fn child_failure_waits_for_provider_collection() -> Result<()> {
             },
         ))
     })
-    .with_shutdown({
-        let collecting = collecting.clone();
-        let release = release.clone();
-        move || {
-            let collecting = collecting.clone();
-            let release = release.clone();
-            async move {
-                collecting.notify_one();
-                release.notified().await;
-                Ok(())
-            }
-        }
-    });
+    .with_shutdown(move || gate.clone().hold());
     test.providers.child(native);
     test.client
         .call(Some(&test.session), START, assignment("fail"))
         .await?;
-    collecting.notified().await;
+    collection.entered.notified().await;
     let tasks = test.store.list_agent_task(&test.session)?;
     assert_eq!(tasks.len(), 1);
     assert!(tasks[0].completed_at_ms.is_none());
-    release.notify_one();
+    collection.release.notify_one();
     assert_eq!(
         wait_for_children(&test.store, &test.session, 1).await?[0].state,
         ExchangeState::Failed

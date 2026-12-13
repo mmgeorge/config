@@ -58,8 +58,13 @@ fn interrupted_assignments_report_once_on_the_first_new_exchange() -> Result<()>
             ExchangeState::Interrupted
         );
         let reports = |request: forge_provider_api::PromptRequest| {
-            request.recovered_inputs.iter().flat_map(|prior| prior.input.child_results())
-                .chain(request.input.child_results()).cloned().collect::<Vec<_>>()
+            request
+                .recovered_inputs
+                .iter()
+                .flat_map(|prior| prior.input.child_results())
+                .chain(request.input.child_results())
+                .cloned()
+                .collect::<Vec<_>>()
         };
         test.chat("Resume the investigation").await?;
         let first = reports(delivered.try_recv()?);
@@ -83,15 +88,31 @@ fn interrupted_assignments_report_once_on_the_first_new_exchange() -> Result<()>
 
 // The resumed assignment has no tools. Its summary must still include this earlier call.
 async fn record_lookup(turn: &HeldTurn) -> Result<()> {
-    use forge_provider_api::{ItemCompletion, ItemEvent, ItemId, ItemStart, ToolCompletion, ToolDescriptor, ToolOutcome, InspectableArguments};
+    use forge_provider_api::{
+        InspectableArguments, ItemCompletion, ItemEvent, ItemId, ItemStart, ToolCompletion,
+        ToolDescriptor, ToolOutcome,
+    };
     let id = ItemId::new("lookup")?;
-    turn.item(&id, ItemEvent::Started(ItemStart::ToolCall(ToolDescriptor {
-        name:"lookup".into(), title:"Read the task".into(), semantics: Default::default(),
-        arguments: InspectableArguments::new(json!({})),
-    }))).await?;
-    turn.item(&id, ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
-        outcome:ToolOutcome::Succeeded, descriptor:None, output:None, changes:Default::default(),
-    }))).await?;
+    turn.item(
+        &id,
+        ItemEvent::Started(ItemStart::ToolCall(ToolDescriptor {
+            name: "lookup".into(),
+            title: "Read the task".into(),
+            semantics: Default::default(),
+            arguments: InspectableArguments::new(json!({})),
+        })),
+    )
+    .await?;
+    turn.item(
+        &id,
+        ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
+            outcome: ToolOutcome::Succeeded,
+            descriptor: None,
+            output: None,
+            changes: Default::default(),
+        })),
+    )
+    .await?;
     Ok(())
 }
 
@@ -240,6 +261,9 @@ async fn rejected_goal_progress_pauses_the_goal_and_releases_the_next_prompt() -
         }
         tokio::task::yield_now().await;
     }
-    assert_eq!(test.chat("Check the failure").await?.state(), ExchangeState::Complete);
+    assert_eq!(
+        test.chat("Check the failure").await?.state(),
+        ExchangeState::Complete
+    );
     test.shutdown().await
 }

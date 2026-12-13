@@ -356,16 +356,29 @@ async fn opening_another_provider_leaves_the_source_turn_live() -> Result<()> {
     providers.record_turns("claude", "alternate-model")?;
     let mut test = Test::new().provider(providers).await?;
     let hold = test.client.hold_turn(&test.session).await?;
-    let other = test.client.call(Some(&test.session), "session.new", json!({
-        "source_session_id": test.session, "provider": "claude",
-        "wait_for_provider": true, "model": "alternate-model", "reasoning_effort": "high"
-    })).await?;
+    let other = test
+        .client
+        .call(
+            Some(&test.session),
+            "session.new",
+            json!({
+                "source_session_id": test.session, "provider": "claude",
+                "wait_for_provider": true, "model": "alternate-model", "reasoning_effort": "high"
+            }),
+        )
+        .await?;
     assert_eq!(other["session"]["model"], "alternate-model");
     assert_eq!(other["session"]["effort"], "high");
-    assert_eq!(test.client.state(&test.session).await?["status"]["kind"], "working");
+    assert_eq!(
+        test.client.state(&test.session).await?["status"]["kind"],
+        "working"
+    );
     test.client.release(&test.session, &hold).await?;
     settled(&test.store, &test.session, 1).await?;
-    assert_eq!(test.chat("Still here?").await?.state(), ExchangeState::Complete);
+    assert_eq!(
+        test.chat("Still here?").await?.state(),
+        ExchangeState::Complete
+    );
     test.shutdown().await
 }
 
@@ -378,7 +391,10 @@ async fn an_idle_source_cannot_fork_until_its_check_finishes() -> Result<()> {
     test.wait_idle().await?;
     let check = test.seed_running_check(&exchange, "review")?;
     let error = test.fork_to("claude").await.unwrap_err();
-    assert!(format!("{error:#}").contains("checks are running"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("checks are running"),
+        "{error:#}"
+    );
     check.finish()?;
     test.fork_to("claude").await?;
     test.shutdown().await
@@ -395,7 +411,11 @@ async fn provider_fork_sends_the_source_history_only_on_the_first_turn() -> Resu
 
     test.client.submit(&child, "ask", "Which word?").await?;
     settled(&test.store, &child, 1).await?;
-    let handoff = turns.try_recv()?.context.handoff.context("missing handoff")?;
+    let handoff = turns
+        .try_recv()?
+        .context
+        .handoff
+        .context("missing handoff")?;
     assert_eq!(handoff.source_session_id, test.session);
     assert_eq!(handoff.from_provider, "mock");
     assert_eq!(handoff_prompts(&handoff), ["Remember the word harbor"]);
@@ -403,13 +423,18 @@ async fn provider_fork_sends_the_source_history_only_on_the_first_turn() -> Resu
     test.client.submit(&child, "thanks", "Thanks").await?;
     settled(&test.store, &child, 2).await?;
     assert!(turns.try_recv()?.context.handoff.is_none());
+    test.chat("Still here?").await?;
     test.shutdown().await
 }
 
 fn handoff_prompts(handoff: &forge_provider_api::forge::Handoff) -> Vec<&str> {
-    handoff.exchanges.iter().flat_map(|exchange| &exchange.entries)
+    handoff
+        .exchanges
+        .iter()
+        .flat_map(|exchange| &exchange.entries)
         .filter_map(|entry| match entry {
             forge_provider_api::forge::HandoffEntry::Prompt { text, .. } => Some(text.as_str()),
             _ => None,
-        }).collect()
+        })
+        .collect()
 }
