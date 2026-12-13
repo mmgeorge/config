@@ -199,7 +199,7 @@ impl SqliteStore {
         forge_harness_storage::delegation::pending_managed_handoff(&self.connection, child_id)
     }
     /// Read the model controls captured for the exact follow-up at its admission.
-    pub(crate) fn managed_assignment_selection(
+    pub fn managed_assignment_selection(
         &self,
         child_id: &str,
         exchange_id: &str,

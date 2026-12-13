@@ -1,3 +1,5 @@
+mod messages;
+
 use anyhow::{Context, Result};
 use forge_buffer::{
     block::{

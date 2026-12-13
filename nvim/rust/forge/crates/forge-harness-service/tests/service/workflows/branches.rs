@@ -9,6 +9,15 @@ async fn history(client: &mut Client, session: &str) -> Result<Vec<Value>> {
         .context("history checkpoints missing")
 }
 
+async fn fork_choices(client: &mut Client, session: &str) -> Result<Vec<Value>> {
+    let options = client.call(Some(session), "session.fork.turn.list", json!({})).await?;
+    serde_json::from_value(options).context("missing fork choices")
+}
+
+fn at_turn(turn: &Value) -> Value {
+    json!({"exchange_id":turn["id"],"turn_id":turn["turn_id"]})
+}
+
 async fn fork(
     client: &mut Client,
     store: &SqliteStore,
@@ -36,10 +45,7 @@ async fn fork(
 #[tokio::test]
 async fn nested_fork_uses_inherited_checkpoint_until_its_own_turn_finishes() -> Result<()> {
     let mut test = Test::new().await?;
-    test.client
-        .submit(&test.session, "first", "Remember the word harbor")
-        .await?;
-    settled(&test.store, &test.session, 1).await?;
+    test.chat("Remember the word harbor").await?;
     let completed = history(&mut test.client, &test.session).await?;
     assert_eq!(completed.len(), 1);
     let hold = test.client.hold_turn(&test.session).await?;
@@ -53,11 +59,8 @@ async fn nested_fork_uses_inherited_checkpoint_until_its_own_turn_finishes() -> 
     test.client.release(&branch, &held).await?;
     settled(&test.store, &branch, 1).await?;
     let latest = fork(&mut test.client, &test.store, &branch, json!({})).await?;
-    let options = test
-        .client
-        .call(Some(&latest), "session.fork.turn.list", json!({}))
-        .await?;
-    assert_eq!(options.as_array().unwrap().len(), 2);
+    let options = fork_choices(&mut test.client, &latest).await?;
+    assert_eq!(options.len(), 2);
     assert_eq!(options[0]["prompt"], "Remember the word harbor");
     assert_eq!(options[1]["prompt"], "Hold the turn");
     assert_eq!(
@@ -75,9 +78,7 @@ async fn nested_fork_uses_inherited_checkpoint_until_its_own_turn_finishes() -> 
         &mut test.client,
         &test.store,
         &latest,
-        json!({
-            "exchange_id":options[0]["id"], "turn_id":options[0]["turn_id"]
-        }),
+        at_turn(&options[0]),
     )
     .await?;
     assert_eq!(history(&mut test.client, &retained).await?, completed);
@@ -87,17 +88,13 @@ async fn nested_fork_uses_inherited_checkpoint_until_its_own_turn_finishes() -> 
 #[tokio::test]
 async fn selected_fork_prefix_survives_undo_and_limits_future_choices() -> Result<()> {
     let mut test = Test::new().await?;
-    for (index, prompt) in ["First", "Second", "Excluded"].into_iter().enumerate() {
-        test.client.submit(&test.session, prompt, prompt).await?;
-        settled(&test.store, &test.session, index + 1).await?;
+    for prompt in ["First", "Second", "Excluded"] {
+        test.chat(prompt).await?;
     }
     let expected = history(&mut test.client, &test.session).await?;
     let branch = fork(&mut test.client, &test.store, &test.session, json!({})).await?;
-    let options = test
-        .client
-        .call(Some(&branch), "session.fork.turn.list", json!({}))
-        .await?;
-    assert_eq!(options.as_array().unwrap().len(), 3);
+    let options = fork_choices(&mut test.client, &branch).await?;
+    assert_eq!(options.len(), 3);
     test.client.call(Some(&test.session), "session.active.command.apply", json!({
         "operation_id":"undo-source","action":"undo","rollback":{
             "scope":"conversation","exchange_id":options[1]["id"],"latest_exchange_id":options[2]["id"]
@@ -111,19 +108,14 @@ async fn selected_fork_prefix_survives_undo_and_limits_future_choices() -> Resul
         &mut test.client,
         &test.store,
         &branch,
-        json!({
-            "exchange_id":options[1]["id"],"turn_id":options[1]["turn_id"]
-        }),
+        at_turn(&options[1]),
     )
     .await?;
     assert_eq!(history(&mut test.client, &nested).await?, expected[..2]);
-    let listed = test
-        .client
-        .call(Some(&nested), "session.fork.turn.list", json!({}))
-        .await?;
+    let listed = fork_choices(&mut test.client, &nested).await?;
     assert_eq!(
-        listed.as_array().unwrap(),
-        &options.as_array().unwrap()[..2]
+        listed,
+        &options[..2]
     );
     for (exchange, turn, error) in [(2, 2, "outside session"), (0, 1, "visible history")] {
         let refusal = test.client.call(Some(&nested), "session.fork", json!({
@@ -209,13 +201,16 @@ async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> 
     reopened.sessions.shutdown(Duration::from_secs(5)).await
 }
 
-#[tokio::test]
-async fn inline_discussion_reuses_committed_history_and_links_queued_changes() -> Result<()> {
+struct InlineDiscussion {
+    test: Test,
+    hold: String,
+    id: String,
+    scope: Value,
+}
+
+async fn inline_discussion() -> Result<InlineDiscussion> {
     let mut test = Test::new().await?;
-    test.client
-        .submit(&test.session, "first", "Remember the word harbor")
-        .await?;
-    settled(&test.store, &test.session, 1).await?;
+    test.chat("Remember the word harbor").await?;
     let hold = test.client.hold_turn(&test.session).await?;
     let opening = discussion(&test.state);
     let id = opening["fork_session_id"].as_str().unwrap();
@@ -237,6 +232,13 @@ async fn inline_discussion_reuses_committed_history_and_links_queued_changes() -
         }}
     })).await?;
     settled(&test.store, id, 1).await?;
+    Ok(InlineDiscussion { test, hold, id: id.to_owned(), scope: opening["reservation"]["scope"].clone() })
+}
+
+#[tokio::test]
+async fn discussion_status_tracks_the_live_followup_and_hides_context_by_default() -> Result<()> {
+    let InlineDiscussion { mut test, hold, id, .. } = inline_discussion().await?;
+    let id = id.as_str();
     let followup = test.client.hold_turn(id).await?;
     let rows = test
         .client
@@ -265,7 +267,13 @@ async fn inline_discussion_reuses_committed_history_and_links_queued_changes() -
     assert_eq!(context[0]["opening_context"], "+example");
     test.client.release(id, &followup).await?;
     settled(&test.store, id, 2).await?;
-    let scope = opening["reservation"]["scope"].clone();
+    test.client.release(&test.session, &hold).await?;
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn queued_changes_link_the_discussion_to_the_delivered_exchange() -> Result<()> {
+    let InlineDiscussion { mut test, hold, id, scope } = inline_discussion().await?;
     test.client.call(Some(&test.session), "session.active.input.apply", json!({
         "id":"change-submit", "control_revision":0, "target":{"owner":"status_diff","action":"request_changes","context":{
             "location":"source.txt","excerpt":["+example"],
@@ -305,26 +313,9 @@ async fn inline_discussion_reuses_committed_history_and_links_queued_changes() -
 #[tokio::test]
 async fn failed_discussion_fork_reports_an_unavailable_native_checkpoint() -> Result<()> {
     let mut test = Test::new().await?;
-    test.client
-        .submit(&test.session, "first", "Remember this")
-        .await?;
-    settled(&test.store, &test.session, 1).await?;
+    test.chat("Remember this").await?;
     let hold = test.client.hold_turn(&test.session).await?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "seed a saved checkpoint unavailable to the mock provider"
-    )]
-    let database =
-        forge_harness_storage::database::HistoryConnection::open(&test.state.path().join("data"))?;
-    assert_eq!(
-        database.execute(
-            "UPDATE turn SET provider_boundary_id = 'missing-native-checkpoint'
-         WHERE provider_boundary_id IS NOT NULL AND exchange_id IN
-             (SELECT id FROM exchange WHERE session_id = ?1)",
-            [&test.session],
-        )?,
-        1
-    );
+    test.seed_missing_native_checkpoint()?;
     let open = discussion(&test.state);
     let id = open["fork_session_id"].as_str().unwrap();
     let failure = test
@@ -346,12 +337,9 @@ async fn failed_discussion_fork_reports_an_unavailable_native_checkpoint() -> Re
 }
 
 #[tokio::test]
-async fn aside_keeps_origin_and_can_steer_its_active_turn() -> Result<()> {
+async fn nested_aside_keeps_its_original_session() -> Result<()> {
     let mut test = Test::new().await?;
-    test.client
-        .submit(&test.session, "first", "Remember this")
-        .await?;
-    settled(&test.store, &test.session, 1).await?;
+    test.chat("Remember this").await?;
     let aside = fork(
         &mut test.client,
         &test.store,
@@ -365,6 +353,14 @@ async fn aside_keeps_origin_and_can_steer_its_active_turn() -> Result<()> {
         .load_session(&nested)?
         .context("missing nested aside")?;
     assert_eq!(saved.aside.context("lost origin")?.session_id, test.session);
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn aside_can_steer_and_queue_messages_for_its_active_origin() -> Result<()> {
+    let mut test = Test::new().await?;
+    test.chat("Remember this").await?;
+    let aside = fork(&mut test.client, &test.store, &test.session, json!({"aside":true})).await?;
     let hold = test.client.hold_turn(&test.session).await?;
     let running = test.store.list_exchange(&test.session)?[1].id.clone();
     test.client
@@ -396,22 +392,17 @@ async fn aside_keeps_origin_and_can_steer_its_active_turn() -> Result<()> {
             .is_some_and(|text| text.ends_with("Use the settled cache key."))),
         "{queue}"
     );
-    test.client
-        .submit(&test.session, "next-steer", "Check the index.")
-        .await?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "verify the two steering receipts committed to the held exchange"
-    )]
-    let db = forge_harness_storage::database::HistoryConnection::read_only(
-        &test.state.path().join("data"),
-    )?;
+    test.submit("Check the index.").await?;
     loop {
-        let accepted: usize = db.query_row(
-            "SELECT count(*) FROM steer WHERE session_id = ?1 AND exchange_id = ?2",
-            (&test.session, &running),
-            |row| row.get(0),
-        )?;
+        let exchange = test
+            .store
+            .load_exchange(&running)?
+            .context("missing held exchange")?;
+        let accepted = exchange
+            .input_nodes()
+            .filter(|input| input.saved_steer_id.is_some())
+            .count();
+        anyhow::ensure!(accepted <= 2, "duplicate steering receipt");
         if accepted == 2 {
             break;
         }

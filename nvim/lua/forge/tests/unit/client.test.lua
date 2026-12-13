@@ -16,6 +16,17 @@ local T = MiniTest.new_set({
   }),
 })
 
+local function answer_host_setup(options, request)
+  local result = {}
+  if request.method == "host.initialize" then
+    result.protocol_version = require("forge.protocol").VERSION
+  elseif request.method ~= "settings.provider.get" then
+    return false
+  end
+  options.stdout(nil, vim.json.encode({ id = request.id, result = result }) .. "\n")
+  return true
+end
+
 T["admission_queue"] = function()
   local client = require("forge.client")
   local builder = require("forge.builder")
@@ -337,15 +348,8 @@ T["exit_admission"] = function()
     return {
       write = function(_, encoded)
         local request = vim.json.decode(encoded)
-        if request.method == "settings.provider.get" then
-          options.stdout(nil, vim.json.encode({ id = request.id, result = {} }) .. "\n")
-          return
-        end
-        if request.method == "host.initialize" then
-          options.stdout(nil, vim.json.encode({ id = request.id, result = {
-            protocol_version = require("forge.protocol").VERSION,
-          } }) .. "\n")
-        elseif request.method == "host.shutdown" then
+        if answer_host_setup(options, request) then return end
+        if request.method == "host.shutdown" then
           shutdown_count = shutdown_count + 1
           vim.schedule(function() on_exit({ code = 0 }) end)
         end
@@ -379,7 +383,6 @@ end
 T["request_contract"] = function()
   local client = require("forge.client")
   local builder = require("forge.builder")
-  local protocol = require("forge.protocol")
   local session = require("forge.session")
   local requests, initialize_request, respond = {}, nil, nil
   builder.ensure = function(callback) callback({ ok = true, path = "request-contract" }) end
@@ -392,13 +395,8 @@ T["request_contract"] = function()
       write = function(_, encoded)
         local request = vim.json.decode(encoded)
         requests[#requests + 1] = request
-        if request.method == "settings.provider.get" then
-          options.stdout(nil, vim.json.encode({ id = request.id, result = {} }) .. "\n")
-          return
-        end
-        if request.method == "host.initialize" then
-          respond(request, { protocol_version = protocol.VERSION })
-        elseif request.method == "provider.registry.list" then
+        if answer_host_setup(options, request) then return end
+        if request.method == "provider.registry.list" then
           respond(request, dofile("nvim/lua/forge/tests/support/provider_catalog.lua").registry())
         elseif request.method == "session.initialize" then
           if request.params.services_only then respond(request, { initialized = true })
@@ -517,15 +515,8 @@ T["startup_cancellation"] = function()
     return {
       write = function(_, encoded)
         local request = vim.json.decode(encoded)
-        if request.method == "settings.provider.get" then
-          options.stdout(nil, vim.json.encode({ id = request.id, result = {} }) .. "\n")
-          return
-        end
-        if request.method == "host.initialize" then
-          options.stdout(nil, vim.json.encode({ id = request.id, result = {
-            protocol_version = require("forge.protocol").VERSION,
-          } }) .. "\n")
-        elseif request.method == "provider.registry.list" then
+        if answer_host_setup(options, request) then return end
+        if request.method == "provider.registry.list" then
           options.stdout(nil, vim.json.encode({ id = request.id,
             result = dofile("nvim/lua/forge/tests/support/provider_catalog.lua").registry() }) .. "\n")
         elseif request.method == "session.initialize" then
@@ -679,13 +670,8 @@ T["client"] = function()
       write = function(_, encoded)
         local request = vim.json.decode(encoded)
         write_order[#write_order + 1] = request.method
-        if request.method == "settings.provider.get" then
-          options.stdout(nil, vim.json.encode({ id = request.id, result = {} }) .. "\n")
-          return
-        end
-        if request.method == "host.initialize" then
-          options.stdout(nil, vim.json.encode({ id = request.id, result = { protocol_version = require("forge.protocol").VERSION } }) .. "\n")
-        elseif request.method == "repository.status.document" then
+        if answer_host_setup(options, request) then return end
+        if request.method == "repository.status.document" then
           options.stdout(nil, vim.json.encode({ id = request.id, result = { opened = true } }) .. "\n")
         end
       end,
@@ -726,12 +712,8 @@ T["client"] = function()
           return
         end
         local result = {}
-        if request.method == "settings.provider.get" then
-          options.stdout(nil, vim.json.encode({ id = request.id, result = {} }) .. "\n")
-          return
-        end
-        if request.method == "host.initialize" then result.protocol_version = require("forge.protocol").VERSION
-        elseif request.method == "provider.registry.list" then result = dofile("nvim/lua/forge/tests/support/provider_catalog.lua").registry()
+        if answer_host_setup(options, request) then return end
+        if request.method == "provider.registry.list" then result = dofile("nvim/lua/forge/tests/support/provider_catalog.lua").registry()
         elseif request.method == "session.initialize" then result.session = { id = "admission" } end
         options.stdout(nil, vim.json.encode({ id = request.id, result = result }) .. "\n")
       end,
@@ -807,21 +789,12 @@ T["client"] = function()
     return {
       write = function(_, encoded)
         local request = vim.json.decode(encoded)
-        if request.method == "settings.provider.get" then
-          options.stdout(nil, vim.json.encode({ id = request.id, result = {} }) .. "\n")
-          return
-        end
         if request.method == "host.initialize" then
           eq(request.params.recovery_directory, vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "recovery", "github", "v1"))
           eq(request.params.status_ignored_directory, vim.fs.joinpath(vim.fn.stdpath("data"), "forge", "status-ignored"))
         end
-        if request.method == "settings.provider.get" then
-          options.stdout(nil, vim.json.encode({ id = request.id, result = {} }) .. "\n")
-          return
-        end
-        if request.method == "host.initialize" then
-          output(nil, vim.json.encode({ id = request.id, result = { protocol_version = require("forge.protocol").VERSION } }) .. "\n")
-        elseif request.method == "host.transport.consumed" then credits = credits + 1
+        if answer_host_setup(options, request) then return end
+        if request.method == "host.transport.consumed" then credits = credits + 1
         elseif request.method ~= "host.shutdown" then held_id = request.id end
       end,
       kill = function() killed = killed + 1 end,
@@ -878,13 +851,8 @@ T["result_transfer"] = function()
       return {
         write = function(_, encoded)
           local request = vim.json.decode(encoded)
-          if request.method == "settings.provider.get" then
-          options.stdout(nil, vim.json.encode({ id = request.id, result = {} }) .. "\n")
-          return
-        end
-        if request.method == "host.initialize" then
-            emit({ id = request.id, result = { protocol_version = require("forge.protocol").VERSION } })
-          elseif request.method == method then
+          if answer_host_setup(options, request) then return end
+          if request.method == method then
             request_id = request.id
           elseif request.method == "host.shutdown" and not exited then
             exited = true
@@ -1111,13 +1079,8 @@ T["transport_failure"] = function()
     return {
       write = function(_, encoded)
         local request = vim.json.decode(encoded)
-        if request.method == "settings.provider.get" then
-          options.stdout(nil, vim.json.encode({ id = request.id, result = {} }) .. "\n")
-          return
-        end
-        if request.method == "host.initialize" then
-          emitted(nil, vim.json.encode({ id = request.id, result = { protocol_version = require("forge.protocol").VERSION } }) .. "\n")
-        elseif request.method == "provider.registry.list" then
+        if answer_host_setup(options, request) then return end
+        if request.method == "provider.registry.list" then
           local registry = dofile("nvim/lua/forge/tests/support/provider_catalog.lua").registry()
           emitted(nil, vim.json.encode({ id = request.id, result = registry }) .. "\n")
         elseif request.method == "session.initialize" then
@@ -1197,13 +1160,7 @@ local function exit_inside_frame_recovers(windows)
       pid = 4242,
       write = function(_, encoded)
         local request = vim.json.decode(encoded)
-        if request.method == "settings.provider.get" then
-          options.stdout(nil, vim.json.encode({ id = request.id, result = {} }) .. "\n")
-          return
-        end
-        if request.method == "host.initialize" then
-          emitted(nil, vim.json.encode({ id = request.id, result = { protocol_version = require("forge.protocol").VERSION } }) .. "\n")
-        end
+        answer_host_setup(options, request)
       end,
       kill = function() error("process already exited") end,
       wait = function() error("process already exited") end,
@@ -1343,13 +1300,8 @@ T["provider_registry_config_reload"] = function()
         local request = vim.json.decode(encoded)
         if request.method == "host.transport.consumed" or request.method == "host.shutdown" then return end
         local result = {}
-        if request.method == "settings.provider.get" then
-          options.stdout(nil, vim.json.encode({ id = request.id, result = {} }) .. "\n")
-          return
-        end
-        if request.method == "host.initialize" then
-          result.protocol_version = require("forge.protocol").VERSION
-        elseif request.method == "provider.registry.list" then
+        if answer_host_setup(options, request) then return end
+        if request.method == "provider.registry.list" then
           registry_request_count = registry_request_count + 1
           result = registry_fixture.registry()
         elseif request.method == "host.trace.configure" then

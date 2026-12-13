@@ -7,31 +7,10 @@ use std::time::Duration;
 #[tokio::test]
 async fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "seed a malformed neighboring body in the disposable history"
-    )]
-    let connection = rusqlite::Connection::open(forge_harness::storage::state::database(
-        &test.state.path().join("data"),
-    ))?;
-    connection.execute(
-        "INSERT INTO notice (id, session_id, display_at_ms, kind, heading, path,
-             body_stream_id, body_end_byte, body_text)
-         VALUES (2, ?1, 11, 9, 'Deferred notice', '/other',
-             'deferred-notice', 1, CAST(X'FF' AS TEXT));",
-        [&test.session],
-    )?;
     let edge = forge_harness::buffer::sections::PAGE_BYTES - 1;
     let prefix = format!("Beginning\n{}", "a".repeat(edge - "Beginning\n".len()));
     let source = format!("{prefix}💡\n\nlast line");
-    connection.execute(
-        "INSERT INTO notice (id, session_id, display_at_ms, kind, heading, path,
-             body_stream_id, body_end_byte, body_text)
-         VALUES (1, ?3, 10, 9, 'Paged notice', '/paged', 'paged-notice', ?1, ?2)",
-        rusqlite::params![i64::try_from(source.len())?, source, test.session],
-    )?;
-
-    drop(connection);
+    test.seed_paged_notice(&source)?;
     let transcript = test
         .client
         .call(Some(&test.session), "session.transcript.get", json!({}))
@@ -67,191 +46,138 @@ async fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() 
 /// The service sends credentials to the adapter while showing only sanitized resource status.
 #[tokio::test]
 async fn resources_isolate_unavailable_servers_and_keep_launch_credentials_private() -> Result<()> {
-    let providers = crate::MockProvider::default();
     use forge_provider_api::session::McpTransport;
-    use forge_test::provider::EventFixtureProvider;
     let catalog = forge_test::provider::catalog();
-    for registration in catalog
-        .descriptors()
-        .into_iter()
-        .filter(|entry| entry.selectable)
-    {
+    for registration in catalog.descriptors().into_iter().filter(|entry| entry.selectable) {
         let root = tempfile::tempdir()?;
-        let rules = root.path().join(".rulesync");
-        let skill = rules.join("skills/shared");
-        std::fs::create_dir_all(&skill)?;
-        std::fs::write(
-            skill.join("SKILL.md"),
-            "---\nname: shared\ndescription: Shared fixture\n---\nFixture",
-        )?;
-        let mut servers = json!({
-            "selected":{"command":std::env::current_exe()?, "env":{"TOKEN":"private-fixture"}},
-            "missing":{"command":"fixture","envVars":["FORGE_RESOURCE_TEST_MISSING_81D3"]}
-        });
-        let antigravity = registration.id.as_str() == "antigravity";
-        if antigravity {
-            servers["legacy"] = json!({"type":"sse","url":"http://localhost/events"});
-            servers["supported"] = json!({"type":"http","url":"http://localhost/mcp"});
-        }
-        std::fs::write(
-            rules.join("mcp.json"),
-            json!({"mcpServers":servers}).to_string(),
-        )?;
-        std::fs::write(root.path().join(".forge.json"), r#"{"checks":[]}"#)?;
-        let mut options = initialize(&root)?;
-        options.provider.kind = registration.id.clone();
-        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
-        let native =
-            EventFixtureProvider::new(catalog.descriptor(&registration.id)?, |_, _, _, _| async {
-                Err(forge_provider_api::ProviderError::Cancelled)
-            })
-            .with_session_open(move |request| {
-                let _ = sent.send(request.configuration.resources);
-                async { Ok(()) }
-            });
-        providers.session(crate::with_models(native)?);
-        let host = crate::service_with(&providers);
-        let mut client = Client::new(&host);
-        let (session, _) = client.open_with(options).await?;
-        let launch = received
-            .recv()
-            .await
-            .context("missing resource selection")?;
-        assert!(
-            launch
-                .skills
-                .iter()
-                .any(|item| item.name == "shared" && item.enabled)
-        );
-        let selected = launch
-            .mcp
-            .iter()
-            .find(|server| server.name == "selected")
+        let (mut client, session, launch) = resource_session(&root, &registration.id).await?;
+        assert!(launch.skills.iter().any(|item| item.name == "shared" && item.enabled));
+        let selected = launch.mcp.iter().find(|server| server.name == "selected")
             .context("selected server missing")?;
-        assert!(
-            matches!(&selected.transport, McpTransport::Stdio { environment, .. }
-            if environment.get("TOKEN").map(String::as_str) == Some("private-fixture"))
-        );
-        assert!(
-            !launch
-                .mcp
-                .iter()
-                .any(|server| server.name == "missing" || server.name == "legacy")
-        );
-        let status = client
-            .call(
-                Some(&session),
-                "session.active.provider.mcp.list",
-                json!({}),
-            )
-            .await?;
+        assert!(matches!(&selected.transport, McpTransport::Stdio { environment, .. }
+            if environment.get("TOKEN").map(String::as_str) == Some("private-fixture")));
+        assert!(!launch.mcp.iter().any(|server| server.name == "missing"));
+
+        let status = client.call(Some(&session), "session.active.provider.mcp.list", json!({})).await?;
         assert!(!status.to_string().contains("private-fixture"));
-        let rows = status.as_array().context("missing MCP catalog")?;
-        let missing = rows
-            .iter()
-            .find(|row| row["name"] == "missing")
-            .context("missing credential failure")?;
+        let missing = status.as_array().context("missing MCP catalog")?.iter()
+            .find(|row| row["name"] == "missing").context("missing credential failure")?;
         assert_eq!(missing["status"], "unavailable");
-        if antigravity {
-            assert!(launch.mcp.iter().any(|server| server.name == "supported"));
-            // This adapter freezes its resources at open. Rejected edits must not
-            // advance the persisted revision or change what the live catalog shows.
-            let current = client
-                .call(Some(&session), "settings.get", json!({}))
-                .await?;
-            for (method, params) in [
-                (
-                    "settings.mcp.set_enabled",
-                    json!({"scope":"session","name":"supported","enabled":false}),
-                ),
-                (
-                    "settings.update",
-                    json!({"scope":"session","expected_revision":current["revision"],
-                    "desired":{"skill":{"shared":false}}}),
-                ),
-            ] {
-                let error = client
-                    .request(Some(&session), method, params)
-                    .await
-                    .unwrap_err();
-                assert!(
-                    format!("{error:#}")
-                        .contains("unsupported provider capability: ResourceSelection"),
-                    "{error:#}"
-                );
-            }
-            let saved = client
-                .call(Some(&session), "settings.get", json!({}))
-                .await?;
-            assert_eq!(saved["revision"], current["revision"]);
-            let catalog = client
-                .call(
-                    Some(&session),
-                    "session.active.provider.mcp.list",
-                    json!({}),
-                )
-                .await?;
-            assert!(
-                catalog
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|row| row["name"] == "supported" && row["enabled"] == true)
-            );
-            let legacy = rows
-                .iter()
-                .find(|row| row["name"] == "legacy")
-                .context("missing SSE warning")?;
-            assert_eq!(legacy["status"], "unavailable");
-            assert!(legacy["status_detail"].to_string().contains("legacy SSE"));
-        }
-        host.sessions.shutdown(Duration::from_secs(2)).await?;
+        client.service.sessions.shutdown(Duration::from_secs(2)).await?;
     }
     Ok(())
 }
 
-/// Session listing distinguishes real conversation history from unused recall entries.
+#[tokio::test]
+async fn antigravity_rejects_legacy_sse_and_freezes_resources_at_open() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let id = forge_test::provider::catalog().select("antigravity")?;
+    let (mut client, session, launch) = resource_session(&root, &id).await?;
+    assert!(launch.mcp.iter().any(|server| server.name == "supported"));
+    assert!(!launch.mcp.iter().any(|server| server.name == "legacy"));
+    // This adapter freezes its resources at open. Rejected edits must not
+    // advance the persisted revision or change what the live catalog shows.
+    let current = client
+        .call(Some(&session), "settings.get", json!({}))
+        .await?;
+    for (method, params) in [
+        (
+            "settings.mcp.set_enabled",
+            json!({"scope":"session","name":"supported","enabled":false}),
+        ),
+        (
+            "settings.update",
+            json!({"scope":"session","expected_revision":current["revision"],
+            "desired":{"skill":{"shared":false}}}),
+        ),
+    ] {
+        let error = client
+            .request(Some(&session), method, params)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains("unsupported provider capability: ResourceSelection"),
+            "{error:#}"
+        );
+    }
+    let saved = client
+        .call(Some(&session), "settings.get", json!({}))
+        .await?;
+    assert_eq!(saved["revision"], current["revision"]);
+    let catalog = client
+        .call(
+            Some(&session),
+            "session.active.provider.mcp.list",
+            json!({}),
+        )
+        .await?;
+    assert!(
+        catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["name"] == "supported" && row["enabled"] == true)
+    );
+    let legacy = catalog.as_array().context("missing MCP catalog")?.iter()
+        .find(|row| row["name"] == "legacy").context("missing SSE warning")?;
+    assert_eq!(legacy["status"], "unavailable");
+    assert!(legacy["status_detail"].to_string().contains("legacy SSE"));
+    client.service.sessions.shutdown(Duration::from_secs(2)).await
+}
+
+async fn resource_session(root: &tempfile::TempDir, id: &forge_provider_api::ProviderId)
+    -> Result<(Client, String, forge_provider_api::session::ResourceSelection)> {
+    use forge_test::provider::EventFixtureProvider;
+    let providers = crate::MockProvider::default();
+    let catalog = forge_test::provider::catalog();
+    let rules = root.path().join(".rulesync");
+    let skill = rules.join("skills/shared");
+    std::fs::create_dir_all(&skill)?;
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: shared\ndescription: Shared fixture\n---\nFixture",
+    )?;
+    let mut servers = json!({
+        "selected":{"command":std::env::current_exe()?, "env":{"TOKEN":"private-fixture"}},
+        "missing":{"command":"fixture","envVars":["FORGE_RESOURCE_TEST_MISSING_81D3"]}
+    });
+    let antigravity = id.as_str() == "antigravity";
+    if antigravity {
+        servers["legacy"] = json!({"type":"sse","url":"http://localhost/events"});
+        servers["supported"] = json!({"type":"http","url":"http://localhost/mcp"});
+    }
+    std::fs::write(
+        rules.join("mcp.json"),
+        json!({"mcpServers":servers}).to_string(),
+    )?;
+    std::fs::write(root.path().join(".forge.json"), r#"{"checks":[]}"#)?;
+    let mut options = initialize(root)?;
+    options.provider.kind = id.clone();
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let native =
+        EventFixtureProvider::new(catalog.descriptor(id)?, |_, _, _, _| async {
+            Err(forge_provider_api::ProviderError::Cancelled)
+        })
+        .with_session_open(move |request| {
+            let _ = sent.send(request.configuration.resources);
+            async { Ok(()) }
+        });
+    providers.session(crate::with_models(native)?);
+    let host = crate::service_with(&providers);
+    let client = Client::new(&host);
+    let (session, _) = client.open_with(options).await?;
+    let launch = received
+        .recv()
+        .await
+        .context("missing resource selection")?;
+    Ok((client, session, launch))
+}
+
 #[tokio::test]
 async fn session_catalog_filters_background_work_and_reports_visible_activity() -> Result<()> {
-    use forge_harness::{plan::PlanState, storage::state};
-    use forge_harness_storage::state_code::StateCode;
     let mut test = forge_test::Test::new().await?;
-    {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "seed saved and inherited conversations with deliberately different creation and activity clocks"
-        )]
-        let mut db = rusqlite::Connection::open(state::database(&test.state.path().join("data")))?;
-        let tx = db.transaction()?;
-        for (id, kind, created, updated, parent) in [
-            ("older", 0, 10, 90, None),
-            ("newer", 0, 20, 30, None),
-            ("background", 2, 40, 50, None),
-            ("inherited", 5, 25, 25, Some("older")),
-        ] {
-            tx.execute("INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider, settings, deleted, created_at_ms, updated_at_ms)
-                 SELECT ?1, workspace_path, ?1, ?2, ?3, provider, settings, 0, ?4, ?5 FROM session WHERE id=?6",
-                 rusqlite::params![id,kind,parent,created,updated,test.session])?;
-        }
-        tx.execute_batch(
-            "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind)
-             VALUES (1, 'older', 3, 10, 50, 0), (2, 'older', 1, 60, NULL, 0);
-             INSERT INTO turn (id, exchange_id, provider, state, requested_at_ms, finished_at_ms)
-             VALUES (1, 2, 'mock', 4, 60, 70);
-             INSERT INTO fork (session_id, state) VALUES ('inherited', 5);
-             INSERT INTO prompt (id, session_id, recall_eligible) VALUES (1, 'newer', 1);",
-        )?;
-        for (id, state) in [
-            ("accepted", PlanState::Accepted),
-            ("review", PlanState::AwaitingReview),
-            ("cancelled", PlanState::Cancelled),
-            ("rejected", PlanState::Rejected),
-            ("draft", PlanState::Generating),
-        ] {
-            tx.execute("INSERT INTO plan (id, session_id, title, state, draft_revision) VALUES (?1,'older',?1,?2,1)",rusqlite::params![id,StateCode(state)])?;
-        }
-        tx.commit()?;
-    }
+    test.seed_session_catalog()?;
     let listed = test
         .client
         .call(None, "session.list", json!({"scope":"all"}))
@@ -282,46 +208,8 @@ async fn session_catalog_filters_background_work_and_reports_visible_activity() 
 async fn streamed_history_reopens_in_provider_order_with_final_usage() -> Result<()> {
     use forge_harness::exchange::ExchangeState;
     let mut test = forge_test::Test::new().await?;
-    use forge_provider_api::{
-        TestMessageContent, TurnUsageReport, UsageReportId, testing::TestPromptStep,
-        usage::TokenUsage,
-    };
-    use forge_test::provider::step::{read_file, response};
-    let report = TurnUsageReport::accounting(
-        UsageReportId::new("usage")?,
-        30,
-        Some(TokenUsage {
-            input: Some(41),
-            output: Some(13),
-            ..Default::default()
-        }),
-        None,
-    )?;
-    test.provider()
-        .turn([
-            TestPromptStep::UnclassifiedMessageStart {
-                item: "intro".into(),
-                text: "Inspect ".into(),
-            },
-            TestPromptStep::MessageDelta {
-                item: "intro".into(),
-                text: "the source.".into(),
-            },
-            TestPromptStep::MessageCompletion {
-                item: "intro".into(),
-                content: TestMessageContent::Commentary,
-            },
-            read_file("source.rs"),
-            TestPromptStep::Usage { report },
-            response("The answer is 終."),
-        ])
-        .await?;
-    test.client
-        .submit(&test.session, "inspect", "Read the source")
-        .await?;
-    let exchange = super::settled(&test.store, &test.session, 1)
-        .await?
-        .remove(0);
+    test.provider().turn(streamed_history()?).await?;
+    let exchange = test.chat("Read the source").await?;
     assert_eq!(exchange.state(), ExchangeState::Complete);
     let state = test.state.clone();
     test.shutdown().await?;
@@ -360,55 +248,49 @@ async fn streamed_history_reopens_in_provider_order_with_final_usage() -> Result
     Ok(())
 }
 
+fn streamed_history() -> Result<[forge_provider_api::testing::TestPromptStep; 6]> {
+    use forge_provider_api::{
+        TestMessageContent, TurnUsageReport, UsageReportId, testing::TestPromptStep,
+        usage::TokenUsage,
+    };
+    use forge_test::provider::step::{read_file, response};
+    let report = TurnUsageReport::accounting(
+        UsageReportId::new("usage")?,
+        30,
+        Some(TokenUsage {
+            input: Some(41),
+            output: Some(13),
+            ..Default::default()
+        }),
+        None,
+    )?;
+    Ok([
+            TestPromptStep::UnclassifiedMessageStart {
+                item: "intro".into(),
+                text: "Inspect ".into(),
+            },
+            TestPromptStep::MessageDelta {
+                item: "intro".into(),
+                text: "the source.".into(),
+            },
+            TestPromptStep::MessageCompletion {
+                item: "intro".into(),
+                content: TestMessageContent::Commentary,
+            },
+            read_file("source.rs"),
+            TestPromptStep::Usage { report },
+            response("The answer is 終."),
+    ])
+}
+
 /// Read an existing managed tree without starting a child provider for each archived turn.
 #[tokio::test]
 async fn session_token_spend_matches_editor_recording() -> Result<()> {
-    use forge_harness::storage::state;
     let original = forge_test::Test::new().await?;
     let root = original.state.clone();
     let session = original.session.clone();
     original.shutdown().await?;
-    {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "seed historical usage while the session owner is closed"
-        )]
-        let mut connection =
-            rusqlite::Connection::open(state::database(&root.path().join("data")))?;
-        let transaction = connection.transaction()?;
-        for (id, parent) in [
-            ("child", Some(session.as_str())),
-            ("nested", Some("child")),
-            ("unrelated", None),
-        ] {
-            transaction.execute(
-                "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider, settings, deleted, created_at_ms, updated_at_ms)
-                 SELECT ?1, workspace_path, ?1, ?2, ?3, provider, settings, 0, 1, 1 FROM session WHERE id=?4",
-                rusqlite::params![id, if parent.is_some() { 4 } else { 0 }, parent, session],
-            )?;
-            if parent.is_some() {
-                transaction.execute(
-                    "INSERT INTO subagent (session_id, profile, model_id, service_tier, source,
-                        instructions, forked, reasoning_effort, approval_mode, write_access)
-                     VALUES (?1, 'worker', 'mock', 0, 'model', '', 0, 'medium', 'ask', 'read_only')", [id])?;
-            }
-        }
-        for (id, owner, input, output) in [
-            (1, session.as_str(), 52_000, Some(8_100)),
-            (2, "child", 20_000, Some(2_000)),
-            (3, "child", 8_000, None),
-            (4, "nested", 4_000, Some(2_300)),
-            (5, "unrelated", 18_000, Some(10_000)),
-        ] {
-            transaction.execute("INSERT INTO exchange (id,session_id,state,opened_at_ms,closed_at_ms,opening_kind) VALUES (?1,?2,3,1,3,0)",rusqlite::params![id,owner])?;
-            let mut breakdown = [(None, false); 6];
-            breakdown[0] = (Some(input), false);
-            breakdown[1] = (output, output.is_none());
-            transaction.execute("INSERT INTO turn (id,exchange_id,provider,state,requested_at_ms,started_at_ms,finished_at_ms,usage_breakdown_json)
-                VALUES (?1,?1,'mock',4,1,2,3,?2)",rusqlite::params![id,serde_json::to_string(&breakdown)?])?;
-        }
-        transaction.commit()?;
-    }
+    forge_test::storage::seed_token_history(&root.path().join("data"), &session)?;
     let reader = service();
     reader
         .initialize_services(1, initialize(&root)?)

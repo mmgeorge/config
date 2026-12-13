@@ -993,6 +993,8 @@ mod tests {
     };
     use std::path::Path;
 
+    // These recordings need exact render times and private child clocks. A live service
+    // cannot reproduce the same elapsed labels and byte offsets across runs.
     /// Preserve each selected lifecycle and record the host payload consumed by the editor.
     #[test]
     fn selected_check_tree_matches_editor_recording() -> Result<()> {
@@ -1037,12 +1039,6 @@ mod tests {
             ]}}}
         }))?);
         let checks = CheckActivity::from_run(&run).unwrap();
-        assert_eq!(checks.total_count, 4);
-        assert_eq!(checks.completed_count, 2);
-        assert_eq!(checks.command_list.len(), 4);
-        assert_eq!(checks.command_list[3].title, "Lua host tests · case · 1");
-        assert_eq!(checks.command_list[3].selection, None);
-        assert_eq!(checks.command_list[0].elapsed_ms(18_000), Some(1000));
         let status = SessionPhase::Working {
             duration_ms: 0,
             started_at_ms: Some(0),
@@ -1070,16 +1066,6 @@ mod tests {
         )?
         .block
         .unwrap();
-        assert_eq!(
-            &block.text.wire_rows()[..5],
-            &[
-                "Working · 18s · 2/4 checks finished",
-                "├ ✓ format · 1s · passed",
-                "├ ✗ lint · 2s · failed · unknown field",
-                "├ ⠋ tests · 15s · Building · test targets · Running session tests",
-                "└ ○ Lua host tests · case · 1 · queued",
-            ]
-        );
         let document = BufferDocument::new(DocumentId("status-layout:status".into()), vec![block])?;
         forge_test_support::protocol::assert_matches_recording(
             "status-layout.json",
@@ -1121,10 +1107,7 @@ mod tests {
         .block
         .unwrap();
         let rows = block.text.wire_rows();
-        let text = rows.join(
-            "
-",
-        );
+        let text = rows.join("\n");
         assert_eq!(
             rows.last().copied(),
             Some("└ ⠋ Lua host tests · case · 1 · 3s · 1/1 tests · 1 failed"),
@@ -1224,46 +1207,6 @@ mod tests {
         .render(&WidthProfile::default(), 44_000)?
         .block
         .unwrap();
-        let rows = block.text.wire_rows();
-        assert_eq!(rows.last().copied(), Some("Waiting on the explorers."));
-        assert_eq!(
-            &rows[..5],
-            &[
-                "Working · 44s",
-                "└ Agents · 3 running",
-                "  ├ ⠋ 43s · code-explorer-1 · gpt-6-luna + · 6/6 tools · 2s · Tracing reservation admission",
-                "  └ ⠋ 43s · code-explorer-2 · gpt-6-luna + · 12/13 tools · 2s",
-                "    └ ⠋ 43s · nested-reviewer · gpt-6-luna +",
-            ]
-        );
-        let thoughts = &block.metadata.thought;
-        assert_eq!(thoughts.len(), 2);
-        let thought = &thoughts[0];
-        assert_eq!(
-            &rows[thought.start.row][thought.start.column..thought.end.column],
-            "Tracing reservation admission"
-        );
-        let root = &thoughts[1];
-        assert_eq!(root.start.row, 5);
-        assert_eq!(root.start.column, 0);
-        assert_eq!(root.end.column, "Waiting on the explorers.".len());
-        assert!(block.metadata.decoration.iter().any(|decoration| {
-            decoration.capture == "@markup.strong.markdown_inline" && &decoration.range == thought
-        }));
-        let spinners = block
-            .metadata
-            .decoration
-            .iter()
-            .filter(|decoration| decoration.capture == "ForgeTimelineStatusSpinner")
-            .collect::<Vec<_>>();
-        assert_eq!(spinners.len(), 3);
-        for spinner in spinners {
-            assert_eq!(
-                &rows[spinner.range.start.row]
-                    [spinner.range.start.column..spinner.range.end.column],
-                "⠋"
-            );
-        }
         let document = BufferDocument::new(DocumentId("status-agents:status".into()), vec![block])?;
         forge_test_support::protocol::assert_matches_recording(
             "status-agents.json",
@@ -1312,15 +1255,13 @@ mod tests {
             outcome: Some(crate::exchange::ExchangeOutcome::Complete),
             error: None,
         })?;
-        let children = [
-            "├ ⠋ 2s · code-explorer-5 · gpt-6-luna +",
-            "└ ⠋ 2s · code-explorer-6 · gpt-6-luna +",
-        ];
-        assert_eq!(waiting.text.wire_rows()[1..], children);
-        assert_eq!(stopping.text.wire_rows()[0], "Stopped");
-        assert_eq!(stopping.text.wire_rows()[1..], children);
-        assert_eq!(finalizing.text.wire_rows()[0], "Stopped");
-        assert_eq!(finalizing.text.wire_rows()[1..], children);
+        // The recording pins exact labels. Compare the transitions separately to catch
+        // a height change or lost child rows when collection starts or finishes.
+        assert_eq!(
+            waiting.text.wire_rows()[1..],
+            stopping.text.wire_rows()[1..]
+        );
+        assert_eq!(finalizing.text.wire_rows(), stopping.text.wire_rows());
         let flag = |block: &BufferBlock| block.metadata.status.as_ref().unwrap().stopping;
         assert!(!flag(&waiting));
         assert!(flag(&stopping));

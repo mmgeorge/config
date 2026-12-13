@@ -26,7 +26,9 @@ pub use coordinator::{
 pub use forge_exchange::agent::{
     AgentMessage, AgentSource, AgentTask, MessageDelivery, MessageOutcome,
 };
-pub use profile::{AgentProfileAccess, AgentProfileStore};
+pub use profile::{
+    AgentProfile, AgentProfileAccess, AgentProfileStore, AgentProfiles, ProfileHistory,
+};
 pub(crate) use selection::repository_access;
 pub use selection::{AgentPromptSelection, AgentSelection};
 
@@ -37,7 +39,6 @@ pub use identity::{Agent, AgentState};
 pub use observed::{
     ObservedAgent, ObservedAgentAvailability, ObservedAgentKey, ObservedAgentState,
 };
-pub(crate) use profile::ProfileHistory;
 pub use provider::AgentProviderFactory;
 pub(crate) use provider::{
     AgentForkPoint, AgentHistory, ManagedSpawnHistory, PreparedAgentSpawn, SpawnSelection,

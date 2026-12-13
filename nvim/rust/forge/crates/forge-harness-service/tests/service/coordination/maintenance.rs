@@ -47,20 +47,6 @@ async fn automatic_compaction_waits_for_fresh_context_usage() -> Result<()> {
             }),
         )
         .await?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "inspect automatic compaction history between completed prompts"
-    )]
-    let db = forge_harness_storage::database::HistoryConnection::read_only(
-        &test.state.path().join("data"),
-    )?;
-    let count = || {
-        db.query_row(
-            "SELECT count(*) FROM compaction WHERE session_id = ?1 AND manual = 0 AND state = 1",
-            [&test.session],
-            |row| row.get::<_, u32>(0),
-        )
-    };
     let report = forge_provider_api::context::ContextUsage::reported(50_000, 100_000)
         .context("missing usage")?;
     for (index, prompt) in ["first", "no-report", "fresh", "last"]
@@ -78,7 +64,15 @@ async fn automatic_compaction_waits_for_fresh_context_usage() -> Result<()> {
         test.client.submit(&test.session, prompt, prompt).await?;
         settled(&test.store, &test.session, index + 1).await?;
         if index % 2 == 1 {
-            assert_eq!(count()? as usize, index.div_ceil(2));
+            let completed = test
+                .store
+                .list_compaction(&test.session)?
+                .into_iter()
+                .filter(|row| {
+                    !row.manual && row.state == forge_provider_api::CompactionState::Completed
+                })
+                .count();
+            assert_eq!(completed, index.div_ceil(2));
         }
     }
     test.shutdown().await

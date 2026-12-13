@@ -1,10 +1,5 @@
 use super::*;
-use forge_buffer::{
-    identity::{DocumentId, ViewId},
-    patch::BufferSnapshot,
-    width::WidthProfile,
-};
-use forge_harness::buffer::session::PresentationRequest;
+use forge_buffer::patch::BufferSnapshot;
 use forge_provider_api::{
     ProviderFailureKind,
     testing::{TestMessageContent, TestPromptStep, TestPromptTerminal},
@@ -24,39 +19,19 @@ async fn provider_failure_is_shown_once_and_does_not_leak_into_the_next_answer()
             },
         )
         .await?;
-    let first = test.submit("First question").await?;
-    assert_eq!(test.settled(&first).await?.state(), ExchangeState::Failed);
+    assert_eq!(test.chat("First question").await?.state(), ExchangeState::Failed);
     let live = test.client.transcript(&test.session).await?;
     assert_eq!(live.matches(message).count(), 1, "{live}");
     test.provider().respond("Second answer.").await?;
-    let second = test.submit("Second question").await?;
-    assert_eq!(
-        test.settled(&second).await?.state(),
-        ExchangeState::Complete
-    );
+    assert_eq!(test.chat("Second question").await?.state(), ExchangeState::Complete);
     let text = test.client.transcript(&test.session).await?;
     assert!(text.contains("Second answer."), "{text}");
     assert_eq!(text.matches(message).count(), 1, "{text}");
     test.shutdown().await
 }
 
-#[tokio::test]
-async fn streaming_prose_preserves_completed_fence() -> Result<()> {
-    let mut test = Test::new().await?;
-    let document = DocumentId("streaming".into());
-    test.client
-        .service
-        .document(
-            Some(test.session.clone()),
-            PresentationRequest::Open {
-                document: document.clone(),
-                view: ViewId("stream".into()),
-                width: WidthProfile::default(),
-            },
-            &test.client.sink,
-        )
-        .await?;
-    let steps = [
+fn fenced_response() -> [TestPromptStep; 8] {
+    [
         TestPromptStep::UnclassifiedMessageStart {
             item: "answer".into(),
             text: "Intro\n\n```rust\nfn sta".into(),
@@ -80,72 +55,60 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
             item: "answer".into(),
             content: TestMessageContent::Response,
         },
-    ];
-    test.provider().turn(steps).await?;
-    test.client
-        .submit(&test.session, "fence-input", "Show code")
-        .await?;
+    ]
+}
+
+async fn sync_transcript(test: &Test, snapshot: &BufferSnapshot) -> Result<Value> {
+    Box::pin(test.client.service.document(
+        Some(test.session.clone()),
+        PresentationRequest::Sync {
+            document: snapshot.document.clone(),
+            revision: snapshot.revision,
+        },
+        &test.client.sink,
+    )).await
+}
+
+fn code_block(snapshot: &BufferSnapshot) -> Option<&forge_buffer::block::BufferBlock> {
+    snapshot.block.iter().find(|block| block.text.rows().any(|row| row.contains("fn sta")))
+}
+
+#[tokio::test]
+async fn streaming_prose_preserves_completed_fence() -> Result<()> {
+    let mut test = Test::new().await?;
+    let document = open_transcript(&test).await?;
+    test.provider().turn(fenced_response()).await?;
+    test.submit("Show code").await?;
     test.client.wait(&test.session, "incomplete").await?;
-    let pending = matching(&test.client, &test.session, &document, "fn sta").await?;
-    let partial = pending
-        .block
-        .iter()
-        .find(|block| block.text.rows().any(|row| row.contains("fn sta")))
-        .context("missing partial fence")?;
+    let pending = matching(&test, &document, "fn sta").await?;
+    let partial = code_block(&pending).context("missing partial fence")?;
     assert!(partial.metadata.visible_decoration.is_empty());
     assert!(!partial.text.rows().any(|row| row.contains("Intro")));
     test.client.release(&test.session, "incomplete").await?;
     test.client.wait(&test.session, "code").await?;
-    let initial = matching(&test.client, &test.session, &document, "More").await?;
-    let sync = Box::pin(test.client.service.document(
-        Some(test.session.clone()),
-        PresentationRequest::Sync {
-            document: document.clone(),
-            revision: initial.revision,
-        },
-        &test.client.sink,
-    ))
-    .await?;
+    let initial = matching(&test, &document, "More").await?;
+    let sync = sync_transcript(&test, &initial).await?;
     assert_eq!(sync["syntax_pending"], false);
     let before = loop {
-        let snapshot = matching(&test.client, &test.session, &document, "fn stable").await?;
-        if snapshot.block.iter().any(|block| {
-            block.text.rows().any(|row| row.contains("fn stable"))
-                && !block.metadata.visible_decoration.is_empty()
-        }) {
+        let snapshot = matching(&test, &document, "fn stable").await?;
+        if code_block(&snapshot).is_some_and(|block| !block.metadata.visible_decoration.is_empty()) {
             break snapshot;
         }
         tokio::task::yield_now().await;
     };
-    let fence = before
-        .block
-        .iter()
-        .find(|block| block.text.rows().any(|row| row.contains("fn stable")))
-        .context("missing fence")?;
-    assert!(!fence.metadata.visible_decoration.is_empty());
+    let fence = code_block(&before).context("missing highlighted fence")?;
     assert_eq!(partial.id, fence.id);
     test.client.release(&test.session, "code").await?;
     test.client.wait(&test.session, "prose").await?;
-    let after = matching(&test.client, &test.session, &document, "More prose").await?;
-    let current = after
-        .block
-        .iter()
-        .find(|block| block.id == fence.id)
-        .context("lost fence")?;
+    let after = matching(&test, &document, "More prose").await?;
+    let current = code_block(&after).context("lost fence")?;
+    assert_eq!(current.id, fence.id);
     assert_eq!(
         current.metadata.visible_decoration,
         fence.metadata.visible_decoration
     );
     assert_eq!(current.text, fence.text);
-    let sync = Box::pin(test.client.service.document(
-        Some(test.session.clone()),
-        PresentationRequest::Sync {
-            document: document.clone(),
-            revision: before.revision,
-        },
-        &test.client.sink,
-    ))
-    .await?;
+    let sync = sync_transcript(&test, &before).await?;
     assert!(sync["snapshot"].is_null());
     let patch = sync["patch"].to_string();
     assert!(patch.contains("prose"), "{patch}");
@@ -158,24 +121,12 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
 }
 
 async fn matching(
-    client: &Client,
-    session: &str,
+    test: &Test,
     document: &DocumentId,
     text: &str,
 ) -> Result<BufferSnapshot> {
     loop {
-        let snapshot: BufferSnapshot = serde_json::from_value(
-            client
-                .service
-                .document(
-                    Some(session.to_owned()),
-                    PresentationRequest::Snapshot {
-                        document: document.clone(),
-                    },
-                    &client.sink,
-                )
-                .await?,
-        )?;
+        let snapshot: BufferSnapshot = serde_json::from_value(transcript_snapshot(test, document).await?)?;
         if snapshot
             .block
             .iter()
@@ -197,33 +148,25 @@ async fn a_failed_closing_checkpoint_preserves_the_reply_and_allows_new_input() 
     options.workspace = workspace.path().to_string_lossy().into_owned();
     std::fs::write(workspace.path().join(".forge.json"), r#"{"checks":[]}"#)?;
     let (session, store) = client.open_with(options).await?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "inject a failure only on the closing checkpoint update"
-    )]
-    let database =
-        forge_harness_storage::database::HistoryConnection::open(&data.path().join("data"))?;
     let first = client.hold_turn(&session).await?;
     std::fs::write(workspace.path().join("checkpoint.txt"), "after\n")?;
-    database.execute_batch(
-        "CREATE TRIGGER reject_closing_checkpoint BEFORE UPDATE OF closing_checkpoint_id ON exchange
-         WHEN NEW.closing_checkpoint_id IS NOT NULL
-         BEGIN SELECT RAISE(ABORT, 'test refused closing checkpoint'); END;"
-    )?;
+    let failure =
+        forge_test::storage::WriteFailure::ClosingCheckpoint.install(data.path().join("data"))?;
     client.release(&session, &first).await?;
-    assert_eq!(
-        settled(&store, &session, 1).await?[0].state(),
-        ExchangeState::Complete
-    );
-    let (baseline,after,diagnostic):(bool,Option<String>,String) = database.query_row(
-        "SELECT baseline_checkpoint_id IS NOT NULL,closing_checkpoint_id,close_diagnostic FROM exchange WHERE session_id=?1",
-        [&session],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
-    assert!(baseline && after.is_none());
+    let exchanges = settled(&store, &session, 1).await?;
+    let exchange = &exchanges[0];
+    assert_eq!(exchange.state(), ExchangeState::Complete);
+    assert!(exchange.checkpoint_before.is_some());
+    assert!(exchange.checkpoint_after.is_none());
+    let diagnostic = exchange
+        .finalization_error
+        .as_deref()
+        .context("missing checkpoint failure")?;
     assert!(
         diagnostic.contains("test refused closing checkpoint"),
         "{diagnostic}"
     );
-    database.execute_batch("DROP TRIGGER reject_closing_checkpoint")?;
+    failure.restore()?;
     client.submit(&session, "second", "Second question").await?;
     assert_eq!(
         settled(&store, &session, 2).await?[1].state(),

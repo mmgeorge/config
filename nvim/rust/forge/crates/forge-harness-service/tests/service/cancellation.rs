@@ -7,30 +7,24 @@ use serde_json::json;
 #[tokio::test]
 async fn conversation_undo_rewinds_native_history_and_keeps_provider_session() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
+    let kept = test.chat("Keep this exchange").await?;
+    let removed = test.chat("Roll back this exchange").await?;
     let client = &mut test.client;
     let session = &test.session;
     let store = &test.store;
-    client
-        .submit(session, "kept-input", "Keep this exchange")
-        .await?;
-    settled(store, session, 1).await?;
-    client
-        .submit(session, "removed-input", "Roll back this exchange")
-        .await?;
-    let exchanges = settled(store, session, 2).await?;
     let native = client.provider(session).history().await?;
     let checkpoints = native["checkpoints"]
         .as_array()
         .context("history checkpoints missing")?;
     assert_eq!(checkpoints.len(), 2, "{native}");
-    assert_eq!(exchanges[0].native_checkpoint(), checkpoints[0].as_str());
+    assert_eq!(kept.native_checkpoint(), checkpoints[0].as_str());
     let provider = store
         .load_session(session)?
         .context("session missing")?
         .provider_session_id;
     assert!(provider.is_some());
 
-    undo(client, session, &exchanges[1].id, &exchanges[1].id).await?;
+    undo(client, session, &removed.id, &removed.id).await?;
     let after = client.provider(session).history().await?;
     assert_eq!(after["checkpoints"], json!([checkpoints[0]]));
     let saved = store

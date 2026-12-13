@@ -7,7 +7,8 @@ use super::*;
 #[test]
 fn recovery_replays_the_settings_half_once_and_forks_only_overrides() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let mut connection = database(root.path())?;
+    let mut connection = crate::storage::database::in_memory()?;
+    preferences::attach_writable(&connection, root.path())?;
     let mut source = fixture_session("source", "/workspace");
     let transaction = connection.transaction()?;
     session::create(
@@ -106,16 +107,4 @@ fn revision(connection: &Connection) -> Result<i64> {
         [],
         |row| row.get(0),
     )?)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "isolate the target state schema from running hosts"
-)]
-fn database(root: &Path) -> Result<Connection> {
-    let mut connection = Connection::open_in_memory()?;
-    connection.pragma_update(None, "foreign_keys", true)?;
-    super::super::schema::initialize_current(&mut connection)?;
-    preferences::attach_writable(&connection, root)?;
-    Ok(connection)
 }

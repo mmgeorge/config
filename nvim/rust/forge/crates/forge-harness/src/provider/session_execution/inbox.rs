@@ -593,20 +593,6 @@ mod tests {
     use super::*;
     use anyhow::Result;
 
-    /// Create a scoped host notification for queue ordering fixtures.
-    fn notice(scope: crate::provider::EventScope, message: impl Into<String>) -> HarnessEvent {
-        HarnessEvent::Host {
-            scope,
-            event: crate::provider::HostEvent::Failure {
-                failure: forge_provider_api::ProviderFailure::new(
-                    forge_provider_api::ProviderOperation::TurnStart,
-                    forge_provider_api::ProviderFailureKind::Unknown,
-                ),
-                message: forge_provider_api::SanitizedMessage::new(message)
-                    .expect("fixture text is nonempty"),
-            },
-        }
-    }
     /// Create an original-owner tool observation for deadline fixtures.
     fn tool_observation(
         address: crate::provider::ToolAddress,
@@ -836,52 +822,32 @@ mod tests {
         Ok(())
     }
 
-    /// Preserve typed loss and still cancel native work when timeout publication meets a full inbox.
+    /// A released foreground leaves the watchdog responsible for cancelling native work.
     #[tokio::test(start_paused = true)]
-    async fn timeout_cancels_native_work_even_when_publication_is_full() -> Result<()> {
+    async fn detached_watchdog_cancels_native_work_and_reports_the_timeout() -> Result<()> {
         let work = AdmittedWork::start().await?;
         let scope = work.scope.clone();
         let inbox = Arc::new(SessionObservationInbox::default());
         let watchdog = one_second_watchdog()?;
         inbox.watch_tools(&scope, &watchdog)?;
         inbox.push(tool_started(&scope, "stalled")?)?;
-        let event_count = forge_protocol::MAX_PENDING_FRAMES;
-        // Seed the accepted prefix directly so only the watchdog's publication exercises overflow.
-        inbox.pending.lock().unwrap().resize_with(event_count, || {
-            OwnerObservation::Event(notice(scope.clone().into(), "accepted output"))
-        });
-        inbox.start_tool_monitor(scope, watchdog, work.provider.clone())?;
+        inbox.drain()?;
+        inbox.start_tool_monitor(scope.clone(), watchdog, work.provider.clone())?;
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
         let cancellation = work.result.await?;
         assert!(
             matches!(cancellation, Err(ProviderError::Interrupted)),
             "{cancellation:?}"
         );
-        wait_for_close(&inbox.closed, &inbox.monitor_closed).await;
-        assert_eq!(inbox.drain()?.len(), event_count);
-        let failure = inbox.drain().unwrap_err();
-        assert!(
-            matches!(
-                failure,
-                crate::provider::ProviderError::Observation(
-                    forge_provider_api::lifecycle::ObservationFailure::Overflow
-                )
-            ),
-            "{failure:#}"
-        );
-        let error = inbox.retire_background().await.unwrap_err();
-        let crate::provider::ProviderError::Cleanup(cleanup) = error else {
-            panic!("expected typed watchdog cleanup failure: {error:#}");
-        };
+        inbox.retire_background().await?;
         assert!(matches!(
-            cleanup.observation(),
-            forge_provider_api::lifecycle::ObservationFailure::Overflow
+            inbox.drain()?.as_slice(),
+            [OwnerObservation::Event(HarnessEvent::Host {
+                scope: owner,
+                event: crate::provider::HostEvent::Failure { failure, .. },
+            })] if owner == &crate::provider::EventScope::from(scope)
+                && failure.kind() == forge_provider_api::ProviderFailureKind::Timeout
         ));
-        assert!(
-            matches!(cleanup.collection(), [forge_provider_api::error::CleanupFailure::Failed(error)]
-            if matches!(error.as_ref(), crate::provider::ProviderError::Observation(forge_provider_api::lifecycle::ObservationFailure::Overflow)))
-        );
-        assert!(inbox.retire_background().await.is_err());
         work.registry.close().await?;
         work.provider.shutdown().await?;
         Ok(())

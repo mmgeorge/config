@@ -1398,36 +1398,3 @@ impl SettingsStore {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod test {
-    use super::*;
-
-    #[test]
-    fn configuration_commit_rolls_back_settings_when_host_fails() -> Result<()> {
-        let fixture = tempfile::tempdir()?;
-        let mut store = SettingsStore::open(fixture.path())?;
-        let expected = store.get("workspace", "session", "mock")?.revision;
-        let patch = PortableSettings {
-            status_thoughts: Some(true),
-            ..Default::default()
-        };
-        let result = store.commit_configuration(
-            Some(expected),
-            SettingTarget {
-                scope: SettingScope::Session,
-                workspace: "workspace",
-                session: "session",
-            },
-            Some(&patch),
-            None,
-            None,
-            || -> Result<()> { anyhow::bail!("host failed") },
-        );
-        assert!(result.is_err());
-        let after = store.get("workspace", "session", "mock")?;
-        assert_eq!(after.revision, expected);
-        assert_ne!(after.desired.status_thoughts, Some(true));
-        Ok(())
-    }
-}

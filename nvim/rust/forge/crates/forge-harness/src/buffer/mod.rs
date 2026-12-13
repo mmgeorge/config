@@ -3,8 +3,6 @@ pub(crate) use forge_buffer::check_display;
 mod duration;
 mod layout;
 pub(crate) use forge_transcript::message;
-#[cfg(test)]
-mod message_tests;
 pub(crate) use forge_transcript::nodes;
 pub mod projection;
 mod question;

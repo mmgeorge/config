@@ -17,7 +17,6 @@ struct BoundarySteeringProvider {
     continuation_accept: Arc<tokio::sync::Semaphore>,
     continuation_release: Arc<tokio::sync::Semaphore>,
     input: Arc<std::sync::Mutex<Vec<String>>>,
-    steered: Arc<std::sync::Mutex<Vec<forge_provider_api::CoveredInput>>>,
     fail_response: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -32,7 +31,6 @@ impl BoundarySteeringProvider {
             continuation_accept: Arc::new(tokio::sync::Semaphore::new(0)),
             continuation_release: Arc::new(tokio::sync::Semaphore::new(0)),
             input: Default::default(),
-            steered: Default::default(),
             fail_response: Default::default(),
         }
     }
@@ -94,7 +92,6 @@ impl BoundarySteeringProvider {
         let initial_release = self.initial_release.clone();
         let continuation_release = self.continuation_release.clone();
         let input = self.input.clone();
-        let steered = self.steered.clone();
         let fail_response = self.fail_response.clone();
         let native_steer = capability.native_steer;
         let provider = crate::provider::test_support::EventFixtureProvider::new(
@@ -104,7 +101,6 @@ impl BoundarySteeringProvider {
                 let initial_release = initial_release.clone();
                 let continuation_release = continuation_release.clone();
                 let input = input.clone();
-                let steered = steered.clone();
                 let fail_response = fail_response.clone();
 
                 async move {
@@ -167,16 +163,11 @@ impl BoundarySteeringProvider {
                             stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
                         }
                     };
-                    let native_outcome = outcome;
-                    let native_completed_at_ms = 1;
-
-                    let mut coverage = request.input_coverage();
-                    coverage.extend(steered.lock().unwrap().iter().cloned());
                     Ok(forge_provider_api::TurnResult::new(
-                        native_outcome,
-                        native_completed_at_ms,
+                        outcome,
+                        1,
                         None,
-                        coverage,
+                        request.input_coverage(),
                         Vec::new(),
                         None,
                     )
@@ -207,7 +198,8 @@ impl BoundarySteeringProvider {
         })
     }
 }
-/// A deferred check remains a structured result when the next native turn receives it.
+
+/// A declined user steer stays prepared. A check can be accepted only after the next dispatch.
 #[tokio::test]
 async fn deferred_check_steering_preserves_its_typed_input() -> Result<()> {
     assert_deferred_steering_delivery(ProviderInput::from_user_text("boundary correction")).await?;
@@ -354,7 +346,7 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
         let ordinary = matches!(input.turn().kind(), forge_provider_api::forge::TurnKind::UserMessage { .. });
         let submission = journal.prepare_input(&catalog, input, provider_id, Some("boundary-message".into()))?;
         let mut steering = Box::pin(lane.steer(crate::provider::SteeringInput::User {
-            text: label.clone(), attachments: Vec::new(), submission: Some(submission.clone()),
+            text: label, attachments: Vec::new(), submission: Some(submission.clone()),
         }));
         assert!(futures_util::poll!(steering.as_mut()).is_pending());
         tokio::select! {
@@ -363,25 +355,12 @@ async fn assert_deferred_steering_delivery(input: ProviderInput) -> Result<()> {
         }
         provider.initial_release.add_permits(1);
         if ordinary {
-            let (mut broker, result) = running.await?;
+            let (_, result) = running.await?;
             result?;
             let error = steering.await.expect_err("ordinary steer was dispatched in the closing exchange");
             assert!(matches!(error.downcast_ref::<crate::provider::ProviderError>(), Some(crate::provider::ProviderError::NotConsumed)));
             assert_eq!(submission.record()?.delivery, crate::provider::submission::SendAttemptState::Prepared);
             assert_eq!(*provider.input.lock().unwrap(), ["initial request"]);
-            provider.continuation_accept.add_permits(1);
-            provider.continuation_release.add_permits(1);
-            broker.run_interaction(ProviderInput::from_user_text(label.clone()), PromptMode::Chat, Some(ExchangeAdmission::chat(label.clone()))).await?;
-            let exchanges = broker.store.list_exchange(&broker.session.id)?;
-            let [original, follow_up] = exchanges.as_slice() else {
-                panic!("expected separate original and follow-up exchanges");
-            };
-            assert_ne!(original.id, follow_up.id);
-            assert_eq!(original.turn.len(), 1);
-            assert_eq!(follow_up.turn.len(), 1);
-            assert_eq!(original.prompt, "initial request");
-            assert_eq!(follow_up.prompt, label);
-            assert_eq!(follow_up.response().unwrap().1.text(), format!("handled {wire_input}"));
             return Ok(());
         }
         tokio::select! {

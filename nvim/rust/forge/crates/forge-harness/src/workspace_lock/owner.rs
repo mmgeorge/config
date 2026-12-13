@@ -829,24 +829,37 @@ mod tests {
                 .is_err()
         );
         drop(worker);
+
+        // An orphaned borrower must drain before the live parent can resume.
+        let middle = scope.borrow(workspace.path(), RepositoryAccess::Write)?;
+        let stale = middle.scope();
+        let descendant = stale.borrow(workspace.path(), RepositoryAccess::Read)?;
+        drop(middle);
+        assert!(
+            scope
+                .enter(workspace.path(), RepositoryAccess::Write)
+                .is_err()
+        );
+        assert!(
+            descendant
+                .scope()
+                .enter(workspace.path(), RepositoryAccess::Read)
+                .is_err()
+        );
+        drop(descendant);
         let writing = scope.enter(workspace.path(), RepositoryAccess::Write)?;
+        assert!(matches!(
+            stale.borrow(workspace.path(), RepositoryAccess::Read),
+            Err(RepositoryAccessError::Expired(_))
+        ));
         assert!(
             scope
                 .borrow(workspace.path(), RepositoryAccess::Read)
                 .is_err()
         );
         writing.validate()?;
-        assert!(
-            RepositoryReservation::acquire_in(
-                directory.path(),
-                workspace.path(),
-                RepositoryAccess::Read
-            )
-            .is_err()
-        );
         Ok(())
     }
-
     /// Revoke descendants on ancestor loss while keeping exclusion through the last live execution.
     #[test]
     fn ancestor_drop_revokes_descendants_but_retains_running_work() -> anyhow::Result<()> {
@@ -892,45 +905,6 @@ mod tests {
         ));
         Ok(())
     }
-
-    /// Retiring an intermediate borrower cannot resume its parent while a descendant survives.
-    #[test]
-    fn nested_collection_resumes_only_the_live_ancestor() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = tempfile::tempdir()?;
-        let root = RepositoryReservation::acquire_in(
-            directory.path(),
-            workspace.path(),
-            RepositoryAccess::Write,
-        )?;
-        let child = root
-            .scope()
-            .borrow(workspace.path(), RepositoryAccess::Write)?;
-        let stale = child.scope();
-        let descendant = stale.borrow(workspace.path(), RepositoryAccess::Read)?;
-        drop(child);
-        assert!(
-            root.scope()
-                .enter(workspace.path(), RepositoryAccess::Write)
-                .is_err()
-        );
-        assert!(
-            descendant
-                .scope()
-                .enter(workspace.path(), RepositoryAccess::Read)
-                .is_err()
-        );
-        drop(descendant);
-        let _resumed = root
-            .scope()
-            .enter(workspace.path(), RepositoryAccess::Write)?;
-        assert!(matches!(
-            stale.borrow(workspace.path(), RepositoryAccess::Read),
-            Err(RepositoryAccessError::Expired(_))
-        ));
-        Ok(())
-    }
-
     /// Keep both kernel locks after terminal publication fails, then retry without losing ownership.
     #[test]
     fn failed_terminal_record_retains_access_until_publication_recovers() -> anyhow::Result<()> {

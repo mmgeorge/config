@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+forge-harness-storage = { workspace = true }
+rusqlite = { workspace = true }
 forge-test-support = { workspace = true }
 forge-harness = { workspace = true }
 forge-harness-service = { workspace = true }

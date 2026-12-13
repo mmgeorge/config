@@ -466,6 +466,3 @@ fn range(row: &Row<'_>, stream_column: &str, end_column: &str) -> Result<Option<
         _ => bail!("saved range has incomplete fields {stream_column} and {end_column}"),
     }
 }
-
-#[cfg(test)]
-mod tests;

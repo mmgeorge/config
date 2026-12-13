@@ -1,9 +1,7 @@
-use super::{Context, Duration, EventFixtureProvider, Result, descriptor, json, settled};
+use super::{Context, Duration, Result, descriptor, json, normal_completion, settled};
 use forge_harness::{exchange::ExchangeState, session::SessionStore};
 use forge_provider_api::testing::{TestMessageContent, TestPromptStep, TestToolEvent};
-use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
 use forge_test::provider::{
-    native_result,
     step::{barrier, commentary, response},
 };
 
@@ -20,21 +18,11 @@ fn editor_exit_that_outlives_the_host_reopens_cancelled() -> Result<()> {
         let mut test = forge_test::Test::new().state(state.clone()).await?;
         test.client.provider(&test.session).hold_interrupt().await?;
         test.client.hold_turn(&test.session).await?;
-        let pending = async {
-            loop {
-                if let Some(exchange) = test.store.list_exchange(&test.session)?.pop()
-                    && exchange.cancellation_requested
-                {
-                    return Ok::<_, anyhow::Error>(exchange.id);
-                }
-                tokio::task::yield_now().await;
-            }
-        };
         let id = tokio::select! {
             result = test.client.service.sessions.shutdown(Duration::from_secs(5)) => {
                 anyhow::bail!("shutdown finished before host loss: {result:?}")
             }
-            id = pending => id?,
+            id = super::pending_cancellation(&test) => id?,
         };
         Ok::<_, anyhow::Error>((test.session, id))
     })?;
@@ -73,37 +61,34 @@ async fn interrupt_timeout_warns_then_restarts_while_status_tracks_new_input() -
         test.store.list_exchange(session)?[0].state(),
         ExchangeState::Cancelled
     );
-    let status = client
-        .call(Some(session), "session.active.state.get", json!({}))
-        .await?;
+    let status = client.state(session).await?;
     assert_eq!(status["status"]["kind"], "idle", "{status}");
     client
         .submit(session, "after", "Run this after Stop")
         .await?;
-    let status = client
-        .call(Some(session), "session.active.state.get", json!({}))
-        .await?;
+    let status = client.state(session).await?;
     assert_eq!(status["status"]["kind"], "working", "{status}");
     assert!(started.elapsed() < Duration::from_secs(5));
     for code in ["stop_interrupt_slow", "stop_interrupt_timeout"] {
-        loop {
-            let frame = client.frame().await?;
-            let payload = &frame["payload"];
-            assert_ne!(payload["status"]["kind"], "stopping");
-            if frame["event"] == "provider_event" && payload["kind"] == "error" {
-                assert_eq!(payload["code"], code, "{payload}");
-                assert_eq!(
-                    payload["data"]["severity"] == "error",
-                    code == "stop_interrupt_timeout"
-                );
-                break;
-            }
-        }
+        let event = next_interrupt_notice(client).await?;
+        assert_eq!(event["code"], code, "{event}");
+        assert_eq!(event["data"]["severity"] == "error", code == "stop_interrupt_timeout", "{event}");
     }
     tokio::time::sleep(Duration::from_secs(30)).await;
     let exchanges = settled(&test.store, session, 2).await?;
     assert_eq!(exchanges[1].state(), ExchangeState::Complete);
     test.shutdown().await
+}
+
+async fn next_interrupt_notice(client: &mut super::Client) -> Result<serde_json::Value> {
+    loop {
+        let frame = client.frame().await?;
+        let payload = &frame["payload"];
+        assert_ne!(payload["status"]["kind"], "stopping");
+        if frame["event"] == "provider_event" && payload["kind"] == "error" {
+            return Ok(payload.clone());
+        }
+    }
 }
 
 /// Stop discards unsent drafts but keeps a dispatched opening, even with a late acknowledgment.
@@ -125,20 +110,6 @@ async fn stop_discards_drafts_and_preserves_a_dispatched_opening_once() -> Resul
     assert_eq!(stopped["input"]["messages"], json!([]), "{stopped}");
     let repeated = client.stop(session, "opening-stop").await?;
     assert_eq!(repeated["sequence"], stopped["sequence"]);
-    // Stop answers before native collection. Configuration waits for the
-    // previous turn to release its binding, so the next Stop targets idle input.
-    client
-        .call(
-            Some(session),
-            "session.active.configure",
-            json!({"effort":"high"}),
-        )
-        .await?;
-    client
-        .queue(session, "idle-draft", "Also discard this")
-        .await?;
-    let idle = client.stop(session, "idle-stop").await?;
-    assert_eq!(idle["input"]["messages"], json!([]), "{idle}");
     client.submit(session, "next", "Only this prompt").await?;
     let exchanges = settled(&test.store, session, 2).await?;
     assert_eq!(exchanges[0].input_message_id.as_deref(), Some("opening"));
@@ -148,29 +119,43 @@ async fn stop_discards_drafts_and_preserves_a_dispatched_opening_once() -> Resul
     test.shutdown().await
 }
 
+#[tokio::test]
+async fn stop_clears_idle_drafts_without_starting_a_turn() -> Result<()> {
+    let mut test = forge_test::Test::new().await?;
+    test.client.hold_turn(&test.session).await?;
+    test.client.stop(&test.session, "suspend").await?;
+    // Configuration waits for native collection before we exercise Stop while idle.
+    test.client.call(Some(&test.session), "session.active.configure", json!({"effort":"high"})).await?;
+    test.queue("Discard this").await?;
+    let idle = test.client.stop(&test.session, "idle-stop").await?;
+    assert_eq!(idle["input"]["messages"], json!([]), "{idle}");
+    assert_eq!(test.store.list_exchange(&test.session)?.len(), 1);
+    test.shutdown().await
+}
+
+async fn hold_after(
+    client: &mut super::Client,
+    session: &str,
+    id: &str,
+    steps: impl IntoIterator<Item = TestPromptStep>,
+) -> Result<()> {
+    client.provider(session).turn(steps.into_iter().chain([barrier(id)])).await?;
+    client.submit(session, id, "Work on this").await?;
+    client.wait(session, id).await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn stop_removes_only_unclassified_streamed_prose() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
     let session = &test.session;
     let client = &mut test.client;
-    client
-        .provider(session)
-        .turn([
-            commentary("Commentary before the reply"),
-            TestPromptStep::UnclassifiedMessageStart {
-                item: "draft".into(),
-                text: "The reply starts".into(),
-            },
-            TestPromptStep::MessageDelta {
-                item: "draft".into(),
-                text: " and stops mid-wo".into(),
-            },
-            barrier("streaming"),
-        ])
-        .await?;
-    client.submit(session, "stream", "Answer at length").await?;
-    client.wait(session, "streaming").await?;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    hold_after(client, session, "stream", [
+        commentary("Commentary before the reply"),
+        TestPromptStep::UnclassifiedMessageStart { item: "draft".into(), text: "The reply starts".into() },
+        TestPromptStep::MessageDelta { item: "draft".into(), text: " and stops mid-wo".into() },
+    ]).await?;
     let live = client.transcript(session).await?;
     assert!(live.contains("stops mid-wo"), "{live}");
     client.stop(session, "stop-stream").await?;
@@ -191,12 +176,10 @@ async fn stop_removes_only_unclassified_streamed_prose() -> Result<()> {
     test.shutdown().await
 }
 
-/// Script an answered turn with an optional command before the barrier.
-fn answering_steps(ran_command: bool, hold: &str) -> Result<Vec<TestPromptStep>> {
-    let mut steps = vec![response("Running")];
-    if ran_command {
-        let id = forge_provider_api::ItemId::new("ran-command")?;
-        steps.extend([
+fn answered_command() -> Result<Vec<TestPromptStep>> {
+    let id = forge_provider_api::ItemId::new("ran-command")?;
+    Ok(vec![
+        response("Running"),
             TestPromptStep::ToolEvent {
                 id: id.clone(),
                 event: TestToolEvent::Announced {
@@ -224,10 +207,7 @@ fn answering_steps(ran_command: bool, hold: &str) -> Result<Vec<TestPromptStep>>
                     outcome: forge_provider_api::ToolOutcome::Succeeded,
                 },
             },
-        ]);
-    }
-    steps.push(barrier(hold));
-    Ok(steps)
+    ])
 }
 
 #[tokio::test(start_paused = true)]
@@ -235,94 +215,39 @@ async fn stopping_a_command_then_an_unanswered_steer_keeps_the_same_conversation
     let mut test = forge_test::Test::new().await?;
     let session = &test.session;
     let client = &mut test.client;
-    let mut provider = None;
-    for (id, command) in [("shell", true), ("follow", false)] {
-        client
-            .provider(session)
-            .turn(answering_steps(command, id)?)
-            .await?;
-        client.submit(session, id, "Work on this").await?;
-        client.wait(session, id).await?;
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        if command {
-            provider = test
-                .store
-                .load_session(session)?
-                .context("session missing")?
-                .provider_session_id;
-            assert!(provider.is_some());
-        } else {
-            client.provider(session).hold_steer().await?;
-            client
-                .submit(session, "held-steer", "Change course")
-                .await?;
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        let stopped = client.stop(session, &format!("cancel-{id}")).await?;
-        assert_eq!(stopped["input"]["messages"], json!([]), "{stopped}");
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    let provider_id = || -> Result<_> {
+        test.store.load_session(session)?.context("session missing")?
+            .provider_session_id.context("provider missing")
+    };
+    hold_after(client, session, "shell", answered_command()?).await?;
+    let provider = provider_id()?;
+    let first = client.stop(session, "cancel-shell").await?;
+    assert_eq!(first["input"]["messages"], json!([]), "{first}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    hold_after(client, session, "follow", [response("Running")]).await?;
+    client.provider(session).hold_steer().await?;
+    client.submit(session, "held-steer", "Change course").await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let stopped = client.stop(session, "cancel-follow").await?;
+    assert_eq!(stopped["input"]["messages"], json!([]), "{stopped}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
     client.submit(session, "after", "Run this").await?;
     let exchanges = settled(&test.store, session, 3).await?;
     assert_eq!(exchanges[0].state(), ExchangeState::Cancelled);
     assert_eq!(exchanges[1].state(), ExchangeState::Cancelled);
     assert_eq!(exchanges[2].state(), ExchangeState::Complete);
-    assert_eq!(
-        test.store
-            .load_session(session)?
-            .context("session missing")?
-            .provider_session_id,
-        provider
-    );
+    assert_eq!(provider_id()?, provider);
     test.shutdown().await
 }
 
 #[tokio::test(start_paused = true)]
 async fn stop_releases_a_refused_steer_after_the_next_explicit_prompt() -> Result<()> {
-    let providers = crate::MockProvider::default();
-    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
-    let (refused, mut refusals) = tokio::sync::mpsc::unbounded_channel();
-    let native =
-        EventFixtureProvider::new(descriptor(), move |request, _sink, start, mut cancelled| {
-            let started = started.clone();
-            async move {
-                start.observed(1).await?;
-                let held = request.input.user_input().is_some_and(|input| {
-                    matches!(input, forge_provider_api::PromptInput::Text(text) if text == "Held")
-                });
-                let _ = started.send(());
-                if !held {
-                    return Ok(native_result(
-                        &request,
-                        TurnOutcome::Completed {
-                            stop_reason: TurnCompletionReason::Normal,
-                        },
-                    ));
-                }
-                // A killed provider reports nothing further.
-                while !*cancelled.borrow() {
-                    cancelled
-                        .changed()
-                        .await
-                        .map_err(|_| forge_provider_api::ProviderError::Cancelled)?;
-                }
-                Ok(native_result(&request, TurnOutcome::Interrupted))
-            }
-        });
-    native.with_steering(move |_| {
-        let refused = refused.clone();
-        async move {
-            let _ = refused.send(());
-            Err(forge_provider_api::ProviderError::NotConsumed)
-        }
-    });
-
-    providers.session(crate::with_models(native)?);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    let (mut test, mut turns, mut refusals) = super::refused_steer().await?;
     let session = &test.session;
     let client = &mut test.client;
     client.submit(session, "held", "Held").await?;
-    starts.recv().await.context("opening never started")?;
+    let _held = turns.recv().await.context("opening never started")?;
     tokio::time::sleep(Duration::from_secs(1)).await;
     client.submit(session, "refused", "Refused steer").await?;
     refusals.recv().await.context("steer never offered")?;
@@ -339,7 +264,9 @@ async fn stop_releases_a_refused_steer_after_the_next_explicit_prompt() -> Resul
         "{stopped}"
     );
     client.submit(session, "after", "After").await?;
-    tokio::time::sleep(Duration::from_secs(30)).await;
+    for _ in 0..2 {
+        turns.recv().await.context("missing follow-up")?.finish(normal_completion())?;
+    }
     let exchanges = settled(&test.store, session, 3).await?;
     let order: Vec<_> = exchanges
         .iter()
@@ -359,15 +286,13 @@ async fn prompt_submitted_behind_stop_uses_the_pre_stop_control_revision() -> Re
         .call(Some(session), "session.active.input.get", json!({}))
         .await?;
     let mut sender = client.observer();
-    let (stopped, receipt) = tokio::join!(
+    let (_, receipt) = tokio::try_join!(
         client.stop(session, "stop"),
         sender.call(Some(session), "session.active.input.apply", json!({
             "id":"behind", "control_revision":queue["control_revision"], "after_control":"stop",
             "action":{"kind":"submit","message":{"id":"behind","text":"Run next","intent":"auto","attachments":[]}}
         }))
-    );
-    stopped?;
-    let receipt = receipt?;
+    )?;
     assert!(receipt["error"].is_null(), "{receipt}");
     let exchanges = settled(&test.store, session, 2).await?;
     assert_eq!(exchanges[0].state(), ExchangeState::Cancelled);
@@ -378,94 +303,11 @@ async fn prompt_submitted_behind_stop_uses_the_pre_stop_control_revision() -> Re
 
 #[tokio::test(start_paused = true)]
 async fn stop_records_a_late_steering_echo_without_returning_an_extra_draft() -> Result<()> {
-    let providers = crate::MockProvider::default();
-    use std::sync::Arc;
-    let (echo_sent, mut echoes) = tokio::sync::mpsc::unbounded_channel();
-    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
-    let (steering, mut sends) = tokio::sync::mpsc::unbounded_channel();
-    let coverage = Arc::new(std::sync::Mutex::new(
-        Vec::<forge_provider_api::CoveredInput>::new(),
-    ));
-    let covered = coverage.clone();
     let mut descriptor = descriptor();
-    // This fixture implements native interruption and leaves the stopped exchange in history.
     descriptor.capability.native_conversation_rewind = false;
-    let native =
-        EventFixtureProvider::new(descriptor, move |request, sink, start, mut cancelled| {
-            let started = started.clone();
-            let covered = covered.clone();
-            let echo_sent = echo_sent.clone();
-            async move {
-                start.observed(1).await?;
-                let _ = started.send(request.scope.exchange_id.clone());
-                let _ = cancelled.wait_for(|cancelled| *cancelled).await;
-                let steered = std::mem::take(&mut *covered.lock().unwrap());
-                {
-                    let receipt = steered
-                        .first()
-                        .expect("acknowledged steer")
-                        .submission_id()
-                        .clone();
-                    let echo = forge_provider_api::ProviderEvent::Item {
-                        thread_id: request.thread_id.clone(),
-                        turn_id: request.turn_id.clone(),
-                        item_id: forge_provider_api::ItemId::new("late-user-steer")?,
-                        event: forge_provider_api::ItemEvent::Started(
-                            forge_provider_api::ItemStart::UserMessage(
-                                forge_provider_api::UserMessageStart {
-                                    text: "Unread steer".into(),
-                                    submission_id: Some(receipt),
-                                },
-                            ),
-                        ),
-                    };
-                    sink.send_wait(forge_test::provider::activity(echo)?)
-                        .await?;
-                    let _ = echo_sent.send(());
-                }
-                let mut input = request.input_coverage();
-                input.extend(steered);
-                Ok(forge_provider_api::TurnResult::new(
-                    forge_provider_api::turn::TurnOutcome::Interrupted,
-                    2,
-                    None,
-                    input,
-                    Vec::new(),
-                    None,
-                )
-                .expect("fixture coverage"))
-            }
-        });
-
-    native.with_steering(move |request| {
-        let coverage = coverage.clone();
-        let steering = steering.clone();
-        async move {
-            let receipt = request.delivery.receipt().expect("steering receipt");
-            coverage
-                .lock()
-                .unwrap()
-                .push(forge_provider_api::CoveredInput::new(
-                    receipt.id().clone(),
-                    receipt.attempt_id()?,
-                ));
-            let _ = steering.send(());
-            Ok(())
-        }
-    });
-    providers.session(crate::with_models(native)?);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    let super::EchoOnInterrupt { mut test, mut echoes, .. } = super::echo_on_interrupt(descriptor).await?;
     let session = &test.session;
-    let client = &mut test.client;
-    client.submit(session, "opening", "Opening prompt").await?;
-    starts.recv().await.context("opening never arrived")?;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    client
-        .submit(session, "unread-steer", "Unread steer")
-        .await?;
-    sends.recv().await.context("steer never arrived")?;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let stopped = client.stop(session, "stop-before-echo").await?;
+    let stopped = test.client.stop(session, "stop-before-echo").await?;
     assert!(stopped["restored_drafts"].is_null(), "{stopped}");
     assert_eq!(stopped["input"]["messages"], json!([]), "{stopped}");
     echoes.recv().await.context("provider never echoed")?;
@@ -473,7 +315,7 @@ async fn stop_records_a_late_steering_echo_without_returning_an_extra_draft() ->
     let exchanges = settled(&test.store, session, 1).await?;
     assert!(
         exchanges[0]
-            .input_node("unread-steer")
+            .input_node("echoed-steer")
             .is_some_and(|input| input.consumption.is_consumed())
     );
     test.shutdown().await
@@ -512,9 +354,7 @@ async fn reconnect_and_stop_replay_preserve_new_drafts_until_explicit_resume() -
     let session = &test.session;
     let client = &mut test.client;
     client.hold_turn(session).await?;
-    let initial = client
-        .call(Some(session), "session.active.state.get", json!({}))
-        .await?;
+    let initial = client.state(session).await?;
     let stopped = client.stop(session, "stop").await?;
     let queued = client
         .queue(session, "after", "Queued before scope changed")
@@ -524,15 +364,11 @@ async fn reconnect_and_stop_replay_preserve_new_drafts_until_explicit_resume() -
         .call(
             Some(session),
             "session.active.permission.set",
-            json!({
-                "operation_id":"before-dispatch","change":{"kind":"toggle_write_enabled"}
-            }),
+            super::permission::toggle_write(),
         )
         .await?;
     let mut reconnected = client.observer();
-    let current = reconnected
-        .call(Some(session), "session.active.state.get", json!({}))
-        .await?;
+    let current = reconnected.state(session).await?;
     assert_eq!(current["input"], queued);
     assert_eq!(
         current["live_publication"]["epoch"],
@@ -560,25 +396,12 @@ async fn stop_after_reasoning_retains_the_opening_and_session_settings() -> Resu
     let mut test = forge_test::Test::new().await?;
     let session = &test.session;
     let client = &mut test.client;
-    client
-        .provider(session)
-        .turn([
-            TestPromptStep::Message {
-                content: TestMessageContent::Reasoning(forge_provider_api::ReasoningKind::Summary),
-                text: "Considering the evidence".into(),
-            },
-            barrier("reasoning"),
-        ])
-        .await?;
-    client
-        .submit(session, "reasoning", "Investigate this")
-        .await?;
-    client.wait(session, "reasoning").await?;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    client
-        .call(
-            Some(session),
-            "session.active.configure",
+    let reasoning = TestPromptStep::Message {
+        content: TestMessageContent::Reasoning(forge_provider_api::ReasoningKind::Summary),
+        text: "Considering the evidence".into(),
+    };
+    hold_after(client, session, "reasoning", [reasoning]).await?;
+    client.call(Some(session), "session.active.configure",
             json!({
                 "tool_timeout":{"amount":43,"unit":"s"},"approval_timeout":{"amount":45,"unit":"s"}
             }),

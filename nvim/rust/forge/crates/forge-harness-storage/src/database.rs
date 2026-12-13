@@ -15,6 +15,21 @@ pub enum DatabaseError {
     Initialization(#[source] anyhow::Error),
 }
 
+/// Create independent history for a single owner without a state directory.
+///
+/// The connection owns only the history schema. Settings, checkpoint files,
+/// runtime leases and pooled readers all require a persistent root.
+pub fn in_memory() -> Result<Connection, DatabaseError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "isolated history has a single owner and no writer pool"
+    )]
+    let mut connection = Connection::open_in_memory()?;
+    configure(&connection)?;
+    super::schema::initialize(&mut connection).map_err(DatabaseError::Initialization)?;
+    Ok(connection)
+}
+
 /// Keep the state version alive until SQLite closes.
 pub struct HistoryConnection {
     connection: Connection,
@@ -168,8 +183,12 @@ fn connection_open(path: &Path, flags: OpenFlags) -> Result<Connection, rusqlite
         reason = "this is the one place a history connection is opened"
     )]
     let connection = Connection::open_with_flags(path, flags)?;
+    configure(&connection)?;
+    Ok(connection)
+}
+
+fn configure(connection: &Connection) -> Result<(), rusqlite::Error> {
     connection.busy_timeout(BUSY_TIMEOUT)?;
     connection.pragma_update(None, "synchronous", "FULL")?;
-    connection.pragma_update(None, "foreign_keys", "ON")?;
-    Ok(connection)
+    connection.pragma_update(None, "foreign_keys", "ON")
 }

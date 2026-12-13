@@ -296,87 +296,9 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
 /// The old turn confirms the pending steer during cancellation, leaving nothing to resend.
 #[tokio::test(start_paused = true)]
 async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Result<()> {
-    let providers = crate::MockProvider::default();
-    use forge_provider_api::{
-        CoveredInput, ItemEvent, ItemId, ItemStart, ProviderEvent, UserMessageStart,
-    };
-    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
-    let (received, mut steers) = tokio::sync::mpsc::unbounded_channel();
-    let receipt = Arc::new(std::sync::Mutex::new(None::<CoveredInput>));
-    let pending = receipt.clone();
-    let first = std::sync::atomic::AtomicBool::new(true);
-    let native =
-        EventFixtureProvider::new(descriptor(), move |request, sink, start, mut cancelled| {
-            let started = started.clone();
-            let pending = pending.clone();
-            let opening = first.swap(false, Ordering::AcqRel);
-            async move {
-                start.observed(1).await?;
-                let _ = started.send(request.clone());
-                if !opening {
-                    return Ok(native_result(
-                        &request,
-                        TurnOutcome::Completed {
-                            stop_reason: TurnCompletionReason::Normal,
-                        },
-                    ));
-                }
-                let _ = cancelled.wait_for(|flag| *flag).await;
-                let accepted = pending
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .expect("steer reached native turn");
-                sink.send_wait(forge_test::provider::activity(ProviderEvent::Item {
-                    thread_id: request.thread_id.clone(),
-                    turn_id: request.turn_id.clone(),
-                    item_id: ItemId::new("echo")?,
-                    event: ItemEvent::Started(ItemStart::UserMessage(UserMessageStart {
-                        text: "Use the verified approach".into(),
-                        submission_id: Some(accepted.submission_id().clone()),
-                    })),
-                })?)
-                .await?;
-                let mut inputs = request.input_coverage();
-                inputs.push(accepted);
-                Ok(forge_provider_api::TurnResult::new(
-                    TurnOutcome::Interrupted,
-                    2,
-                    None,
-                    inputs,
-                    Vec::new(),
-                    None,
-                )
-                .expect("opening and steer coverage"))
-            }
-        });
-    native.with_steering(move |request| {
-        let receipt = receipt.clone();
-        let received = received.clone();
-        async move {
-            let delivery = request.delivery.receipt().expect("steer receipt");
-            *receipt.lock().unwrap() = Some(CoveredInput::new(
-                delivery.id().clone(),
-                delivery.attempt_id()?,
-            ));
-            let _ = received.send(());
-            Ok(())
-        }
-    });
-    providers.session(crate::with_models(native)?);
-    let mut test = forge_test::Test::new().provider(providers).await?;
+    let super::EchoOnInterrupt { mut test, opening, mut starts, .. } = super::echo_on_interrupt(descriptor()).await?;
     let session = &test.session;
-    let client = &mut test.client;
-    client.submit(session, "opening", "Opening request").await?;
-    let opening = starts.recv().await.context("opening did not start")?;
-    client
-        .submit(session, "echoed-steer", "Use the verified approach")
-        .await?;
-    steers.recv().await.context("steer never arrived")?;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    client
-        .call(Some(session), "session.active.turn.interrupt", json!({}))
-        .await?;
+    test.client.call(Some(session), "session.active.turn.interrupt", json!({})).await?;
     let replacement = starts
         .recv()
         .await

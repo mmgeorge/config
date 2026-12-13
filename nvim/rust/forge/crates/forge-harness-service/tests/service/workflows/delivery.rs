@@ -3,7 +3,7 @@ use forge_provider_api::{ProviderFailureKind, testing::TestPromptTerminal};
 use forge_test::provider::step;
 
 #[tokio::test]
-async fn idle_interrupt_keeps_input_unchanged_and_permission_replays_are_idempotent() -> Result<()>
+async fn idle_interrupt_keeps_input_unchanged() -> Result<()>
 {
     let mut test = Test::new().await?;
     let before = test.client.state(&test.session).await?;
@@ -20,6 +20,13 @@ async fn idle_interrupt_keeps_input_unchanged_and_permission_replays_are_idempot
     let idle = test.client.state(&test.session).await?;
     assert_eq!(idle["status"]["kind"], "idle");
     assert_eq!(idle["input"]["messages"], before["input"]["messages"]);
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn permission_replays_are_idempotent() -> Result<()> {
+    let mut test = Test::new().await?;
+    let before = test.client.state(&test.session).await?;
     let initial = &before["session"]["access"]["write_access"];
     for (operation, changed) in [("first", true), ("second", false), ("first", false)] {
         test.client
@@ -81,6 +88,19 @@ async fn usage_and_context_inspection_leave_the_live_prompt_alone() -> Result<()
     test.shutdown().await
 }
 
+async fn failed_input(test: &mut Test, id: &str) -> Result<Value> {
+    loop {
+        let state = test.client.state(&test.session).await?;
+        if state["status"]["kind"] == "idle"
+            && let Some(message) = state["input"]["messages"].as_array().unwrap()
+                .iter().find(|m| m["id"] == id && m["delivery"] == "failed")
+        {
+            return Ok(message.clone());
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 #[tokio::test]
 async fn retry_after_pre_dispatch_failure_keeps_one_authored_prompt() -> Result<()> {
     let mut test = Test::new().await?;
@@ -91,47 +111,17 @@ async fn retry_after_pre_dispatch_failure_keeps_one_authored_prompt() -> Result<
             TestPromptTerminal::RejectedBeforeDispatch(ProviderFailureKind::Timeout),
         )
         .await?;
-    test.client
-        .call(
-            Some(&test.session),
-            "session.active.input.apply",
-            json!({
-                "id":"queue-retry","action":{"kind":"submit","message":{
-                    "id":"retry-message","text":"Try once more","intent":"queue","attachments":[]
-                }}
-            }),
-        )
-        .await?;
+    test.client.queue(&test.session, "retry-message", "Try once more").await?;
     test.client.release(&test.session, &hold).await?;
-    let failed = loop {
-        let state = test.client.state(&test.session).await?;
-        if let Some(message) = state["input"]["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["id"] == "retry-message" && m["delivery"] == "failed")
-            && state["status"]["kind"] == "idle"
-        {
-            break message.clone();
-        }
-        tokio::task::yield_now().await;
-    };
+    let failed = failed_input(&mut test, "retry-message").await?;
     assert!(
         failed.to_string().to_lowercase().contains("timeout"),
         "{failed}"
     );
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "verify the retry keeps the authored prompt record"
-    )]
-    let database = forge_harness_storage::database::HistoryConnection::read_only(
-        &test.state.path().join("data"),
-    )?;
-    let authored: i64 = database.query_row(
-        "SELECT MAX(id) FROM prompt WHERE session_id = ?1",
-        [&test.session],
-        |row| row.get(0),
-    )?;
+    let authored = test
+        .store
+        .latest_prompt_id(&test.session)?
+        .context("missing authored prompt after dispatch failure")?;
     let retry = json!({"id":"retry","action":{"kind":"retry","id":"retry-message","revision":failed["revision"]}});
     for _ in 0..2 {
         let response = test
@@ -151,10 +141,16 @@ async fn retry_after_pre_dispatch_failure_keeps_one_authored_prompt() -> Result<
         }
         tokio::task::yield_now().await;
     }
-    let delivered: (usize,i64) = database.query_row(
-        "SELECT count(*), MAX(opening_prompt_id) FROM exchange WHERE session_id=?1 AND opening_input_id='retry-message' AND state=3",
-        [&test.session], |row| Ok((row.get(0)?,row.get(1)?)))?;
-    assert_eq!(delivered, (1, authored));
+    let exchanges = test.store.list_exchange(&test.session)?;
+    // The rejected attempt also owns a history row for this input.
+    let mut deliveries = exchanges.iter().filter(|exchange| {
+        exchange.input_message_id.as_deref() == Some("retry-message")
+            && exchange.state() == ExchangeState::Complete
+    });
+    let delivered = deliveries.next().context("missing retried exchange")?;
+    assert_eq!(test.store.opening_prompt_id(&delivered.id)?, Some(authored));
+    assert!(deliveries.next().is_none(), "retry delivered twice");
+    assert_eq!(test.store.latest_prompt_id(&test.session)?, Some(authored));
     test.shutdown().await
 }
 
@@ -178,9 +174,7 @@ async fn steering_a_child_report_continuation_keeps_the_parent_exchange() -> Res
             step::response("Waiting for the child"),
         ])
         .await?;
-    test.client
-        .submit(&test.session, "delegate", "Delegate an inspection")
-        .await?;
+    test.submit("Delegate an inspection").await?;
     test.client.wait(&test.session, "before-delegation").await?;
     let hold = test.client.hold(&test.session).await?;
     test.client
@@ -191,8 +185,9 @@ async fn steering_a_child_report_continuation_keeps_the_parent_exchange() -> Res
         report["prompt"].as_str().unwrap().contains("final_answer"),
         "{report}"
     );
-    for id in ["Name the exported types", "Include source paths"] {
-        test.client.submit(&test.session, id, id).await?;
+    let instructions = ["Name the exported types", "Include source paths"];
+    for text in instructions {
+        test.submit(text).await?;
     }
     loop {
         let queue = test
@@ -213,7 +208,7 @@ async fn steering_a_child_report_continuation_keeps_the_parent_exchange() -> Res
     let exchanges = settled(&test.store, &test.session, 1).await?;
     assert_eq!(exchanges[0].state(), ExchangeState::Complete);
     let content = serde_json::to_string(&exchanges[0])?;
-    for expected in ["Name the exported types", "Include source paths"] {
+    for expected in instructions {
         assert!(content.contains(expected), "{content}");
     }
     test.shutdown().await
@@ -233,23 +228,11 @@ async fn automatic_handoff_never_publishes_idle_between_turns() -> Result<()> {
                 )
                 .await?;
         } else {
-            test.client
-                .submit(&test.session, "first", "Inspect the sources")
-                .await?;
+            test.submit("Inspect the sources").await?;
         }
         test.client.wait(&test.session, &first).await?;
         if !goal {
-            test.client
-                .call(
-                    Some(&test.session),
-                    "session.active.input.apply",
-                    json!({
-                        "id":"queue-next","action":{"kind":"submit","message":{
-                            "id":"next","text":"Read the report","intent":"queue","attachments":[]
-                        }}
-                    }),
-                )
-                .await?;
+            test.queue("Read the report").await?;
         }
         let next = test.client.hold(&test.session).await?;
         // Only publications after the hold reply describe the handoff.

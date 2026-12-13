@@ -12,9 +12,15 @@ use serde_json::json;
 const PLAN_REQUEST: &str = "Add an isolated callable\nKeep the rounding rule.";
 
 pub(super) async fn submit_plan(test: &mut forge_test::Test) -> Result<PlanRecord> {
-    let session = &test.session;
-    let store = &test.store;
-    test.client
+    submit_plan_for(&mut test.client, &test.session, &test.store).await
+}
+
+async fn submit_plan_for(
+    client: &mut super::Client,
+    session: &str,
+    store: &forge_harness::storage::SqliteStore,
+) -> Result<PlanRecord> {
+    client
         .call(
             Some(session),
             "session.active.command.apply",
@@ -58,6 +64,17 @@ async fn refused_review_commands_leave_the_submitted_revision_intact() -> Result
         "{resume}"
     );
 
+    assert_eq!(store.load_plan(&plan.id)?.unwrap().user_revision, plan.user_revision);
+    assert_eq!(store.list_exchange(session)?.len(), 1);
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn stale_acceptance_reports_changed_paths_without_revising_the_plan() -> Result<()> {
+    let mut test = forge_test::Test::new().await?;
+    let plan = submit_plan(&mut test).await?;
+    let owner = Some(test.session.as_str());
+    let client = &mut test.client;
     let selection = json!({"plan_id":plan.id,"digest":plan.review_digest});
     let fresh = client
         .call(owner, "session.active.plan.freshness", selection.clone())
@@ -78,13 +95,12 @@ async fn refused_review_commands_leave_the_submitted_revision_intact() -> Result
         .await?;
     assert_eq!(refused["error"]["code"], "plan_stale", "{refused}");
     assert_eq!(refused["error"]["data"]["paths"], paths, "{refused}");
-    let current = store.load_plan(&plan.id)?.context("plan disappeared")?;
+    let current = test.store.load_plan(&plan.id)?.context("plan disappeared")?;
     assert_eq!(current.state, PlanState::AwaitingReview);
     assert_eq!(current.user_revision, plan.user_revision);
     assert!(current.review_questions().is_none());
-    assert_eq!(store.list_exchange(session)?.len(), 1);
-    test.shutdown().await?;
-    Ok(())
+    assert_eq!(test.store.list_exchange(&test.session)?.len(), 1);
+    test.shutdown().await
 }
 
 /// Preserve slash spellings as ordinary prompt text on direct and queued submissions.
@@ -106,17 +122,7 @@ async fn raw_task_slash_text_is_delivered_as_prompts() -> Result<()> {
             }),
         )
         .await?;
-    client
-        .call(
-            Some(session),
-            "session.active.input.apply",
-            json!({
-                "id":"queued-slash-text","action":{"kind":"submit","message":{
-                    "id":"queued-slash-text","text":queued,"intent":"queue","attachments":[]
-                }}
-            }),
-        )
-        .await?;
+    client.queue(session, "queued-slash-text", queued).await?;
     let exchanges = settled(store, session, 2).await?;
     for text in [direct, queued] {
         assert!(
@@ -128,49 +134,29 @@ async fn raw_task_slash_text_is_delivered_as_prompts() -> Result<()> {
         );
     }
     assert!(store.list_plan(session)?.is_empty());
-    test.shutdown().await?;
-    Ok(())
+    test.shutdown().await
 }
 
-/// A review discussion stays finished when a revision starts, even if the planner
-/// exhausts its continuation budget without resubmitting the draft.
-#[tokio::test]
-async fn abandoned_revision_preserves_the_discussion_and_saved_comments() -> Result<()> {
-    use forge_harness::{exchange::ExchangeOpening, plan::PlanLifecycleKind};
+async fn exhaust_revision(test: &mut forge_test::Test, plan: &PlanRecord) -> Result<PlanRecord> {
+    for _ in 0..plan.generation.budget.max_consecutive_no_progress {
+        test.provider().respond("No changes needed.").await?;
+    }
+    test.client.call(Some(&test.session), "session.active.command.apply", json!({
+        "action":"request_changes","operation_id":"revise","plan_id":plan.id,"comment":"Rename the callable"
+    })).await?;
+    loop {
+        let current = test.store.load_plan(&plan.id)?.context("plan disappeared")?;
+        if current.user_revision > plan.user_revision && current.state == PlanState::AwaitingReview {
+            return Ok(current);
+        }
+        tokio::task::yield_now().await;
+    }
+}
 
+#[tokio::test]
+async fn abandoned_revision_preserves_the_draft_and_saved_comments() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
     let plan = submit_plan(&mut test).await?;
-    let session = &test.session;
-    let store = &test.store;
-    let client = &mut test.client;
-    let rows = client
-        .call(Some(session), "session.exchange.list", json!({}))
-        .await?;
-    assert_eq!(
-        rows[0]["task_command"],
-        format!("/plan {PLAN_REQUEST}"),
-        "{rows}"
-    );
-    for _ in 0..=plan.generation.budget.max_consecutive_no_progress {
-        client
-            .provider(session)
-            .respond("No changes needed.")
-            .await?;
-    }
-    client
-        .call(
-            Some(session),
-            "session.active.prompt.submit",
-            json!({
-                "operation_id":"discuss","text":"Explain the proposed callable."
-            }),
-        )
-        .await?;
-    let previous = settled(store, session, 2)
-        .await?
-        .into_iter()
-        .find(|exchange| exchange.ordinal == 2)
-        .context("missing discussion")?;
     let working = std::path::Path::new(&plan.working_path).with_file_name("working.json");
     let working_digest = forge_plan::digest(&std::fs::read(&working)?);
     let comment_path = working.with_file_name(format!("annotations-{working_digest}.json"));
@@ -178,17 +164,7 @@ async fn abandoned_revision_preserves_the_discussion_and_saved_comments() -> Res
         {"id":"comment-1","source":{"start_line":1,"end_line":1,"body":"Rename the callable"}}
     ]});
     std::fs::write(&comment_path, serde_json::to_vec(&comments)?)?;
-    client.call(Some(session), "session.active.command.apply", json!({
-        "action":"request_changes","operation_id":"revise","plan_id":plan.id,"comment":"Rename the callable"
-    })).await?;
-    let current = loop {
-        let current = store.load_plan(&plan.id)?.context("plan disappeared")?;
-        if current.user_revision > plan.user_revision && current.state == PlanState::AwaitingReview
-        {
-            break current;
-        }
-        tokio::task::yield_now().await;
-    };
+    let current = exhaust_revision(&mut test, &plan).await?;
     assert_eq!(current.model_revision, plan.model_revision);
     assert_eq!(current.review_digest, plan.review_digest);
     assert_eq!(
@@ -200,7 +176,20 @@ async fn abandoned_revision_preserves_the_discussion_and_saved_comments() -> Res
         comments
     );
 
-    let exchanges = store.list_exchange(session)?;
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn abandoned_revision_owns_a_separate_exchange_from_the_discussion() -> Result<()> {
+    use forge_harness::{exchange::ExchangeOpening, plan::PlanLifecycleKind};
+    let mut test = forge_test::Test::new().await?;
+    let plan = submit_plan(&mut test).await?;
+    let rows = test.client.call(Some(&test.session), "session.exchange.list", json!({})).await?;
+    assert_eq!(rows[0]["task_command"], format!("/plan {PLAN_REQUEST}"), "{rows}");
+    test.provider().respond("No changes needed.").await?;
+    let previous = test.chat("Explain the proposed callable.").await?;
+    exhaust_revision(&mut test, &plan).await?;
+    let exchanges = test.store.list_exchange(&test.session)?;
     let reloaded = exchanges
         .iter()
         .find(|exchange| exchange.id == previous.id)
@@ -216,7 +205,7 @@ async fn abandoned_revision_preserves_the_discussion_and_saved_comments() -> Res
         revision.opening,
         ExchangeOpening::task_continuation("Revision requested")
     );
-    let events = store.list_plan_lifecycle(session)?;
+    let events = test.store.list_plan_lifecycle(&test.session)?;
     assert_eq!(
         events
             .iter()
@@ -231,29 +220,18 @@ async fn abandoned_revision_preserves_the_discussion_and_saved_comments() -> Res
         .context("revision request has no exchange")?;
     assert_eq!(anchor.exchange_id, revision.id);
     assert_eq!(anchor.node_count, 0);
-    test.shutdown().await?;
-    Ok(())
+    test.shutdown().await
 }
 
-/// Read file review progress from the opening snapshot after replacing the session owner.
-#[tokio::test]
-async fn old_review_markers_do_not_prevent_reopening_or_saving_new_progress() -> Result<()> {
-    use forge_buffer::identity::{DocumentId, ViewId};
-    use forge_buffer::patch::BufferSnapshot;
-    use forge_harness::buffer::session::PresentationRequest;
+use forge_buffer::{
+    identity::{DocumentId, ViewId, InputSequence},
+    input::DocumentInput,
+    patch::BufferSnapshot,
+};
+use forge_harness::buffer::session::PresentationRequest;
 
-    let mut test = forge_test::Test::new().await?;
-    let plan = submit_plan(&mut test).await?;
-    let session = test.session.clone();
-    let working = std::path::Path::new(&plan.working_path).with_file_name("working.json");
-    let digest = forge_plan::digest(&std::fs::read(&working)?);
-    let legacy = working.with_file_name(format!("review-viewed-{digest}.json"));
-    let previous = serde_json::to_vec(&[format!(
-        "plan:design:file:{}",
-        forge_plan::digest(b"src/change.rs")
-    )])?;
-    std::fs::write(&legacy, &previous)?;
-    let open = |name: &str, revision| PresentationRequest::PlanOpen {
+async fn review_snapshot(test: &forge_test::Test, plan: &PlanRecord, name: &str, revision: Option<u32>) -> Result<BufferSnapshot> {
+    let open = PresentationRequest::PlanOpen {
         document: DocumentId(name.into()),
         view: ViewId("plan".into()),
         plan_id: plan.id.clone(),
@@ -272,84 +250,141 @@ async fn old_review_markers_do_not_prevent_reopening_or_saving_new_progress() ->
         focused_annotation: None,
         saved_source_digest: None,
     };
-    for (index, (name, revision, expected, action)) in [
-        ("first", None, false, Some("viewed")),
-        ("history", Some(1), true, Some("unviewed")),
-        ("reopened", None, false, None),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if index == 1 {
-            let state = test.state.clone();
-            test.shutdown().await?;
-            test = forge_test::Test::new()
-                .state(state)
-                .resume(session.clone())
-                .await?;
-        }
-        let client = &test.client;
-        let host = &client.service;
-        let opened = host
-            .document(Some(session.clone()), open(name, revision), &client.sink)
-            .await?;
-        let snapshot: BufferSnapshot = serde_json::from_value(opened["snapshot"].clone())?;
-        let file = snapshot
-            .block
-            .iter()
-            .position(|block| block.id.0.starts_with("plan:design:file:"))
-            .context("missing changed file")?;
-        let viewed = snapshot
-            .block
-            .iter()
-            .position(|block| block.id.0 == "plan:section:changes:viewed")
-            .context("missing Viewed Changes")?;
-        assert_eq!(file > viewed, expected, "{name}");
-        assert!(
-            snapshot.block[file].text.row(0).unwrap().ends_with(" +1"),
-            "{name}"
-        );
-        if revision.is_some() {
-            assert!(
-                snapshot
-                    .block
-                    .iter()
-                    .filter_map(|block| block.text.row(0))
-                    .any(|text| text.starts_with("@@ +") && text.split_whitespace().count() == 3)
-            );
-        }
-        if let Some(action) = action {
-            let heading = &snapshot.block[file];
-            let target = &heading.metadata.target[0];
-            let input = serde_json::from_value(
-                json!({"document":name,"view":"plan","revision":snapshot.revision,
-                "sequence":1,"action":action,"block":heading.id,"position":target.range.start,"target":target.id}),
-            )?;
-            host.document(
-                Some(session.clone()),
-                PresentationRequest::PlanAction {
-                    input,
-                    selected_blocks: None,
-                },
-                &client.sink,
-            )
-            .await?;
-        }
-        host.document(
-            Some(session.clone()),
-            PresentationRequest::PlanClose {
-                document: DocumentId(name.into()),
-            },
-            &client.sink,
-        )
-        .await?;
-    }
+
+    let client = &test.client;
+    let opened = client.service.document(Some(test.session.clone()), open, &client.sink).await?;
+    Ok(serde_json::from_value(opened["snapshot"].clone())?)
+}
+
+fn file_heading(snapshot: &BufferSnapshot, viewed: bool) -> &forge_buffer::block::BufferBlock {
+    let boundary = snapshot.block.iter().position(|block| block.id.0 == "plan:section:changes:viewed").expect("missing Viewed Changes");
+    let (index, file) = snapshot.block.iter().enumerate().find(|(_, block)| block.id.0.starts_with("plan:design:file:")).expect("missing changed file");
+    assert_eq!(index > boundary, viewed);
+    assert!(file.text.row(0).unwrap().ends_with(" +1"));
+    file
+}
+
+async fn mark_file(test: &forge_test::Test, snapshot: &BufferSnapshot, heading: &forge_buffer::block::BufferBlock, action: &str) -> Result<()> {
+    let target = &heading.metadata.target[0];
+    let input = DocumentInput {
+        document: snapshot.document.clone(),
+        view: ViewId("plan".into()),
+        revision: snapshot.revision,
+        sequence: InputSequence(1),
+        action: action.into(),
+        block: heading.id.clone(),
+        position: target.range.start,
+        target: Some(target.id.clone()),
+    };
+    let client = &test.client;
+    client.service.document(Some(test.session.clone()), PresentationRequest::PlanAction { input, selected_blocks: None }, &client.sink).await?;
+    client.service.document(Some(test.session.clone()), PresentationRequest::PlanClose {document:snapshot.document.clone()}, &client.sink).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn old_review_markers_do_not_prevent_reopening_or_saving_new_progress() -> Result<()> {
+    let mut test = forge_test::Test::new().await?;
+    let plan = submit_plan(&mut test).await?;
+    let session = test.session.clone();
+    let working = std::path::Path::new(&plan.working_path).with_file_name("working.json");
+    let digest = forge_plan::digest(&std::fs::read(&working)?);
+    let legacy = working.with_file_name(format!("review-viewed-{digest}.json"));
+    let previous = serde_json::to_vec(&[format!(
+        "plan:design:file:{}",
+        forge_plan::digest(b"src/change.rs")
+    )])?;
+    std::fs::write(&legacy, &previous)?;
+
+    let first = review_snapshot(&test, &plan, "first", None).await?;
+    mark_file(&test, &first, file_heading(&first, false), "viewed").await?;
+    let state = test.state.clone();
+    test.shutdown().await?;
+
+    let test = forge_test::Test::new().state(state).resume(session).await?;
+    let history = review_snapshot(&test, &plan, "history", Some(1)).await?;
+    assert!(history.block.iter().filter_map(|block| block.text.row(0))
+        .any(|text| text.starts_with("@@ +") && text.split_whitespace().count() == 3));
+    mark_file(&test, &history, file_heading(&history, true), "unviewed").await?;
+    let reopened = review_snapshot(&test, &plan, "reopened", None).await?;
+    file_heading(&reopened, false);
     assert_eq!(std::fs::read(legacy)?, previous);
     assert_eq!(
         test.store.list_session(None)?.len(),
         1,
         "review forked the conversation"
     );
-    test.shutdown().await?;
-    Ok(())
+    test.shutdown().await
+}
+
+/// A settings refresh under Deny must keep the amendment writable outside the repository.
+#[tokio::test]
+async fn amendment_write_survives_settings_refresh_under_deny() -> Result<()> {
+    use forge_harness::settings::{SettingScope, SettingsStore};
+    use forge_test::provider::step::{tool, write_file};
+
+    let storage = tempfile::tempdir()?;
+    let root = tempfile::tempdir()?;
+    std::fs::write(root.path().join(".forge.json"), r#"{"checks":[]}"#)?;
+    let mut options = super::initialize(&root)?;
+    options.data_root = storage.path().display().to_string();
+    let host = super::service();
+    let mut client = super::Client::new(&host);
+    let (session, store) = client.open_with(options).await?;
+    let plan = submit_plan_for(&mut client, &session, &store).await?;
+
+    // Change the persisted session layer while the live session still has its old revision.
+    let saved = store.load_session(&session)?.context("missing session")?;
+    let mut settings = SettingsStore::open(storage.path())?;
+    let revision = settings.get(&saved.workspace, &session, "mock")?.revision;
+    let mut layer = settings.layer_settings(SettingScope::Session, &saved.workspace, &session)?;
+    layer.access = Some(saved.access);
+    settings.update(
+        revision,
+        SettingScope::Session,
+        &saved.workspace,
+        &session,
+        &layer,
+    )?;
+
+    let source = root.path().join("src/change.rs");
+    let amendment = forge_harness::storage::state::directory(storage.path())
+        .join("plan-workspaces")
+        .join(&session)
+        .join("amendments/1")
+        .join(&plan.id)
+        .join("files/src/change.rs");
+    let declaration = "/// Apply the requested behavior.\npub fn apply_change();\n";
+    client
+        .provider(&session)
+        .turn([
+            write_file(&source, "pub fn apply_change() {}\n"),
+            write_file(&amendment, declaration),
+            tool(
+                "plan_submit",
+                json!({"plan_id":plan.id,"reason":"Rename the callable."}),
+            ),
+        ])
+        .await?;
+    client
+        .call(
+            Some(&session),
+            "session.active.plan.accept",
+            json!({
+                "plan_id":plan.id, "digest":plan.review_digest,
+                "approval_mode":"deny", "plan_compact":false
+            }),
+        )
+        .await?;
+    settled(&store, &session, 2).await?;
+    assert_eq!(std::fs::read_to_string(amendment)?, declaration);
+    assert_eq!(
+        std::fs::read_to_string(source)?,
+        "pub fn apply_change() {}\n"
+    );
+    let submitted = store.load_plan(&plan.id)?.context("missing plan")?;
+    assert_eq!(submitted.model_revision, 2);
+    host.sessions
+        .shutdown(std::time::Duration::from_secs(5))
+        .await
 }

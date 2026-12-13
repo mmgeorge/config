@@ -297,6 +297,7 @@ pub struct EventFixtureProvider {
     sending: std::sync::RwLock<Option<Arc<SendingHandler>>>,
     thread_open: std::sync::RwLock<Option<Arc<OpenHandler>>>,
     names: std::sync::Mutex<Vec<(BindingId, String)>>,
+    forks: std::sync::Mutex<Vec<SessionForkRequest>>,
     thread_configure: std::sync::RwLock<Option<Arc<ConfigureHandler>>>,
     configure_guard: std::sync::RwLock<Option<Arc<ConfigureHandler>>>,
     cleanup: std::sync::RwLock<Option<Arc<CleanupHandler>>>,
@@ -335,6 +336,7 @@ impl EventFixtureProvider {
             sending: Default::default(),
             thread_open: Default::default(),
             names: Default::default(),
+            forks: Default::default(),
             thread_configure: Default::default(),
             configure_guard: Default::default(),
             cleanup: Default::default(),
@@ -352,6 +354,11 @@ impl EventFixtureProvider {
     /// Drain native name requests in delivery order.
     pub fn take_names(&self) -> Vec<(BindingId, String)> {
         std::mem::take(&mut *self.names.lock().unwrap())
+    }
+
+    /// Drain native fork requests even when the adapter refused to copy the history.
+    pub fn take_forks(&self) -> Vec<SessionForkRequest> {
+        std::mem::take(&mut *self.forks.lock().unwrap())
     }
 
     /// Create the cohesive production registration while preserving fixture capability overrides.
@@ -1431,6 +1438,7 @@ impl Provider for EventFixtureProvider {
         context: OperationContext,
         request: SessionForkRequest,
     ) -> Result<ProviderForkResult, ProviderError> {
+        self.forks.lock().unwrap().push(request.clone());
         self.operations
             .fork
             .observe(

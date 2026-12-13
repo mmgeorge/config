@@ -89,37 +89,14 @@ async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
                 }}
             })
         };
-        client
-            .service
-            .dispatch(
-                Some(session.clone()),
-                Request {
-                    id: 2,
-                    method: APPLY.into(),
-                    params: submit("first", json!([root.path().join("missing.txt"), source])),
-                },
-                &client.sink,
-            )
-            .await?;
-        let mut warning = false;
-        let mut acknowledged = false;
-        while !warning || !acknowledged {
-            let message = client.frame().await?;
-            if message["id"] == 2 {
-                assert!(
-                    message["result"]["error"].is_null() && message["error"].is_null(),
-                    "{message}"
-                );
-                acknowledged = true;
-            } else if message["event"] == "provider_event"
-                && message["payload"]["text"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("missing.txt not attached:"))
-            {
-                assert_eq!(message["payload"]["data"]["severity"], "warning");
-                warning = true;
-            }
-        }
+        let first = submit("first", json!([root.path().join("missing.txt"), source]));
+        let receipt = client.call(Some(&session), APPLY, first).await?;
+        assert!(receipt["error"].is_null(), "{receipt}");
+        let warning = client.wait_for_frame(|message| {
+            message["event"] == "provider_event" && message["payload"]["text"]
+                .as_str().is_some_and(|text| text.contains("missing.txt not attached:"))
+        }).await?;
+        assert_eq!(warning["payload"]["data"]["severity"], "warning");
         let receipt = client
             .call(Some(&session), APPLY, submit("second", json!([source])))
             .await?;
@@ -183,26 +160,10 @@ async fn prompt_after_a_failed_exchange_runs_and_leaves_the_failure_to_retry() -
         }
         tokio::task::yield_now().await;
     }
-    client
-        .submit(session, "next-prompt", "Prompt after the failure")
-        .await?;
-    let store = &test.store;
-    loop {
-        let exchanges = store.list_exchange(session)?;
-        if let Some(next) = exchanges.iter().find(|exchange| {
-            exchange.input_message_id.as_deref() == Some("next-prompt") && exchange.is_finished()
-        }) {
-            let queue = client.call(Some(session), GET, json!({})).await?;
-            assert_eq!(
-                next.state(),
-                forge_harness::exchange::ExchangeState::Complete,
-                "{queue}"
-            );
-            assert!(failed_entry(&queue), "{queue}");
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    let next = test.chat("Prompt after the failure").await?;
+    let queue = test.client.call(Some(&test.session), GET, json!({})).await?;
+    assert_eq!(next.state(), forge_harness::exchange::ExchangeState::Complete, "{queue}");
+    assert!(failed_entry(&queue), "{queue}");
     test.shutdown().await
 }
 

@@ -2496,153 +2496,161 @@ do
   end
 end
 end
-T["controller_native"] = function()
-local activity_fixture = dofile("nvim/lua/forge/tests/support/activity.lua")
-local client = require("forge.client")
-local session = require("forge.session")
-local controller = require("forge.views.harness.controller")
-local original_plan_question = package.loaded["forge.views.harness.plan_question"]
-local completion_visible = false
-package.loaded["blink.cmp"] = { hide = function() completion_visible = false end }
-client.host_is_accepting = function() return true end
-local state = session.harness
-local generation, receive, navigated, sync_count = 1, nil, nil, 0
----@type table?
-local submitted
-local initial = {}
-local goal_request = {}
-local status_thought_request = {}
-local configuration_request = {}
-local timeline_source = { "Native transcript" }
-local model_source = {}
-local exchange_speed
-local staged_response
-local host_status, status_revision = { "Idle" }, 0
-local function publish_status(lines)
-  host_status, status_revision = lines, status_revision + 1
-  state.presentation.sync()
-end
-local agent_timeline_fixture
-local submitted_callback, cancellation_callback
-local function snapshot(document, text, composer)
-  return { document = document, revision = 0, block = { { id = "body", text = type(text) == "table" and text or { text },
-    metadata = { target = {}, decoration = {}, editable_region = composer and { { id = "composer", revision = 0,
-      range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #text } } } } or {} } } } }
-end
-client.host_get_generation = function() return generation end
-local subscribers = {}
-receive = function(event, payload, owner)
-  local current = {}
-  for callback in pairs(subscribers) do current[#current + 1] = callback end
-  for _, callback in ipairs(current) do callback(event, payload, owner) end
-end
-client.session_events_subscribe = function(callback)
-  subscribers[callback] = true
-  return function() subscribers[callback] = nil end
-end
-client.request = function(request_specification, callback)
-  local session_id = request_specification.session_id
-  local method = request_specification.method
-  local params = request_specification.params or {}
+local function controller_fixture()
+  local client = require("forge.client")
+  local controller = require("forge.views.harness.controller")
+  local state = require("forge.session").harness
+  local mock = {
+    generation = 1, sync_count = 0, model_source = {}, initial = {},
+    goal_request = {}, status_thought_request = {}, configuration_request = {},
+  }
+  stub(package.loaded, "blink.cmp", { hide = function() mock.completion_visible = false end })
+  stub(client, "host_is_accepting", function() return true end)
+  stub(client, "host_get_generation", function() return mock.generation end)
+  local host_status, status_revision = { "Idle" }, 0
+  function mock.publish_status(lines)
+    host_status, status_revision = lines, status_revision + 1
+    state.presentation.sync()
+  end
+  function mock.status_has(text)
+    return buffer.text(state.presentation.status_view.buffer):find(text, 1, true) ~= nil
+  end
+  local function snapshot(document, text, composer)
+    return { document = document, revision = 0, block = { { id = "body", text = type(text) == "table" and text or { text },
+      metadata = { target = {}, decoration = {}, editable_region = composer and { { id = "composer", revision = 0,
+        range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #text } } } } or {} } } } }
+  end
+  mock.snapshot = snapshot
+  local subscribers = {}
+  function mock.receive(event, payload, owner)
+    local current = {}
+    for callback in pairs(subscribers) do current[#current + 1] = callback end
+    for _, callback in ipairs(current) do callback(event, payload, owner) end
+  end
+  stub(client, "session_events_subscribe", function(callback)
+    subscribers[callback] = true
+    return function() subscribers[callback] = nil end
+  end)
+  stub(client, "request", function(request_specification, callback)
+    local session_id = request_specification.session_id
+    local method = request_specification.method
+    local params = request_specification.params or {}
 
-  if method == "text.initialize" then callback({ profile = params.profile, profile_revision = 1 }) return end
-  assert(session_id == "native-controller")
-  if method == "session.active.input.get" then
-    callback({ revision = state.input and state.input.revision or 0, messages = {}, suspended = false })
-    return
-  end
-  if method == "session.active.input.apply" then submitted = params submitted_callback = callback return end
-  if method == "session.active.turn.cancel" then cancellation_callback = callback return end
-  if method == "session.active.configure" then
-    local requests = type(params.status_thoughts) == "boolean" and status_thought_request or configuration_request
-    requests[#requests + 1] = { params = params, callback = callback }
-    return
-  end
-  if method == "session.active.command.apply" or method:match("^session%.active%.goal%.") then
-    goal_request[#goal_request + 1] = { method = method, params = params, callback = callback }
-    return
-  end
-  if method == "session.active.health.get" then callback({ responsive = true }) return end
-  if method == "session.active.state.get" then callback({ session = state.session }) return end
-  if method == "session.active.prompt.history.record" then vim.schedule(function() callback({}) end) return end
-  if method == "session.active.provider.model.list" then callback(model_source) return end
-  assert(method == "session.active.document")
-  if params.operation == "open" then
-    initial[#initial + 1] = params
-    vim.schedule(function() callback({ transcript = snapshot(params.document, "Native transcript"),
-      status = snapshot(params.document .. ":status", "Idle") }) end)
-  elseif params.operation == "navigate_prompt" then
-    navigated = params.input
-    vim.schedule(function() callback({ anchor = { block = "body", position = { row = 0, column = 0 } } }) end)
-  elseif agent_timeline_fixture and params.operation == "input" then
-    vim.schedule(function() callback({ kind = "agent", run_id = "child" }) end)
-  elseif agent_timeline_fixture and params.operation == "select_agent" then
-    staged_response = agent_timeline_fixture(params.document, params.run_id == "child")
-    vim.schedule(function() callback({}) end)
-  elseif params.operation == "sync" then
-    sync_count = sync_count + 1
-    local result = staged_response and { snapshot = staged_response } or { patch = {} }
-    result.exchange_speed = exchange_speed
-    result.status = snapshot(params.document .. ":status", host_status)
-    result.status.revision = status_revision
-    staged_response = nil
-    vim.schedule(function() callback(result) end)
-  else vim.schedule(function() callback({ patch = {} }) end) end
-end
-do
+    if method == "text.initialize" then callback({ profile = params.profile, profile_revision = 1 }) return end
+    assert(session_id == "native-controller")
+    if method == "session.active.input.get" then
+      callback({ revision = state.input and state.input.revision or 0, messages = {}, suspended = false })
+      return
+    end
+    if method == "session.active.input.apply" then mock.submitted = params mock.submitted_callback = callback return end
+    if method == "session.active.turn.cancel" then mock.cancellation_callback = callback return end
+    if method == "session.active.configure" then
+      local requests = type(params.status_thoughts) == "boolean" and mock.status_thought_request or mock.configuration_request
+      requests[#requests + 1] = { params = params, callback = callback }
+      return
+    end
+    if method == "session.active.command.apply" or method:match("^session%.active%.goal%.") then
+      mock.goal_request[#mock.goal_request + 1] = { method = method, params = params, callback = callback }
+      return
+    end
+    if method == "session.active.health.get" then callback({ responsive = true }) return end
+    if method == "session.active.state.get" then callback({ session = state.session }) return end
+    if method == "session.active.prompt.history.record" then vim.schedule(function() callback({}) end) return end
+    if method == "session.active.provider.model.list" then callback(mock.model_source) return end
+    assert(method == "session.active.document")
+    if params.operation == "open" then
+      mock.initial[#mock.initial + 1] = params
+      vim.schedule(function() callback({ transcript = snapshot(params.document, "Native transcript"),
+        status = snapshot(params.document .. ":status", "Idle") }) end)
+    elseif params.operation == "navigate_prompt" then
+      mock.navigated = params.input
+      vim.schedule(function() callback({ anchor = { block = "body", position = { row = 0, column = 0 } } }) end)
+    elseif mock.agent_timeline_fixture and params.operation == "input" then
+      vim.schedule(function() callback({ kind = "agent", run_id = "child" }) end)
+    elseif mock.agent_timeline_fixture and params.operation == "select_agent" then
+      mock.staged_response = mock.agent_timeline_fixture(params.document, params.run_id == "child")
+      vim.schedule(function() callback({}) end)
+    elseif params.operation == "sync" then
+      mock.sync_count = mock.sync_count + 1
+      local result = mock.staged_response and { snapshot = mock.staged_response } or { patch = {} }
+      result.exchange_speed = mock.exchange_speed
+      result.status = snapshot(params.document .. ":status", host_status)
+      result.status.revision = status_revision
+      mock.staged_response = nil
+      vim.schedule(function() callback(result) end)
+    else vim.schedule(function() callback({ patch = {} }) end) end
+  end)
   state.transcript_buf, state.transcript_win, state.composer_buf, state.composer_win, state.timeline_tab = require("forge.views.harness.layout").open("native-controller")
   state.session = { id = "native-controller", provider = "mock", provider_label = "Mock CLI", model = "mock", resolved_model = "mock", approval_mode = "ask" }
   buffer.set(state.composer_buf, { "native draft" })
   state.initial_snapshot_pending = true
   controller.attach()
   controller.render()
+  return state, controller, mock
+end
+
+local function activate_controller(state, controller)
+  controller.activate_snapshot({ session = state.session, access_abbreviation = "rxwx" })
+  wait_until(function() return state.presentation and state.presentation.ready end, "Harness presentation did not become ready")
+end
+
+local function open_controller()
+  local state, controller, mock = controller_fixture()
+  activate_controller(state, controller)
+  return state, controller, mock
+end
+
+T["controller_native"] = function()
+  local state, controller = controller_fixture()
   assert(not state.presentation, "startup opened the retained session before synchronization")
   local pending_title = vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
     { use_winbar = true, maxwidth = 200 }).str
   assert(not pending_title:find("rxw", 1, true) and not pending_title:find("mock", 1, true),
     "startup displayed stale permissions or model: " .. pending_title)
-  controller.activate_snapshot({ session = state.session, access_abbreviation = "rxwx" })
+  activate_controller(state, controller)
   assert(not state.initial_snapshot_pending, "initial snapshot did not release startup presentation")
-  wait_until(function() return state.presentation and state.presentation.ready end, "Harness presentation did not become ready")
-  do
-    local function timeline(document, child)
-      local result = snapshot(document, child and { "Child timeline" }
-        or { "Main timeline", "Spawned code-explorer-1" })
-      result.revision = state.presentation.transcript.revision + 1
-      if not child then
-        result.block[1].metadata.target = { { id = "child", range = {
-          start = { row = 1, column = 0 }, ["end"] = { row = 1, column = 23 },
-        } } }
-      end
-      return result
+  assert(vim.wo[state.transcript_win].breakindent, "native attachment discarded Harness continuation indentation")
+  assert(vim.wo[state.composer_win].winbar == "", "composer still displays key hints")
+end
+
+T["child_timeline_navigation_restores_parent_cursor"] = function()
+  local state, _, mock = open_controller()
+  local function timeline(document, child)
+    local result = mock.snapshot(document, child and { "Child timeline" }
+      or { "Main timeline", "Spawned code-explorer-1" })
+    result.revision = state.presentation.transcript.revision + 1
+    if not child then
+      result.block[1].metadata.target = { { id = "child", range = {
+        start = { row = 1, column = 0 }, ["end"] = { row = 1, column = 23 },
+      } } }
     end
-    agent_timeline_fixture = timeline
-    state.agent = { run = { { id = "child", definition = "code-explorer" } } }
-    staged_response = timeline(state.presentation.document, false)
-    state.presentation.sync()
-    vim.api.nvim_set_current_win(state.transcript_win)
-    vim.keymap.set("n", ",", "<C-o>")
-    local function showing(text)
-      return not state.presentation.syncing and not state.presentation.applying
-        and buffer.line(state.transcript_buf, 1) == text
-    end
-    wait_until(function() return showing("Main timeline") end, "Main timeline did not render")
-    for _, key in ipairs({ ".", "<CR>" }) do
-      vim.api.nvim_win_set_cursor(state.transcript_win, { 2, 8 })
-      keymap.invoke(key)
-      wait_until(function() return showing("Child timeline") end, "Child timeline did not render")
-      keymap.feed(",")
-      wait_until(function() return showing("Main timeline") end, "Comma did not return to the parent timeline")
-      eq(vim.api.nvim_win_get_cursor(state.transcript_win), { 2, 8 })
-      eq(state.selected_agent_run_id, nil)
-    end
-    agent_timeline_fixture, state.agent = nil, nil
-    staged_response = snapshot(state.presentation.document, "Native transcript")
-    staged_response.revision = state.presentation.transcript.revision + 1
-    state.presentation.sync()
-    wait_until(function() return showing("Native transcript") end, "Original fixture timeline did not render")
+    return result
   end
-  local previous_status = state.status
+  mock.agent_timeline_fixture = timeline
+  state.agent = { run = { { id = "child", definition = "code-explorer" } } }
+  mock.staged_response = timeline(state.presentation.document, false)
+  state.presentation.sync()
+  vim.api.nvim_set_current_win(state.transcript_win)
+  vim.keymap.set("n", ",", "<C-o>")
+  local function showing(text)
+    return not state.presentation.syncing and not state.presentation.applying
+      and buffer.line(state.transcript_buf, 1) == text
+  end
+  wait_until(function() return showing("Main timeline") end, "Main timeline did not render")
+  for _, key in ipairs({ ".", "<CR>" }) do
+    vim.api.nvim_win_set_cursor(state.transcript_win, { 2, 8 })
+    keymap.invoke(key)
+    wait_until(function() return showing("Child timeline") end, "Child timeline did not render")
+    keymap.feed(",")
+    wait_until(function() return showing("Main timeline") end, "Comma did not return to the parent timeline")
+    eq(vim.api.nvim_win_get_cursor(state.transcript_win), { 2, 8 })
+    eq(state.selected_agent_run_id, nil)
+  end
+end
+
+T["dismissed_plan_approval_reopens_with_committed_answers"] = function()
+  local state, controller, mock = open_controller()
+  local client = require("forge.client")
   local approval = { owner = "plan_review", plan_id = "review-plan", elicitation = {
     revision = 1, answer_revision = 1, question_set = { id = "approval-questions", questions = {
       { id = "mode", header = "Tool approval", question = "Which mode?", allow_freeform = false,
@@ -2651,11 +2659,11 @@ do
     answer = { { question_id = "mode", response = { kind = "selected", option = "ask" }, source = "user" } },
   } }
   local opened, approval_callbacks
-  package.loaded["forge.views.harness.plan_question"] = { open = function(elicitation, callbacks)
+  stub(package.loaded, "forge.views.harness.plan_question", { open = function(elicitation, callbacks)
     assert(elicitation == approval.elicitation)
     opened = (opened or 0) + 1
     approval_callbacks = callbacks
-  end, close = function() end }
+  end, close = function() end })
   local live_request = client.request
   client.request = function(specification, callback)
     assert(specification.method == "session.active.document", "approval dialog dismissal sent a lifecycle RPC: " .. specification.method)
@@ -2664,7 +2672,7 @@ do
   state.active_elicitation = approval
   controller.present_plan_question(true)
   assert(state.plan_question_open and opened == 1)
-  receive("document_changed", { session_id = "native-controller",
+  mock.receive("document_changed", { session_id = "native-controller",
     revision = math.max(state.timeline_revision or 0, state.status_revision or 0) + 1,
     status = { kind = "awaiting_plan_review" } }, "native-controller")
   assert(state.plan_question_open and state.active_elicitation == approval, "answered review status discarded its explicit confirmation UI")
@@ -2675,10 +2683,11 @@ do
   controller.present_plan_question(true)
   assert(state.plan_question_open and opened == 2, "dismissed approval questions could not reopen")
   approval_callbacks.closed()
-  state.active_elicitation, state.presented_question_key = nil, nil
-  state.status = previous_status
-  client.request = live_request
-  package.loaded["forge.views.harness.plan_question"] = original_plan_question
+end
+
+T["null_snapshot_clears_plan_state_after_rejection"] = function()
+  local state, controller, mock = open_controller()
+  local client = require("forge.client")
   state.access_abbreviation = nil
   local null_snapshot = vim.json.decode([[{
     "goal": null, "goal_execution": null, "active_plan": null,
@@ -2693,7 +2702,7 @@ do
   -- These stubs own state reads only. A displayed transcript synchronizes on the same wake, so its
   -- document requests still reach the native fixture.
   client.request = function(request_specification, callback)
-  local method = request_specification.method
+    local method = request_specification.method
 
     if method == "session.active.document" then return original_state_request(request_specification, callback) end
     if method == "session.active.input.get" then
@@ -2704,9 +2713,15 @@ do
     callback(null_snapshot)
     synchronized = true
   end
-  receive("plan_changes_requested", {}, "native-controller")
+  mock.receive("plan_changes_requested", {}, "native-controller")
   assert(synchronized and not state.state_sync_pending, "reject snapshot synchronization did not settle")
   assert(state.goal == nil and state.active_elicitation == nil, "reject snapshot retained nullable state")
+end
+
+T["stale_snapshot_retries_without_losing_waiters"] = function()
+  local state, _, mock = open_controller()
+  local client = require("forge.client")
+  local original_state_request = client.request
   local reads, completed = {}, 0
   state.runtime_epoch, state.timeline_revision, state.snapshot_revision = "ordering", 10, 20
   state.state_sync_callback = { function(result, failure)
@@ -2714,7 +2729,7 @@ do
     completed = completed + 1
   end }
   client.request = function(request_specification, callback)
-  local method = request_specification.method
+    local method = request_specification.method
 
     if method == "session.active.document" then return original_state_request(request_specification, callback) end
     if method == "session.active.input.get" then
@@ -2724,8 +2739,8 @@ do
     assert(method == "session.active.state.get")
     reads[#reads + 1] = callback
   end
-  receive("plan_changes_requested", {}, "native-controller")
-  local stale = vim.deepcopy(null_snapshot)
+  mock.receive("plan_changes_requested", {}, "native-controller")
+  local stale = { session = state.session }
   stale.runtime_epoch, stale.timeline_revision, stale.snapshot_revision = "ordering", 9, 19
   reads[1](stale)
   assert(completed == 0 and not state.sync_error, "an older snapshot failed pending callers")
@@ -2733,30 +2748,37 @@ do
   stale.timeline_revision, stale.snapshot_revision = 10, 20
   reads[2](stale)
   assert(completed == 1 and not state.sync_error, "snapshot reconciliation lost a waiting caller")
-  state.runtime_epoch, state.timeline_revision, state.snapshot_revision = nil, 0, 0
-  client.request = original_state_request
   assert(buffer.line(state.transcript_buf, 1) == "Native transcript")
-  local approval_view = require("forge.views.harness.approval")
-  local permission = { request_id = "navigation", execution_kind = "managed", targets = { {
+end
+
+local function command_permission()
+  return { request_id = "navigation", execution_kind = "managed", targets = { {
     target_id = "command", title = "Run command", detail = "whoami.exe /groups", commands = {},
     choices = { { choice_id = "allow_once", label = "Allow once" } },
   } } }
+end
+
+T["stale_snapshot_preserves_pending_approval_and_dismissal"] = function()
+  local state, controller, mock = open_controller()
+  local client = require("forge.client")
+  local approval_view = require("forge.views.harness.approval")
+  local permission = command_permission()
   local pending_snapshot
   local snapshot_request = client.request
   local function approval_snapshot(pending)
     return { session = state.session, approval = pending, status = { kind = "working" } }
   end
   client.request = function(request_specification, callback)
-  local session_id = request_specification.session_id
-  local method = request_specification.method
-  local params = request_specification.params or {}
+    local session_id = request_specification.session_id
+    local method = request_specification.method
+    local params = request_specification.params or {}
 
     if method == "session.active.state.get" then pending_snapshot = callback return end
     return snapshot_request(request_specification, callback)
   end
-  receive("state_invalidated", {}, "native-controller")
+  mock.receive("state_invalidated", {}, "native-controller")
   local stale_snapshot = pending_snapshot
-  receive("provider_event", { kind = "approval_requested", data = permission }, "native-controller")
+  mock.receive("provider_event", { kind = "approval_requested", data = permission }, "native-controller")
   wait_until(approval_view.is_open, "approval did not open")
   stale_snapshot(approval_snapshot({}))
   assert(#state.approval == 1, "a snapshot captured before approval erased the pending request")
@@ -2767,7 +2789,7 @@ do
   assert(not approval_view.is_open() and #state.approval == 1, "q must only dismiss the approval window")
   vim.api.nvim_set_current_win(state.transcript_win)
   local timeline_window = vim.api.nvim_get_current_win()
-  receive("state_invalidated", {}, "native-controller")
+  mock.receive("state_invalidated", {}, "native-controller")
   pending_snapshot(approval_snapshot({ permission }))
   vim.wait(30, function() return false end, 5)
   assert(not approval_view.is_open() and vim.api.nvim_get_current_win() == timeline_window,
@@ -2777,16 +2799,12 @@ do
   controller.reopen_question()
   assert(approval_view.is_open(), "explicit reopen must restore the pending approval")
   keymap.invoke("q")
-  receive("provider_event", { kind = "approval_cancelled", data = { request_id = permission.request_id } }, "native-controller")
+  mock.receive("provider_event", { kind = "approval_cancelled", data = { request_id = permission.request_id } }, "native-controller")
   assert(#state.approval == 0 and not state.dismissed_approval_id)
-  client.request = snapshot_request
-  assert(vim.wo[state.transcript_win].breakindent, "native attachment discarded Harness continuation indentation")
-  assert(vim.wo[state.composer_win].winbar == "", "composer still displays key hints")
-  state.session.name = "Parser 100% coverage"
-  controller.refresh_winbar()
-  local title = vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
-    { use_winbar = true, maxwidth = 200 }).str
-  assert(title:find("rxw · sandbox · mock", 1, true), "winbar lost access, sandbox order, or model")
+end
+
+T["pending_questions_move_to_status_until_resolved"] = function()
+  local state, controller = open_controller()
   state.questions = { revision = 1, questions = {
     { content = { question = "Which behavior should the function provide?" }, resolution = { kind = "pending" } },
   } }
@@ -2797,6 +2815,10 @@ do
   state.questions = nil
   controller.refresh_winbar()
   assert(not table.concat(state.presentation.status_view.content.lines, "\n"):find("answer questions", 1, true))
+end
+
+T["winbar_reflects_access_and_approval_policy"] = function()
+  local state, controller = open_controller()
   for _, sandbox in ipairs({ true, false }) do
     state.session.access = { sandbox = sandbox }
     for _, access in ipairs({ "r", "rx", "rw", "rxw", "rwx", "rxwx" }) do
@@ -2828,10 +2850,13 @@ do
       end
     end
   end
+end
+
+T["winbar_speed_highlights_stop_at_model_name"] = function()
+  local state, controller = open_controller()
   state.session.access = { sandbox = true }
   state.check_editing = false
   state.access_abbreviation, state.session.approval_mode = "rxw", "ask"
-  local previous_effort = state.session.effort
   state.session.effort = "high"
   require("forge.infra.highlights").setup()
   assert(vim.api.nvim_get_hl(0, { name = "ForgeStatusLabel", link = false }).fg == 0xc0c0c0)
@@ -2857,14 +2882,27 @@ do
       assert(not displayed:find("󱐌", 1, true) and not displayed:find("󱐋", 1, true))
     end
   end
-  state.session.effort, state.session.service_tier = previous_effort, nil
+end
+
+T["configuration_error_appears_in_winbar"] = function()
+  local state, controller = open_controller()
   state.configuration_error = "fixture rejected"
   controller.refresh_winbar()
   assert(vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
     { use_winbar = true, maxwidth = 200 }).str:find("Settings rejected: fixture rejected", 1, true),
     "configuration failure was hidden")
-  state.configuration_error = nil
+end
+
+T["session_name_stays_in_tab_and_sandbox_status_in_winbar"] = function()
+  local state, controller = open_controller()
+  state.session.access = { sandbox = true }
+  state.check_editing = false
+  state.access_abbreviation, state.session.approval_mode = "rxw", "ask"
+  state.session.name = "Parser 100% coverage"
   controller.refresh_winbar()
+  local title = vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
+    { use_winbar = true, maxwidth = 200 }).str
+  assert(title:find("rxw · sandbox · mock", 1, true), "winbar lost access, sandbox order, or model")
   assert(not title:find("Mock CLI", 1, true), "winbar still shows the CLI provider")
   assert(not title:find("Parser 100% coverage", 1, true), "session name remains in top bar")
   assert(title:find(" · sandbox · ", 1, true), "sandbox indicator missing from top bar")
@@ -2882,13 +2920,17 @@ do
     { use_tabline = true, maxwidth = 200 }).str
   assert(tab_title:find("123456789012345678901234567890", 1, true) and not tab_title:find("extra", 1, true),
     "tab must show only the first 30 session-name characters")
+end
+
+T["queue_updates_preserve_composer_and_transcript_view"] = function()
+  local state, _, mock = open_controller()
+  local activity_fixture = dofile("nvim/lua/forge/tests/support/activity.lua")
   activity_fixture.set_busy(state, true)
   local long_timeline = { "Native transcript" }
   for index = 1, vim.api.nvim_win_get_height(state.transcript_win) + 80 do
     long_timeline[#long_timeline + 1] = "Earlier response " .. index
   end
   local transcript = state.presentation.transcript
-  timeline_source = long_timeline
   assert(require("forge.buffer").apply_snapshot(transcript, {
     document = transcript.document, revision = transcript.revision + 1,
     block = { { id = "body", text = long_timeline,
@@ -2899,11 +2941,8 @@ do
   local staging_cursor = vim.api.nvim_win_get_cursor(state.transcript_win)
   local composer_height = vim.api.nvim_win_get_height(state.composer_win)
   local queue_namespace = vim.api.nvim_create_namespace("ForgeHarnessQueue")
-  local function status_has(text)
-    return buffer.text(state.presentation.status_view.buffer):find(text, 1, true) ~= nil
-  end
-  publish_status({ "Steering active turn", "steering update", "Queued follow-up inputs", "queued follow-up" })
-  wait_until(function() return status_has("queued follow-up") end, "pending rows did not appear in status")
+  mock.publish_status({ "Steering active turn", "steering update", "Queued follow-up inputs", "queued follow-up" })
+  wait_until(function() return mock.status_has("queued follow-up") end, "pending rows did not appear in status")
   assert(#vim.api.nvim_buf_get_extmarks(state.composer_buf, queue_namespace, 0, -1, {}) == 0,
     "pending status rows entered the editable composer")
   assert(vim.api.nvim_win_get_height(state.composer_win) == composer_height,
@@ -2916,8 +2955,8 @@ do
   vim.api.nvim_win_set_cursor(state.transcript_win, { 1, 2 })
   vim.api.nvim_win_call(state.transcript_win, function() vim.cmd("normal! zt") end)
   local reading_view = vim.api.nvim_win_call(state.transcript_win, vim.fn.winsaveview)
-  publish_status({ "Queued follow-up inputs", "queue update while reading history" })
-  wait_until(function() return status_has("queue update while reading history") end,
+  mock.publish_status({ "Queued follow-up inputs", "queue update while reading history" })
+  wait_until(function() return mock.status_has("queue update while reading history") end,
     "queue refresh did not publish while reading history")
   assert(vim.deep_equal(vim.api.nvim_win_get_cursor(state.transcript_win), { 1, 2 }),
     "staging refresh displaced intentional transcript browsing")
@@ -2926,27 +2965,37 @@ do
   assert(vim.api.nvim_get_current_win() == state.transcript_win,
     "staging refresh moved focus from the history reader")
   buffer.set(state.composer_buf, { "native draft" })
-  publish_status({ "Idle" })
-  wait_until(function() return status_has("Idle") and not status_has("Queued follow-up inputs") end,
+  mock.publish_status({ "Idle" })
+  wait_until(function() return mock.status_has("Idle") and not mock.status_has("Queued follow-up inputs") end,
     "cleared messages remained in status")
-  eq(vim.api.nvim_buf_line_count(state.transcript_buf), #timeline_source)
+  eq(vim.api.nvim_buf_line_count(state.transcript_buf), #long_timeline)
+end
+
+T["status_thought_updates_serialize_without_interrupting_work"] = function()
+  local state, controller, mock = open_controller()
+  local activity_fixture = dofile("nvim/lua/forge/tests/support/activity.lua")
+  activity_fixture.set_busy(state, true)
   controller.configure({ status_thoughts = true })
   controller.configure({ status_thoughts = false })
-  eq(#status_thought_request, 1)
-  eq(status_thought_request[1].params, { status_thoughts = true })
-  status_thought_request[1].callback({ status_thoughts = true })
-  assert(#status_thought_request == 2 and #goal_request == 0,
+  eq(#mock.status_thought_request, 1)
+  eq(mock.status_thought_request[1].params, { status_thoughts = true })
+  mock.status_thought_request[1].callback({ status_thoughts = true })
+  assert(#mock.status_thought_request == 2 and #mock.goal_request == 0,
     "status thought configuration entered the task-transition path")
-  eq(status_thought_request[2].params, { status_thoughts = false })
-  status_thought_request[2].callback({ status_thoughts = false })
+  eq(mock.status_thought_request[2].params, { status_thoughts = false })
+  mock.status_thought_request[2].callback({ status_thoughts = false })
   assert(state.status_thoughts == false and require("forge.views.harness.activity").busy(state),
     "a superseded status thought response changed the preference or interrupted work")
+end
+
+T["runtime_model_prefers_live_catalog_over_saved_alias"] = function()
+  local state, controller, mock = open_controller()
   state.session.model, state.session.resolved_model = "default", nil
-  receive("provider_event", { kind = "runtime_resolved", data = {
+  mock.receive("provider_event", { kind = "runtime_resolved", data = {
     session_id = "native-controller", provider = "Mock CLI", model = vim.NIL,
   } }, "native-controller")
   assert(state.session.resolved_model == nil, "nullable native model became a truthy Lua sentinel")
-  title = vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar, { use_winbar = true, maxwidth = 200 }).str
+  local title = vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar, { use_winbar = true, maxwidth = 200 }).str
   assert(title:find("default", 1, true) and not title:find("unconfirmed", 1, true) and not title:find("vim.NIL", 1, true),
     "an unresolved session did not display its configured model")
   state.session.model, state.session.model_label = "saved-alias", "Saved Alias 5"
@@ -2955,25 +3004,30 @@ do
   assert(title:find("Saved Alias 5", 1, true) and not title:find("saved-alias", 1, true),
     "a session without a loaded catalog did not display its saved model label")
   state.session.model, state.session.model_label, state.session.effort = "default", nil, "default"
-  model_source = { { id = "resolved-model", label = "Live Model", is_default = true,
+  mock.model_source = { { id = "resolved-model", label = "Live Model", is_default = true,
     reasoning = { "high" }, default_reasoning = "high" } }
-  receive("provider_event", { kind = "runtime_resolved", data = {
+  mock.receive("provider_event", { kind = "runtime_resolved", data = {
     session_id = "native-controller", provider = "Mock CLI", model = "resolved-model",
   } }, "native-controller")
   title = vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
     { use_winbar = true, maxwidth = 200 }).str
   MiniTest.expect.equality(title:find("Live Model high", 1, true) ~= nil, true, { fail_reason = title })
-  receive("provider_event", { kind = "runtime_resolved", data = {
+  mock.receive("provider_event", { kind = "runtime_resolved", data = {
     session_id = "other-session", model = "wrong-model",
   } }, "native-controller")
   assert(state.session.resolved_model == "resolved-model", "foreign runtime replaced the active model")
-  state.session.model, state.session.resolved_model = "mock", nil
+end
+
+T["task_policy_and_phase_follow_the_active_task"] = function()
+  local state, controller, mock = open_controller()
+  local activity_fixture = dofile("nvim/lua/forge/tests/support/activity.lua")
+  activity_fixture.set_busy(state, true)
   state.recap = { text = "Old recap" }
-  receive("provider_event", { kind = "turn_started" }, "native-controller")
+  mock.receive("provider_event", { kind = "turn_started" }, "native-controller")
   assert(state.recap == nil and require("forge.views.harness.activity").busy(state), "provider continuation retained recap or changed busy state")
   controller.refresh_winbar()
   assert(vim.wo[state.composer_win].winbar == "", "busy composer restored key hints")
-  receive("session_changed", { snapshot = { runtime_epoch = state.runtime_epoch, snapshot_revision = (state.snapshot_revision or 0) + 1, activity = state.activity,
+  mock.receive("session_changed", { snapshot = { runtime_epoch = state.runtime_epoch, snapshot_revision = (state.snapshot_revision or 0) + 1, activity = state.activity,
     access_abbreviation = state.access_abbreviation, capability = state.capability,
     session = { id = "native-controller", provider = "mock", model = "mock", approval_mode = "ask",
       active_task = { revision = "execution", kind = "implement", phase = "implement", status = "running", execution = {
@@ -3012,7 +3066,11 @@ do
   controller.refresh_winbar()
   assert(not vim.wo[state.transcript_win].winbar:find("rxwpa", 1, true),
     "clearing the task retained its acceptance indicator")
-  local previous_artifact = state.artifact
+end
+
+T["planning_winbar_includes_artifacts_and_acceptance_policy"] = function()
+  local state, controller = open_controller()
+  state.access_abbreviation, state.check_editing = "rxw", false
   state.artifact = { { id = "first" }, { id = "second" } }
   state.session.active_task = { kind = "plan", phase = "draft", status = "running", auto_accept_plan = true,
     plan = { paused = false, artifact = { title = "Plan fixture", state = "generating" } } }
@@ -3026,14 +3084,18 @@ do
   local planning_winbar = vim.wo[state.transcript_win].winbar
   assert(planning_winbar:find("2 artifacts", 1, true) > planning_winbar:find("%=", 1, true),
     "artifact count remained in the left-aligned status")
-  receive("provider_event", { kind = "context_usage", data = { used = 68000, size = 272000,
+end
+
+T["context_usage_survives_exchange_speed_changes"] = function()
+  local state, controller, mock = open_controller()
+  mock.receive("provider_event", { kind = "context_usage", data = { used = 68000, size = 272000,
     remaining_percent = 75 } }, "native-controller")
   controller.refresh_winbar()
   local context_winbar = vim.wo[state.transcript_win].winbar
   assert(context_winbar:find("272K", 1, true) > context_winbar:find("%=", 1, true))
   assert(vim.api.nvim_eval_statusline(context_winbar, { use_winbar = true, maxwidth = 200 }).str
     :find("75% free · 272K", 1, true), "right winbar did not show free context and capacity")
-  state.show_token_usage, exchange_speed = false, "42 tps"
+  state.show_token_usage, mock.exchange_speed = false, "42 tps"
   state.presentation.sync()
   local function displayed_winbar()
     return vim.api.nvim_eval_statusline(vim.wo[state.transcript_win].winbar,
@@ -3041,11 +3103,15 @@ do
   end
   wait_until(function() return displayed_winbar():find("42 tps · 75% free", 1, true) end,
     "timeline usage toggle hid winbar speed")
-  exchange_speed = nil
+  mock.exchange_speed = nil
   state.presentation.sync()
   wait_until(function() return not displayed_winbar():find("42 tps", 1, true) end, "stale exchange speed")
-  local previous_policy = state.session.auto_compaction
-  local previous_capability = state.capability
+end
+
+T["compaction_threshold_changes_remaining_context"] = function()
+  local state, controller, mock = open_controller()
+  mock.receive("provider_event", { kind = "context_usage", data = { used = 68000, size = 272000,
+    remaining_percent = 75 } }, "native-controller")
   state.capability = vim.tbl_extend("force", state.capability or {}, { native_compact = true })
   for _, case in ipairs({
     { true, 100000, "32% free · 100K (A)" },
@@ -3060,26 +3126,25 @@ do
       { use_winbar = true, maxwidth = 200 }).str
     assert(bar:find(case[3], 1, true) and (bar:find("(A)", 1, true) ~= nil) == (case[1] and case[2] < 272000), bar)
   end
-  state.session.auto_compaction = previous_policy
-  state.capability = previous_capability
-  do
-    local draft = buffer.text(state.composer_buf)
-    state.capability = vim.tbl_extend("force", previous_capability or {}, { native_compact = true })
-    for _, case in ipairs({ { "100", true }, { "clear", false } }) do
-      local count = #configuration_request
-      buffer.set(state.composer_buf, { "/autocompact " .. case[1] })
-      controller.submit()
-      assert(#configuration_request == count + 1, "autocompact did not configure the main session")
-      local request = configuration_request[#configuration_request]
-      eq(request.params.auto_compaction, { enabled = case[2], threshold_tokens = 100000 })
-      state.session.auto_compaction = vim.deepcopy(request.params.auto_compaction)
-      request.callback({})
-    end
-    state.session.auto_compaction, state.capability = previous_policy, previous_capability
-    buffer.set(state.composer_buf, vim.split(draft, "\n", { plain = true }))
+end
+
+T["autocompact_commands_configure_the_main_session"] = function()
+  local state, controller, mock = open_controller()
+  state.capability = vim.tbl_extend("force", state.capability or {}, { native_compact = true })
+  for _, case in ipairs({ { "100", true }, { "clear", false } }) do
+    local count = #mock.configuration_request
+    buffer.set(state.composer_buf, { "/autocompact " .. case[1] })
+    controller.submit()
+    assert(#mock.configuration_request == count + 1, "autocompact did not configure the main session")
+    local request = mock.configuration_request[#mock.configuration_request]
+    eq(request.params.auto_compaction, { enabled = case[2], threshold_tokens = 100000 })
+    state.session.auto_compaction = vim.deepcopy(request.params.auto_compaction)
+    request.callback({})
   end
-  state.artifact, state.session.active_task = previous_artifact, nil
-  controller.refresh_winbar()
+end
+
+T["prompt_navigation_targets_only_the_secondary_view"] = function()
+  local state, controller, mock = open_controller()
   local original_window = state.transcript_win
   vim.api.nvim_set_current_win(original_window)
   vim.cmd("vsplit")
@@ -3092,31 +3157,36 @@ do
   vim.api.nvim_win_set_cursor(original_window, { 1, 3 })
   vim.api.nvim_win_set_cursor(secondary, { 1, 5 })
   controller.jump_prompt(1)
-  wait_until(function() return navigated ~= nil and vim.api.nvim_win_get_cursor(secondary)[2] == 0 end, "prompt navigation did not move the secondary view")
-  assert(navigated.view == state.presentation.views[secondary].id)
+  wait_until(function() return mock.navigated ~= nil and vim.api.nvim_win_get_cursor(secondary)[2] == 0 end, "prompt navigation did not move the secondary view")
+  assert(mock.navigated.view == state.presentation.views[secondary].id)
   assert(vim.api.nvim_win_get_cursor(original_window)[2] == 3, "secondary navigation moved the initiating window")
   vim.api.nvim_win_close(original_window, true)
   wait_until(function() return state.presentation.views[original_window] == nil end, "closed window remained a Harness view")
   assert(not state.presentation.closed and state.presentation.views[secondary])
-  local sync_before_submission = sync_count
+end
+
+T["rejected_submission_preserves_newer_draft_and_retry_identity"] = function()
+  local state, controller, mock = open_controller()
+  local activity_fixture = dofile("nvim/lua/forge/tests/support/activity.lua")
+  local sync_before_submission = mock.sync_count
   activity_fixture.set_busy(state, false)
   state.status = { kind = "idle" }
   vim.api.nvim_set_current_win(state.composer_win)
-  completion_visible = true
+  mock.completion_visible = true
   controller.submit()
-  assert(not completion_visible, "native submission retained completion for the consumed draft")
-  assert(submitted and submitted.action.kind == "submit" and submitted.action.message.text == "native draft")
+  assert(not mock.completion_visible, "native submission retained completion for the consumed draft")
+  assert(mock.submitted and mock.submitted.action.kind == "submit" and mock.submitted.action.message.text == "native draft")
   assert(#state.queue == 0 and #state.pending_steer == 0 and #state.pending_submit == 1,
     "idle Ctrl-S entered a queue instead of submitting directly")
   assert(not require("forge.views.harness").provider_switch_available(),
     "direct submission lost the pending-input provider-switch guard")
-  wait_until(function() return sync_count > sync_before_submission end,
+  wait_until(function() return mock.sync_count > sync_before_submission end,
     "submission did not refresh the native transcript", { timeout_ms = 2500 })
-  assert(not status_has("native draft"), "idle submission flashed in status")
+  assert(not mock.status_has("native draft"), "idle submission flashed in status")
   assert(buffer.line(state.composer_buf, 1) == "")
   -- Newer typing holds the composer, so the rejected prompt stays as a failed row to retry.
   buffer.set(state.composer_buf, { "newer unsent draft" })
-  submitted_callback({ operation_id = submitted.id, revision = state.input.revision + 1,
+  mock.submitted_callback({ operation_id = mock.submitted.id, revision = state.input.revision + 1,
     suspended = false, upsert = {}, removed = {}, error = "simulated admission failure" })
   assert(#state.input.drafts == 1, "failed input draft was not retained")
   eq(buffer.find_row(state.transcript_buf, "native draft"), nil)
@@ -3124,28 +3194,33 @@ do
   local input_state = require("forge.views.harness.input_state")
   local failed_id = state.input.drafts[1].id
   keymap.invoke("<M-r>", { mode = "i" })
-  assert(submitted.action.message.id == failed_id, "retry shortcut changed message identity")
+  assert(mock.submitted.action.message.id == failed_id, "retry shortcut changed message identity")
   assert(buffer.line(state.composer_buf, 1) == "newer unsent draft",
     "retry shortcut overwrote newer typing")
-  submitted_callback({ operation_id = submitted.id, revision = state.input.revision + 1,
+  mock.submitted_callback({ operation_id = mock.submitted.id, revision = state.input.revision + 1,
     suspended = false, upsert = {}, removed = {}, error = "still rejected" })
   input_state.discard_rejected(state, state.input.drafts[1].id)
+end
+
+T["steering_acceptance_leaves_explicit_queue_intact"] = function()
+  local state, controller, mock = open_controller()
+  local activity_fixture = dofile("nvim/lua/forge/tests/support/activity.lua")
   activity_fixture.set_busy(state, true)
   buffer.set(state.composer_buf, { "explicit queued followup" })
   controller.queue_submit()
-  local queued_message = vim.deepcopy(submitted.action.message)
+  local queued_message = vim.deepcopy(mock.submitted.action.message)
   queued_message.revision = 1
-  submitted_callback({ operation_id = submitted.id, revision = state.input.revision + 1,
+  mock.submitted_callback({ operation_id = mock.submitted.id, revision = state.input.revision + 1,
     suspended = false, upsert = { queued_message }, removed = {} })
   buffer.set(state.composer_buf, { "steer the current turn" })
   controller.steer_submit()
-  local steering_message = vim.deepcopy(submitted.action.message)
+  local steering_message = vim.deepcopy(mock.submitted.action.message)
   steering_message.revision, steering_message.delivery, steering_message.route = 1, "delivering", "steering"
-  submitted_callback({ operation_id = submitted.id, revision = state.input.revision + 1,
+  mock.submitted_callback({ operation_id = mock.submitted.id, revision = state.input.revision + 1,
     suspended = false, upsert = { steering_message }, removed = {} })
   assert(steering_message.intent == "auto" and #state.queue == 1 and #state.pending_steer == 1,
     "Ctrl-S behind a queued message joined the explicit queue")
-  publish_status({ "Steering active turn", "steer the current turn", "Queued follow-up inputs", "explicit queued followup" })
+  mock.publish_status({ "Steering active turn", "steer the current turn", "Queued follow-up inputs", "explicit queued followup" })
   wait_until(function()
     local text = buffer.text(state.presentation.status_view.buffer)
     local steering = text:find("Steering active turn", 1, true)
@@ -3154,65 +3229,70 @@ do
       and text:find("explicit queued followup", 1, true)
   end, "the separate steering section did not render above the explicit queue", { timeout_ms = 2500 })
   steering_message.delivery = "delivering"
-  receive("input_changed", { revision = state.input.revision + 1, suspended = false,
+  mock.receive("input_changed", { revision = state.input.revision + 1, suspended = false,
     upsert = { steering_message }, removed = {} }, "native-controller")
   assert(#state.pending_steer == 1 and #state.queue == 1, "in-flight steering vanished before acceptance")
   steering_message.delivery = "accepted"
-  receive("input_changed", { revision = state.input.revision + 1, suspended = false,
+  mock.receive("input_changed", { revision = state.input.revision + 1, suspended = false,
     upsert = { steering_message }, removed = {} }, "native-controller")
   assert(#state.pending_steer == 0 and #state.queue == 1, "steering acceptance changed the explicit queue")
-  assert(status_has("steer the current turn"), "acceptance removed the host's pending row before echo")
-  publish_status({ "Idle" })
-  receive("input_changed", { revision = state.input.revision + 1, suspended = false,
-    upsert = {}, removed = { steering_message.id, queued_message.id } }, "native-controller")
+  assert(mock.status_has("steer the current turn"), "acceptance removed the host's pending row before echo")
+end
+
+T["restarting_host_keeps_draft_local"] = function()
+  local state, controller, mock = open_controller()
   buffer.set(state.composer_buf, { "" })
   vim.api.nvim_buf_set_text(state.composer_buf, 0, 0, 0, 0, { "draft after host collection" })
-  generation = 2
+  mock.generation = 2
   controller.render()
   wait_until(function() return state.presentation and state.presentation.ready and state.presentation.host_generation == 2 end, "presentation did not reopen on the new host generation")
-  assert(initial[2].initial == nil, "new host received an unsent draft")
+  assert(mock.initial[2].initial == nil, "new host received an unsent draft")
   assert(buffer.line(state.composer_buf, 1) == "draft after host collection")
-  submitted = nil
+end
+
+T["finalization_never_drains_the_host_queue"] = function()
+  local state, controller, mock = open_controller()
+  local activity_fixture = dofile("nvim/lua/forge/tests/support/activity.lua")
   activity_fixture.set_busy(state, false)
   state.queue = { "queued while finalizing" }
   state.status = { kind = "finalizing", exchange_id = "exchange-1", error = "cleanup pending" }
   controller.render()
-  assert(#state.queue == 1 and submitted == nil, "finalizing status drained queued input")
+  assert(#state.queue == 1 and mock.submitted == nil, "finalizing status drained queued input")
   state.status = { kind = "idle" }
   controller.render()
-  assert(#state.queue == 1 and submitted == nil, "Lua independently dispatched host-owned input")
-  state.queue = {}
-  state.selected_agent_run_id = nil
-  activity_fixture.set_busy(state, true)
+  assert(#state.queue == 1 and mock.submitted == nil, "Lua independently dispatched host-owned input")
+end
+
+T["cancel_waits_for_owner_idle_event"] = function()
+  local state, controller, mock = open_controller()
+  local activity_fixture = dofile("nvim/lua/forge/tests/support/activity.lua")
   activity_fixture.set_busy(state, true)
   controller.cancel_turn()
-  assert(cancellation_callback and require("forge.views.harness.activity").busy(state), "cancellation cleared busy state before settlement")
-  cancellation_callback({})
+  assert(mock.cancellation_callback and require("forge.views.harness.activity").busy(state), "cancellation cleared busy state before settlement")
+  mock.cancellation_callback({})
   assert(require("forge.views.harness.activity").busy(state), "command reply manufactured idle activity")
-  receive("activity_changed", { runtime_epoch = state.runtime_epoch,
+  mock.receive("activity_changed", { runtime_epoch = state.runtime_epoch,
     activity = { revision = (state.activity and state.activity.revision or 0) + 1, phase = "idle" } }, "native-controller")
   assert(not require("forge.views.harness.activity").busy(state), "owner idle event did not settle cancellation")
-  local original_plain_request = client.request
-  local child_request_for = client.request
-  client.request = function(request_specification, callback)
-  local session_id = request_specification.session_id
-  local method = request_specification.method
-  local params = request_specification.params or {}
+end
 
-    if method == "session.active.state.get" then return end
-    return child_request_for(request_specification,callback)
-  end
+T["child_interrupt_and_approval_target_the_execution_owner"] = function()
+  local state, controller, mock = open_controller()
+  local client = require("forge.client")
+  local activity_fixture = dofile("nvim/lua/forge/tests/support/activity.lua")
+  local approval_view = require("forge.views.harness.approval")
+  local permission = command_permission()
   local child_request = {}
   client.request = function(request_specification, callback)
-  local method = request_specification.method
-  local params = request_specification.params or {}
+    local method = request_specification.method
+    local params = request_specification.params or {}
 
     if method == "session.active.prompt.history.record" or method == "session.active.state.get" then return end
     child_request[#child_request + 1] = { method = method, params = params }
     if method == "session.active.agent.interrupt" then callback({ status = "interrupting" }) end
   end
   activity_fixture.set_busy(state, true)
-  state.capability.native_steer = true
+  state.capability = { native_steer = true }
   state.selected_agent_run_id = "child"
   state.agent = { run = { { id = "child", definition = "explorer", state = "ready" } }, exchange = {} }
   local child_exchange = { id = "child-exchange", agent_id = "child", state = "running",
@@ -3243,7 +3323,7 @@ do
   assert(picker_state.selected_option(picker_instance.state,picker_instance.spec).value.run.id == "child")
   local updated_agent = vim.deepcopy(state.agent)
   updated_agent.summary.child = { state = "running", elapsed_ms = 0, tool_label = "6/7 tools" }
-  receive("provider_event", {kind="agent_updated",data=updated_agent},"native-controller")
+  mock.receive("provider_event", {kind="agent_updated",data=updated_agent},"native-controller")
   picker_instance = picker._state_for_test()
   local selected = picker_state.selected_option(picker_instance.state,picker_instance.spec)
   assert(selected.value.run.id == "child" and selected.detail:find("6/7 tools",1,true),
@@ -3254,7 +3334,7 @@ do
   child_permission.provider = "Fixture Alpha"
   child_permission.execution_owner = {session_id="native-controller",agent_id="child"}
   state.selected_agent_run_id = "different-child"
-  receive("provider_event", {kind="approval_requested",data=child_permission},"native-controller")
+  mock.receive("provider_event", {kind="approval_requested",data=child_permission},"native-controller")
   wait_until(approval_view.is_open, "child approval did not open")
   picker_instance = picker._state_for_test()
   local approval_page = picker_state.page(picker_instance.state,picker_instance.spec)
@@ -3264,37 +3344,44 @@ do
   keymap.invoke(interrupt_key)
   assert(child_request[#child_request].params.target == "child",
     "approval interruption must ignore the selected timeline and target its owner")
-  receive("provider_event", {kind="approval_cancelled",data={request_id=child_permission.request_id}},"native-controller")
+  mock.receive("provider_event", {kind="approval_cancelled",data={request_id=child_permission.request_id}},"native-controller")
   state.cancel_requested = false
   local root_permission = vim.deepcopy(permission)
   root_permission.request_id = "root-approval"
   root_permission.execution_owner = {session_id="native-controller",agent_id="native-controller:agent:primary"}
-  receive("provider_event", {kind="approval_requested",data=root_permission},"native-controller")
+  mock.receive("provider_event", {kind="approval_requested",data=root_permission},"native-controller")
   wait_until(approval_view.is_open, "root approval did not open")
   keymap.invoke(interrupt_key)
   assert(child_request[#child_request].method == "session.active.turn.cancel",
     "root approval interruption must remain root-owned while a child is selected")
-  receive("provider_event", {kind="approval_cancelled",data={request_id=root_permission.request_id}},"native-controller")
-  client.request = original_plain_request
-  client.request = child_request_for
+  mock.receive("provider_event", {kind="approval_cancelled",data={request_id=root_permission.request_id}},"native-controller")
+end
+
+T["configuration_events_commit_subagent_tools_before_reply"] = function()
+  local state, controller, mock = open_controller()
   state.subagent_tools = false
   for _, enabled in ipairs({true,false}) do
     local applied
     controller.configure({subagent_tools=enabled},function(result) applied = result end)
-    local request = configuration_request[#configuration_request]
+    local request = mock.configuration_request[#mock.configuration_request]
     assert(applied == nil and state.subagent_tools ~= enabled, "unacknowledged command changed committed tools")
     local revision = (state.snapshot_revision or 0) + 1
     local committed = { session=vim.deepcopy(state.session), runtime_epoch=state.runtime_epoch,
       snapshot_revision=revision, subagent_tools=enabled, capability=state.capability }
-    receive("session_configured", {snapshot=committed},"native-controller")
+    mock.receive("session_configured", {snapshot=committed},"native-controller")
     assert(state.subagent_tools == enabled and applied == nil, "configuration event did not update tools independently of its waiter")
     local stale = vim.deepcopy(committed)
     stale.snapshot_revision, stale.subagent_tools = revision - 1, not enabled
-    receive("session_configured", {snapshot=stale},"native-controller")
+    mock.receive("session_configured", {snapshot=stale},"native-controller")
     assert(state.subagent_tools == enabled, "stale configuration replaced committed tools")
     request.callback({})
     assert(applied == true, "configuration command did not notify its waiter")
   end
+end
+
+local function busy_composer()
+  local state, controller, mock = open_controller()
+  local activity_fixture = dofile("nvim/lua/forge/tests/support/activity.lua")
   require("forge.views.harness.workspace").release(state)
   state.presentation.close()
   state.presentation = nil
@@ -3302,34 +3389,42 @@ do
   state.composer_win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(state.composer_win, state.composer_buf)
   activity_fixture.set_busy(state, true)
+  state.queue = { "keep queued work" }
+  return state, controller, mock
+end
+
+T["queue_key_enqueues_a_follow_up_while_waiting"] = function()
+  local state, controller, mock = busy_composer()
   state.active_wait, state.selected_agent_run_id = {}, "child"
   state.queue = {}
-  submitted = nil
   buffer.set(state.composer_buf, { "explicit follow-up" })
   require("forge.shared.keymaps").setup_view_keymaps(state.composer_buf, "harness", controller.command_set())
   keymap.invoke("<C-q>", { mode = "i" })
   -- The queue key acts one scheduled step later, after any paste that preceded it.
-  wait_until(function() return submitted ~= nil end, "queue key did not act", { timeout_ms = 1000 })
-  local queued = assert(submitted).action.message
+  wait_until(function() return mock.submitted ~= nil end, "queue key did not act", { timeout_ms = 1000 })
+  local queued = assert(mock.submitted).action.message
   eq({ queued.text, queued.intent }, { "explicit follow-up", "queue" })
   eq(state.queue, {})
   assert(buffer.line(state.composer_buf, 1) == "")
   assert(keymap.get("<C-s>", { mode = "i" }).desc == "Submit the composer")
-  state.active_wait = nil
-  state.selected_agent_run_id = nil
-  activity_fixture.set_busy(state, true)
-  state.queue = { "keep queued work" }
+end
+
+T["goal_commands_bypass_queued_work"] = function()
+  local state, controller, mock = busy_composer()
   for _, command in ipairs({ "pause", "clear" }) do
     buffer.set(state.composer_buf, { "/goal " .. command })
     controller.submit()
-    assert(goal_request[#goal_request] and goal_request[#goal_request].method == "session.active.goal." .. command,
+    assert(mock.goal_request[#mock.goal_request] and mock.goal_request[#mock.goal_request].method == "session.active.goal." .. command,
       "goal control was queued behind active work")
     assert(#state.queue == 1 and state.queue[1] == "keep queued work")
     assert(require("forge.views.harness.activity").busy(state), "goal control cleared the running turn state")
-    goal_request[#goal_request].callback({ state = "accepted" })
+    mock.goal_request[#mock.goal_request].callback({ state = "accepted" })
     assert(require("forge.views.harness.activity").busy(state), "goal acknowledgement cleared the running turn state")
   end
-  receive("goal_changed", { state = "cleared" }, "native-controller")
+end
+
+T["agents_command_routes_without_queueing_a_prompt"] = function()
+  local state, controller = busy_composer()
   local profiles = require("forge.views.harness.subagent_profiles")
   local routed = {}
   profiles.open = function(selected_state, _, profile) assert(selected_state == state) routed = { "edit", profile } end
@@ -3344,8 +3439,6 @@ do
   state.selected_agent_run_id = "child"
   for _, command in ipairs({
     { "/agents on", { "tools", true } },
-    { "/agents on", { "tools", true } },
-    { "/agents off", { "tools", false } },
     { "/agents off", { "tools", false } },
     { "/agents edit", { "edit" } },
     { "/agents edit reviewer", { "edit", "reviewer" } },
@@ -3371,7 +3464,6 @@ do
     assert(buffer.line(state.composer_buf, 1) == text)
     assert(#state.queue == 1 and state.queue[1] == "keep queued work", "singular agent command was queued")
   end
-end
 end
 T["ask_about_timeline_selection"] = function()
   local child = MiniTest.new_child_neovim()
@@ -3654,13 +3746,12 @@ T["transcript_message_guides"] = function()
     "Thinking", "Tools", "New tool output", "Checks (collapsed)", "Edits", "Modified file", "Checks", "Tests", " " })
 end
 
-T["gutter_selection"] = function()
-local runtime = vim.fs.normalize(vim.fn.fnamemodify("nvim", ":p"))
-local child = MiniTest.new_child_neovim()
-child.start({ "-u", "NONE", "-i", "NONE", "--noplugin" })
-MiniTest.finally(function() pcall(child.stop) end)
-local run = child.lua
-do
+local function gutter_editor()
+  local runtime = vim.fs.normalize(vim.fn.fnamemodify("nvim", ":p"))
+  local child = MiniTest.new_child_neovim()
+  child.start({ "-u", "NONE", "-i", "NONE", "--noplugin" })
+  MiniTest.finally(function() pcall(child.stop) end)
+  local run = child.lua
   child.api.nvim_ui_attach(72, 28, { rgb = true })
   run([[vim.api.nvim__inspect_cell(1, 0, 0)]])
   run([[
@@ -3673,6 +3764,17 @@ do
     vim.api.nvim_set_hl(0, "Visual", { bg = 0x123456 })
     vim.api.nvim_set_hl(0, "DiffAdd", { fg = 0x00ff00, bg = 0x002800 })
     vim.api.nvim_set_hl(0, "DiffDelete", { fg = 0xff0000, bg = 0x280000 })
+    vim.g.clipboard = { name = "Harness fixture", copy = {
+      ["+"] = function(lines, kind) _G.clipboard = { lines = lines, kind = kind } end,
+      ["*"] = function() end,
+    }, paste = { ["+"] = function() return { {}, "V" } end, ["*"] = function() return { {}, "V" } end } }
+  ]], { runtime })
+  return run
+end
+
+local function gutter_transcript()
+  local run = gutter_editor()
+  run([[
     local config = require("forge.infra.config")
     config.setup({})
     local client = require("forge.client")
@@ -3681,10 +3783,10 @@ do
     client.session_events_subscribe = function() return function() end end
     _G.open_response = nil
     client.request = function(request_specification, callback)
-  local method = request_specification.method
-  local params = request_specification.params or {}
+      local method = request_specification.method
+      local params = request_specification.params or {}
 
-  callback = dofile("nvim/lua/forge/tests/support/presentation_status.lua")(params, callback)
+      callback = dofile("nvim/lua/forge/tests/support/presentation_status.lua")(params, callback)
       if method == "session.active.document" and params.operation == "open" then
         open_response = { document = params.document, callback = callback }
       elseif method == "session.active.document" and params.operation == "background_terminals" then
@@ -3727,10 +3829,6 @@ do
     _G.prior_copy_count = 0
     vim.keymap.set("x", "<Space>l", function() prior_copy_count = prior_copy_count + 1 end,
       { buffer = state.transcript_buf })
-    vim.g.clipboard = { name = "Harness fixture", copy = {
-      ["+"] = function(lines, kind) _G.clipboard = { lines = lines, kind = kind } end,
-      ["*"] = function() end,
-    }, paste = { ["+"] = function() return { {}, "V" } end, ["*"] = function() return { {}, "V" } end } }
     _G.move = function(row)
       vim.api.nvim_win_set_cursor(state.transcript_win, { row, 0 })
       vim.api.nvim_exec_autocmds("CursorMoved", { buffer = state.transcript_buf })
@@ -3745,6 +3843,13 @@ do
       assert(vim.api.nvim_get_mode().mode == "V")
     end
     vim.wo[state.transcript_win].winbar = ""
+  ]])
+  return run
+end
+
+T["gutter_selection"] = function()
+  local run = gutter_transcript()
+  run([[
     move(3)
     assert(vim.fn.getcurpos()[4] == 0, "ordinary timeline cursor gained a gutter offset")
     start(4)
@@ -3755,7 +3860,7 @@ do
     escape()
     start(3)
     move(5)
-  ]], { runtime })
+  ]])
   run([[
     assert(vim.api.nvim_get_mode().mode == "V", "selection mode changed between RPC calls: " .. vim.inspect(vim.api.nvim_get_mode()))
     vim.cmd("redraw!")
@@ -3774,6 +3879,12 @@ do
     assert(presentation.transcript.gutter_selection == nil)
     keymap.invoke("<Space>l", { mode = "x" })
     assert(prior_copy_count == 1)
+  ]])
+end
+
+T["gutter_copy_and_ask_include_the_displayed_prefix"] = function()
+  local run = gutter_transcript()
+  run([[
     start(3)
     move(6)
     local selected_column = {}
@@ -3808,8 +3919,12 @@ do
     vim.list_extend(quoted, { "", "" })
     assert(vim.deep_equal(draft, quoted), vim.inspect({ draft = draft, expected = quoted }))
     assert(vim.fn.maparg("A", "x", false, true).buffer ~= 1, "composer binds timeline ask")
-    vim.cmd("stopinsert")
-    vim.api.nvim_set_current_win(state.transcript_win)
+  ]])
+end
+
+T["gutter_selection_highlights_empty_rows_and_wrapped_continuations"] = function()
+  local run = gutter_transcript()
+  run([[
     start(6)
     vim.cmd("redraw!")
     local position = vim.fn.screenpos(state.transcript_win, 6, 1)
@@ -3822,6 +3937,12 @@ do
     assert(vim.api.nvim__inspect_cell(1, position.row, position.col + 11)[2].background == 0x123456,
       "wrapped continuation lost Visual")
     escape()
+  ]])
+end
+
+T["gutter_selection_is_local_to_the_transcript_window"] = function()
+  local run = gutter_transcript()
+  run([[
     vim.cmd("vsplit")
     _G.other_window = vim.api.nvim_get_current_win()
     vim.api.nvim_set_current_win(state.transcript_win)
@@ -3837,7 +3958,12 @@ do
     assert(presentation.transcript.gutter_selection == nil, "buffer leave retained selection")
     assert(vim.fn.maparg("W", "n", false, true).buffer ~= 1, "composer binds gutter selection")
     escape()
-    vim.api.nvim_set_current_win(state.transcript_win)
+  ]])
+end
+
+T["gutter_key_can_be_remapped_or_disabled"] = function()
+  local run = gutter_transcript()
+  run([[
     keymap.invoke("?")
     local help = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, true), "\n")
     assert(help:find("W", 1, true) and help:find("including the diff gutter", 1, true), "help omitted W: " .. help)
@@ -3851,13 +3977,17 @@ do
     vim.keymap.del("n", "gW", { buffer = state.transcript_buf })
     controller.attach_transcript(state.transcript_buf)
     assert(vim.fn.maparg("gW", "n", false, true).buffer ~= 1 and vim.fn.maparg("W", "n", false, true).buffer ~= 1)
-    config.setup({})
-    controller.attach_transcript(state.transcript_buf)
+  ]])
+end
+
+T["gutter_selection_restores_mappings_on_close_and_failed_startup"] = function()
+  local run = gutter_transcript()
+  run([[
     start(4)
     presentation.close({ preserve_buffer = true })
     assert(presentation.selection.closed and presentation.transcript.gutter_selection == nil)
     keymap.invoke("<Space>l", { mode = "x" })
-    assert(prior_copy_count == 2, "close did not restore prior clipboard mapping")
+    assert(prior_copy_count == 1, "close did not restore prior clipboard mapping")
     escape()
     local rejected = false
     local pending = require("forge.views.harness.presentation").open({
@@ -3873,6 +4003,12 @@ do
     assert(vim.fn.exists("#ForgeGutterSelection" .. state.transcript_buf) == 0,
       "rejected startup retained selection callbacks")
     wait_until(function() return pending.closed end, "rejected presentation did not close")
+  ]])
+end
+
+T["prompt_selection_aligns_and_copies_the_displayed_markers"] = function()
+  local run = gutter_editor()
+  run([[
     local replica = require("forge.buffer")
     local input = require("forge.input")
     for _, indent in ipairs({ 2, 4, 6 }) do
@@ -3949,7 +4085,6 @@ do
       replica.close(prompt)
     end
   ]])
-end
 end
 T["input_timeout"] = function()
 vim.o.columns = 130

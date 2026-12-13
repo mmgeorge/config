@@ -63,45 +63,7 @@ impl SessionResources {
         };
         let catalog = store.catalog(scope.workspace, scope.session_id, provider)?;
         let settings = selection.unwrap_or(&catalog.settings.desired);
-        let mut selected_skill = Vec::new();
-        let mut skill = Vec::new();
-        let mut selected_name = HashMap::new();
-        for definition in catalog.skill {
-            if !ResourceCatalog::supports_target(&definition.targets, target) {
-                continue;
-            }
-            let enabled = settings.skill.get(&definition.id) != Some(&false);
-            if enabled {
-                if let Some(first) =
-                    selected_name.insert(definition.name.clone(), definition.source.clone())
-                {
-                    return Err(resource_collision(
-                        "Skill",
-                        &definition.name,
-                        &first,
-                        &definition.source,
-                    )
-                    .into());
-                }
-                selected_skill.push(definition.clone());
-            }
-            let source = if definition.id.starts_with("import:") {
-                "imported"
-            } else {
-                "rulesync"
-            };
-            skill.push(SkillDefinition {
-                scope: definition.scope,
-                resource_id: Some(definition.id),
-                name: definition.name,
-                description: definition.description,
-                enabled,
-                user_invocable: definition.user_invocable,
-                path: Some(definition.source),
-                source: Some(source.into()),
-                argument_hint: None,
-            });
-        }
+        let (skill, selected_skill) = select_skills(catalog.skill, settings, target)?;
         let mut mcp = Vec::new();
         let mut launch = Vec::new();
         let mut launch_notice = std::collections::HashMap::new();
@@ -192,6 +154,55 @@ impl SessionResources {
             copilot_instruction_exclusions,
         })
     }
+}
+
+pub(crate) fn select_skills(
+    definitions: Vec<SkillResource>,
+    settings: &super::PortableSettings,
+    target: &str,
+) -> Result<(Vec<SkillDefinition>, Vec<SkillResource>)> {
+    let mut selected_skill = Vec::new();
+    let mut skill = Vec::new();
+    let mut selected_name = HashMap::new();
+    for definition in definitions {
+        if !ResourceCatalog::supports_target(&definition.targets, target) {
+            continue;
+        }
+        let enabled = settings.skill.get(&definition.id) != Some(&false);
+        if enabled {
+            if let Some(first) =
+                selected_name.insert(definition.name.clone(), definition.source.clone())
+            {
+                return Err(resource_collision(
+                    "Skill",
+                    &definition.name,
+                    &first,
+                    &definition.source,
+                )
+                .into());
+            }
+            selected_skill.push(definition.clone());
+        }
+        let source = if definition.id.starts_with("memory:") {
+            "memory"
+        } else if definition.id.starts_with("import:") {
+            "imported"
+        } else {
+            "rulesync"
+        };
+        skill.push(SkillDefinition {
+            scope: definition.scope,
+            resource_id: Some(definition.id),
+            name: definition.name,
+            description: definition.description,
+            enabled,
+            user_invocable: definition.user_invocable,
+            path: Some(definition.source),
+            source: Some(source.into()),
+            argument_hint: None,
+        });
+    }
+    Ok((skill, selected_skill))
 }
 
 /// Explain a conflicting selection without exposing either definition's contents.

@@ -2,7 +2,6 @@
 use super::*;
 use crate::descriptor;
 use forge_harness::turn::TurnState;
-use forge_harness_storage::{database::HistoryConnection, pending_messages};
 use forge_provider_api::{
     AdapterActivity, InspectableArguments, ItemCompletion, ItemEvent, ItemId, ItemStart,
     ToolCompletion, ToolDescriptor, ToolItemEvent, ToolOutcome,
@@ -340,19 +339,14 @@ async fn background_terminal(stop: bool) -> Result<()> {
         }
         tokio::task::yield_now().await;
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "observe the committed report independently of the owner"
-    )]
-    let history = HistoryConnection::read_only(&test.state.path().join("data"))?;
     let report_id = AgentTask::report_id(task);
     let report_count = || -> Result<usize> {
-        Ok(
-            pending_messages::load_for_recipient(&history, &test.session)?
-                .iter()
-                .filter(|message| message.id == report_id)
-                .count(),
-        )
+        Ok(test
+            .store
+            .pending_messages(&test.session)?
+            .iter()
+            .filter(|message| message.id == report_id)
+            .count())
     };
     let saved_identity = || -> Result<Option<String>> {
         Ok(test

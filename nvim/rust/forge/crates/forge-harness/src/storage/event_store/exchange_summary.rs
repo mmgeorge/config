@@ -120,7 +120,7 @@ pub(super) fn write_resident(connection: &Connection, exchange: &Exchange) -> Re
 
 impl SqliteStore {
     /// Test whether this session has a settled summary for the exact exchange.
-    pub(crate) fn has_exchange_summary(&self, session_id: &str, exchange_id: &str) -> Result<bool> {
+    pub fn has_exchange_summary(&self, session_id: &str, exchange_id: &str) -> Result<bool> {
         persisted::has_exchange_summary(&self.connection, session_id, exchange_id)
     }
 }

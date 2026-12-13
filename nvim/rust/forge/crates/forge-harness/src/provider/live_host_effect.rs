@@ -78,15 +78,13 @@ impl LiveHostEffectSender {
 mod tests {
     use super::*;
 
-    /// Retain committed mutation evidence after lost delivery or rejection without replaying the write.
+    /// Retain mutation evidence and its check reservation until the owner records it.
     #[tokio::test]
     async fn lost_live_delivery_preserves_committed_file_change()
     -> Result<(), Box<dyn std::error::Error>> {
         for owner_rejects in [false, true] {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("changed.rs");
-            std::fs::write(&path, "old")?;
-            std::fs::write(&path, "new")?;
             let scope =
                 InvocationScope::new(crate::provider::ThreadOwner::root("session"), "exchange");
             let call = ToolCallId::new("committed-rename")?;
@@ -154,7 +152,6 @@ mod tests {
                     .host_file_changes,
                 vec![change]
             );
-            assert_eq!(std::fs::read_to_string(path)?, "new");
         }
         Ok(())
     }

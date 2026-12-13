@@ -932,62 +932,14 @@ async fn managed_child_cleanup_commits_addressed_settlement_and_file_effects() -
     Ok(())
 }
 
-/// Change the profile between synchronous selection and commit validation.
-#[tokio::test]
-async fn child_spawn_access_rechecks_authority_after_preparation() -> Result<()> {
+/// The mock provider cannot invalidate an existing checkpoint at a compaction boundary.
+#[test]
+fn child_fork_selection_disqualifies_a_checkpoint_after_compaction() -> Result<()> {
     let workspace = repository();
     let data = tempfile::tempdir()?;
     let mut broker = fixture_broker(workspace.path(), data.path());
-    broker.session.access.write_access = crate::session::WriteScope::Workspace;
-    let spawn = serde_json::from_value(json!({"profile":"write-required","text":"Fix it."}))?;
-    let root = broker.spawn_request()?;
-    let selection = broker
-        .agent_provider_factory
-        .select_spawn(
-            &root,
-            forge_test::provider::catalog().select(&broker.session.provider)?,
-            &spawn,
-        )?
-        .selection;
-    broker.validate_spawn_access(&spawn, &selection)?;
-    broker.session.access.write_access = crate::session::WriteScope::Off;
-    assert!(broker.validate_spawn_access(&spawn, &selection).is_err());
-    broker.session.access.write_access = crate::session::WriteScope::Workspace;
-    let file = workspace
-        .path()
-        .join(".rulesync/subagents/write-required.md");
-    std::fs::write(
-        &file,
-        "---\nname: write-required\nforge:\n  write_access: read\n---\nRead only.",
-    )?;
-    assert!(broker.validate_spawn_access(&spawn, &selection).is_err());
-    std::fs::remove_file(file)?;
-    assert!(broker.validate_spawn_access(&spawn, &selection).is_err());
-    Ok(())
-}
-
-/// The fixture accepts prompts but rejects native copies. Give it a saved checkpoint to
-/// distinguish a failed copy from the normal empty and unavailable cases.
-#[tokio::test]
-async fn agent_spawn_forks_require_a_usable_checkpoint_and_preserve_copy_errors() -> Result<()> {
-    use super::super::AgentPreparation;
-    use crate::agent::AgentHistory;
-
-    let workspace = repository();
-    let data = tempfile::tempdir()?;
-    let mut broker = fixture_broker(workspace.path(), data.path());
-    let params = json!({"profile":"worker", "text":"Inspect the workspace."});
-    let spawn = serde_json::from_value(params.clone())?;
-    let capture =
-        |broker: &HarnessBroker| broker.capture_agent_start(&broker.spawn_request()?, &spawn, "");
-    let fresh = |broker: &HarnessBroker| -> Result<bool> {
-        Ok(matches!(
-            capture(broker)?,
-            AgentPreparation::Spawn(_, AgentHistory::Fresh)
-        ))
-    };
     broker.capability.native_fork = true;
-    assert!(fresh(&broker)?);
+    broker.capability.conversation_rewind_stops_at_compaction = true;
     let connection = crate::storage::test::raw_connection(data.path())?;
     broker.session.provider_session_id = Some("source-thread".into());
     connection.execute(
@@ -1005,38 +957,23 @@ async fn agent_spawn_forks_require_a_usable_checkpoint_and_preserve_copy_errors(
          VALUES (1, 1, 'mock', 2, 2, 3, 9, '\"normal\"')",
         [],
     )?;
-    assert!(fresh(&broker)?);
+    assert!(broker.settled_agent_fork_point()?.is_none());
     connection.execute(
         "UPDATE turn SET provider_boundary_id = 'first-checkpoint' WHERE id = 1",
         [],
     )?;
-    let AgentPreparation::Spawn(_, AgentHistory::Native(point)) = capture(&broker)? else {
-        anyhow::bail!("missing checkpoint")
-    };
+    let point = broker
+        .settled_agent_fork_point()?
+        .context("missing checkpoint")?;
     assert_eq!(point.checkpoint_id, "first-checkpoint");
     assert_eq!(point.provider_session_id.as_str(), "source-thread");
-    broker.capability.native_fork = false;
-    assert!(fresh(&broker)?);
-    broker.capability.native_fork = true;
-    let failure = Box::pin(broker.start_agent(params))
-        .await
-        .err()
-        .context("copy failure was ignored")?;
-    let message = format!("{failure:#}");
-    assert!(
-        message.contains("worker") && message.contains("fork the parent's provider conversation"),
-        "{message}"
-    );
-    assert_eq!(broker.agent_coordinator.active_count(), 0);
-    assert!(broker.store.list_agent_task(&broker.session.id)?.is_empty());
-    broker.capability.conversation_rewind_stops_at_compaction = true;
     connection.execute(
         "INSERT INTO compaction (session_id, item_id, provider_thread_id, provider_operation_id,
              display_at_ms, observed_at_ms, result_json, state, manual, turn_restarted)
          VALUES (?1, 'compact', 'source-thread', 'compact', 200, 200, '{}', 1, 0, 0)",
         [&broker.session.id],
     )?;
-    assert!(fresh(&broker)?);
+    assert!(broker.settled_agent_fork_point()?.is_none());
     Ok(())
 }
 

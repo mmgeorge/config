@@ -10,15 +10,7 @@ use std::time::Duration;
 async fn initialization_reports_incomplete_current_schema() -> Result<()> {
     let root = tempfile::tempdir()?;
     let settings = initialize(&root)?;
-    let data_root = std::path::Path::new(&settings.data_root);
-    std::fs::create_dir_all(data_root)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "build a disposable incomplete schema before the service admits its history writer"
-    )]
-    let database = forge_harness_storage::database::HistoryConnection::open(data_root)?;
-    database.execute_batch("DROP TABLE pending_messages")?;
-    drop(database);
+    forge_test::storage::seed::incomplete_history(&root)?;
 
     let service = service();
     let response = service.open_session(60, settings).await?;

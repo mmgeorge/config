@@ -5,7 +5,7 @@ These paths start at the root of the checkout. Service examples live in [the ser
 | Scenario | Working example |
 | --- | --- |
 | Default setup and saved outcome | [workflows/streaming.rs](../../../../nvim/rust/forge/crates/forge-harness-service/tests/service/workflows/streaming.rs) uses the returned submission to distinguish a failed answer from its successor. |
-| Named provider and handoff | [workflows/recovery.rs](../../../../nvim/rust/forge/crates/forge-harness-service/tests/service/workflows/recovery.rs) selects the alternate provider by ID and checks that the source stays live. |
+| Named provider and handoff | [workflows/recovery.rs](../../../../nvim/rust/forge/crates/forge-harness-service/tests/service/workflows/recovery.rs) uses `providers.record_turns("claude", "alternate-model")?` and `test.fork_to("claude").await?` to inspect the actual requests received by the new provider. |
 | Native frames | [Claude peer](../../../../nvim/rust/forge/crates/forge-provider-claude/tests/provider/peer.rs) drives the real Claude adapter. Keep raw frames there. |
 | Failed check | [checks.rs](../../../../nvim/rust/forge/crates/forge-harness-service/tests/service/checks.rs) uses `test.checks.started("first").await?` to select a command before sending its exit code. Check the same exchange after each continuation. |
 | Steering | [coordination/steering.rs](../../../../nvim/rust/forge/crates/forge-harness-service/tests/service/coordination/steering.rs) varies consumption relative to acknowledgement. |

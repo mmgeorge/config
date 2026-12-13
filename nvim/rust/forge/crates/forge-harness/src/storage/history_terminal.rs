@@ -316,10 +316,6 @@ mod tests {
                 crate::exchange::TerminalCompactionPolicy::UnconfirmThread { observed_at_ms: 15 },
             )?
             .expect("terminal evidence changes the turn");
-        assert_eq!(terminal.usage.records().count(), 1);
-        assert_eq!(terminal.tool_finishes.len(), 1);
-        assert_eq!(terminal.turn.streaming_messages().count(), 1);
-        assert_eq!(terminal.compactions.len(), 1);
         let turn_id = address.scope.turn_id.as_str();
         let before = terminal_rows(&store, turn_id)?;
         assert_eq!(before.turn.state, 1);

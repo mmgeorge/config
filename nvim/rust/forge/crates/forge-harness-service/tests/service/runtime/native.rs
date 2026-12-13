@@ -20,6 +20,15 @@ type Turn = (
 );
 
 pub(super) fn capture(providers: &crate::MockProvider) -> Result<mpsc::UnboundedReceiver<Turn>> {
+    let (native, turns) = capturing_provider();
+    providers.session(crate::with_models(native)?);
+    Ok(turns)
+}
+
+fn capturing_provider() -> (
+    std::sync::Arc<EventFixtureProvider>,
+    mpsc::UnboundedReceiver<Turn>,
+) {
     let (started, turns) = mpsc::unbounded_channel();
     let native = EventFixtureProvider::new(
         descriptor(),
@@ -52,8 +61,136 @@ pub(super) fn capture(providers: &crate::MockProvider) -> Result<mpsc::Unbounded
             }
         },
     );
+    (native, turns)
+}
+
+/// A fresh binding needs every section even when the previous attempt was rejected.
+#[tokio::test]
+async fn accepted_turns_deliver_each_context_section_once_per_change() -> Result<()> {
+    use forge_provider_api::{
+        ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation, SessionHistory,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let providers = crate::MockProvider::default();
+    let (native, mut turns) = capturing_provider();
+    let (opened, mut instructions) = mpsc::unbounded_channel();
+    native.with_session_open(move |request| {
+        if matches!(request.history, SessionHistory::Durable { .. }) {
+            let _ = opened.send(request.system_instructions);
+        }
+        async { Ok(()) }
+    });
+    let reject = std::sync::Arc::new(AtomicBool::new(false));
+    let (rejected, mut attempts) = mpsc::unbounded_channel();
+    native.with_pre_dispatch({
+        let reject = reject.clone();
+        move |request| {
+            let refused = !request.tools.is_empty() && reject.swap(false, Ordering::AcqRel);
+            if refused {
+                let _ = rejected.send(request.context);
+            }
+            async move {
+                if refused {
+                    let error = ProviderError::from(ProviderFailure::new(
+                        ProviderOperation::TurnStart,
+                        ProviderFailureKind::Rejected,
+                    ));
+                    request.receipt.record_rejected(error.clone()).await?;
+                    return Err(error);
+                }
+                Ok(())
+            }
+        }
+    });
     providers.session(crate::with_models(native)?);
-    Ok(turns)
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let sections = |context: &forge_provider_api::forge::TurnContext| {
+        (context.permissions.is_some(), context.task.is_some())
+    };
+    for (prompt, expected) in [("First", (true, true)), ("Unchanged", (false, false))] {
+        let submission = test.submit(prompt).await?;
+        let (turn, _, release) = turns.recv().await.context("missing turn")?;
+        assert_eq!(sections(&turn.context), expected);
+        drop(release);
+        test.settled(&submission).await?;
+    }
+    let open = instructions.try_recv()?;
+    assert!(open.contains("## Forge context") && !open.contains("Tool approval:"));
+    let owner = Some(test.session.as_str());
+    test.client
+        .call(
+            owner,
+            "session.active.command.apply",
+            json!({"action":"permission","change":{"kind":"set_approval","mode":"deny"}}),
+        )
+        .await?;
+    reject.store(true, Ordering::Release);
+    test.client
+        .submit(&test.session, "changed", "Changed permissions")
+        .await?;
+    let revision = loop {
+        let state = test.client.state(&test.session).await?;
+        let failed = &state["input"]["messages"][0];
+        if failed["id"] == "changed"
+            && failed["delivery"] == "failed"
+            && state["status"]["kind"] == "idle"
+        {
+            break failed["revision"].clone();
+        }
+        tokio::task::yield_now().await;
+    };
+    let changed = attempts.try_recv()?;
+    assert_eq!(sections(&changed), (true, false));
+    test.client
+        .call(
+            owner,
+            "session.active.input.apply",
+            json!({"id":"retry","action":{"kind":"retry","id":"changed","revision":revision}}),
+        )
+        .await?;
+    let (turn, _, release) = turns.recv().await.context("missing retry")?;
+    // Recovering a failed foreground opens a new binding with no delivery history.
+    assert_ne!(turn.context.record, changed.record);
+    assert_eq!(turn.context.permissions, changed.permissions);
+    assert_eq!(sections(&turn.context), (true, true));
+    drop(release);
+    test.wait_idle().await?;
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn compaction_restores_standing_context_on_the_next_turn() -> Result<()> {
+    use forge_provider_api::{AdapterActivity, Compaction, CompactionState, ThreadEvent};
+    let providers = crate::MockProvider::default();
+    let mut turns = capture(&providers)?;
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let submission = test.submit("First").await?;
+    let (turn, sink, release) = turns.recv().await.context("missing first turn")?;
+    sink.send_wait(AdapterActivity::Thread {
+        thread_id: turn.thread_id.clone(),
+        event: ThreadEvent::CompactionUpdated {
+            turn_id: Some(turn.turn_id.clone()),
+            compaction: Box::new(Compaction {
+                id: "automatic".into(),
+                thread_id: turn.thread_id.to_string(),
+                state: CompactionState::Completed,
+                manual: false,
+                started_at_ms: None,
+                completed_at_ms: Some(1),
+                result: Default::default(),
+            }),
+        },
+    })
+    .await?;
+    drop(release);
+    test.settled(&submission).await?;
+    let submission = test.submit("After compaction").await?;
+    let (turn, _, release) = turns.recv().await.context("missing post-compaction turn")?;
+    assert!(turn.context.permissions.is_some() && turn.context.task.is_some());
+    drop(release);
+    test.settled(&submission).await?;
+    test.shutdown().await
 }
 
 /// Antigravity can compact silently, so standing instructions must accompany every prompt.
@@ -63,27 +200,7 @@ async fn antigravity_receives_standing_context_on_each_prompt() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut options = initialize(&root)?;
     options.provider.kind = forge_provider_api::ProviderId::new("antigravity")?;
-    let descriptor = forge_test::provider::catalog().descriptor(&options.provider.kind)?;
-    let (sent, mut received) = mpsc::unbounded_channel();
-    let native = EventFixtureProvider::new(descriptor, move |request, _, start, _| {
-        let sent = sent.clone();
-        async move {
-            start.observed(1).await?;
-            if !request.tools.is_empty() {
-                let _ = sent.send((
-                    request.context.permissions.is_some(),
-                    request.context.task.is_some(),
-                ));
-            }
-            Ok(native_result(
-                &request,
-                TurnOutcome::Completed {
-                    stop_reason: TurnCompletionReason::Normal,
-                },
-            ))
-        }
-    });
-    providers.session(crate::with_models(native)?);
+    let mut received = providers.record_turns("antigravity", "fixture-model")?;
     let host = crate::service_with(&providers);
     let mut client = Client::new(&host);
     let (session, store) = client.open_with(options).await?;
@@ -95,7 +212,8 @@ async fn antigravity_receives_standing_context_on_each_prompt() -> Result<()> {
             .submit(&session, &format!("prompt-{index}"), text)
             .await?;
         settled(&store, &session, index + 1).await?;
-        assert_eq!(received.try_recv()?, (true, true));
+        let context = received.try_recv()?.context;
+        assert!(context.permissions.is_some() && context.task.is_some());
     }
     host.sessions.shutdown(Duration::from_secs(5)).await
 }
@@ -170,22 +288,19 @@ async fn session_log_pages_matching_records_from_the_original_snapshot() -> Resu
     test.shutdown().await
 }
 
-/// Warming a spare must not send the evidence. The result is usable while native close is held.
-#[tokio::test]
-async fn isolated_generation_submits_only_on_demand_and_returns_before_collection() -> Result<()> {
-    let providers = crate::MockProvider::default();
-    use forge_harness::{
-        generation::{CancellationToken, TextGenerationConfig},
-        provider::TextGeneration,
-    };
+struct GenerationProbe {
+    opens: mpsc::UnboundedReceiver<()>,
+    prompts: mpsc::UnboundedReceiver<(forge_provider_api::session::ModelSelection, bool, bool)>,
+    closes: mpsc::UnboundedReceiver<forge_provider_api::session::BindingId>,
+    release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+fn generation_probe(providers: &crate::MockProvider) -> Result<GenerationProbe> {
     use std::sync::Arc;
     use tokio::sync::Notify;
-
-    let root = tempfile::tempdir()?;
-    let host = crate::service_with(&providers);
-    let (opened, mut opens) = mpsc::unbounded_channel();
-    let (submitted, mut prompts) = mpsc::unbounded_channel();
-    let (closed, mut closes) = mpsc::unbounded_channel();
+    let (opened, opens) = mpsc::unbounded_channel();
+    let (submitted, prompts) = mpsc::unbounded_channel();
+    let (closed, closes) = mpsc::unbounded_channel();
     let release = Arc::new(Notify::new());
     let held = release.clone();
     let native = EventFixtureProvider::new(descriptor(), move |request, sink, start, _| {
@@ -236,6 +351,21 @@ async fn isolated_generation_submits_only_on_demand_and_returns_before_collectio
         }
     });
     providers.generation(crate::with_models(native)?);
+    Ok(GenerationProbe { opens, prompts, closes, release })
+}
+
+/// Warming a spare must not send the evidence. The result is usable while native close is held.
+#[tokio::test]
+async fn isolated_generation_submits_only_on_demand_and_returns_before_collection() -> Result<()> {
+    let providers = crate::MockProvider::default();
+    use forge_harness::{
+        generation::{CancellationToken, TextGenerationConfig},
+        provider::TextGeneration,
+    };
+
+    let root = tempfile::tempdir()?;
+    let host = crate::service_with(&providers);
+    let GenerationProbe { mut opens, mut prompts, mut closes, release } = generation_probe(&providers)?;
     let config: TextGenerationConfig = serde_json::from_value(json!({
         "data_root":root.path().join("data"),"provider":{"kind":"mock","command":[]},
         "model":"fixture-model","reasoning_effort":"low"
@@ -433,49 +563,8 @@ async fn plan_capture_authorizes_the_source_and_keeps_the_edited_proposal() -> R
 /// Saved rules and the current write scope apply to actual provider callbacks.
 #[tokio::test]
 async fn native_permissions_enforce_write_scope_and_distinguish_host_tools() -> Result<()> {
-    let providers = crate::MockProvider::default();
     let root = tempfile::tempdir()?;
-    let mut turns = capture(&providers)?;
-    let host = crate::service_with(&providers);
-    let mut client = Client::new(&host);
-    let mut options = initialize(&root)?;
-    let policy = root.path().join("permissions.json");
-    std::fs::write(
-        &policy,
-        r#"{"permission":{"bash":{"gh *":"deny"},"edit":{"*":"allow"},"tool":{"harness_config":"deny"}}}"#,
-    )?;
-    options.permission_file = Some(policy.display().to_string());
-    let opened = host.open_session(1, options).await?;
-    let snapshot = opened.result().context("could not open session")?;
-    let session = snapshot["session"]["id"]
-        .as_str()
-        .context("missing session")?;
-    host.sessions
-        .start_provider_session(session, &client.sink)
-        .await?;
-    let mut access = snapshot["session"]["access"].clone();
-    access["write_access"] = json!("off");
-    client
-        .call(
-            Some(session),
-            "session.active.configure",
-            json!({"access":access}),
-        )
-        .await?;
-    client
-        .call(
-            Some(session),
-            "session.active.command.apply",
-            json!({
-                "action":"permission","change":{"kind":"set_approval","mode":"deny"}
-            }),
-        )
-        .await?;
-    client
-        .submit(session, "policy", "Review the workspace")
-        .await?;
-    let (turn, _, release) = turns.recv().await.context("turn never started")?;
-    drop(turns);
+    let (client, (turn, _, release)) = restricted_turn(&root).await?;
     for target in [
         PermissionTarget::Write {
             path: "notes.txt".into(),
@@ -507,6 +596,14 @@ async fn native_permissions_enforce_write_scope_and_distinguish_host_tools() -> 
     )
     .await;
     assert!(matches!(allowed, PermissionResponse::Allow), "{allowed:?}");
+    drop(release);
+    client.service.sessions.shutdown(Duration::from_secs(5)).await
+}
+
+#[tokio::test]
+async fn restricted_commands_report_the_policy_that_denied_them() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (client, (turn, _, release)) = restricted_turn(&root).await?;
     for (command, expected) in [
         ("gh pr view", "native tool"),
         ("Set-Content notes.txt hello", "/write"),
@@ -531,9 +628,47 @@ async fn native_permissions_enforce_write_scope_and_distinguish_host_tools() -> 
         };
         assert!(reason.contains(expected), "{command}: {reason}");
     }
-    let _ = release.send(());
-    drop(turn);
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    drop(release);
+    client.service.sessions.shutdown(Duration::from_secs(5)).await
+}
+
+async fn restricted_turn(root: &tempfile::TempDir) -> Result<(Client, Turn)> {
+    let providers = crate::MockProvider::default();
+    let mut turns = capture(&providers)?;
+    let host = crate::service_with(&providers);
+    let mut client = Client::new(&host);
+    let mut options = initialize(root)?;
+    let policy = root.path().join("permissions.json");
+    std::fs::write(
+        &policy,
+        r#"{"permission":{"bash":{"gh *":"deny"},"edit":{"*":"allow"},"tool":{"harness_config":"deny"}}}"#,
+    )?;
+    options.permission_file = Some(policy.display().to_string());
+    let (session, _) = client.open_with(options).await?;
+    let session = session.as_str();
+    let mut access = client.state(session).await?["session"]["access"].clone();
+    access["write_access"] = json!("off");
+    client
+        .call(
+            Some(session),
+            "session.active.configure",
+            json!({"access":access}),
+        )
+        .await?;
+    client
+        .call(
+            Some(session),
+            "session.active.command.apply",
+            json!({
+                "action":"permission","change":{"kind":"set_approval","mode":"deny"}
+            }),
+        )
+        .await?;
+    client
+        .submit(session, "policy", "Review the workspace")
+        .await?;
+    let turn = turns.recv().await.context("turn never started")?;
+    Ok((client, turn))
 }
 
 /// Search, list and direct lookup must describe the same completed exchange.
@@ -541,29 +676,11 @@ async fn native_permissions_enforce_write_scope_and_distinguish_host_tools() -> 
 async fn session_inspection_finds_the_same_exchange_by_search_list_and_id() -> Result<()> {
     let providers = crate::MockProvider::default();
     let mut original = forge_test::Test::new().await?;
-    original
-        .client
-        .submit(&original.session, "start", "Recover deletion labels")
-        .await?;
-    let completed = settled(&original.store, &original.session, 1).await?;
+    let completed = original.chat("Recover deletion labels").await?;
     let root = original.state.clone();
     let session = original.session.clone();
     original.shutdown().await?;
-    let other_service = service();
-    let mut other_client = Client::new(&other_service);
-    let elsewhere = tempfile::tempdir()?;
-    let mut outside = initialize(&root)?;
-    outside.workspace = elsewhere.path().display().to_string();
-    let (other, outside_history) = other_client.open_with(outside).await?;
-    other_client
-        .submit(&other, "private", "Recover deletion from private work")
-        .await?;
-    settled(&outside_history, &other, 1).await?;
-    drop(outside_history);
-    other_service
-        .sessions
-        .shutdown(Duration::from_secs(5))
-        .await?;
+    let other = private_session(&root).await?;
     let mut turns = capture(&providers)?;
     let mut test = forge_test::Test::new()
         .state(root)
@@ -580,12 +697,8 @@ async fn session_inspection_finds_the_same_exchange_by_search_list_and_id() -> R
             json!({"access":access}),
         )
         .await?;
-    test.client
-        .submit(&test.session, "inspect", "Inspect previous work")
-        .await?;
-    let (next, sink, release) = turns.recv().await.context("inspection never started")?;
-    drop(turns);
-    assert!(next.context.permissions.is_some());
+    let submission = test.submit("Inspect previous work").await?;
+    let (next, _, release) = turns.recv().await.context("inspection never started")?;
     let search = call_tool(
         &next,
         "harness_session_search",
@@ -597,7 +710,7 @@ async fn session_inspection_finds_the_same_exchange_by_search_list_and_id() -> R
             .as_array()
             .context("missing search results")?
             .iter()
-            .any(|item| item["exchange_id"] == completed[0].id),
+            .any(|item| item["exchange_id"] == completed.id),
         "{search}"
     );
     assert!(!search.to_string().contains("private work"), "{search}");
@@ -606,7 +719,7 @@ async fn session_inspection_finds_the_same_exchange_by_search_list_and_id() -> R
     {
         assert!(status.get("items").is_none(), "{status}");
     }
-    let selected = json!({"exchange_id":completed[0].id});
+    let selected = json!({"exchange_id":completed.id});
     let detail = call_tool(&next, "harness_session_exchange", selected).await?;
     let list = call_tool(&next, "harness_session_exchange_list", json!({})).await?;
     assert_eq!(list["items"][0], detail["items"][0]);
@@ -616,6 +729,37 @@ async fn session_inspection_finds_the_same_exchange_by_search_list_and_id() -> R
             .contains("Recover deletion labels"),
         "{list}"
     );
+    drop(release);
+    test.settled(&submission).await?;
+    test.shutdown().await
+}
+
+async fn private_session(root: &tempfile::TempDir) -> Result<String> {
+    let other_service = service();
+    let mut other_client = Client::new(&other_service);
+    let elsewhere = tempfile::tempdir()?;
+    let mut outside = initialize(root)?;
+    outside.workspace = elsewhere.path().display().to_string();
+    let (other, outside_history) = other_client.open_with(outside).await?;
+    other_client
+        .submit(&other, "private", "Recover deletion from private work")
+        .await?;
+    settled(&outside_history, &other, 1).await?;
+    drop(outside_history);
+    other_service
+        .sessions
+        .shutdown(Duration::from_secs(5))
+        .await?;
+    Ok(other)
+}
+
+#[tokio::test]
+async fn live_inspection_exposes_commentary_only_after_completion() -> Result<()> {
+    let providers = crate::MockProvider::default();
+    let mut turns = capture(&providers)?;
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let submission = test.submit("Inspect this exchange").await?;
+    let (next, sink, release) = turns.recv().await.context("inspection never started")?;
     let mut commentary = message(
         &address(&next.scope),
         "progress",
@@ -637,22 +781,14 @@ async fn session_inspection_finds_the_same_exchange_by_search_list_and_id() -> R
     sink.send_wait(activity(completion)?).await?;
     loop {
         let current = live().await?;
-        let items = current["items"]
-            .as_array()
-            .context("missing exchange detail")?;
-        if items
-            .iter()
-            .any(|item| item["kind"] == "commentary" && item["text"] == "Reading the build log")
-        {
+        let items = current["items"].as_array().context("missing exchange detail")?;
+        if items.iter().any(|item| item["kind"] == "commentary" && item["text"] == "Reading the build log") {
             break;
         }
         tokio::task::yield_now().await;
     }
     drop(sink);
-    let _ = release.send(());
-    drop(next);
-    settled(&test.store, &test.session, 2)
-        .await
-        .context("inspection turn did not settle")?;
+    drop(release);
+    test.settled(&submission).await?;
     test.shutdown().await
 }

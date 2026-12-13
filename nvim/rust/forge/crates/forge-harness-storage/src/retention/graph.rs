@@ -308,7 +308,7 @@ mod tests {
 
     #[test]
     fn deleted_owner_releases_only_its_artifact_row_and_text() -> Result<()> {
-        let mut connection = database()?;
+        let mut connection = crate::database::in_memory()?;
         let directory = tempfile::tempdir()?;
         let objects = crate::objects::open(directory.path())?;
         let transaction = connection.transaction()?;
@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn fork_retains_its_inherited_prefix_until_deleted() -> Result<()> {
-        let mut connection = database()?;
+        let mut connection = crate::database::in_memory()?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider, settings,
@@ -401,7 +401,7 @@ mod tests {
 
     #[test]
     fn retains_admitted_input_identity_and_exchange_checkpoint() -> Result<()> {
-        let mut connection = database()?;
+        let mut connection = crate::database::in_memory()?;
         let directory = tempfile::tempdir()?;
         let objects = crate::objects::open(directory.path())?;
         let transaction = connection.transaction()?;
@@ -437,7 +437,7 @@ mod tests {
         use crate::pending_messages::PendingMessage;
         use forge_exchange::input::{PromptId, ProviderInput};
 
-        let mut connection = database()?;
+        let mut connection = crate::database::in_memory()?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(
             "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
@@ -464,16 +464,5 @@ mod tests {
         transaction.commit()?;
         assert!(values::<i64>(&connection, "SELECT id FROM prompt", [])?.is_empty());
         Ok(())
-    }
-
-    fn database() -> Result<Connection> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "exercise pruning in a disposable schema"
-        )]
-        let connection = Connection::open_in_memory()?;
-        connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.execute_batch(include_str!("../schema.sql"))?;
-        Ok(connection)
     }
 }

@@ -58,7 +58,6 @@ fn recalls_missing_paths_in_submission_order_without_artifacts() -> Result<()> {
 
 #[test]
 fn recall_walks_past_one_hundred_submissions_across_sessions() -> Result<()> {
-    let workspace = tempfile::tempdir()?;
     let first = "first";
     let other = "other";
     let mut connection = super::database(&[first, other])?;
@@ -69,7 +68,7 @@ fn recall_walks_past_one_hundred_submissions_across_sessions() -> Result<()> {
         insert(
             &transaction,
             session_id,
-            workspace.path(),
+            std::path::Path::new("."),
             &PromptDraft {
                 text: number.to_string(),
                 attachments: Vec::new(),

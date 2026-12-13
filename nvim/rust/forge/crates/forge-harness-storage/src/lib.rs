@@ -111,13 +111,7 @@ mod tests {
         Ok(connection)
     }
 
-    /// Install the real history schema in an isolated in-memory fixture.
-    pub(super) fn history_database() -> Result<Connection> {
-        let mut connection = empty_database()?;
-        connection.pragma_update(None, "foreign_keys", true)?;
-        crate::schema::initialize_current(&mut connection)?;
-        Ok(connection)
-    }
+    pub(super) use crate::database::in_memory as history_database;
 
     pub(super) fn seed_session(connection: &Connection, id: &str) -> Result<()> {
         connection.execute(

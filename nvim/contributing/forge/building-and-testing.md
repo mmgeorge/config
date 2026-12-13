@@ -46,11 +46,20 @@ the real adapter through its [transport boundary](architecture/providers.md#tran
 and send native frames from a local peer. Check both the outgoing requests
 and the normalized events that reach Harness.
 
+For resource tests, use `forge_harness::Harness::in_memory()` in the owning
+crate's integration suite. A resource session evaluates rules and selected
+bundles without opening a provider or writing workspace files. Use the service
+for native callbacks and execution lifecycle. Assert persisted behavior through
+typed `SqliteStore` methods. See the [resource API](architecture/harness.md#embedded-resources).
+
 For host behavior, import `forge_test::prelude::*` and open a session with
 `let mut test = Test::new().await?`. Queue the mock provider's next reply with
 `test.provider().respond("Done").await?`. For a turn that invokes a tool, use
 `test.provider().turn([step::run_check("first"), step::response("Started")]).await?`.
-Submitting a prompt triggers those actions. Use `test.client` for raw service requests.
+Submitting a prompt triggers those actions. To check that a follow-up stays
+editable across a continuation, call `let input = test.queue("Follow up").await?`
+and then `test.withdraw(input).await?` after the continuation. Withdrawal uses the
+original message revision. Use `test.client` for raw service requests.
 For recording comparisons, diagnostic capture or a seeded Git repository alone,
 depend on `forge-test-support`. It leaves Harness out of lightweight tests.
 Use `send` and `response` to separate dispatch from reply collection. The client
@@ -61,7 +70,7 @@ Wait for the relevant editor event or saved record before releasing the next
 operation. Sending an event alone does not establish that Harness applied it.
 
 To hold or cancel an explicit command check, use `Test::new().checks(["first"]).await?`.
-Use `test.checks.started("first").await?` to select the admitted command by name and send its exit code through `finish`. Leave admission, cancellation, collection
+Use `test.checks.started("first").await?` to select the admitted command by name and send its exit code through `exit`. Leave admission, cancellation, collection
 and delivery to the real supervisor. Never run a configured command in a test.
 
 Lua tests that launch Forge require a current executable. Run `lua-host-test`

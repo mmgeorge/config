@@ -1,14 +1,32 @@
 use anyhow::{Context, Result};
+use forge_buffer::block::BufferBlock;
 use forge_buffer::identity::{BlockId, FoldId};
 use forge_buffer::node::{NodeDisplay, NodeKind, NodeLifecycle, NodeState};
 use forge_buffer::width::WidthProfile;
-use forge_transcript::message::TailEdit;
+use forge_session_view::source_excerpt::{ExcerptCache, MessageProjection};
+use forge_transcript::message::{MarkdownRole, TailEdit, replace, replace_suffix};
 use forge_transcript::transcript::TranscriptRenderer;
+
+/// The full render is independent of the incremental append and suffix paths.
+fn project(
+    previous: &BufferBlock,
+    source: &str,
+    width: &WidthProfile,
+) -> Result<MessageProjection> {
+    let mut rendered = ExcerptCache::default().render(
+        &previous.id.0,
+        source,
+        MarkdownRole::Response,
+        width.into(),
+        2,
+        None,
+    )?;
+    replace(previous, &mut rendered.block, width)?;
+    Ok(rendered)
+}
 
 #[test]
 fn wrapped_preview_matches_full_projection_across_fragmented_appends() -> Result<()> {
-    use crate::buffer::projection::message_block;
-
     let width = WidthProfile {
         columns: 24,
         ..WidthProfile::default()
@@ -23,8 +41,8 @@ fn wrapped_preview_matches_full_projection_across_fragmented_appends() -> Result
     );
     node.lifecycle = NodeLifecycle::Live;
     template.metadata.node = Some(node);
-    let mut exchange = crate::storage::test::running_exchange("unicode-fold");
-    let address = crate::turn::test_support::address(&exchange, "turn");
+    let mut exchange = forge_exchange::test_support::running_exchange("unicode-fold");
+    let address = forge_exchange::turn::test_support::address(&exchange, "turn");
     exchange.start_turn(address.clone(), 2)?;
     let item = forge_provider_api::ItemId::new("unicode-fold")?;
     let ascii = &[" continuing", "embedded", " with spaces", " λ", " ending"][..];
@@ -35,16 +53,14 @@ fn wrapped_preview_matches_full_projection_across_fragmented_appends() -> Result
         ("東京の語を含む繰り返し ".repeat(24), unicode),
         ("界".repeat(180), unicode),
     ] {
-        let initial = message_block(&template, &text, false, &width, &Default::default())?;
+        let initial = project(&template, &text, &width)?;
         let mut block = initial.block;
-        let mut tail = initial
-            .message_tail
-            .context("wrapped message has no tail")?;
+        let mut tail = initial.tail.context("wrapped message has no tail")?;
         let start = block.metadata.fold[0].start;
         assert_eq!(start.row, 0);
         assert!(start.column > 0);
         for (index, &delta) in fragments.iter().enumerate() {
-            let append = crate::exchange::MessageAppend {
+            let append = forge_exchange::MessageAppend {
                 turn: address.clone(),
                 item: item.clone(),
                 offset: text.len(),
@@ -57,7 +73,7 @@ fn wrapped_preview_matches_full_projection_across_fragmented_appends() -> Result
                 panic!("source-preserving tail must append");
             };
             assert_eq!(next.metadata.fold[0].start, start);
-            let fresh = message_block(&block, &text, false, &width, &Default::default())?;
+            let fresh = project(&block, &text, &width)?;
             assert_eq!(*next, fresh.block);
             block = *next;
         }
@@ -67,13 +83,10 @@ fn wrapped_preview_matches_full_projection_across_fragmented_appends() -> Result
 
 #[test]
 fn streamed_message_tail_matches_full_markdown_projection() -> Result<()> {
-    use crate::buffer::projection::{message_block, message_suffix_block};
-
-    let mut exchange = crate::storage::test::running_exchange("tail");
-    let address = crate::turn::test_support::address(&exchange, "turn");
+    let mut exchange = forge_exchange::test_support::running_exchange("tail");
+    let address = forge_exchange::turn::test_support::address(&exchange, "turn");
     exchange.start_turn(address.clone(), 2)?;
     let item = forge_provider_api::ItemId::new("prose")?;
-    let excerpts = Default::default();
     for columns in [28, 80] {
         let width = WidthProfile {
             columns,
@@ -107,12 +120,12 @@ fn streamed_message_tail_matches_full_markdown_projection() -> Result<()> {
             " + 1\\)",
         ];
         let mut authored = String::new();
-        let mut projected = message_block(&template, &authored, false, &width, &excerpts)?;
+        let mut projected = project(&template, &authored, &width)?;
         let mut append_count = 0;
         let mut suffix_count = 0;
 
         for (index, fragment) in fragments.into_iter().enumerate() {
-            let append = crate::exchange::MessageAppend {
+            let append = forge_exchange::MessageAppend {
                 turn: address.clone(),
                 item: item.clone(),
                 offset: authored.len(),
@@ -121,8 +134,8 @@ fn streamed_message_tail_matches_full_markdown_projection() -> Result<()> {
                 may_change_input_ownership: false,
             };
             authored.push_str(fragment);
-            let fresh = message_block(&template, &authored, false, &width, &excerpts)?;
-            let fast = if let Some(tail) = &mut projected.message_tail {
+            let fresh = project(&template, &authored, &width)?;
+            let fast = if let Some(tail) = &mut projected.tail {
                 match tail.append(&projected.block, &append, &width)? {
                     TailEdit::Replace(block) => {
                         projected.block = *block;
@@ -137,24 +150,23 @@ fn streamed_message_tail_matches_full_markdown_projection() -> Result<()> {
             };
             if !fast {
                 let suffix = projected
-                    .message_tail
+                    .tail
                     .as_ref()
                     .map(|tail| tail.resolve_source(&projected.block, &authored, &append, &width))
                     .transpose()?
                     .flatten();
                 if let Some((suffix, tail)) = suffix
-                    && let Some(mut replacement) =
-                        message_suffix_block(&projected.block, suffix, &width)?
+                    && let Some((block, links)) = replace_suffix(&projected.block, suffix, &width)?
                 {
                     suffix_count += 1;
-                    replacement.message_tail = Some(tail);
-                    for (id, action) in projected.action {
-                        replacement.action.entry(id).or_insert(action);
-                    }
-                    projected = replacement;
+                    projected.block = block;
+                    projected.tail = Some(tail);
+                    projected
+                        .link
+                        .retain(|old| !links.iter().any(|new| new.target == old.target));
+                    projected.link.extend(links);
                 } else {
-                    projected =
-                        message_block(&projected.block, &authored, false, &width, &excerpts)?;
+                    projected = project(&projected.block, &authored, &width)?;
                 }
             }
             assert_eq!(
@@ -163,9 +175,20 @@ fn streamed_message_tail_matches_full_markdown_projection() -> Result<()> {
             );
             for target in &fresh.block.metadata.target {
                 assert!(
-                    projected.action.contains_key(&target.id),
+                    projected.link.iter().any(|link| link.target == target.id),
                     "missing target {}",
                     target.id.0
+                );
+            }
+            for link in &fresh.link {
+                assert!(
+                    projected
+                        .link
+                        .iter()
+                        .any(|current| current.target == link.target
+                            && current.destination == link.destination),
+                    "lost destination for {:?}",
+                    link.target
                 );
             }
             projected.block.validate()?;

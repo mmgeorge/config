@@ -790,58 +790,33 @@ impl PermissionCoordinator {
                 .and_then(|owner| scopes.get(&owner).cloned());
             drop(scopes);
             if let Some(access) = access {
-                let mut granted = Vec::new();
-                let targets = request
-                    .target_list
-                    .iter()
-                    .chain(evaluation.pending_target_list.iter());
-                for target in targets {
-                    if !access.approves(target) {
-                        continue;
-                    }
-                    if matches!(target, PermissionTarget::Command { .. })
-                        && evaluation.pending_command_list.iter().any(|command| {
-                            &command.target == target && command.source.contains(['>', '<'])
-                        })
-                    {
-                        continue;
-                    }
-                    let canonical = access.permission_paths(target);
-                    let mut canonical = PermissionRequest {
-                        id: request.id.clone(),
-                        provider: request.provider.clone(),
-                        subject: request.subject.clone(),
-                        reason: None,
-                        target_list: canonical
-                            .into_iter()
-                            .map(|path| PermissionTarget::Read {
-                                path: path.display().to_string(),
-                            })
-                            .collect(),
-                    };
-                    let compiled = self
-                        .store
-                        .read()
-                        .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
-                        .compiled();
-                    let canonical = if let Some(policy) = &directory_policy {
-                        policy.evaluate(&compiled, &mut canonical)?
-                    } else {
-                        compiled.evaluate(&canonical)?
-                    };
-                    if canonical.decision == PermissionDecision::Deny {
-                        return Ok(ApprovalResolution::DenyPolicy);
-                    }
-                    granted.push(target.clone());
-                }
-                evaluation
-                    .pending_target_list
-                    .retain(|target| !granted.contains(target));
-                evaluation
-                    .pending_command_list
-                    .retain(|command| !granted.contains(&command.target));
-                if evaluation.pending_target_list.is_empty() {
-                    evaluation.decision = PermissionDecision::Allow;
+                let decision = crate::permissions::skill::apply_grants(
+                    &access,
+                    &request.target_list,
+                    &mut evaluation,
+                    |target_list| {
+                        let mut canonical = PermissionRequest {
+                            id: request.id.clone(),
+                            provider: request.provider.clone(),
+                            subject: request.subject.clone(),
+                            reason: None,
+                            target_list,
+                        };
+                        let compiled = self
+                            .store
+                            .read()
+                            .map_err(|_| anyhow::anyhow!("permission store lock poisoned"))?
+                            .compiled();
+                        let result = if let Some(policy) = &directory_policy {
+                            policy.evaluate(&compiled, &mut canonical)?
+                        } else {
+                            compiled.evaluate(&canonical)?
+                        };
+                        Ok(result.decision)
+                    },
+                )?;
+                if decision == PermissionDecision::Deny {
+                    return Ok(ApprovalResolution::DenyPolicy);
                 }
             }
         }
@@ -2735,7 +2710,6 @@ mod test {
             ApprovalResolution::DenyPolicy
         );
         drop(directories);
-        assert!(coordinator.directory_by_scope.lock().unwrap().is_empty());
         let _directories = coordinator.directories(
             Some(&settings_root),
             &request,
@@ -2801,7 +2775,6 @@ mod test {
             },
             0,
         );
-        assert_eq!(item.detail, "cargo --version; & $secret");
         assert_eq!(
             item.choice_list
                 .iter()

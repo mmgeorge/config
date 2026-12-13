@@ -286,8 +286,9 @@ mod tests {
     use crate::session::ProviderForkPoint;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[tokio::test]
-    async fn commit_between_probe_and_wait_still_advances_exact_boundary() -> Result<()> {
+    #[tokio::test(start_paused = true)]
+    async fn fork_boundary_consumes_local_wakeup_then_reprobes_external_commit() -> Result<()> {
+        let started = tokio::time::Instant::now();
         let (committed, commits) = watch::channel(0);
         let (_stop, shutdown) = watch::channel(false);
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -297,8 +298,13 @@ mod tests {
                 assert_eq!(child, "child");
                 assert_eq!(source, "source");
                 assert_eq!(turn, "selected");
-                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
-                    committed.send_replace(1);
+                let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                if attempt < 2 {
+                    if attempt == 0 {
+                        // A local commit between probe and wait must wake the next probe immediately.
+                        committed.send_replace(1);
+                    }
+                    // The final commit comes from another host, without a watch notification.
                     return Ok(ProviderForkState::WaitingForTurn {
                         source_session_id: "source".into(),
                         turn_id: "selected".into(),
@@ -325,7 +331,9 @@ mod tests {
         .await?;
         assert!(matches!(state, ProviderForkState::Preparing { point, .. }
             if point.checkpoint_id.as_deref() == Some("selected-checkpoint")));
-        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(attempts.load(Ordering::Relaxed), 3);
+        // Only the external commit should need a polling interval.
+        assert_eq!(started.elapsed().as_secs(), 1);
         Ok(())
     }
 
@@ -354,43 +362,5 @@ mod tests {
                 .to_string()
                 .contains("awaiting source turn selected")
         );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn external_commit_does_not_need_a_local_writer_wakeup() -> Result<()> {
-        let (_committed, commits) = watch::channel(0);
-        let (_stop, shutdown) = watch::channel(false);
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let advance = {
-            let attempts = Arc::clone(&attempts);
-            Arc::new(move |_: &str, _: &str, _: &str| {
-                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
-                    return Ok(ProviderForkState::WaitingForTurn {
-                        source_session_id: "source".into(),
-                        turn_id: "selected".into(),
-                    });
-                }
-                Ok(ProviderForkState::Preparing {
-                    source_session_id: "source".into(),
-                    point: ProviderForkPoint {
-                        provider_session_id: Some("native-source".into()),
-                        checkpoint_id: Some("selected-checkpoint".into()),
-                    },
-                })
-            })
-        };
-        let state = wait_for_boundary(
-            "child",
-            "source",
-            "selected",
-            commits,
-            shutdown,
-            &CancellationToken::new(),
-            advance,
-        )
-        .await?;
-        assert!(matches!(state, ProviderForkState::Preparing { .. }));
-        assert_eq!(attempts.load(Ordering::Relaxed), 2);
-        Ok(())
     }
 }

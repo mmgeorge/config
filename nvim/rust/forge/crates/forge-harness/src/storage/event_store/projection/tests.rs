@@ -8,7 +8,8 @@ use forge_buffer::{
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 use super::super::activity;
-use super::display::body_page;
+use super::{display::body_page, saved_transcript::{SavedTranscriptDetail, SavedTranscriptTarget}};
+use crate::storage::SqliteStore;
 use crate::buffer::projection::TranscriptAction;
 use forge_transcript::heading::HeadingDisplay;
 
@@ -17,8 +18,342 @@ const SHOWN: HeadingDisplay = HeadingDisplay {
     context_growth: false,
 };
 
+/// An indexed transcript can expose a clipped response while omitting retracted rows.
+/// A service-driven transcript cannot set independent display and content boundaries.
 #[test]
 fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    let width = WidthProfile::default();
+    let page = store
+        .indexed_transcript_summaries_with_usage("session", &width, SHOWN)?
+        .context("missing saved transcript")?;
+    let preview = store.indexed_session_preview_with_usage("session", &width, SHOWN)?;
+    assert_eq!(page.entries.len(), preview.entries.len());
+    assert_eq!(
+        page.entries
+            .iter()
+            .map(|entry| entry.entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["2", "compaction:4", "1"],
+    );
+    let interrupted = &page.entries[0];
+    assert!(interrupted.entry.block[1].text.wire_rows().join(" ").contains("Interrupted"));
+    assert!(interrupted.text_body.is_empty());
+    let complete = &page.entries[2];
+    assert_eq!(
+        complete
+            .entry
+            .block
+            .iter()
+            .find(|block| block.id.0 == "1:prompt")
+            .and_then(|block| block.metadata.prompt_input_id.as_deref()),
+        Some("user-input"),
+    );
+    assert_eq!(
+        complete.text_body[&BlockId("1:prompt".into())].text()?,
+        "hello"
+    );
+    assert_eq!(
+        complete.text_body[&BlockId("1:response".into())].text()?,
+        "world"
+    );
+    let thought = complete
+        .entry
+        .block
+        .iter()
+        .find(|block| block.id.0 == "1:summary")
+        .context("saved Thought heading is missing")?;
+    assert_eq!(thought.metadata.fold[0].id, FoldId("1:exchange".into()));
+    assert!(thought.metadata.fold[0].closed);
+    for hidden in ["3", "4"] {
+        assert!(store.indexed_transcript_summary_with_usage("session", hidden, &width, SHOWN)?.is_none());
+    }
+    Ok(())
+}
+
+fn expanded(store: &SqliteStore, session: &str) -> Result<Option<super::ProjectedEntry>> {
+    let folds = HashSet::from([
+        FoldId("1:exchange".into()),
+        FoldId("1:question-set:fixture-set".into()),
+        FoldId("1:agents".into()),
+    ]);
+    store.indexed_transcript_expansion_with_usage(session, "1", &WidthProfile::default(), &folds, SHOWN)
+}
+
+fn rows(expanded: &super::ProjectedEntry) -> Vec<&str> {
+    expanded.entry.block.iter().flat_map(|block| block.text.rows()).collect()
+}
+
+fn ordered(rows: &[&str], expected: &[&str]) -> Result<()> {
+    let mut remaining = rows.iter();
+    for text in expected {
+        remaining.find(|row| row.contains(text)).with_context(|| format!("missing or out of order: {text}"))?;
+    }
+    Ok(())
+}
+
+/// A late tool and revised question change the expanded view even when the summary is unchanged.
+#[test]
+fn expanded_history_interleaves_steers_and_refreshes_revised_rows() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    let entry = expanded(&store, "session")?.context("missing saved exchange")?;
+    let initial = rows(&entry);
+    ordered(&initial, &["earlier answer", "Steer text", "Fixture tool", "Which path?", "Steer later"])?;
+    ordered(&initial, &["Plan submitted", "world", "Turn refused"])?;
+    for label in ["fixture-model", "Fixture patch error", "No automatic checks ran"] {
+        assert!(initial.iter().any(|row| row.contains(label)), "missing {label}");
+    }
+    store.connection.execute_batch(
+        "UPDATE question SET revision = 1, stream_id = 'revised-question', text_end_byte = 13,
+             body = 'Revised path?'
+         WHERE id = '7:sessionfixture-question';
+         INSERT INTO tool_call (id, session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title, outcome)
+         VALUES (10, 'session', 1, 10, 'later-tool', 13, 0, 'Post-fork tool', 0);",
+    )?;
+    let entry = expanded(&store, "session")?.context("missing revised exchange")?;
+    let revised = rows(&entry);
+    for label in ["Revised path?", "Post-fork tool"] {
+        assert!(revised.iter().any(|row| row.contains(label)), "missing {label}");
+    }
+    Ok(())
+}
+
+/// A saved action must retain its original address even after the live plan advances.
+#[test]
+fn expanded_history_preserves_local_action_targets() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    let expanded = expanded(&store, "session")?.context("missing saved exchange")?;
+    assert!(matches!(
+        expanded.action.get(&TargetId("notice:5".into())),
+        Some(TranscriptAction::Plan { plan_id, revision: Some(2) }) if plan_id == "fixture-plan"
+    ));
+    assert!(matches!(
+        expanded.action.get(&TargetId("1:agents:5".into())),
+        Some(TranscriptAction::AgentExchange { session_id, exchange_id })
+            if session_id == "child" && exchange_id == "5"
+    ));
+    assert_eq!(store.indexed_question_set("session", 1, "fixture-set")?.len(), 1);
+    assert!(matches!(
+        expanded.action.get(&TargetId("notice:4".into())),
+        Some(TranscriptAction::File { path, .. }) if path == "/fixture"
+    ));
+    let local_tool = activity::visible_local_tool_by_id(&store.connection, "session", 8)?
+        .context("missing local tool")?;
+    assert_eq!(local_tool.title, "Fixture tool");
+    assert!(
+        !expanded
+            .action
+            .values()
+            .any(|action| matches!(action, TranscriptAction::Tool { .. }))
+    );
+    Ok(())
+}
+
+/// Decode only the saved wire identity. Keep the version and body address opaque.
+fn target(targets: Vec<SavedTranscriptTarget>, block: &str) -> Result<SavedTranscriptTarget> {
+    for target in targets {
+        if serde_json::to_value(&target)?["block_id"] == block {
+            return Ok(target);
+        }
+    }
+    anyhow::bail!("missing target {block}")
+}
+
+/// Reading a tool must not hydrate the exchange bodies. The SQL guard makes hidden reads fail.
+#[test]
+fn tool_detail_skips_unrelated_prompt_response_and_notice_bodies() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    let connection = &store.connection;
+    let width = WidthProfile::default();
+    let (saved, targets, _) = store.saved_transcript("session", &width, SHOWN, None)?;
+    assert!(!saved.block.iter().any(|block| block.id.0 == "history-tools:8"));
+    let thought = target(targets, "1:summary")?;
+    let SavedTranscriptDetail::Ok { target: children, .. } = store.saved_transcript_detail("session", &width, SHOWN, thought)? else {
+        anyhow::bail!("could not expand the thought section");
+    };
+    let tool = target(children, "history-tools:8")?;
+    connection.flush_prepared_statement_cache();
+    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Read {
+            table_name: "exchange",
+            column_name: "opening_text",
+        }
+        | AuthAction::Read {
+            table_name: "exchange_text",
+            column_name: "body",
+        }
+        | AuthAction::Read {
+            table_name: "notice",
+            column_name: "body_text",
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
+    let SavedTranscriptDetail::Ok { block, .. } = store.saved_transcript_detail("session", &width, SHOWN, tool)? else {
+        anyhow::bail!("could not expand the tool");
+    };
+    assert!(block.iter().flat_map(|block| block.text.wire_rows()).any(|row| row.contains("Fixture tool")));
+    Ok(())
+}
+
+fn deny_event_replay(store: &SqliteStore) -> Result<()> {
+    let connection = &store.connection;
+    connection.flush_prepared_statement_cache();
+    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Read {
+            table_name: "session_event",
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }))?;
+    Ok(())
+}
+
+/// Addressed body pages and stream focus use the owner and offset without replay.
+#[test]
+fn saved_focus_and_compaction_pages_use_their_indexed_owner() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    let width = WidthProfile::default();
+    deny_event_replay(&store)?;
+    let compaction = body_page(
+        &store.connection,
+        &store.objects,
+        "session",
+        &BlockId("compaction:4".into()),
+        6,
+        5,
+    )?
+    .context("missing standalone compaction body")?;
+    assert_eq!(compaction.bytes, b"s\n\nsu");
+    assert_eq!(compaction.next_offset, Some(11));
+    for (stream, block) in [("opening", "1:prompt"), ("answer", "1:response")] {
+        let (_, _, focus) =
+            store.saved_transcript("session", &width, SHOWN, Some(("1", stream)))?;
+        assert_eq!(focus, Some(BlockId(block.into())));
+    }
+    assert!(
+        store
+            .saved_transcript("session", &width, SHOWN, Some(("2", "answer")))
+            .is_err()
+    );
+    Ok(())
+}
+
+/// Only mutations to this address invalidate the saved thought section.
+#[test]
+fn saved_detail_revalidates_its_own_version_and_visibility() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    let connection = &store.connection;
+    let width = WidthProfile::default();
+    let (_, targets, _) = store.saved_transcript("session", &width, SHOWN, None)?;
+    let thought = target(targets, "1:summary")?;
+    deny_event_replay(&store)?;
+    let read = || store.saved_transcript_detail("session", &width, SHOWN, thought.clone());
+    connection.execute(
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_stream_id,
+              opening_text, opening_text_end_byte)
+         VALUES (12, 'session', 1, 14, 0, 'running-opening', 'Still running', 13)",
+        [],
+    )?;
+    let (running, _, _) = store.saved_transcript("session", &width, SHOWN, None)?;
+    assert_eq!(running.block.iter().filter(|block| block.id.0 == "12:prompt").count(), 1);
+    let heading = running.block.iter().find(|block| block.id.0 == "12:summary").context("running heading")?;
+    assert!(heading.text.wire_rows().join(" ").contains("Thinking"));
+    assert!(matches!(read()?, SavedTranscriptDetail::Ok { .. }));
+    connection.execute(
+        "UPDATE tool_call SET title = 'Revised tool' WHERE id = 8",
+        [],
+    )?;
+    assert!(matches!(read()?, SavedTranscriptDetail::Changed { .. }));
+    connection.execute(
+        "UPDATE exchange SET history_disposition = 1, rolled_back_at_ms = 20 WHERE id = 1",
+        [],
+    )?;
+    assert!(matches!(read()?, SavedTranscriptDetail::Missing { .. }));
+    Ok(())
+}
+
+fn fork_at_last_turn(store: &SqliteStore) -> Result<()> {
+    store.connection.execute_batch(
+        "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
+                              settings, deleted, created_at_ms, updated_at_ms)
+         VALUES ('fork-full', 'workspace', 'Fork full', 5, 'session', 'mock', '{}', 0, 15, 15);
+         INSERT INTO fork (session_id, state, source_turn_id) VALUES ('fork-full', 5, 11);",
+    )?;
+    Ok(())
+}
+
+/// A fork can inherit only exchanges complete at its pinned turn. Local actions stay behind.
+#[test]
+fn fork_visibility_respects_the_last_turn_and_strips_source_actions() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    let width = WidthProfile::default();
+    fork_at_last_turn(&store)?;
+    deny_event_replay(&store)?;
+    let (partial, _, _) = store.saved_transcript("fork", &width, SHOWN, None)?;
+    assert!(partial.block.iter().any(|block| block.id.0 == "2:prompt"));
+    assert!(!partial.block.iter().any(|block| block.id.0 == "1:prompt"));
+    let (inherited, _, _) = store.saved_transcript("fork-full", &width, SHOWN, None)?;
+    assert!(inherited.block.iter().any(|block| block.id.0 == "2:prompt"));
+    let prompt = inherited.block.iter().find(|block| block.id.0 == "1:prompt").context("missing inherited opening")?;
+    assert!(prompt.metadata.prompt_input_id.is_none());
+    assert_eq!(store.indexed_session_preview_with_usage("fork-full", &width, SHOWN)?.entries.len(), 2);
+    assert!(store.indexed_transcript_summary_with_usage("fork-full", "1", &width, SHOWN)?.is_some());
+    assert!(expanded(&store, "fork-full")?.is_some());
+    Ok(())
+}
+
+/// A post-fork rollback changes only the source, while pre-fork rollback hides addressed details too.
+#[test]
+fn local_and_inherited_history_respect_the_rollback_time() -> Result<()> {
+    let (_history, store) = saved_history()?;
+    let width = WidthProfile::default();
+    let connection = &store.connection;
+    fork_at_last_turn(&store)?;
+    deny_event_replay(&store)?;
+    // A local opening with an earlier clock reading sorts before both inherited rows.
+    connection.execute_batch(
+        "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind)
+         VALUES (13, 'fork-full', 3, 8, 16, 0);
+         INSERT INTO exchange_summary (
+             exchange_id, thinking_has_detail,
+             tool_count, tool_success_count, tool_failure_count, tool_denial_count,
+             check_has_detail, check_run_count, check_definition_count,
+             check_definition_passed_count, check_case_count, check_case_passed_count,
+             timeline_has_notices
+         ) VALUES (13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);",
+    )?;
+    let mixed = store.indexed_session_preview_with_usage("fork-full", &width, SHOWN)?;
+    assert_eq!(
+        mixed
+            .entries
+            .iter()
+            .map(|row| row.entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["13", "2", "1"],
+    );
+    connection.execute(
+        "UPDATE exchange SET history_disposition = 1, rolled_back_at_ms = 20 WHERE id = 1",
+        [],
+    )?;
+    let (inherited, _, _) = store.saved_transcript("fork-full", &width, SHOWN, None)?;
+    assert!(inherited.block.iter().any(|block| block.id.0 == "1:prompt"));
+    // A rollback recorded before the fork hides both exchanges from both forks.
+    connection.execute(
+        "UPDATE exchange SET history_disposition = 1, rolled_back_at_ms = 0 WHERE id IN (1, 2)",
+        [],
+    )?;
+    assert!(store.saved_transcript("fork", &width, SHOWN, None)?.0.block.is_empty());
+    assert!(store.indexed_session_preview_with_usage("fork", &width, SHOWN)?.entries.is_empty());
+    assert!(store.indexed_transcript_summary_with_usage("fork", "1", &width, SHOWN)?.is_none());
+    assert!(expanded(&store, "fork")?.is_none());
+    assert!(store.indexed_question_set("fork", 1, "fixture-set").is_err());
+    assert!(activity::visible_local_tool_by_id(connection, "fork", 8)?.is_none());
+    assert!(body_page(connection, &store.objects, "fork", &BlockId("notice:4".into()), 0, 8)?.is_none());
+    Ok(())
+}
+
+/// Seed immutable evidence that the editor cannot produce through public operations.
+fn saved_history() -> Result<(tempfile::TempDir, SqliteStore)> {
     let history = tempfile::tempdir()?;
     #[expect(
         clippy::disallowed_methods,
@@ -26,9 +361,9 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
     )]
     let store = crate::storage::SqliteStore::open(history.path())?;
     let connection = &store.connection;
-    let objects = &store.objects;
     connection.execute_batch(
         "PRAGMA foreign_keys = ON;
+         BEGIN;
          INSERT INTO session (id, workspace_path, name, session_type, provider,
              settings, deleted, created_at_ms, updated_at_ms)
          VALUES ('session', 'workspace', 'Conversation', 0, 'mock', '{}', 0, 1, 10);
@@ -118,433 +453,8 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
          VALUES (6, 'session', 1, 10, 12, 7, 'Turn refused');
              UPDATE exchange_summary SET timeline_has_notices = 1, check_latest_state = 5,
                  file_edits_unavailable_reason = 0, file_edits_diagnostic = 'Fixture patch error'
-             WHERE exchange_id = 1;",
+             WHERE exchange_id = 1;
+         COMMIT;",
     )?;
-    let width = WidthProfile::default();
-
-    let page = store
-        .indexed_transcript_summaries_with_usage("session", &width, SHOWN)?
-        .context("missing saved transcript")?;
-    let preview = store.indexed_session_preview_with_usage("session", &width, SHOWN)?;
-    assert_eq!(page.entries.len(), preview.entries.len());
-    assert_eq!(
-        page.entries
-            .iter()
-            .map(|entry| entry.entry.id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["2", "compaction:4", "1"],
-    );
-    let interrupted = &page.entries[0];
-    assert_eq!(interrupted.entry.id, "2");
-    assert!(
-        interrupted.entry.block[1]
-            .text
-            .wire_rows()
-            .join(" ")
-            .contains("Interrupted")
-    );
-    assert!(interrupted.text_body.is_empty());
-    let complete = &page.entries[2];
-    assert_eq!(complete.entry.id, "1");
-    assert_eq!(
-        complete
-            .entry
-            .block
-            .iter()
-            .find(|block| block.id.0 == "1:prompt")
-            .and_then(|block| block.metadata.prompt_input_id.as_deref()),
-        Some("user-input"),
-    );
-    assert_eq!(
-        complete.text_body[&BlockId("1:prompt".into())].text()?,
-        "hello"
-    );
-    assert_eq!(
-        complete.text_body[&BlockId("1:response".into())].text()?,
-        "world"
-    );
-    let thought = complete
-        .entry
-        .block
-        .iter()
-        .find(|block| block.id.0 == "1:summary")
-        .context("saved Thought heading is missing")?;
-    assert_eq!(thought.metadata.fold[0].id, FoldId("1:exchange".into()));
-    assert!(thought.metadata.fold[0].closed);
-    assert!(
-        store
-            .indexed_transcript_summary_with_usage("session", "3", &width, SHOWN)?
-            .is_none()
-    );
-    assert!(
-        store
-            .indexed_transcript_summary_with_usage("session", "4", &width, SHOWN)?
-            .is_none()
-    );
-
-    let folds = HashSet::from([
-        FoldId("1:exchange".into()),
-        FoldId("1:question-set:fixture-set".into()),
-        FoldId("1:agents".into()),
-    ]);
-    let expanded = store
-        .indexed_transcript_expansion_with_usage("session", "1", &width, &folds, SHOWN)?
-        .context("missing expanded save")?;
-    assert!(
-        expanded.entry.block.iter().any(|block| block
-            .text
-            .wire_rows()
-            .join(" ")
-            .contains("Fixture tool"))
-    );
-    let rows = expanded
-        .entry
-        .block
-        .iter()
-        .flat_map(|block| block.text.wire_rows())
-        .collect::<Vec<_>>();
-    let earlier_answer = rows
-        .iter()
-        .position(|row| row.contains("earlier answer"))
-        .context("missing EarlierAnswer")?;
-    let steer = rows
-        .iter()
-        .position(|row| row.contains("Steer text"))
-        .context("missing steer")?;
-    let tool = rows
-        .iter()
-        .position(|row| row.contains("Fixture tool"))
-        .context("missing tool")?;
-    let question = rows
-        .iter()
-        .position(|row| row.contains("Which path?"))
-        .context("missing question")?;
-    let later_steer = rows
-        .iter()
-        .position(|row| row.contains("Steer later"))
-        .context("missing later steer")?;
-    assert!(earlier_answer < steer && steer < tool && tool < question && question < later_steer);
-    let compaction = body_page(
-        connection,
-        objects,
-        "session",
-        &BlockId("compaction:4".into()),
-        6,
-        5,
-    )?
-    .context("missing standalone compaction body")?;
-    assert_eq!(compaction.bytes, b"s\n\nsu");
-    assert_eq!(compaction.next_offset, Some(11));
-    assert!(rows.iter().any(|row| row.contains("fixture-model")));
-    assert!(rows.iter().any(|row| row.contains("Fixture patch error")));
-    assert!(
-        rows.iter()
-            .any(|row| row.contains("No automatic checks ran"))
-    );
-    let submitted = rows
-        .iter()
-        .position(|row| row.contains("Plan submitted"))
-        .context("missing Plan submission")?;
-    let response = rows
-        .iter()
-        .position(|row| row.contains("world"))
-        .context("missing selected response")?;
-    let refused = rows
-        .iter()
-        .position(|row| row.contains("Turn refused"))
-        .context("missing terminal refusal")?;
-    assert!(submitted < response && response < refused);
-    assert!(matches!(
-        expanded.action.get(&TargetId("notice:5".into())),
-        Some(TranscriptAction::Plan { plan_id, revision: Some(2) }) if plan_id == "fixture-plan"
-    ));
-    assert!(matches!(
-        expanded.action.get(&TargetId("1:agents:5".into())),
-        Some(TranscriptAction::AgentExchange { session_id, exchange_id })
-            if session_id == "child" && exchange_id == "5"
-    ));
-    assert_eq!(
-        store
-            .indexed_question_set("session", 1, "fixture-set")?
-            .len(),
-        1
-    );
-    assert!(matches!(
-        expanded.action.get(&TargetId("notice:4".into())),
-        Some(TranscriptAction::File { path, .. }) if path == "/fixture"
-    ));
-    let local_tool = activity::visible_local_tool_by_id(connection, "session", 8)?
-        .context("missing local tool")?;
-    assert_eq!(local_tool.title, "Fixture tool");
-    assert!(
-        !expanded
-            .action
-            .values()
-            .any(|action| matches!(action, TranscriptAction::Tool { .. }))
-    );
-
-    let (saved, target, _) = store.saved_transcript("session", &width, SHOWN, None)?;
-    let target = serde_json::to_value(target)?;
-    let target = target.as_array().context("saved target list is missing")?;
-    let thought = target
-        .iter()
-        .find(|target| target["block_id"] == "1:summary")
-        .context("saved Thought target is missing")?;
-    let read_detail = |target: &serde_json::Value| -> Result<serde_json::Value> {
-        let detail = store.saved_transcript_detail(
-            "session",
-            &width,
-            SHOWN,
-            serde_json::from_value(target.clone())?,
-        )?;
-        Ok(serde_json::to_value(detail)?)
-    };
-    assert!(
-        !saved
-            .block
-            .iter()
-            .any(|block| block.id.0 == "history-tools:8")
-    );
-    let detail = read_detail(thought)?;
-    assert_eq!(detail["status"], "ok");
-    let tool = detail["target"]
-        .as_array()
-        .context("saved section target list is missing")?
-        .iter()
-        .find(|target| target["block_id"] == "history-tools:8")
-        .context("saved Tools target is missing")?;
-    connection.flush_prepared_statement_cache();
-    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-        AuthAction::Read {
-            table_name: "exchange",
-            column_name: "opening_text",
-        }
-        | AuthAction::Read {
-            table_name: "exchange_text",
-            column_name: "body",
-        }
-        | AuthAction::Read {
-            table_name: "notice",
-            column_name: "body_text",
-        } => Authorization::Deny,
-        _ => Authorization::Allow,
-    }))?;
-    assert!(
-        read_detail(tool)?["block"]
-            .to_string()
-            .contains("Fixture tool")
-    );
-    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
-    connection.flush_prepared_statement_cache();
-    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-        AuthAction::Read {
-            table_name: "session_event",
-            ..
-        } => Authorization::Deny,
-        _ => Authorization::Allow,
-    }))?;
-    for (stream, block) in [("opening", "1:prompt"), ("answer", "1:response")] {
-        let (_, _, focus) =
-            store.saved_transcript("session", &width, SHOWN, Some(("1", stream)))?;
-        assert_eq!(focus, Some(BlockId(block.into())));
-    }
-    assert!(
-        store
-            .saved_transcript("session", &width, SHOWN, Some(("2", "answer")))
-            .is_err()
-    );
-    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
-
-    connection.execute(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, opening_kind, opening_stream_id,
-              opening_text, opening_text_end_byte)
-         VALUES (12, 'session', 1, 14, 0, 'running-opening', 'Still running', 13)",
-        [],
-    )?;
-    let (running, _, _) = store.saved_transcript("session", &width, SHOWN, None)?;
-    assert_eq!(
-        running
-            .block
-            .iter()
-            .filter(|block| block.id.0 == "12:prompt")
-            .count(),
-        1
-    );
-    let running_heading = running
-        .block
-        .iter()
-        .find(|block| block.id.0 == "12:summary")
-        .context("recorded running heading is missing")?;
-    assert!(
-        running_heading
-            .text
-            .wire_rows()
-            .join(" ")
-            .contains("Thinking")
-    );
-    assert_eq!(read_detail(thought)?["status"], "ok");
-    connection.execute(
-        "UPDATE tool_call SET title = 'Revised tool' WHERE id = 8",
-        [],
-    )?;
-    assert_eq!(read_detail(thought)?["status"], "changed");
-
-    connection.execute_batch(
-        "UPDATE question SET revision = 1, stream_id = 'revised-question', text_end_byte = 13,
-             body = 'Revised path?'
-         WHERE id = '7:sessionfixture-question';
-         INSERT INTO tool_call (id, session_id, exchange_id, turn_id, item_id, display_at_ms, kind, title, outcome)
-         VALUES (10, 'session', 1, 10, 'later-tool', 13, 0, 'Post-fork tool', 0);",
-    )?;
-    let revised = store
-        .indexed_transcript_expansion_with_usage("session", "1", &width, &folds, SHOWN)?
-        .context("missing revised exchange")?;
-    let revised_rows = revised
-        .entry
-        .block
-        .iter()
-        .flat_map(|block| block.text.wire_rows())
-        .collect::<Vec<_>>();
-    assert!(revised_rows.iter().any(|row| row.contains("Revised path?")));
-    assert!(
-        revised_rows
-            .iter()
-            .any(|row| row.contains("Post-fork tool"))
-    );
-    // `fork` pinned turn 10, which has a later turn 11 on exchange 1, so exchange 1 is excluded
-    // while earlier completed exchange 2 is inherited. A fork pinned at turn 11 (the final turn of
-    // exchange 1) inherits both exchanges with session-local actions stripped and zero event reads.
-    connection.execute_batch(
-        "INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider,
-                              settings, deleted, created_at_ms, updated_at_ms)
-         VALUES ('fork-full', 'workspace', 'Fork full', 5, 'session', 'mock', '{}', 0, 15, 15);
-         INSERT INTO fork (session_id, state, source_turn_id) VALUES ('fork-full', 5, 11);",
-    )?;
-    connection.flush_prepared_statement_cache();
-    connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-        AuthAction::Read {
-            table_name: "session_event",
-            ..
-        } => Authorization::Deny,
-        _ => Authorization::Allow,
-    }))?;
-    let (partial_fork, _, _) = store.saved_transcript("fork", &width, SHOWN, None)?;
-    assert!(
-        partial_fork
-            .block
-            .iter()
-            .any(|block| block.id.0 == "2:prompt")
-    );
-    assert!(
-        !partial_fork
-            .block
-            .iter()
-            .any(|block| block.id.0 == "1:prompt")
-    );
-
-    let (inherited, _, _) = store.saved_transcript("fork-full", &width, SHOWN, None)?;
-    assert!(inherited.block.iter().any(|block| block.id.0 == "2:prompt"));
-    assert!(inherited.block.iter().any(|block| block.id.0 == "1:prompt"));
-    assert!(
-        inherited
-            .block
-            .iter()
-            .find(|block| block.id.0 == "1:prompt")
-            .and_then(|block| block.metadata.prompt_input_id.as_deref())
-            .is_none()
-    );
-    let fork_preview = store.indexed_session_preview_with_usage("fork-full", &width, SHOWN)?;
-    assert_eq!(fork_preview.entries.len(), 2);
-    assert!(
-        store
-            .indexed_transcript_summary_with_usage("fork-full", "1", &width, SHOWN)?
-            .is_some()
-    );
-    assert!(
-        store
-            .indexed_transcript_expansion_with_usage("fork-full", "1", &width, &folds, SHOWN)?
-            .is_some()
-    );
-    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
-
-    // A local opening with an earlier clock reading sorts before both inherited rows.
-    connection.execute_batch(
-        "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind)
-         VALUES (13, 'fork-full', 3, 8, 16, 0);
-         INSERT INTO exchange_summary (
-             exchange_id, thinking_has_detail,
-             tool_count, tool_success_count, tool_failure_count, tool_denial_count,
-             check_has_detail, check_run_count, check_definition_count,
-             check_definition_passed_count, check_case_count, check_case_passed_count,
-             timeline_has_notices
-         ) VALUES (13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);",
-    )?;
-    let mixed = store.indexed_session_preview_with_usage("fork-full", &width, SHOWN)?;
-    assert_eq!(
-        mixed
-            .entries
-            .iter()
-            .map(|row| row.entry.id.as_str())
-            .collect::<Vec<_>>(),
-        ["13", "2", "1"],
-    );
-
-    // A rollback recorded after the fork keeps exchange 1 visible to `fork-full`, while hiding it
-    // from the source session.
-    connection.execute(
-        "UPDATE exchange SET history_disposition = 1, rolled_back_at_ms = 20 WHERE id = 1",
-        [],
-    )?;
-    assert_eq!(read_detail(thought)?["status"], "missing");
-    assert!(
-        store
-            .saved_transcript("fork-full", &width, SHOWN, None)?
-            .0
-            .block
-            .iter()
-            .any(|block| block.id.0 == "1:prompt")
-    );
-
-    // A rollback recorded before the fork hides both exchanges from both forks.
-    connection.execute(
-        "UPDATE exchange SET history_disposition = 1, rolled_back_at_ms = 0 WHERE id IN (1, 2)",
-        [],
-    )?;
-    assert!(
-        store
-            .saved_transcript("fork", &width, SHOWN, None)?
-            .0
-            .block
-            .is_empty()
-    );
-    let fork = store.indexed_session_preview_with_usage("fork", &width, SHOWN)?;
-    assert!(fork.entries.is_empty());
-    assert!(
-        store
-            .indexed_transcript_summary_with_usage("fork", "1", &width, SHOWN)?
-            .is_none()
-    );
-    assert!(
-        store
-            .indexed_transcript_expansion_with_usage("fork", "1", &width, &folds, SHOWN)?
-            .is_none()
-    );
-    assert!(
-        store
-            .indexed_question_set("fork", 1, "fixture-set")
-            .is_err()
-    );
-    assert!(activity::visible_local_tool_by_id(connection, "fork", 8)?.is_none());
-    assert!(
-        body_page(
-            connection,
-            objects,
-            "fork",
-            &BlockId("notice:4".into()),
-            0,
-            8
-        )?
-        .is_none()
-    );
-    Ok(())
+    Ok((history, store))
 }

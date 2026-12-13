@@ -26,6 +26,5 @@ forge-shell = { workspace = true }
 forge-test = { workspace = true }
 forge-test-support = { workspace = true }
 forge-thread-identity = { workspace = true }
-rusqlite = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

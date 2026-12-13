@@ -208,3 +208,83 @@ async fn session_queries_complete_during_a_running_turn() -> Result<()> {
     client.release(id, &hold).await?;
     test.shutdown().await
 }
+
+/// Authorize and answer the real provider callback only for its owning session and request.
+#[tokio::test]
+async fn lsp_callbacks_enforce_session_and_request_ownership() -> Result<()> {
+    use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
+    use forge_test::provider::{MockProvider, call_tool, held_provider};
+
+    let providers = MockProvider::default();
+    let (native, mut turns) = held_provider(super::descriptor());
+    providers.session(super::with_models(native)?);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let source = "pub fn callback_source() {}\n";
+    let path = test.state.path().join("source.rs");
+    std::fs::write(&path, source)?;
+    test.client
+        .call(
+            Some(&test.session),
+            "session.active.configure",
+            json!({"lsp_tools":true}),
+        )
+        .await?;
+    let prompt = test.submit("Inspect source.rs").await?;
+    let turn = turns.recv().await.context("missing LSP turn")?;
+    let query = call_tool(
+        &turn.request,
+        "lsp_context",
+        json!({"path":"source.rs","line":1,"column":1}),
+    );
+    let callback = async {
+        let event = test
+            .client
+            .wait_for_frame(|frame| frame["event"] == "lsp.request")
+            .await?;
+        let id = event["payload"]["id"]
+            .as_str()
+            .context("LSP editor identity missing")?;
+        let session = Some(test.session.as_str());
+        let authorize = "session.active.lsp.authorize";
+        let paths = json!({"id":id,"paths":[path]});
+        assert!(
+            test.client
+                .call(Some("unrelated-session"), authorize, paths.clone())
+                .await
+                .is_err()
+        );
+        let authorized = test.client.call(session, authorize, paths).await?;
+        assert_eq!(authorized[path.to_string_lossy().as_ref()], true);
+        let analyzed = test
+            .client
+            .call(
+                session,
+                "session.active.lsp.analyze",
+                json!({"id":id, "path":path, "source":source}),
+            )
+            .await?;
+        assert!(
+            analyzed["declarations"]
+                .as_array()
+                .context("missing declarations")?
+                .iter()
+                .any(|declaration| declaration["name"] == "callback_source")
+        );
+        let reply = json!({"id":id,"result":{"rows":[{"path":path,
+            "line":1,"column":8,"text":"pub fn callback_source()","modified":false}],"source":"buffer"}});
+        let respond = "session.active.lsp.respond";
+        assert_eq!(
+            test.client.call(session, respond, reply.clone()).await?["accepted"],
+            true
+        );
+        assert!(test.client.call(session, respond, reply).await.is_err());
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, ()) = tokio::try_join!(async { Ok::<_, anyhow::Error>(query.await?) }, callback)?;
+    assert!(result.to_string().contains("callback_source"), "{result}");
+    turn.finish(TurnOutcome::Completed {
+        stop_reason: TurnCompletionReason::Normal,
+    })?;
+    test.settled(&prompt).await?;
+    test.shutdown().await
+}

@@ -17,6 +17,17 @@ pub struct HeldTurn {
 }
 
 impl HeldTurn {
+    /// Emit an item in the thread and turn that received this request.
+    pub async fn item(&self, item_id: &forge_provider_api::ItemId, event: forge_provider_api::ItemEvent) -> Result<(), ProviderError> {
+        self.sink.send_wait(forge_provider_api::AdapterActivity::Item {
+            thread_id: self.request.thread_id.clone(),
+            turn_id: self.request.turn_id.clone(),
+            item_id: item_id.clone(),
+            event,
+        }).await?;
+        Ok(())
+    }
+
     /// Supply the native result, failing if the invocation has already exited.
     pub fn finish(self, outcome: TurnOutcome) -> Result<(), ProviderError> {
         self.finish
@@ -51,4 +62,35 @@ pub fn held_provider(
             }
         });
     (provider, turns)
+}
+
+/// Record accepted requests in dispatch order and finish each turn normally.
+pub fn recording_provider(descriptor: ProviderDescriptor) -> (Arc<EventFixtureProvider>, mpsc::UnboundedReceiver<PromptRequest>) {
+    let (send, received) = mpsc::unbounded_channel();
+    let peer = EventFixtureProvider::new(descriptor, move |request, _, start, _| {
+        let send = send.clone();
+        async move {
+            start.observed(1).await?;
+            let result = native_result(&request, TurnOutcome::Completed {
+                stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
+            });
+            let _ = send.send(request);
+            Ok(result)
+        }
+    });
+    (peer, received)
+}
+
+impl super::MockProvider {
+    /// Complete each turn normally and report the actual request the named peer received.
+    pub fn record_turns(
+        &self, provider: &str, model: &str,
+    ) -> anyhow::Result<mpsc::UnboundedReceiver<PromptRequest>> {
+        let catalog = super::catalog();
+        let id = catalog.select(provider)?;
+        let (peer, received) = recording_provider(catalog.descriptor(&id)?);
+        peer.with_models(vec![crate::model(model)?]);
+        self.named(id, peer);
+        Ok(received)
+    }
 }

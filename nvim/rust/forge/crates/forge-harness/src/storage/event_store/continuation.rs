@@ -237,32 +237,21 @@ mod tests {
     /// diagnostics only for a failure, at most five.
     #[test]
     fn handoff_summarizes_latest_checks() -> Result<()> {
-        let exchange = |number: u32, run_id: &str, changed: &[&str]| HandoffExchange {
-            number,
-            opening: HandoffOpening::User,
-            entries: vec![HandoffEntry::CheckResult {
-                name: "rust-test".into(),
-                outcome: "failed".into(),
-                run_id: run_id.into(),
-            }],
-            changed_files: changed.iter().map(|path| (*path).to_owned()).collect(),
-        };
-        let mut lint = exchange(3, "lint-run", &[]);
-        lint.entries = vec![HandoffEntry::CheckResult {
-            name: "lint".into(),
-            outcome: "passed".into(),
-            run_id: "lint-run".into(),
-        }];
-        let exchanges = [
-            exchange(1, "old-run", &[]),
-            exchange(2, "new-run", &[]),
-            lint,
-            HandoffExchange {
-                number: 4,
+        let exchange =
+            |number, name: &str, outcome: &str, run_id: &str, changed_files| HandoffExchange {
+                number,
                 opening: HandoffOpening::User,
-                entries: Vec::new(),
-                changed_files: vec!["src/lib.rs".into()],
-            },
+                entries: vec![HandoffEntry::CheckResult {
+                    name: name.into(),
+                    outcome: outcome.into(),
+                    run_id: run_id.into(),
+                }],
+                changed_files,
+            };
+        let exchanges = [
+            exchange(1, "rust-test", "failed", "old-run", vec![]),
+            exchange(2, "rust-test", "failed", "new-run", vec![]),
+            exchange(3, "lint", "passed", "lint-run", vec!["src/lib.rs".into()]),
         ];
         let diagnostics: Vec<String> = (0..7)
             .map(|index| format!("src/lib.rs:{index}: e"))
@@ -279,12 +268,12 @@ mod tests {
             .context("rust-test summary missing")?;
         assert_eq!(test.run_id, "new-run");
         assert!(test.stale);
-        assert_eq!(test.diagnostics.len(), DIAGNOSTIC_LIMIT);
+        assert_eq!(test.diagnostics, diagnostics[..5]);
         let lint = checks
             .iter()
             .find(|check| check.name == "lint")
             .context("lint summary missing")?;
-        assert!(lint.stale);
+        assert!(!lint.stale);
         assert!(lint.diagnostics.is_empty());
         Ok(())
     }

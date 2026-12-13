@@ -8,19 +8,70 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// A binding uses one source for path identity, file type and instructions.
+/// An embedded catalog never resolves a missing file against the host disk.
+#[derive(Clone)]
+pub(crate) enum SkillFiles {
+    Disk,
+    Memory(Arc<HashMap<PathBuf, String>>),
+}
+
+impl SkillFiles {
+    fn canonicalize(&self, path: &Path) -> Result<PathBuf> {
+        match self {
+            Self::Disk => Ok(dunce::canonicalize(path)?),
+            Self::Memory(files) => {
+                anyhow::ensure!(
+                    files.keys().any(|file| file.starts_with(path)),
+                    "unknown skill path {}",
+                    path.display()
+                );
+                Ok(path.to_owned())
+            }
+        }
+    }
+
+    fn is_file(&self, path: &Path) -> bool {
+        match self {
+            Self::Disk => path.is_file(),
+            Self::Memory(files) => files.contains_key(path),
+        }
+    }
+
+    fn read(&self, path: &Path) -> Result<String> {
+        match self {
+            Self::Disk => Ok(std::fs::read_to_string(path)?),
+            Self::Memory(files) => files
+                .get(path)
+                .cloned()
+                .context("missing skill instructions"),
+        }
+    }
+}
+
 /// Shares selected bundle containment between read detection and runtime approval.
 pub(crate) struct SkillAccess {
     workspace: PathBuf,
     selected: Vec<SelectedSkill>,
+    files: SkillFiles,
 }
 
 impl SkillAccess {
     /// Resolve selected sources without granting their parent directories.
     pub(crate) fn new(workspace: &str, resource: &[SkillResource]) -> Result<Self> {
+        Self::from_files(Path::new(workspace), resource, SkillFiles::Disk)
+    }
+
+    pub(crate) fn from_files(
+        workspace: &Path,
+        resource: &[SkillResource],
+        files: SkillFiles,
+    ) -> Result<Self> {
         let selected = resource
             .iter()
             .map(|resource| {
-                let source = dunce::canonicalize(&resource.source)
+                let source = files
+                    .canonicalize(Path::new(&resource.source))
                     .with_context(|| format!("resolve selected skill {}", resource.name))?;
                 let directory = source
                     .parent()
@@ -34,7 +85,8 @@ impl SkillAccess {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
-            workspace: PathBuf::from(workspace),
+            workspace: workspace.to_owned(),
+            files,
             selected,
         })
     }
@@ -52,12 +104,7 @@ impl SkillAccess {
         } else {
             self.workspace.join(directory)
         };
-        dunce::canonicalize(if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            directory.join(path)
-        })
-        .ok()
+        self.files.canonicalize(&directory.join(path)).ok()
     }
 
     /// Return an existing canonical target only when it remains in a selected bundle.
@@ -86,7 +133,9 @@ impl SkillAccess {
                         }
                         if let Some(path) = script_path(invocation) {
                             return Path::new(path).is_absolute()
-                                && self.contained(path).is_some_and(|path| path.is_file());
+                                && self
+                                    .contained(path)
+                                    .is_some_and(|path| self.files.is_file(&path));
                         }
                         let paths = invocation.read_paths();
                         !paths.is_empty()
@@ -398,70 +447,38 @@ pub(crate) fn expand_text_prompt(
         .context("this destination has no shared skill catalog")?;
     let catalog = crate::settings::SettingsStore::read_only(data_root)?
         .catalog(workspace, session_id, provider)?;
-    let skill = catalog
-        .skill
+    expand_skill(
+        &catalog.skill,
+        &catalog.settings.desired,
+        target,
+        &name,
+        &arguments,
+        &SkillFiles::Disk,
+    )
+}
+
+pub(crate) fn expand_skill(
+    skills: &[SkillResource],
+    settings: &crate::settings::PortableSettings,
+    target: &str,
+    name: &str,
+    arguments: &str,
+    files: &SkillFiles,
+) -> Result<String> {
+    let skill = skills
         .iter()
         .find(|skill| {
             skill.name == name
                 && skill.user_invocable
                 && crate::settings::ResourceCatalog::supports_target(&skill.targets, target)
-                && catalog.settings.desired.skill.get(&skill.id) != Some(&false)
+                && settings.skill.get(&skill.id) != Some(&false)
         })
         .with_context(|| format!("Skill ${name} is unavailable for this destination"))?;
-    let instructions = std::fs::read_to_string(&skill.source)
+    let instructions = files
+        .read(Path::new(&skill.source))
         .with_context(|| format!("Read skill ${name} at {}", skill.source))?;
     Ok(format!(
         "Selected skill ${name} from {}:\n{instructions}\n\nRequest:\n{arguments}",
         skill.source
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fixture() -> (tempfile::TempDir, Arc<SkillAccess>, PathBuf) {
-        let directory = tempfile::tempdir().unwrap();
-        let bundle = directory.path().join("skills/fixture");
-        std::fs::create_dir_all(bundle.join("scripts")).unwrap();
-        std::fs::write(bundle.join("SKILL.md"), "Instructions").unwrap();
-        std::fs::write(bundle.join("scripts/check.py"), "print('ok')").unwrap();
-        let resource = SkillResource {
-            scope: None,
-            id: "fixture-id".into(),
-            name: "fixture".into(),
-            description: String::new(),
-            source: bundle.join("SKILL.md").display().to_string(),
-            targets: Vec::new(),
-            user_invocable: true,
-        };
-        let access =
-            Arc::new(SkillAccess::new(directory.path().to_str().unwrap(), &[resource]).unwrap());
-        (directory, access, bundle)
-    }
-
-    #[test]
-    fn skill_grants_require_literal_contained_reads_or_script_launches() {
-        let (directory, access, bundle) = fixture();
-        let script = bundle.join("scripts/check.py").display().to_string();
-        let source = bundle.join("SKILL.md").display().to_string();
-        let shell = |command: String| PermissionTarget::Command {
-            command,
-            shell: Some(CommandShell::PowerShell),
-        };
-        assert!(access.approves(&PermissionTarget::Read {
-            path: bundle.display().to_string()
-        }));
-        assert!(access.approves(&shell(format!("Get-Content -LiteralPath '{source}'"))));
-        assert!(access.approves(&shell(format!("python '{script}' --help"))));
-        assert!(!access.approves(&shell(format!("python -c \"print('{script}')\""))));
-        assert!(!access.approves(&shell(format!("Get-Content '{source}' > output.txt"))));
-        assert!(!access.approves(&shell(format!(
-            "python '{script}'; Remove-Item outside.txt"
-        ))));
-        assert!(!access.approves(&PermissionTarget::Write { path: source }));
-        assert!(!access.approves(&PermissionTarget::Read {
-            path: directory.path().join("skills").display().to_string()
-        }));
-    }
 }

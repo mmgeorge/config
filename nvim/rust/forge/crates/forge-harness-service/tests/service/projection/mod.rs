@@ -1,5 +1,8 @@
 //! Observe document revisions at deterministic provider boundaries.
-use super::settled;
+mod transcript;
+pub(super) use transcript::{Transcript, text};
+use forge_buffer::block::BufferBlock;
+use forge_harness::plan::PlanRecord;
 use anyhow::{Context, Result};
 use forge_buffer::{
     identity::{DocumentId, ViewId},
@@ -14,36 +17,56 @@ use serde_json::json;
 #[tokio::test]
 async fn streamed_reply_keeps_one_row_and_live_todos_stay_out_of_history() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
-    let service = test.client.service.clone();
-    let sink = test.client.sink.clone();
-    let document = DocumentId("streamed".into());
-    let session = test.session.clone();
-    let call = |request| service.document(Some(session.clone()), request, &sink);
-    let open = || PresentationRequest::Open {
-        document: document.clone(),
-        view: ViewId("stream".into()),
-        width: WidthProfile {
-            columns: 40,
-            ..Default::default()
-        },
-    };
-    let snapshot = || async {
-        let value = call(PresentationRequest::Snapshot {
-            document: document.clone(),
-        })
-        .await?;
-        Ok::<BufferSnapshot, anyhow::Error>(serde_json::from_value(value)?)
-    };
-    call(open()).await?;
-    let prompt = "Explain the changes to this small module with a deliberately wrapped prompt";
+    let transcript = Transcript::open(&test, WidthProfile { columns: 40, ..Default::default() }).await?;
+    test.provider().turn(streamed_steps()).await?;
+    let prompt = test.submit("Explain the changes to this small module with a deliberately wrapped prompt").await?;
+    test.client.wait(&test.session, "started").await?;
+    let first = live_reply(&transcript, "A short", "○ Check parser").await?;
+    test.client.release(&test.session, "started").await?;
+    test.client.wait(&test.session, "appended").await?;
+    let appended = live_reply(&transcript, "A short answer", "✓ Check parser").await?;
+    assert_eq!(prose(&first, "A short")?.id, prose(&appended, "A short answer")?.id);
+    let sync = transcript.sync(first.revision).await?;
+    assert!(sync["snapshot"].is_null(), "{sync}");
+    let patch = sync["patch"].to_string();
+    assert!(patch.contains("answer") && !patch.contains("Explain the changes"), "{patch}");
+    let reopened = transcript.reopen().await?;
+    assert!(reopened["status"].to_string().contains("✓ Check parser"), "{reopened}");
+    test.client.release(&test.session, "appended").await?;
+    test.settled(&prompt).await?;
+    let reply = transcript.snapshot().await?;
+    assert_eq!(text(&reply).matches("A short answer").count(), 1);
+    assert!(!text(&reply).contains("Check parser"));
+    let final_row = prose(&reply, "A short answer")?;
+    assert!(final_row.metadata.node.as_ref().is_none_or(|node| node.parent.is_none()));
+    test.shutdown().await
+}
+
+fn prose<'a>(frame: &'a BufferSnapshot, expected: &str) -> Result<&'a BufferBlock> {
+    frame.block.iter().find(|block| block.text.rows().any(|row| row.contains(expected)))
+        .with_context(|| format!("missing prose {expected}"))
+}
+
+async fn live_reply(transcript: &Transcript, expected: &str, progress: &str) -> Result<BufferSnapshot> {
+    loop {
+        let frame = transcript.snapshot().await?;
+        let sync = transcript.sync(frame.revision).await?;
+        if text(&frame).contains(expected) && sync["status"].to_string().contains(progress) {
+            assert!(!text(&frame).contains("Check parser"));
+            return Ok(frame);
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+fn streamed_steps() -> [TestPromptStep; 7] {
     let progress = |status| TestPromptStep::Todos {
         todos: vec![Todo {
             text: "Check parser".into(),
             status,
         }],
     };
-    test.provider()
-        .turn([
+    [
             progress(TodoStatus::Pending),
             TestPromptStep::UnclassifiedMessageStart {
                 item: "answer".into(),
@@ -60,77 +83,7 @@ async fn streamed_reply_keeps_one_row_and_live_todos_stay_out_of_history() -> Re
                 item: "answer".into(),
                 content: TestMessageContent::Response,
             },
-        ])
-        .await?;
-    test.client.submit(&test.session, "wrapped", prompt).await?;
-    let mut first = None;
-    for (id, expected, progress) in [
-        ("started", "A short", "○ Check parser"),
-        ("appended", "A short answer", "✓ Check parser"),
-    ] {
-        test.client.wait(&test.session, id).await?;
-        let current = loop {
-            let frame = snapshot().await?;
-            let sync = call(PresentationRequest::Sync {
-                document: document.clone(),
-                revision: frame.revision,
-            })
-            .await?;
-            if text(&frame).contains(expected) && sync["status"].to_string().contains(progress) {
-                break frame;
-            }
-            tokio::task::yield_now().await;
-        };
-        assert!(!text(&current).contains("Check parser"));
-        let block = current
-            .block
-            .iter()
-            .find(|block| block.text.rows().any(|row| row.contains(expected)))
-            .context("missing prose")?;
-        if let Some((revision, ref original)) = first {
-            assert_eq!(&block.id, original);
-            let sync = call(PresentationRequest::Sync {
-                document: document.clone(),
-                revision,
-            })
-            .await?;
-            assert!(sync["snapshot"].is_null(), "{sync}");
-            let patch = sync["patch"].to_string();
-            assert!(
-                patch.contains("answer") && !patch.contains("Explain the changes"),
-                "{patch}"
-            );
-            call(PresentationRequest::Close {
-                document: document.clone(),
-            })
-            .await?;
-            let reopened = call(open()).await?;
-            assert!(
-                reopened["status"].to_string().contains(progress),
-                "{reopened}"
-            );
-        } else {
-            first = Some((current.revision, block.id.clone()));
-        }
-        test.client.release(&test.session, id).await?;
-    }
-    settled(&test.store, &test.session, 1).await?;
-    let reply = snapshot().await?;
-    assert_eq!(text(&reply).matches("A short answer").count(), 1);
-    assert!(!text(&reply).contains("Check parser"));
-    let final_row = reply
-        .block
-        .iter()
-        .find(|block| block.text.rows().any(|row| row.contains("A short answer")))
-        .context("missing final reply")?;
-    assert!(
-        final_row
-            .metadata
-            .node
-            .as_ref()
-            .is_none_or(|node| node.parent.is_none())
-    );
-    test.shutdown().await
+    ]
 }
 
 #[tokio::test]
@@ -146,17 +99,7 @@ async fn concurrent_reviews_reject_stale_comments_and_preserve_the_submitted_rev
             .service
             .document(Some(session.clone()), request, &client.sink)
     };
-    let open = |name: &str, revision| PresentationRequest::PlanOpen {
-        document: DocumentId(name.into()),
-        view: ViewId("review".into()),
-        plan_id: plan.id.clone(),
-        digest: plan.review_digest.clone().unwrap(),
-        revision,
-        width: Default::default(),
-        expanded_files: Default::default(),
-        focused_annotation: None,
-        saved_source_digest: None,
-    };
+    let open = |name, revision| review(&plan, name, revision);
     let first = call(open("original", None)).await?;
     call(open("stale", None)).await?;
     let digest = first["saved_source_digest"]
@@ -203,31 +146,10 @@ async fn suggestion_pages_follow_the_reply_without_reloading_the_parent() -> Res
         "two\n".repeat(260)
     );
     test.provider().respond(reply).await?;
-    test.client
-        .submit(&test.session, "suggestion", "```lua a.lua#L1-L1\none\n```")
-        .await?;
-    settled(&test.store, &test.session, 1).await?;
-    let document = DocumentId("suggestion".into());
-    let view = ViewId("suggestion-view".into());
-    let width = WidthProfile::default();
-    let call = |request| {
-        test.client
-            .service
-            .document(Some(test.session.clone()), request, &test.client.sink)
-    };
-    call(PresentationRequest::Open {
-        document: document.clone(),
-        view: view.clone(),
-        width: width.clone(),
-    })
-    .await?;
+    test.chat("```lua a.lua#L1-L1\none\n```").await?;
+    let transcript = Transcript::open(&test, Default::default()).await?;
     for sequence in 1..=3 {
-        let frame: BufferSnapshot = serde_json::from_value(
-            call(PresentationRequest::Snapshot {
-                document: document.clone(),
-            })
-            .await?,
-        )?;
+        let frame = transcript.snapshot().await?;
         let block = frame
             .block
             .iter()
@@ -241,17 +163,9 @@ async fn suggestion_pages_follow_the_reply_without_reloading_the_parent() -> Res
         }
         let section = &block.metadata.section[0];
         assert_eq!(section.revision, sequence as u64);
-        call(serde_json::from_value(json!({
-            "operation":"node", "document":document, "view":view, "sequence":sequence,
-            "node":section.id.0, "generation":block.metadata.node.as_ref().unwrap().generation,
-            "action":"load_more", "rows":40, "width":width
-        }))?)
-        .await?;
-        let sync = call(PresentationRequest::Sync {
-            document: document.clone(),
-            revision: frame.revision,
-        })
-        .await?;
+        let node = block.metadata.node.as_ref().context("missing suggestion node")?;
+        transcript.load_more(&section.id.0, node.generation, sequence as u64).await?;
+        let sync = transcript.sync(frame.revision).await?;
         assert!(sync["snapshot"].is_null(), "{sync}");
         assert!(
             sync["patch"]
@@ -275,17 +189,7 @@ async fn review_feedback_includes_only_each_comments_ancestors() -> Result<()> {
         .service
         .document(
             Some(session.clone()),
-            PresentationRequest::PlanOpen {
-                document: document.clone(),
-                view: view.clone(),
-                plan_id: plan.id,
-                digest: plan.review_digest.context("missing review digest")?,
-                revision: None,
-                width: Default::default(),
-                expanded_files: Default::default(),
-                focused_annotation: None,
-                saved_source_digest: None,
-            },
+            review(&plan, "thread", None),
             &client.sink,
         )
         .await?;
@@ -337,11 +241,16 @@ async fn review_feedback_includes_only_each_comments_ancestors() -> Result<()> {
     test.shutdown().await
 }
 
-fn text(snapshot: &BufferSnapshot) -> String {
-    snapshot
-        .block
-        .iter()
-        .flat_map(|block| block.text.rows())
-        .collect::<Vec<_>>()
-        .join("\n")
+fn review(plan: &PlanRecord, name: &str, revision: Option<u32>) -> PresentationRequest {
+    PresentationRequest::PlanOpen {
+        document: DocumentId(name.into()),
+        view: ViewId("review".into()),
+        plan_id: plan.id.clone(),
+        digest: plan.review_digest.clone().expect("missing review digest"),
+        revision,
+        width: Default::default(),
+        expanded_files: Default::default(),
+        focused_annotation: None,
+        saved_source_digest: None,
+    }
 }

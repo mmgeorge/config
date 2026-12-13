@@ -1,128 +1,70 @@
-use super::{Client, Context, Duration, EventFixtureProvider, Result, descriptor, json, settled};
+use super::{Client, Context, Duration, Result, descriptor, json, normal_completion, settled};
 use forge_harness::exchange::ExchangeState;
 use forge_provider_api::permissions::{
     PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
 };
 use forge_provider_api::testing::{TestPromptStep, TestPromptTerminal, TestToolEvent};
 use forge_test::provider::{
-    call_tool, native_result,
+    call_tool, held_provider,
     step::{barrier, response, write_file},
-    wait_gate,
 };
 
+async fn authorize(
+    request: &forge_provider_api::PromptRequest,
+    id: &str,
+    target: PermissionTarget,
+) -> PermissionResponse {
+    request.permissions.authorize(&request.scope, PermissionRequest {
+        id: id.to_owned(),
+        provider: forge_provider_api::ProviderId::new("mock").unwrap(),
+        subject: PermissionSubject::Unattached,
+        reason: None,
+        target_list: vec![target],
+    }).await
+}
+
+async fn assert_write_policy(request: &forge_provider_api::PromptRequest, allowed: &str, denied: &str) {
+    let write = |file: &str| PermissionTarget::Write { path: file.into() };
+    let allow = authorize(request, &format!("allow-{allowed}"), write(allowed)).await;
+    let deny = authorize(request, &format!("deny-{denied}"), write(denied)).await;
+    assert!(matches!(allow, PermissionResponse::Allow), "{allow:?}");
+    assert!(matches!(deny, PermissionResponse::Deny { .. }), "{deny:?}");
+}
+
 #[tokio::test]
-async fn permission_refresh_updates_writes_without_disabling_unrelated_control_tools() -> Result<()>
-{
-    let providers = crate::MockProvider::default();
+async fn permission_refresh_updates_writes_without_disabling_unrelated_control_tools() -> Result<()> {
     let root = tempfile::tempdir()?;
     std::fs::write(root.path().join(".forge.json"), r#"{"checks":[]}"#)?;
     let mut initialization = super::super::initialize(&root)?;
     let path = root.path().join("policy.json");
     initialization.permission_file = Some(path.display().to_string());
-    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
-    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
-    let release = gate.clone();
-    let native =
-        EventFixtureProvider::new(descriptor(), move |request, _sink, start, _cancelled| {
-            let started = started.clone();
-            let gate = gate.clone();
-            async move {
-                start.observed(1).await?;
-                let _ = started.send(request.clone());
-                wait_gate(&gate).await?;
-                Ok(native_result(
-                    &request,
-                    forge_provider_api::turn::TurnOutcome::Completed {
-                        stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-                    },
-                ))
-            }
-        });
-
+    let providers = crate::MockProvider::default();
+    let (native, mut turns) = held_provider(descriptor());
     providers.session(crate::with_models(native)?);
     let service = crate::service_with(&providers);
     let mut client = Client::new(&service);
-    let opened = service.open_session(1, initialization).await?;
-    let session = opened.result().context("opening failed")?["session"]["id"]
-        .as_str()
-        .context("missing session")?;
-    service
-        .sessions
-        .start_provider_session(session, &client.sink)
-        .await?;
-    std::fs::write(
-        &path,
-        r#"{"permission":{"edit":{".":"allow","blocked.md":"deny"}}}"#,
-    )?;
+    let (session, _store) = client.open_with(initialization).await?;
 
-    client.submit(session, "write", "Write the file").await?;
-    let request = tokio::time::timeout(Duration::from_secs(2), starts.recv())
-        .await
-        .context("the admitted prompt never reached the provider")?
-        .context("provider request sender closed")?;
-    let authorize = |id: &str, file: &str| {
-        request.permissions.authorize(
-            &request.scope,
-            PermissionRequest {
-                id: id.to_owned(),
-                provider: forge_provider_api::ProviderId::new("mock").unwrap(),
-                subject: PermissionSubject::Unattached,
-                reason: None,
-                target_list: vec![PermissionTarget::Write {
-                    path: file.to_owned(),
-                }],
-            },
-        )
-    };
-    let allowed = authorize("before-allow", "allowed.md").await;
-    let blocked = authorize("before-deny", "blocked.md").await;
+    std::fs::write(&path, r#"{"permission":{"edit":{".":"allow","blocked.md":"deny"}}}"#)?;
+    client.submit(&session, "write", "Write the file").await?;
+    let turn = turns.recv().await.context("provider request missing")?;
+    let request = &turn.request;
+    assert_write_policy(request, "allowed.md", "blocked.md").await;
+    call_tool(request, "check_definition_list", json!({})).await?;
 
-    call_tool(&request, "check_definition_list", json!({})).await?;
-    std::fs::write(
-        &path,
-        r#"{"permission":{"bash":{"git checkout":"deny"},"edit":{".":"allow","blocked.md":"deny"}}}"#,
-    )?;
-    let read = request
-        .permissions
-        .authorize(
-            &request.scope,
-            PermissionRequest {
-                id: "notes".into(),
-                provider: forge_provider_api::ProviderId::new("mock").unwrap(),
-                subject: PermissionSubject::Unattached,
-                reason: None,
-                target_list: vec![PermissionTarget::Read {
-                    path: "notes.md".into(),
-                }],
-            },
-        )
-        .await;
-
-    call_tool(&request, "check_definition_list", json!({})).await?;
-    // A subsequent edit reverses the decisions for the very same paths on this turn.
-    std::fs::write(
-        &path,
-        r#"{"permission":{"edit":{".":"allow","allowed.md":"deny"}}}"#,
-    )?;
-    let now_allowed = authorize("after-allow", "blocked.md").await;
-    let now_blocked = authorize("after-deny", "allowed.md").await;
-    release.add_permits(1);
-    service.sessions.shutdown(Duration::from_secs(5)).await?;
-    assert!(matches!(allowed, PermissionResponse::Allow), "{allowed:?}");
-    assert!(
-        matches!(blocked, PermissionResponse::Deny { .. }),
-        "{blocked:?}"
-    );
+    std::fs::write(&path, r#"{"permission":{"bash":{"git checkout":"deny"},"edit":{".":"allow","blocked.md":"deny"}}}"#)?;
+    let read = authorize(request, "notes", PermissionTarget::Read { path: "notes.md".into() }).await;
     assert!(matches!(read, PermissionResponse::Allow), "{read:?}");
-    assert!(
-        matches!(now_allowed, PermissionResponse::Allow),
-        "{now_allowed:?}"
-    );
-    assert!(
-        matches!(now_blocked, PermissionResponse::Deny { .. }),
-        "{now_blocked:?}"
-    );
-    Ok(())
+    call_tool(request, "check_definition_list", json!({})).await?;
+
+    std::fs::write(&path, r#"{"permission":{"edit":{".":"allow","allowed.md":"deny"}}}"#)?;
+    assert_write_policy(request, "blocked.md", "allowed.md").await;
+    turn.finish(normal_completion())?;
+    service.sessions.shutdown(Duration::from_secs(5)).await
+}
+
+pub(super) fn toggle_write() -> serde_json::Value {
+    json!({"operation_id":"write-scope","change":{"kind":"toggle_write_enabled"}})
 }
 
 #[tokio::test]
@@ -144,51 +86,36 @@ async fn rejected_replay_reports_failure_but_commits_the_new_write_scope() -> Re
         .call(
             Some(session),
             "session.active.permission.set",
-            json!({
-                "operation_id":"reject-replay","change":{"kind":"toggle_write_enabled"}
-            }),
+            toggle_write(),
         )
         .await?;
     assert_eq!(result["state"], "failed", "{result}");
     assert!(result["error_code"].is_string(), "{result}");
     let exchanges = settled(&test.store, session, 1).await?;
     assert_eq!(exchanges[0].turn.len(), 1);
-    client.submit(session, "next", "Continue read-only").await?;
-    let exchanges = settled(&test.store, session, 2).await?;
-    assert_eq!(exchanges[1].state(), ExchangeState::Complete);
-    assert_eq!(exchanges[1].turn[0].access_label(), Some("rx"));
+    let next = test.chat("Continue read-only").await?;
+    assert_eq!(next.state(), ExchangeState::Complete);
+    assert_eq!(next.turn[0].access_label(), Some("rx"));
     test.shutdown().await
 }
 
 #[tokio::test(start_paused = true)]
 async fn changing_model_during_native_compaction_hides_its_unconfirmed_row() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
-    let session = &test.session;
-    let client = &mut test.client;
-    client
-        .provider(session)
-        .turn([
+    test.provider().turn([
             TestPromptStep::CompactionStarted {
                 id: "native-compaction".into(),
             },
             barrier("compacting"),
         ])
         .await?;
-    client
-        .submit(session, "prompt", "Keep working after changing models")
-        .await?;
-    client.wait(session, "compacting").await?;
+    let prompt = test.submit("Keep working after changing models").await?;
+    test.client.wait(&test.session, "compacting").await?;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    client
-        .call(
-            Some(session),
-            "session.active.configure",
-            json!({"model":"mock-alternate"}),
-        )
-        .await?;
-    let exchanges = settled(&test.store, session, 1).await?;
-    assert_eq!(exchanges[0].turn.len(), 2);
-    let compaction = exchanges[0]
+    test.client.call(Some(&test.session), "session.active.configure", json!({"model":"mock-alternate"})).await?;
+    let exchange = test.settled(&prompt).await?;
+    assert_eq!(exchange.turn.len(), 2);
+    let compaction = exchange
         .compactions()
         .next()
         .context("missing interrupted compaction")?;
@@ -204,7 +131,7 @@ async fn changing_model_during_native_compaction_hides_its_unconfirmed_row() -> 
             .map(forge_provider_api::ProviderFailure::kind),
         Some(forge_provider_api::ProviderFailureKind::Cancelled)
     );
-    let text = client.transcript(session).await?;
+    let text = test.client.transcript(&test.session).await?;
     assert!(!text.contains("Context compaction"), "{text}");
     test.shutdown().await
 }
@@ -221,9 +148,7 @@ async fn stop_supersedes_a_write_scope_change_before_the_replacement_turn() -> R
     let change = client.request(
         Some(session),
         "session.active.permission.set",
-        json!({
-            "operation_id":"write-scope", "change":{"kind":"toggle_write_enabled"}
-        }),
+        toggle_write(),
     );
     let stop = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -246,148 +171,92 @@ async fn stop_supersedes_a_write_scope_change_before_the_replacement_turn() -> R
     test.shutdown().await
 }
 
-#[tokio::test(start_paused = true)]
-async fn write_scope_replay_waits_for_admitted_tools_and_preserves_input() -> Result<()> {
-    use forge_harness::session::SessionStore;
-
-    let mut test = forge_test::Test::new().await?;
-    let session = &test.session;
-    let client = &mut test.client;
-    let written = test.state.path().join("written.txt");
+fn running_tool(written: &std::path::Path) -> Result<Vec<TestPromptStep>> {
     let tool = forge_provider_api::ItemId::new("in-flight")?;
-    client
-        .provider(session)
-        .turn([
-            write_file(&written, "first"),
-            TestPromptStep::ToolEvent {
-                id: tool.clone(),
-                event: TestToolEvent::Announced {
-                    descriptor: forge_provider_api::ToolDescriptor {
-                        name: "fixture_tool".into(),
-                        title: "Approved operation".into(),
-                        semantics: Default::default(),
-                        arguments: forge_provider_api::InspectableArguments::new(json!({})),
-                    },
-                },
-            },
-            TestPromptStep::ToolEvent {
-                id: tool.clone(),
-                event: TestToolEvent::ExecutionStarted,
-            },
-            response("Reply from the replaced turn"),
-            barrier("while-tool-runs"),
-            TestPromptStep::ToolEvent {
-                id: tool,
-                event: TestToolEvent::Completed {
-                    outcome: forge_provider_api::ToolOutcome::Succeeded,
-                },
-            },
-            barrier("after-tool"),
-        ])
-        .await?;
-    let attachment = test.state.path().join("input.txt");
-    std::fs::write(&attachment, "attached evidence")?;
-    let original = "Keep my original request";
-    client
-        .call(
-            Some(session),
-            "session.active.input.apply",
-            json!({
-                "id":"original", "action":{"kind":"submit","message":{
-                    "id":"original","text":original,"intent":"auto","attachments":[attachment]
-                }}
-            }),
-        )
-        .await?;
-    client.wait(session, "while-tool-runs").await?;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let before = test
-        .store
-        .load_session(session)?
-        .context("session missing")?
-        .provider_session_id;
-    assert!(before.is_some());
-    client
-        .provider(session)
-        .turn([barrier("replacement")])
-        .await?;
-    let mut editor = client.observer();
+    let event = |event| TestPromptStep::ToolEvent { id: tool.clone(), event };
+    let descriptor = forge_provider_api::ToolDescriptor {
+        name: "fixture_tool".into(),
+        title: "Approved operation".into(),
+        semantics: Default::default(),
+        arguments: forge_provider_api::InspectableArguments::new(json!({})),
+    };
+    Ok(vec![
+        write_file(written, "first"),
+        event(TestToolEvent::Announced { descriptor }),
+        event(TestToolEvent::ExecutionStarted),
+        barrier("while-tool-runs"),
+        event(TestToolEvent::Completed { outcome: forge_provider_api::ToolOutcome::Succeeded }),
+        barrier("after-tool"),
+    ])
+}
+
+#[tokio::test(start_paused = true)]
+async fn write_scope_replay_waits_for_admitted_tools() -> Result<()> {
+    let mut test = forge_test::Test::new().await?;
+    let written = test.state.path().join("written.txt");
+    test.provider().turn(running_tool(&written)?).await?;
+    let prompt = test.submit("Write before switching to read-only").await?;
+    test.client.wait(&test.session, "while-tool-runs").await?;
+    let mut editor = test.client.observer();
     let mut change = Box::pin(editor.call(
-        Some(session),
-        "session.active.permission.set",
-        json!({
-            "operation_id":"active-write-toggle","change":{"kind":"toggle_write_enabled"}
-        }),
+        Some(&test.session), "session.active.permission.set", toggle_write(),
     ));
     tokio::select! {
         result = &mut change => anyhow::bail!("policy changed before admitted tool settled: {result:?}"),
         _ = tokio::time::sleep(Duration::from_secs(1)) => {}
     }
-    client.release(session, "while-tool-runs").await?;
-    let replay = client.wait(session, "replacement").await?;
-    let prompt = replay["prompt"]
-        .as_str()
-        .context("replacement prompt missing")?;
-    assert!(
-        prompt.contains(original) && prompt.contains("input.txt"),
-        "{prompt}"
-    );
+    test.client.release(&test.session, "while-tool-runs").await?;
     assert_eq!(change.await?["state"], "completed");
-    client.release(session, "replacement").await?;
-    let exchanges = settled(&test.store, session, 1).await?;
-    let exchange = &exchanges[0];
-    assert_eq!(exchange.prompt, original);
-    assert!(exchange.response().is_none());
-    assert!(
-        exchange.turn[0]
-            .messages()
-            .iter()
-            .any(|message| message.text() == "Reply from the replaced turn")
-    );
-    let scopes: Vec<_> = exchange
-        .turn
-        .iter()
-        .map(|turn| turn.access_label())
-        .collect();
+    let exchange = test.settled(&prompt).await?;
+    let scopes: Vec<_> = exchange.turn.iter().map(|turn| turn.access_label()).collect();
     assert_eq!(scopes, [Some("rxw"), Some("rx")]);
     assert_eq!(std::fs::read_to_string(written)?, "first");
-    assert_eq!(
-        test.store
-            .load_session(session)?
-            .context("session missing")?
-            .provider_session_id,
-        before
-    );
+    test.shutdown().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn write_scope_replay_preserves_the_attachment_and_retires_the_original_reply() -> Result<()> {
+    use forge_harness::session::SessionStore;
+    let mut test = forge_test::Test::new().await?;
+    let attachment = test.state.path().join("input.txt");
+    std::fs::write(&attachment, "attached evidence")?;
+    let original = "Keep my original request";
+    let reply = "Reply from the replaced turn";
+    let client = &mut test.client;
+    let session = &test.session;
+    client.provider(session).turn([response(reply), barrier("original")]).await?;
+    client.call(Some(session), "session.active.input.apply", json!({
+        "id":"original", "action":{"kind":"submit","message":{
+            "id":"original","text":original,"intent":"auto","attachments":[attachment]
+        }}
+    })).await?;
+    client.wait(session, "original").await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let provider_id = || -> Result<_> {
+        test.store.load_session(session)?.context("session missing")?
+            .provider_session_id.context("provider missing")
+    };
+    let before = provider_id()?;
+    client.provider(session).turn([barrier("replacement")]).await?;
+    let changed = client.call(Some(session), "session.active.permission.set", toggle_write()).await?;
+    assert_eq!(changed["state"], "completed");
+    let replay = client.wait(session, "replacement").await?;
+    let prompt = replay["prompt"].as_str().context("replacement prompt missing")?;
+    assert!(prompt.contains(original) && prompt.contains("input.txt"), "{prompt}");
+    client.release(session, "replacement").await?;
+    let exchange = settled(&test.store, session, 1).await?.remove(0);
+    assert_eq!(exchange.prompt, original);
+    assert!(exchange.response().is_none());
+    assert!(exchange.turn[0].messages().iter().any(|message| message.text() == reply));
+    assert_eq!(provider_id()?, before);
     test.shutdown().await
 }
 
 #[tokio::test(start_paused = true)]
 async fn failed_reconfiguration_stop_releases_the_parked_exchange() -> Result<()> {
     let providers = crate::MockProvider::default();
-    use forge_provider_api::{
-        ProviderError, ProviderFailureKind, ProviderOperation, turn::TurnOutcome,
-    };
-    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
-    let native = EventFixtureProvider::new(
-        descriptor(),
-        move |request, _, start, mut cancelled| {
-            let started = started.clone();
-            async move {
-                start.observed(1).await?;
-                let _ = started.send(());
-                let interrupted = matches!(request.input.user_input(),Some(forge_provider_api::PromptInput::Text(text)) if text == "Hold this turn");
-                let outcome = if interrupted {
-                    let _ = cancelled.wait_for(|cancelled| *cancelled).await;
-                    TurnOutcome::Interrupted
-                } else {
-                    TurnOutcome::Completed {
-                        stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
-                    }
-                };
-                Ok(native_result(&request, outcome))
-            }
-        },
-    );
+    use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
+    let (native, mut turns) = held_provider(descriptor());
     let failing = std::sync::Mutex::new(None);
     native.with_interrupt_settlement(move |binding| {
         let first = failing
@@ -410,7 +279,7 @@ async fn failed_reconfiguration_stop_releases_the_parked_exchange() -> Result<()
     let session = &test.session;
     let client = &mut test.client;
     client.submit(session, "original", "Hold this turn").await?;
-    starts.recv().await.context("original never started")?;
+    let _original = turns.recv().await.context("original never started")?;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let response = client
         .request(
@@ -425,13 +294,9 @@ async fn failed_reconfiguration_stop_releases_the_parked_exchange() -> Result<()
     assert_eq!(history[0].state(), ExchangeState::Failed);
     assert!(history[0].finalization_error.is_some());
     assert!(history[0].execution_started_at_ms().is_none());
-    client
-        .submit(session, "next", "Prompt after restart")
-        .await?;
-    tokio::time::sleep(Duration::from_secs(30)).await;
-    assert_eq!(
-        test.store.list_exchange(session)?[1].state(),
-        ExchangeState::Complete
-    );
+    let next = test.submit("Prompt after restart").await?;
+    let resumed = turns.recv().await.context("new turn never started")?;
+    resumed.finish(normal_completion())?;
+    assert_eq!(test.settled(&next).await?.state(), ExchangeState::Complete);
     test.shutdown().await
 }

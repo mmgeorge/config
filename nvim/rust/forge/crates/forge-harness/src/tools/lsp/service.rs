@@ -483,14 +483,6 @@ impl LspScope {
         Ok(absolute)
     }
 
-    /// Execute an allowlisted query and emit only bounded, authorized text.
-    #[cfg(test)]
-    pub(crate) async fn invoke(self: &Arc<Self>, name: &str, value: Value) -> Result<String> {
-        let arguments = Arguments::parse(name, value)
-            .map_err(|failure| anyhow::anyhow!("invalid_argument: {failure}"))?;
-        self.query(arguments).await
-    }
-
     /// Bind effective directory access before the provider advertises mutating tools.
     pub(crate) fn bind_mutation_policy(
         &self,

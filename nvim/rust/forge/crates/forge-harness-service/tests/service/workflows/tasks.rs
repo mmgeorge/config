@@ -1,5 +1,6 @@
 use super::*;
 use forge_harness::exchange::ExchangeOpening;
+use forge_provider_api::CompactionState;
 
 #[tokio::test]
 async fn compaction_restarts_the_interrupted_turn_even_when_declined() -> Result<()> {
@@ -32,25 +33,25 @@ async fn compaction_restarts_the_interrupted_turn_even_when_declined() -> Result
         let exchange = &exchanges[0];
         assert_eq!(exchange.state(), ExchangeState::Complete);
         assert!(exchange.turn.len() >= 2);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "read the saved compaction associated with this exchange"
-        )]
-        let db = forge_harness_storage::database::HistoryConnection::read_only(
-            &test.state.path().join("data"),
-        )?;
-        let saved: (i64,bool,Option<String>) = db.query_row(
-            "SELECT state, turn_restarted, provider_explanation FROM compaction WHERE session_id = ?1 AND exchange_id = ?2",
-            (&test.session,&exchange.id),|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+        let compactions = test.store.list_compaction(&test.session)?;
+        let saved = compactions
+            .iter()
+            .find(|entry| entry.exchange_id.as_deref() == Some(exchange.id.as_str()))
+            .context("no compaction saved for the interrupted exchange")?;
         if declined {
-            assert_eq!(saved.0, 2);
-            assert_eq!(saved.2.as_deref(), Some(explanation));
+            assert_eq!(saved.state, CompactionState::Failed);
+            assert_eq!(saved.provider_explanation.as_deref(), Some(explanation));
         } else {
-            assert_eq!((saved.0, saved.1), (1, true));
+            assert_eq!(saved.state, CompactionState::Completed);
+            assert!(saved.turn_restarted);
         }
         test.shutdown().await?;
     }
     Ok(())
+}
+
+async fn active_task(test: &mut Test) -> Result<Value> {
+    Ok(test.client.state(&test.session).await?["session"]["active_task"].take())
 }
 
 #[tokio::test]
@@ -85,15 +86,7 @@ async fn task_changes_preserve_the_chat_turn_and_start_the_next_exchange() -> Re
             &started[1].opening,
             ExchangeOpening::TaskStarted { .. }
         ));
-        test.client
-            .call(
-                Some(&test.session),
-                "session.active.turn.cancel",
-                json!({
-                    "operation_id":"stop-start","restore_prompt_if_no_output":true
-                }),
-            )
-            .await?;
+        test.client.stop(&test.session, "stop-start").await?;
         let closed = settled(&test.store, &test.session, 2).await?;
         assert_eq!(closed[1].id, started[1].id);
         assert_eq!(closed[1].state(), ExchangeState::Cancelled);
@@ -104,7 +97,7 @@ async fn task_changes_preserve_the_chat_turn_and_start_the_next_exchange() -> Re
             .call(Some(&test.session), "session.active.command.apply", command)
             .await?;
         assert_eq!(
-            test.client.state(&test.session).await?["session"]["active_task"]["id"],
+            active_task(&mut test).await?["id"],
             pause_id
         );
         test.shutdown().await?;
@@ -122,8 +115,7 @@ async fn replaying_a_replaced_goal_cannot_displace_its_successor() -> Result<()>
         .call(Some(&test.session), start, original.clone())
         .await?;
     test.client.wait(&test.session, &first).await?;
-    let original_id =
-        test.client.state(&test.session).await?["session"]["active_task"]["id"].clone();
+    let original_id = active_task(&mut test).await?["id"].clone();
     let next = test.client.hold(&test.session).await?;
     test.client
         .call(
@@ -134,18 +126,27 @@ async fn replaying_a_replaced_goal_cannot_displace_its_successor() -> Result<()>
         .await?;
     test.client.release(&test.session, &first).await?;
     test.client.wait(&test.session, &next).await?;
-    let replacement =
-        test.client.state(&test.session).await?["session"]["active_task"]["id"].clone();
+    let replacement = active_task(&mut test).await?["id"].clone();
     assert_ne!(replacement, original_id);
     test.client
         .call(Some(&test.session), start, original)
         .await?;
     assert_eq!(
-        test.client.state(&test.session).await?["session"]["active_task"]["id"],
+        active_task(&mut test).await?["id"],
         replacement
     );
     let events = serde_json::to_string(&test.store.list_session_event(&test.session)?)?;
     assert_eq!(events.matches("Task replaced").count(), 1);
+    test.client.cancel_turn(&test.session).await?;
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn replaying_pause_after_clear_does_not_restore_a_goal() -> Result<()> {
+    let mut test = Test::new().await?;
+    let hold = test.client.hold(&test.session).await?;
+    test.client.call(Some(&test.session), "session.active.goal.set", json!({"operation_id":"goal","text":"Inspect the code"})).await?;
+    test.client.wait(&test.session, &hold).await?;
     let pause = json!({"operation_id":"pause"});
     test.client
         .call(
@@ -155,7 +156,7 @@ async fn replaying_a_replaced_goal_cannot_displace_its_successor() -> Result<()>
         )
         .await?;
     assert_eq!(
-        test.client.state(&test.session).await?["session"]["active_task"]["status"],
+        active_task(&mut test).await?["status"],
         "paused"
     );
     let chat = test.client.hold_turn(&test.session).await?;
@@ -177,7 +178,7 @@ async fn replaying_a_replaced_goal_cannot_displace_its_successor() -> Result<()>
     test.client
         .call(Some(&test.session), "session.active.goal.clear", clear)
         .await?;
-    assert!(test.client.state(&test.session).await?["session"]["active_task"].is_null());
+    assert!(active_task(&mut test).await?.is_null());
     test.shutdown().await
 }
 

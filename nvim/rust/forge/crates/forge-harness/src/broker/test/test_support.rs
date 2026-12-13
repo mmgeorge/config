@@ -36,17 +36,9 @@ pub(in crate::broker) fn repository() -> tempfile::TempDir {
 
 pub(crate) use forge_test_support::git_repository;
 
-/// Open a mock-backed owner with a fixed clock, deterministic profiles and no check commands.
+/// Open a mock-backed owner with a fixed clock and no check commands.
 pub(in crate::broker) fn fixture_broker(repository: &Path, data_root: &Path) -> HarnessBroker {
     crate::checks::configure_fixture(repository);
-    let definitions = repository.join(".rulesync/subagents");
-    std::fs::create_dir_all(&definitions).unwrap();
-    for (name, access) in [("write-required", "write"), ("code-explorer", "read")] {
-        std::fs::write(
-            definitions.join(format!("{name}.md")),
-            format!("---\nname: {name}\nforge:\n  write_access: {access}\n---\nComplete the fixture task.\n"),
-        ).unwrap();
-    }
     HarnessBroker::initialize_with_clock(
         forge_test::provider::catalog(),
         InitializeRequest {

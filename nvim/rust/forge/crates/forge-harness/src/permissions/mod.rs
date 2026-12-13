@@ -4,3 +4,4 @@ pub use forge_shell::shell;
 pub mod store;
 
 pub(crate) mod provider;
+pub(crate) mod skill;

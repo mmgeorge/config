@@ -7257,484 +7257,293 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn timeline_semantic_controls_retain_captured_sources_and_lazy_native_nodes() -> Result<()>
-    {
-        use super::super::nodes::{NodeAction, NodeRequest};
+    mod semantic {
+        use super::*;
+        use crate::buffer::nodes::{NodeAction, NodeRequest};
+        use crate::session::SessionStore;
+        use crate::storage::SqliteStore;
+        use forge_buffer::node::{NodeDisplay, NodeKind};
         use forge_diff::engine::DiffEngine;
+        use forge_diff_view::view::DiffViewAction::{self, TogglePresentation, ToggleVisibility};
         use forge_syntax::syntax::SourceAnalysis;
-        let data = tempfile::tempdir()?;
-        let workspace = tempfile::tempdir()?;
-        let before = "pub fn visible() {\n    previous();\n}\nfn hidden() { old_private(); }\n";
-        let after = before
-            .replace("previous", "updated")
-            .replace("old_private", "new_private");
-        let saved_after = after.clone();
-        let saved_workspace = workspace.path().to_owned();
-        let saved_data = data.path().to_owned();
-        let (before_id, after_id) = tokio::task::spawn_blocking(move || -> Result<_> {
-            use crate::session::SessionStore;
+        use std::sync::Mutex;
 
-            forge_git::test_support::init_repository(&saved_workspace);
-            let mut store = crate::storage::SqliteStore::open(&saved_data)?;
-            let workspace = saved_workspace.to_string_lossy();
-            store.save_session(&crate::storage::test::session("session", &workspace))?;
-            let mut save = |id: &str, text: &str| {
-                store.save_checkpoint(&crate::checkpoint::CheckpointRecord {
-                    id: id.into(),
-                    session_id: "session".into(),
-                    workspace: workspace.to_string(),
-                    head: "UNBORN".into(),
-                    tree: None,
-                    retained: None,
-                    file: vec![crate::checkpoint::CheckpointFile {
-                        path: "source.rs".into(),
-                        object_id: store.objects.put(text.as_bytes())?,
-                        mode: 0o100644,
-                    }],
-                    deleted: Vec::new(),
-                    checkout: Default::default(),
-                    excluded: Default::default(),
-                    created_at_ms: 0,
-                })
-            };
-            Ok((save("before", before)?, save("after", &saved_after)?))
-        })
-        .await??;
-        let patch = format!(
-            "--- a/source.rs\n+++ b/source.rs\n@@ -1,4 +1,4 @@\n{}{}",
-            before
-                .lines()
-                .map(|row| format!("-{row}\n"))
-                .collect::<String>(),
-            after
-                .lines()
-                .map(|row| format!("+{row}\n"))
-                .collect::<String>()
-        );
-        let mut entry = interaction_entry("semantic-inline");
-        let TimelineEntry::Exchange { exchange, .. } = &mut entry else {
-            unreachable!()
-        };
-        exchange.checkpoint_before = Some(before_id.clone());
-        exchange.checkpoint_after = Some(after_id);
-        exchange.checkpoint_diff_text = Some(patch);
-        let document = DocumentId("timeline:semantic".into());
-        let view = ViewId("timeline:semantic:view".into());
-        let mut owner = SessionPresentation::new("session".into());
-        owner.initialize(vec![entry])?;
-        owner.open(document.clone(), view.clone(), WidthProfile::default())?;
-        let presentation = std::sync::Arc::new(std::sync::Mutex::new(owner));
-        let diff = DiffEngine::new(Default::default(), 2);
-        let syntax = SourceAnalysis::new(diff.analysis_pool());
-        let mut sequence = 0;
-        let repositories = Arc::new(forge_git::store::RepositoryStore::default());
-        for selector in [
-            "changes", "file", "semantic", "public", "visible", "full", "all",
-        ] {
-            sequence += 1;
-            let frame = presentation.lock().unwrap().snapshot(&document)?;
-            let request = if selector == "semantic"
-                || selector == "public"
-                || selector == "full"
-                || selector == "all"
-            {
-                let block = frame
-                    .block
-                    .iter()
-                    .find(|block| {
-                        block
-                            .metadata
-                            .node
-                            .as_ref()
-                            .is_some_and(|node| node.kind == forge_buffer::node::NodeKind::File)
-                    })
-                    .context("missing native file heading")?;
-                PresentationRequest::DiffInput {
-                    input: DocumentInput {
-                        document: document.clone(),
-                        revision: frame.revision,
-                        view: view.clone(),
-                        sequence: InputSequence(sequence),
-                        action: if selector == "semantic" || selector == "full" {
-                            "toggle_presentation".into()
-                        } else {
-                            "toggle_visibility".into()
-                        },
-                        block: block.id.clone(),
-                        position: forge_buffer::block::TextPosition { row: 0, column: 0 },
-                        target: block
-                            .metadata
-                            .target
-                            .first()
-                            .map(|target| target.id.clone()),
-                    },
-                }
-            } else {
-                let node = frame
-                    .block
-                    .iter()
-                    .find_map(|block| {
-                        block.metadata.node.as_ref().filter(|node| match selector {
-                            "changes" => node.kind == forge_buffer::node::NodeKind::Changes,
-                            "file" => node.kind == forge_buffer::node::NodeKind::File,
-                            "visible" => block
-                                .text
-                                .row(0)
-                                .is_some_and(|text| text.contains("pub fn visible()")),
-                            _ => false,
-                        })
-                    })
-                    .context("missing native expansion node")?;
-                PresentationRequest::Node {
-                    request: NodeRequest {
-                        document: document.clone(),
-                        view: view.clone(),
-                        sequence,
-                        node: node.id.0.clone(),
-                        generation: node.generation,
-                        action: NodeAction::SetExpansion { expanded: true },
-                        rows: 80,
-                        width: WidthProfile::default(),
-                    },
-                }
-            };
-            let revision = frame.revision;
-            diff_view::update(
-                presentation.clone(),
-                &request,
-                data.path().to_owned(),
-                diff.clone(),
-                syntax.clone(),
-                repositories.clone(),
-            )
-            .await?
-            .context("timeline diff input was not handled")?;
-            let frame = presentation.lock().unwrap().snapshot(&document)?;
-            let text = frame
-                .block
-                .iter()
-                .flat_map(|block| block.text.wire_rows())
-                .collect::<Vec<_>>()
-                .join("\n");
-            if selector == "changes" {
-                assert!(!text.contains("updated();"));
-                std::fs::write(
-                    workspace.path().join("source.rs"),
-                    "unrelated later worktree content\n",
-                )?;
-            }
-            if selector == "semantic" {
-                assert!(text.contains("pub fn visible()"));
-                assert!(!text.contains("updated();"));
-            }
-            if selector == "public" || selector == "visible" || selector == "full" {
+        #[tokio::test]
+        async fn timeline_semantic_controls_retain_captured_sources_and_lazy_native_nodes() -> Result<()> {
+            let mut timeline = Timeline::new().await?;
+            let files = timeline.expand(NodeKind::Changes).await?;
+            assert!(!files.contains("updated();"));
+            std::fs::write(timeline.workspace.path().join("source.rs"), "unrelated later worktree content\n")?;
+            timeline.expand(NodeKind::File).await?;
+            let semantic = timeline.toggle(TogglePresentation).await?;
+            assert!(semantic.contains("pub fn visible()"));
+            assert!(!semantic.contains("updated();"));
+            let public = timeline.toggle(ToggleVisibility).await?;
+            assert!(!public.contains("hidden"));
+            let visible = timeline.open_visible_function().await?;
+            let full = timeline.toggle(TogglePresentation).await?;
+            for text in [visible, full] {
+                assert!(text.contains("updated();"));
                 assert!(!text.contains("hidden"));
             }
-            if selector == "visible" || selector == "full" || selector == "all" {
-                assert!(text.contains("updated();"));
-            }
-            if selector == "all" {
-                assert!(text.contains("new_private();"));
-            }
-            assert!(!text.contains("unrelated later worktree"));
-            presentation.lock().unwrap().sync(&document, revision)?;
+            let all = timeline.toggle(ToggleVisibility).await?;
+            assert!(all.contains("updated();"));
+            assert!(all.contains("new_private();"));
+            Ok(())
         }
-        {
-            let mut owner = presentation.lock().unwrap();
-            owner.snapshot(&document)?;
+
+        #[tokio::test]
+        async fn resized_timeline_keeps_the_committed_visibility_and_presentation() -> Result<()> {
+            let mut timeline = Timeline::new().await?;
+            timeline.expand(NodeKind::Changes).await?;
+            timeline.expand(NodeKind::File).await?;
+            for action in [TogglePresentation, ToggleVisibility, TogglePresentation, ToggleVisibility] {
+                timeline.toggle(action).await?;
+            }
+            let mut owner = timeline.presentation.lock().unwrap();
+            let document = timeline.document;
             owner.dispatch(PresentationRequest::Resize {
                 document: document.clone(),
-                view: view.clone(),
-                width: WidthProfile {
-                    columns: 120,
-                    ..Default::default()
-                },
+                view: timeline.view,
+                width: WidthProfile { columns: 120, ..Default::default() },
             })?;
             assert_eq!(
                 owner.open.as_ref().unwrap().diff.view.committed(),
                 forge_diff_view::view::DiffViewOptions::default()
             );
-            let resized = owner.snapshot(&document)?;
-            assert!(resized.block.iter().any(|block| {
-                block
-                    .text
-                    .row(0)
-                    .is_some_and(|text| text.contains("updated();"))
-            }));
+            assert!(text(&owner.snapshot(&document)?).contains("updated();"));
             let recovered = owner.dispatch(PresentationRequest::Snapshot { document })?;
             assert_eq!(
                 recovered["diff_view"],
                 serde_json::json!({"presentation":"full","visibility":"all"})
             );
+            Ok(())
         }
-        let frame = presentation
-            .lock()
-            .unwrap()
-            .snapshot(&DocumentId("timeline:semantic".into()))?;
-        let heading = frame
-            .block
-            .iter()
-            .find(|block| {
-                block
-                    .metadata
-                    .node
-                    .as_ref()
-                    .is_some_and(|node| node.kind == forge_buffer::node::NodeKind::File)
-            })
-            .unwrap();
-        let public = PresentationRequest::DiffInput {
-            input: DocumentInput {
-                document: frame.document.clone(),
-                revision: frame.revision,
-                view: ViewId("timeline:semantic:view".into()),
-                sequence: InputSequence(8),
-                action: "toggle_visibility".into(),
-                block: heading.id.clone(),
-                position: forge_buffer::block::TextPosition { row: 0, column: 0 },
-                target: heading
-                    .metadata
-                    .target
-                    .first()
-                    .map(|target| target.id.clone()),
-            },
-        };
-        diff_view::update(
-            presentation.clone(),
-            &public,
-            data.path().to_owned(),
-            diff.clone(),
-            syntax.clone(),
-            repositories.clone(),
-        )
-        .await?;
-        // Cross two 128-row chunk boundaries in both presentation modes.
-        let last_row = 260;
-        let later = format!(
-            "pub fn visible() {{\n{}}}\nfn hidden() {{ later_private(); }}\n",
-            (0..=last_row)
-                .map(|index| format!("    later_public_{index}();\n"))
-                .collect::<String>()
-        );
-        let mut store = crate::storage::SqliteStore::open(data.path())?;
-        let later_id = store.save_checkpoint(&crate::checkpoint::CheckpointRecord {
-            id: "after-next".into(),
-            session_id: "session".into(),
-            workspace: workspace.path().to_string_lossy().into_owned(),
-            head: "UNBORN".into(),
-            tree: None,
-            retained: None,
-            file: vec![crate::checkpoint::CheckpointFile {
-                path: "source.rs".into(),
-                object_id: store.objects.put(later.as_bytes())?,
-                mode: 0o100644,
-            }],
-            deleted: Vec::new(),
-            checkout: Default::default(),
-            excluded: Default::default(),
-            created_at_ms: 0,
-        })?;
-        let mut entry = interaction_entry("semantic-inline");
-        let TimelineEntry::Exchange { exchange, .. } = &mut entry else {
-            unreachable!()
-        };
-        exchange.checkpoint_before = Some(before_id);
-        exchange.checkpoint_after = Some(later_id);
-        exchange.checkpoint_diff_text = Some(format!(
-            "--- a/source.rs\n+++ b/source.rs\n@@ -1,4 +1,{} @@\n{}{}",
-            later.lines().count(),
-            before
-                .lines()
-                .map(|row| format!("-{row}\n"))
-                .collect::<String>(),
-            later
-                .lines()
-                .map(|row| format!("+{row}\n"))
-                .collect::<String>()
-        ));
-        presentation.lock().unwrap().reconcile(vec![entry])?;
-        let frame = presentation
-            .lock()
-            .unwrap()
-            .snapshot(&DocumentId("timeline:semantic".into()))?;
-        assert!(
-            frame
-                .block
-                .iter()
-                .flat_map(|block| block.text.wire_rows())
-                .any(|text| text.contains("updated();"))
-        );
-        assert!(
-            diff_view::update(
-                presentation.clone(),
-                &PresentationRequest::Sync {
-                    document: frame.document.clone(),
-                    revision: frame.revision
-                },
-                data.path().to_owned(),
-                diff.clone(),
-                syntax.clone(),
-                repositories.clone(),
-            )
-            .await?
-            .is_none()
-        );
-        let frame = presentation
-            .lock()
-            .unwrap()
-            .snapshot(&DocumentId("timeline:semantic".into()))?;
-        let node = frame
-            .block
-            .iter()
-            .find_map(|block| {
-                block
-                    .metadata
-                    .node
-                    .as_ref()
-                    .filter(|node| node.kind == forge_buffer::node::NodeKind::File)
-            })
-            .unwrap();
-        let expansion = PresentationRequest::Node {
-            request: NodeRequest {
-                document: frame.document,
-                view: ViewId("timeline:semantic:view".into()),
-                sequence: 9,
-                node: node.id.0.clone(),
-                generation: node.generation,
-                action: NodeAction::SetExpansion { expanded: true },
-                rows: 80,
-                width: WidthProfile::default(),
-            },
-        };
-        diff_view::update(
-            presentation.clone(),
-            &expansion,
-            data.path().to_owned(),
-            diff.clone(),
-            syntax.clone(),
-            repositories.clone(),
-        )
-        .await?;
-        let frame = presentation
-            .lock()
-            .unwrap()
-            .snapshot(&DocumentId("timeline:semantic".into()))?;
-        let text = frame
-            .block
-            .iter()
-            .flat_map(|block| block.text.wire_rows())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("later_public"));
-        assert!(!text.contains("later_private"));
-        let mut sequence = 9;
-        for semantic in [false, true] {
-            if semantic {
-                let frame = presentation
-                    .lock()
-                    .unwrap()
-                    .snapshot(&DocumentId("timeline:semantic".into()))?;
-                let heading = frame
-                    .block
-                    .iter()
-                    .find(|block| {
-                        block
-                            .metadata
-                            .node
-                            .as_ref()
-                            .is_some_and(|node| node.kind == forge_buffer::node::NodeKind::File)
-                    })
-                    .unwrap();
-                sequence += 1;
-                diff_view::update(
-                    presentation.clone(),
-                    &PresentationRequest::DiffInput {
-                        input: DocumentInput {
-                            document: frame.document,
-                            revision: frame.revision,
-                            view: ViewId("timeline:semantic:view".into()),
-                            sequence: InputSequence(sequence),
-                            action: "toggle_presentation".into(),
-                            block: heading.id.clone(),
-                            position: forge_buffer::block::TextPosition { row: 0, column: 0 },
-                            target: heading
-                                .metadata
-                                .target
-                                .first()
-                                .map(|target| target.id.clone()),
-                        },
-                    },
-                    data.path().to_owned(),
-                    diff.clone(),
-                    syntax.clone(),
-                    repositories.clone(),
-                )
-                .await?;
+
+        #[tokio::test]
+        async fn replacing_a_checkpoint_keeps_private_rows_hidden_across_source_pages() -> Result<()> {
+            let mut timeline = Timeline::new().await?;
+            timeline.expand(NodeKind::Changes).await?;
+            timeline.expand(NodeKind::File).await?;
+            timeline.toggle(ToggleVisibility).await?;
+            // Cross two 128-row chunk boundaries in both presentation modes.
+            let last_row = 260;
+            let later = format!(
+                "pub fn visible() {{\n{}}}\nfn hidden() {{ later_private(); }}\n",
+                (0..=last_row).map(|index| format!("    later_public_{index}();\n")).collect::<String>()
+            );
+            timeline.replace_checkpoint(&later)?;
+            let frame = timeline.frame()?;
+            assert!(text(&frame).contains("updated();"));
+            let sync = PresentationRequest::Sync { document: frame.document, revision: frame.revision };
+            assert!(timeline.update(sync).await?.is_none());
+            let first = timeline.expand(NodeKind::File).await?;
+            assert!(first.contains("later_public"));
+            let last = format!("later_public_{last_row}();");
+            timeline.read_public_pages(&last, false).await?;
+            let semantic = timeline.toggle(TogglePresentation).await?;
+            // Semantic mode starts with collapsed functions. Expand the public group before paging.
+            if !semantic.contains("later_public_0();") {
+                timeline.open_visible_function().await?;
             }
-            let mut previous = String::new();
-            loop {
-                let frame = presentation
-                    .lock()
-                    .unwrap()
-                    .snapshot(&DocumentId("timeline:semantic".into()))?;
-                let text = frame
-                    .block
-                    .iter()
-                    .flat_map(|block| block.text.wire_rows())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                assert!(!text.contains("later_private"));
-                if text.contains(&format!("later_public_{last_row}();")) {
-                    break;
-                }
-                ensure!(text != previous, "timeline source paging did not advance");
-                previous = text;
-                let node = frame
-                    .block
-                    .iter()
-                    .filter_map(|block| block.metadata.node.as_ref())
-                    .find(|node| {
-                        node.more
-                            && (node.kind == forge_buffer::node::NodeKind::File
-                                || semantic && node.kind == forge_buffer::node::NodeKind::Group)
-                    })
-                    .context("source continuation is missing")?;
-                sequence += 1;
-                let action = if node.display == forge_buffer::node::NodeDisplay::Heading {
-                    NodeAction::SetExpansion { expanded: true }
-                } else {
-                    NodeAction::LoadMore
+            timeline.read_public_pages(&last, true).await
+        }
+
+        const BEFORE: &str = "pub fn visible() {\n    previous();\n}\nfn hidden() { old_private(); }\n";
+        const AFTER: &str = "pub fn visible() {\n    updated();\n}\nfn hidden() { new_private(); }\n";
+
+        struct Timeline {
+            data: tempfile::TempDir,
+            workspace: tempfile::TempDir,
+            before: String,
+            document: DocumentId,
+            view: ViewId,
+            sequence: u64,
+            presentation: Arc<Mutex<SessionPresentation>>,
+            diff: Arc<DiffEngine>,
+            syntax: Arc<SourceAnalysis>,
+            repositories: Arc<forge_git::store::RepositoryStore>,
+        }
+
+        impl Timeline {
+            async fn new() -> Result<Self> {
+                let data = tempfile::tempdir()?;
+                let workspace = tempfile::tempdir()?;
+                let saved_workspace = workspace.path().to_owned();
+                let saved_data = data.path().to_owned();
+                let (before, after) = tokio::task::spawn_blocking(move || -> Result<_> {
+                    forge_git::test_support::init_repository(&saved_workspace);
+                    let mut store = SqliteStore::open(&saved_data)?;
+                    let workspace = saved_workspace.to_string_lossy();
+                    store.save_session(&crate::storage::test::session("session", &workspace))?;
+                    Ok((
+                        save(&mut store, &workspace, "before", BEFORE)?,
+                        save(&mut store, &workspace, "after", AFTER)?,
+                    ))
+                }).await??;
+                let document = DocumentId("timeline:semantic".into());
+                let view = ViewId("timeline:semantic:view".into());
+                let mut owner = SessionPresentation::new("session".into());
+                owner.initialize(vec![entry(&before, after, AFTER)])?;
+                owner.open(document.clone(), view.clone(), WidthProfile::default())?;
+                let diff = DiffEngine::new(Default::default(), 2);
+                Ok(Self {
+                    data, workspace, before, document, view, sequence: 0,
+                    presentation: Arc::new(Mutex::new(owner)),
+                    syntax: SourceAnalysis::new(diff.analysis_pool()),
+                    diff,
+                    repositories: Arc::new(forge_git::store::RepositoryStore::default()),
+                })
+            }
+
+            fn frame(&self) -> Result<BufferSnapshot> {
+                self.presentation.lock().unwrap().snapshot(&self.document)
+            }
+
+            fn replace_checkpoint(&self, later: &str) -> Result<()> {
+                let mut store = SqliteStore::open(self.data.path())?;
+                let workspace = self.workspace.path().to_string_lossy();
+                let id = save(&mut store, &workspace, "after-next", later)?;
+                self.presentation.lock().unwrap().reconcile(vec![entry(&self.before, id, later)])?;
+                Ok(())
+            }
+
+            async fn update(&self, request: PresentationRequest) -> Result<Option<serde_json::Value>> {
+                diff_view::update(
+                    self.presentation.clone(),
+                    &request,
+                    self.data.path().to_owned(),
+                    self.diff.clone(),
+                    self.syntax.clone(),
+                    self.repositories.clone(),
+                ).await
+            }
+
+            async fn apply(&self, frame: &BufferSnapshot, request: PresentationRequest) -> Result<String> {
+                self.update(request).await?.context("timeline diff input was not handled")?;
+                let rendered = text(&self.frame()?);
+                assert!(!rendered.contains("unrelated later worktree"));
+                self.presentation.lock().unwrap().sync(&self.document, frame.revision)?;
+                Ok(rendered)
+            }
+
+            async fn toggle(&mut self, action: DiffViewAction) -> Result<String> {
+                let frame = self.frame()?;
+                let block = frame.block.iter().find(|block| {
+                    block.metadata.node.as_ref().is_some_and(|node| node.kind == NodeKind::File)
+                }).context("missing native file heading")?;
+                self.sequence += 1;
+                let input = DocumentInput {
+                    document: self.document.clone(),
+                    revision: frame.revision,
+                    view: self.view.clone(),
+                    sequence: InputSequence(self.sequence),
+                    action: match action {
+                        TogglePresentation => "toggle_presentation",
+                        ToggleVisibility => "toggle_visibility",
+                    }.into(),
+                    block: block.id.clone(),
+                    position: forge_buffer::block::TextPosition { row: 0, column: 0 },
+                    target: block.metadata.target.first().map(|target| target.id.clone()),
                 };
-                diff_view::update(
-                    presentation.clone(),
-                    &PresentationRequest::Node {
-                        request: NodeRequest {
-                            document: frame.document,
-                            view: ViewId("timeline:semantic:view".into()),
-                            sequence,
-                            node: node.id.0.clone(),
-                            generation: node.generation,
-                            action,
-                            rows: 80,
-                            width: WidthProfile::default(),
-                        },
-                    },
-                    data.path().to_owned(),
-                    diff.clone(),
-                    syntax.clone(),
-                    repositories.clone(),
-                )
-                .await
-                .with_context(|| {
-                    format!(
-                        "timeline paging semantic={semantic} sequence={sequence} node={} rows={}",
-                        node.id.0,
-                        frame.block.len()
-                    )
-                })?;
+                self.apply(&frame, PresentationRequest::DiffInput { input }).await
+            }
+
+            async fn expand(&mut self, kind: NodeKind) -> Result<String> {
+                let frame = self.frame()?;
+                let node = frame.block.iter().filter_map(|block| block.metadata.node.as_ref())
+                    .find(|node| node.kind == kind).context("missing expansion node")?;
+                self.node(&frame, node, NodeAction::SetExpansion { expanded: true }).await
+            }
+
+            async fn open_visible_function(&mut self) -> Result<String> {
+                let frame = self.frame()?;
+                let node = frame.block.iter().find_map(|block| {
+                    block.metadata.node.as_ref().filter(|_| {
+                        block.text.row(0).is_some_and(|row| row.contains("pub fn visible()"))
+                    })
+                }).context("missing visible function")?;
+                self.node(&frame, node, NodeAction::SetExpansion { expanded: true }).await
+            }
+
+            async fn node(&mut self, frame: &BufferSnapshot, node: &forge_buffer::node::NodeState, action: NodeAction) -> Result<String> {
+                self.sequence += 1;
+                let request = NodeRequest {
+                    document: self.document.clone(),
+                    view: self.view.clone(),
+                    sequence: self.sequence,
+                    node: node.id.0.clone(),
+                    generation: node.generation,
+                    action,
+                    rows: 80,
+                    width: WidthProfile::default(),
+                };
+                self.apply(frame, PresentationRequest::Node { request }).await
+            }
+
+            async fn read_public_pages(&mut self, last: &str, semantic: bool) -> Result<()> {
+                let mut previous = String::new();
+                loop {
+                    let frame = self.frame()?;
+                    let rendered = text(&frame);
+                    assert!(!rendered.contains("later_private"));
+                    if rendered.contains(last) {
+                        return Ok(());
+                    }
+                    ensure!(rendered != previous, "timeline source paging did not advance");
+                    previous = rendered;
+                    let node = frame.block.iter().filter_map(|block| block.metadata.node.as_ref()).find(|node| {
+                        node.more && (node.kind == NodeKind::File || semantic && node.kind == NodeKind::Group)
+                    }).with_context(|| format!("source continuation is missing (semantic={semantic}, last row={:?})", previous.lines().last()))?;
+                    let action = if node.display == NodeDisplay::Heading {
+                        NodeAction::SetExpansion { expanded: true }
+                    } else {
+                        NodeAction::LoadMore
+                    };
+                    self.node(&frame, node, action).await.with_context(|| format!("paging semantic={semantic} node={}", node.id.0))?;
+                }
             }
         }
-        Ok(())
+
+        fn text(frame: &BufferSnapshot) -> String {
+            frame.block.iter().flat_map(|block| block.text.rows()).collect::<Vec<_>>().join("\n")
+        }
+
+        fn entry(before: &str, after: String, source: &str) -> TimelineEntry {
+            let mut entry = interaction_entry("semantic-inline");
+            let TimelineEntry::Exchange { exchange, .. } = &mut entry else {
+                unreachable!()
+            };
+            exchange.checkpoint_before = Some(before.into());
+            exchange.checkpoint_after = Some(after);
+            exchange.checkpoint_diff_text = Some(format!(
+                "--- a/source.rs\n+++ b/source.rs\n@@ -1,4 +1,{} @@\n{}{}",
+                source.lines().count(),
+                BEFORE.lines().map(|row| format!("-{row}\n")).collect::<String>(),
+                source.lines().map(|row| format!("+{row}\n")).collect::<String>()
+            ));
+            entry
+        }
+
+        fn save(store: &mut SqliteStore, workspace: &str, id: &str, text: &str) -> Result<String> {
+            store.save_checkpoint(&crate::checkpoint::CheckpointRecord {
+                id: id.into(),
+                session_id: "session".into(),
+                workspace: workspace.to_owned(),
+                head: "UNBORN".into(),
+                tree: None,
+                retained: None,
+                file: vec![crate::checkpoint::CheckpointFile {
+                    path: "source.rs".into(),
+                    object_id: store.objects.put(text.as_bytes())?,
+                    mode: 0o100644,
+                }],
+                deleted: Vec::new(),
+                checkout: Default::default(),
+                excluded: Default::default(),
+                created_at_ms: 0,
+            })
+        }
     }
 
     #[test]
@@ -8059,9 +7868,8 @@ mod tests {
             ViewId("check-view".into()),
             WidthProfile::default(),
         )?;
-        let mut samples = Vec::new();
-        let mut revisions = Vec::new();
-        for now_ms in [600, 1_100, 2_100, 3_100] {
+        let mut previous = None;
+        for (now_ms, elapsed, running) in [(600, 0, 0), (1_100, 1, 0), (2_100, 2, 1), (3_100, 3, 2)] {
             clock.0.store(now_ms, std::sync::atomic::Ordering::Relaxed);
             let revision = owner
                 .document(&document)?
@@ -8071,47 +7879,16 @@ mod tests {
                 .document
                 .revision();
             let synced = owner.sync(&document, revision)?;
-            let rows = synced
-                .status
-                .block
-                .iter()
-                .flat_map(|block| block.text.wire_rows())
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            let heading = rows.first().cloned().unwrap_or_default();
-            let running = rows
-                .iter()
-                .find(|row| row.contains("ESLint"))
-                .cloned()
-                .unwrap_or_default();
-            samples.push((heading, running.trim().to_owned()));
-            revisions.push(synced.status.revision);
+            let mut rows = synced.status.block.iter().flat_map(|block| block.text.rows());
+            let heading = rows.next().context("missing check heading")?;
+            let command = rows.find(|row| row.contains("ESLint")).context("missing running check")?;
+            assert_eq!(heading, format!("Working · {elapsed}s · 1/2 checks finished"));
+            assert_eq!(command.trim(), format!("└ ⠋ ESLint · {running}s"));
+            if let Some(revision) = previous {
+                assert!(revision < synced.status.revision, "status did not advance at {now_ms}ms");
+            }
+            previous = Some(synced.status.revision);
         }
-        assert_eq!(
-            samples,
-            [
-                (
-                    "Working · 0s · 1/2 checks finished".to_owned(),
-                    "└ ⠋ ESLint · 0s".to_owned()
-                ),
-                (
-                    "Working · 1s · 1/2 checks finished".to_owned(),
-                    "└ ⠋ ESLint · 0s".to_owned()
-                ),
-                (
-                    "Working · 2s · 1/2 checks finished".to_owned(),
-                    "└ ⠋ ESLint · 1s".to_owned()
-                ),
-                (
-                    "Working · 3s · 1/2 checks finished".to_owned(),
-                    "└ ⠋ ESLint · 2s".to_owned()
-                ),
-            ]
-        );
-        assert!(
-            revisions.windows(2).all(|pair| pair[0] < pair[1]),
-            "a changed label kept its status revision: {revisions:?}"
-        );
         Ok(())
     }
 

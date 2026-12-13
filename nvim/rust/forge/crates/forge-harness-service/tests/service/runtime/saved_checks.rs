@@ -3,9 +3,8 @@ use anyhow::{Context, Result};
 use forge_harness::{
     checks::{CheckRun, CheckState},
     session::{HarnessSession, SessionStore},
-    storage::{SqliteStore, objects, state},
+    storage::SqliteStore,
 };
-use forge_harness_storage::check::runtime::{admit_live_check, finish_live_check};
 use forge_test::provider::call_tool;
 use serde_json::json;
 use std::path::Path;
@@ -17,12 +16,7 @@ fn save_results(data: &Path, source: HarnessSession, elsewhere: &Path) -> Result
         reason = "seed independent session owners for saved check history"
     )]
     let mut store = SqliteStore::open(data)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "bind the synthetic check results to existing disposable history"
-    )]
-    let mut database = rusqlite::Connection::open(state::database(data))?;
-    let objects = objects::open(data)?;
+    let mut runs = Vec::new();
     for (id, ordinal) in [("same", 1), ("foreign", 2), ("deleted", 3)] {
         let mut owner = source.clone();
         owner.id = id.into();
@@ -31,10 +25,6 @@ fn save_results(data: &Path, source: HarnessSession, elsewhere: &Path) -> Result
             owner.workspace = elsewhere.display().to_string();
         }
         store.save_session(&owner)?;
-        database.execute(
-            "INSERT INTO exchange (id,session_id,state,opened_at_ms,opening_kind) VALUES (?1,?2,1,1,0)",
-            rusqlite::params![ordinal,id]
-        )?;
         let mut run: CheckRun = serde_json::from_value(json!({
             "id":id,"owner":{"kind":"exchange","session_id":id,"exchange_id":ordinal.to_string(),"node_count":0},
             "revision":0,"shell":"system","workspace":".","environment_digest":"fixture",
@@ -43,7 +33,7 @@ fn save_results(data: &Path, source: HarnessSession, elsewhere: &Path) -> Result
                 {"id":"lint","command":"lint","selected":true,"state":"running","output_bytes":0}],
             "progress":forge_plan::verification::SemanticProgress::default()
         }))?;
-        admit_live_check(&mut database, &objects, &run, None)?;
+        let admitted = run.clone();
         run.commands[1].result = Some(serde_json::from_value(json!({
             "category":"diagnostics","selection":{"paths":[]},"widened":null,
             "targets":(0..101).map(|index|json!({"id":format!("target-{index}"),"status":"passed","duration_ms":null})).collect::<Vec<_>>(),
@@ -55,8 +45,9 @@ fn save_results(data: &Path, source: HarnessSession, elsewhere: &Path) -> Result
         run.commands[1].completed_at_ms = Some(40);
         run.completed_at_ms = Some(40);
         run.state = CheckState::Failed;
-        finish_live_check(&mut database, &objects, &run, false)?;
+        runs.push((admitted, run));
     }
+    forge_test::storage::seed_check_runs(data, &runs)?;
     store.delete_session("deleted")?;
     Ok(())
 }

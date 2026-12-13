@@ -28,36 +28,36 @@ pub enum AgentProfileAccess {
 /// Choose which conversation a new child receives.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ProfileHistory {
+pub enum ProfileHistory {
     #[default]
     Fork,
     Fresh,
 }
 
 /// Settings resolved for a single provider before model capability validation.
-pub(super) struct AgentProfile {
+pub struct AgentProfile {
     /// Prompt delivered as the child's standing instructions.
-    pub(super) instructions: String,
+    pub instructions: String,
     /// Select built-in prompt preparation for each assignment when required.
     pub(super) builtin: Option<BuiltinAgentId>,
     /// Provider selected for this child independently of its parent.
-    pub(super) provider: ProviderId,
+    pub provider: ProviderId,
     /// Requested history before provider capabilities are applied.
-    pub(super) history: ProfileHistory,
+    pub history: ProfileHistory,
     /// Copy the parent's provider, model, effort, context tier, and service tier.
     ///
     /// When set, the model fields below are unused and the provider is the parent's.
-    pub(super) inherit_model: bool,
+    pub inherit_model: bool,
     /// Configured model, or `default` for the provider's default model.
-    pub(super) model: String,
+    pub model: String,
     /// Configured reasoning effort, or `default` for the model's default.
-    pub(super) reasoning_effort: String,
+    pub reasoning_effort: String,
     /// Explicit context tier, if the source or picker selected one.
-    pub(super) context_window: Option<String>,
+    pub context_window: Option<String>,
     /// Configured service tier, or `default` for standard processing.
-    pub(super) service_tier: String,
+    pub service_tier: String,
     /// Write scope required by the definition.
-    pub(super) write_access: AgentProfileAccess,
+    pub write_access: AgentProfileAccess,
 }
 
 #[derive(Default, Deserialize)]
@@ -131,6 +131,10 @@ const DEFAULT: &str = "default";
 
 struct Definition {
     source: Source,
+    content: ProfileContent,
+}
+
+struct ProfileContent {
     metadata: Metadata,
     instructions: String,
     builtin: Option<BuiltinAgentId>,
@@ -278,10 +282,6 @@ impl AgentProfileStore {
         }
         for profile in builtin::CATALOG {
             let definition = profile.definition();
-            let (instructions, builtin) = match profile {
-                BuiltinProfile::Standing(_, prompt) => ((*prompt).into(), None),
-                BuiltinProfile::Assignment(id, _) => (String::new(), Some(*id)),
-            };
             let source = self.configured_source(
                 &settings,
                 mode,
@@ -311,15 +311,7 @@ impl AgentProfileStore {
             )?;
             definitions.push(Some(Definition {
                 source,
-                metadata: Metadata {
-                    forge: ForgeDefaults {
-                        write_access: definition.default_access,
-                        history: ProfileHistory::Fork,
-                    },
-                    ..Metadata::default()
-                },
-                instructions,
-                builtin,
+                content: ProfileContent::builtin(profile),
             }));
         }
         Ok((
@@ -336,32 +328,8 @@ impl AgentProfileStore {
         path: &Path,
         scope: Scope,
     ) -> Result<Definition> {
-        let text = fs::read_to_string(path)?.replace("\r\n", "\n");
-        let text = text
-            .strip_prefix("---\n")
-            .context("missing subagent frontmatter")?;
-        let (header, instructions) = text
-            .split_once("\n---\n")
-            .or_else(|| text.strip_suffix("\n---").map(|header| (header, "")))
-            .context("missing closing frontmatter delimiter")?;
-        let metadata: Metadata = serde_yaml_ng::from_str(header)?;
-        let name = &metadata.name;
-        ensure!(
-            !name.is_empty()
-                && name.len() <= 64
-                && name
-                    .bytes()
-                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_'))
-                && !matches!(name.as_str(), "root" | "Main" | "primary"),
-            "invalid subagent name: {name}"
-        );
-        ensure!(
-            !builtin::CATALOG
-                .iter()
-                .any(|profile| profile.definition().name == name),
-            "subagent name is reserved for a Forge built-in: {name}"
-        );
-
+        let content = ProfileContent::parse(&fs::read_to_string(path)?)?;
+        let metadata = &content.metadata;
         let path = dunce::canonicalize(path)?;
         let identity = path.to_string_lossy().replace('\\', "/");
         let identity = if cfg!(windows) {
@@ -373,27 +341,24 @@ impl AgentProfileStore {
             "{}:{identity}",
             scope == Scope::User
         )));
-        let mut provider_choices = vec![DEFAULT.into(), INHERIT.into()];
-        let mut default_provider = matches_target(self.providers, &metadata, &self.root_provider)?
-            .then(|| self.root_provider.to_string());
-        for registration in self.providers.descriptors() {
-            if !registration.selectable {
-                continue;
-            }
-            if default_provider.is_none()
-                && matches_target(self.providers, &metadata, &registration.id)?
-            {
-                default_provider = Some(registration.id.to_string());
-            }
-            provider_choices.push(registration.id.to_string());
-        }
+        let default_provider = content.default_provider(self.providers, &self.root_provider)?;
+        let provider_choices = [DEFAULT.into(), INHERIT.into()]
+            .into_iter()
+            .chain(
+                self.providers
+                    .descriptors()
+                    .into_iter()
+                    .filter(|registration| registration.selectable)
+                    .map(|registration| registration.id.to_string()),
+            )
+            .collect();
         Ok(Definition {
             source: self.configured_source(
                 settings,
                 mode,
                 Source {
                     id,
-                    name: name.clone(),
+                    name: metadata.name.clone(),
                     path: Some(path),
                     scope,
                     description: metadata.description.clone(),
@@ -403,15 +368,11 @@ impl AgentProfileStore {
                     history: metadata.forge.history,
                     history_overridden: false,
                     provider_choices,
-                    default_provider: Some(
-                        default_provider.unwrap_or_else(|| self.root_provider.to_string()),
-                    ),
+                    default_provider: Some(default_provider.to_string()),
                     model_override: None,
                 },
             )?,
-            metadata,
-            instructions: instructions.to_owned(),
-            builtin: None,
+            content,
         })
     }
 
@@ -507,6 +468,7 @@ impl AgentProfileStore {
     pub(super) fn enabled_access(&self, name: &str) -> Result<AgentProfileAccess> {
         Ok(self
             .enabled_definition(Some(name))?
+            .content
             .metadata
             .forge
             .write_access)
@@ -516,53 +478,14 @@ impl AgentProfileStore {
     pub(super) fn resolve(&self, name: Option<&str>) -> Result<(String, AgentProfile)> {
         let definition = self.enabled_definition(name)?;
         let source = definition.source;
-        let inherit_model = source.provider == INHERIT;
-        let provider = source.effective_provider;
-        let settings = match source.model_override {
-            _ if inherit_model => ModelSettings::default(),
-            Some(settings) => settings,
-            None => {
-                let target = self
-                    .providers
-                    .resolve(&provider)?
-                    .capability
-                    .integration
-                    .resource_target;
-                target
-                    .as_deref()
-                    .and_then(|target| {
-                        definition.metadata.providers.get(target).or_else(|| {
-                            (target == "antigravity-cli")
-                                .then(|| definition.metadata.providers.get("antigravity"))
-                                .flatten()
-                        })
-                    })
-                    .map(parse_model_defaults)
-                    .transpose()?
-                    .unwrap_or_default()
-            }
-        };
-        let ModelSettings {
-            model,
-            effort,
-            context_window,
-            service_tier,
-        } = settings;
-        Ok((
-            source.name,
-            AgentProfile {
-                instructions: definition.instructions,
-                builtin: definition.builtin,
-                provider,
-                history: source.history,
-                inherit_model,
-                model: model.unwrap_or_else(|| DEFAULT.into()),
-                reasoning_effort: effort.unwrap_or_else(|| DEFAULT.into()),
-                context_window,
-                service_tier: service_tier.unwrap_or_else(|| DEFAULT.into()),
-                write_access: definition.metadata.forge.write_access,
-            },
-        ))
+        let profile = definition.content.resolve(
+            self.providers,
+            source.effective_provider,
+            source.provider == INHERIT,
+            source.history,
+            source.model_override,
+        )?;
+        Ok((source.name, profile))
     }
 
     /// Check current availability without re-resolving an existing child's model.
@@ -679,6 +602,186 @@ impl AgentProfileStore {
     }
 }
 
+/// Workspace profiles loaded from Markdown without discovering files or opening preferences.
+#[derive(Default)]
+pub struct AgentProfiles {
+    profiles: BTreeMap<String, ProfileContent>,
+}
+
+impl AgentProfiles {
+    /// Treat supplied definitions as a single scope. Reject ambiguous names at registration.
+    pub fn from_markdown(sources: impl IntoIterator<Item = String>) -> Result<Self> {
+        let mut profiles = BTreeMap::new();
+        for markdown in sources {
+            let profile = ProfileContent::parse(&markdown)?;
+            let name = profile.metadata.name.clone();
+            ensure!(
+                profiles.insert(name.clone(), profile).is_none(),
+                "duplicate subagent name {name}"
+            );
+        }
+        Ok(Self { profiles })
+    }
+
+    /// Resolve a named child or the default workspace profile for the current root provider.
+    pub fn resolve(
+        &self,
+        providers: ProviderCatalog,
+        root_provider: &ProviderId,
+        name: Option<&str>,
+    ) -> Result<(String, AgentProfile)> {
+        providers.resolve(root_provider)?;
+        let name = name
+            .or_else(|| default_name(self.profiles.keys().map(String::as_str)))
+            .context("no enabled Rulesync subagents")?;
+        let profile = if let Some(content) = self.profiles.get(name) {
+            let provider = content.default_provider(providers, root_provider)?;
+            content.resolve(
+                providers,
+                provider,
+                false,
+                content.metadata.forge.history,
+                None,
+            )?
+        } else {
+            let builtin = builtin::CATALOG
+                .iter()
+                .find(|profile| profile.definition().name == name)
+                .with_context(|| format!("subagent profile is missing or disabled: {name}"))?;
+            ProfileContent::builtin(builtin).resolve(
+                providers,
+                root_provider.clone(),
+                true,
+                ProfileHistory::Fork,
+                None,
+            )?
+        };
+        Ok((name.to_owned(), profile))
+    }
+}
+
+impl ProfileContent {
+    fn parse(markdown: &str) -> Result<Self> {
+        let text = markdown.replace("\r\n", "\n");
+        let text = text
+            .strip_prefix("---\n")
+            .context("missing subagent frontmatter")?;
+        let (header, instructions) = text
+            .split_once("\n---\n")
+            .or_else(|| text.strip_suffix("\n---").map(|header| (header, "")))
+            .context("missing closing frontmatter delimiter")?;
+        let metadata: Metadata = serde_yaml_ng::from_str(header)?;
+        let name = &metadata.name;
+        ensure!(
+            !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_'))
+                && !matches!(name.as_str(), "root" | "Main" | "primary"),
+            "invalid subagent name: {name}"
+        );
+        ensure!(
+            !builtin::CATALOG
+                .iter()
+                .any(|profile| profile.definition().name == name),
+            "subagent name is reserved for a Forge built-in: {name}"
+        );
+
+        Ok(Self {
+            metadata,
+            instructions: instructions.to_owned(),
+            builtin: None,
+        })
+    }
+
+    fn builtin(profile: &BuiltinProfile) -> Self {
+        let (instructions, builtin) = match profile {
+            BuiltinProfile::Standing(_, prompt) => ((*prompt).into(), None),
+            BuiltinProfile::Assignment(id, _) => (String::new(), Some(*id)),
+        };
+        Self {
+            metadata: Metadata {
+                forge: ForgeDefaults {
+                    write_access: profile.definition().default_access,
+                    history: ProfileHistory::Fork,
+                },
+                ..Metadata::default()
+            },
+            instructions,
+            builtin,
+        }
+    }
+
+    fn default_provider(
+        &self,
+        providers: ProviderCatalog,
+        root_provider: &ProviderId,
+    ) -> Result<ProviderId> {
+        if !matches_target(providers, &self.metadata, root_provider)? {
+            for registration in providers.descriptors() {
+                if registration.selectable
+                    && matches_target(providers, &self.metadata, &registration.id)?
+                {
+                    return Ok(registration.id);
+                }
+            }
+        }
+        Ok(root_provider.clone())
+    }
+
+    fn resolve(
+        &self,
+        providers: ProviderCatalog,
+        provider: ProviderId,
+        inherit_model: bool,
+        history: ProfileHistory,
+        model_override: Option<ModelSettings>,
+    ) -> Result<AgentProfile> {
+        let settings = match model_override {
+            _ if inherit_model => ModelSettings::default(),
+            Some(settings) => settings,
+            None => {
+                let target = providers
+                    .resolve(&provider)?
+                    .capability
+                    .integration
+                    .resource_target;
+                target
+                    .as_deref()
+                    .and_then(|target| {
+                        self.metadata.providers.get(target).or_else(|| {
+                            (target == "antigravity-cli")
+                                .then(|| self.metadata.providers.get("antigravity"))
+                                .flatten()
+                        })
+                    })
+                    .map(parse_model_defaults)
+                    .transpose()?
+                    .unwrap_or_default()
+            }
+        };
+        let ModelSettings {
+            model,
+            effort,
+            context_window,
+            service_tier,
+        } = settings;
+        Ok(AgentProfile {
+            instructions: self.instructions.clone(),
+            builtin: self.builtin,
+            provider,
+            history,
+            inherit_model,
+            model: model.unwrap_or_else(|| DEFAULT.into()),
+            reasoning_effort: effort.unwrap_or_else(|| DEFAULT.into()),
+            context_window,
+            service_tier: service_tier.unwrap_or_else(|| DEFAULT.into()),
+            write_access: self.metadata.forge.write_access,
+        })
+    }
+}
+
 /// Whether a provider choice names a provider rather than `inherit` or `default`.
 fn is_specific(provider: &str) -> bool {
     provider != INHERIT && provider != DEFAULT
@@ -724,10 +827,17 @@ fn parse_model_defaults(value: &serde_yaml_ng::Value) -> Result<ModelSettings> {
 }
 
 fn default_profile(definitions: &[Definition]) -> Option<String> {
-    definitions
-        .iter()
-        .filter(|definition| definition.source.enabled && definition.source.scope != Scope::Builtin)
-        .map(|definition| definition.source.name.as_str())
-        .min_by_key(|name| (*name != "explore", *name))
-        .map(str::to_owned)
+    default_name(
+        definitions
+            .iter()
+            .filter(|definition| {
+                definition.source.enabled && definition.source.scope != Scope::Builtin
+            })
+            .map(|definition| definition.source.name.as_str()),
+    )
+    .map(str::to_owned)
+}
+
+fn default_name<'a>(names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    names.min_by_key(|name| (*name != "explore", *name))
 }

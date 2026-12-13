@@ -4,6 +4,15 @@ Delegated work must not outlive its parent's authority or replay after a crash, 
 
 ## Child ownership
 
+Embedded callers can register workspace definitions with
+`Harness::in_memory().agent_profile(markdown)`. The resulting `profiles()` catalog
+shares Markdown parsing, default-name selection, built-ins and provider model
+defaults with `AgentProfileStore`. It rejects duplicate workspace names at build
+time and resolves each request against the supplied root provider and catalog.
+The disk store additionally discovers files and applies saved overrides.
+Resolving a profile launches no child and grants no permissions. Child admission
+still checks the selected model and the parent's authority.
+
 `forge-thread-identity` derives the primary agent ID and maps each provider
 thread to its Harness session and agent. The provider bridge uses that owner
 to route live events. Exchange records and saved history resolve the same

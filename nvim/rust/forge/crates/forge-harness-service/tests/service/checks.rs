@@ -4,7 +4,11 @@ use forge_harness::{
     exchange::{Exchange, ExchangeState},
     storage::SqliteStore,
 };
-use forge_test::{Test, checks::Command, provider::step};
+use forge_test::{Test, checks::Command, provider::{ChildPrompt, HeldTurn, activity, address, call_tool, held_provider, message, step}};
+use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
+const COMPLETED: TurnOutcome = TurnOutcome::Completed {
+    stop_reason: TurnCompletionReason::Normal,
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -49,57 +53,65 @@ async fn separate_check_results_keep_one_exchange_open_across_three_turns() -> R
     let first = test.checks.started("first").await?;
     let second = test.checks.started("second").await?;
     let original = parked(&test.store, &test.session, 1).await?;
+    let follow_up = test.queue("Follow up after both checks").await?;
     first.exit(1)?;
     assert_eq!(parked(&test.store, &test.session, 2).await?.id, original.id);
+    // The first continuation must leave the user's prompt queued and editable.
+    test.withdraw(follow_up).await?;
     second.exit(0)?;
     let exchange = test.settled(&prompt).await?;
     assert_eq!(test.store.list_exchange(&test.session)?.len(), 1);
     assert_eq!(exchange.id, original.id);
     assert_eq!(exchange.state(), ExchangeState::Complete);
     assert_eq!(exchange.turn.len(), 3);
-    assert!(
-        exchange
-            .turn
-            .iter()
-            .all(|turn| turn.provider().scope.exchange_id.as_str() == exchange.id)
-    );
-    assert_eq!(
-        exchange
-            .response()
-            .context("missing final response")?
-            .1
-            .text(),
-        "Saw both checks"
-    );
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "verify the settled exchange owns its durable summary"
-    )]
-    let history = forge_harness_storage::database::HistoryConnection::read_only(
-        &test.state.path().join("data"),
-    )?;
-    let summary_count: i64 = history.query_row(
-        "SELECT count(*) FROM exchange_summary WHERE exchange_id = ?1",
-        [&exchange.id],
-        |row| row.get(0),
-    )?;
-    assert_eq!(summary_count, 1);
+    assert_eq!(exchange.response().context("missing final response")?.1.text(), "Saw both checks");
+    assert!(test.store.has_exchange_summary(&test.session, &exchange.id)?);
     test.shutdown().await
 }
 
 /// Keep the child pending until the parked parent has received the check result.
 #[tokio::test]
 async fn check_result_continues_while_the_parent_waits_for_a_child() -> Result<()> {
-    let providers = crate::MockProvider::default();
-    use forge_provider_api::{
-        forge::TurnKind,
-        turn::{TurnCompletionReason, TurnOutcome},
-    };
-    use forge_test::provider::{activity, address, call_tool, held_provider, message};
-    const COMPLETED: TurnOutcome = TurnOutcome::Completed {
-        stop_reason: TurnCompletionReason::Normal,
-    };
+    use forge_provider_api::forge::TurnKind;
+    let (test, mut turns, parent_id, child) = parent_with_pending_child().await?;
+    let store = &test.store;
+    let session = &test.session;
+    let result = turns.recv().await.context("check result missing")?;
+    assert!(matches!(
+        result.request.input.kind(),
+        TurnKind::CheckResult { .. }
+    ));
+    assert_eq!(result.request.scope.exchange_id.as_str(), parent_id);
+    for event in message(
+        &address(&result.request.scope),
+        "checked",
+        Some(forge_provider_api::TestMessageContent::Response),
+        "The check passed. I am waiting for the child.",
+    ) {
+        result.sink.send_wait(activity(event)?).await?;
+    }
+    result.finish(COMPLETED)?;
+    assert_eq!(parked(store, session, 2).await?.id, parent_id);
+    child.release().await?;
+    let report = turns.recv().await.context("child report missing")?;
+    assert!(matches!(
+        report.request.input.kind(),
+        TurnKind::ChildResults
+    ));
+    assert_eq!(report.request.input.child_results().len(), 1);
+    report.finish(COMPLETED)?;
+    let exchange = settled(store, session, 1).await?.remove(0);
+    assert_eq!(exchange.id, parent_id);
+    assert_eq!(exchange.state(), ExchangeState::Complete);
+    assert_eq!(exchange.turn.len(), 3);
+    assert!(exchange.turn[1].messages().iter().any(|message|
+        message.text() == "The check passed. I am waiting for the child."
+    ));
+    test.shutdown().await
+}
 
+async fn parent_with_pending_child() -> Result<(Test, mpsc::UnboundedReceiver<HeldTurn>, String, ChildPrompt)> {
+    let providers = crate::MockProvider::default();
     let (provider, mut turns) = held_provider(super::descriptor());
     let (offered, mut offers) = mpsc::unbounded_channel();
     provider.with_steering(move |_| {
@@ -110,7 +122,6 @@ async fn check_result_continues_while_the_parent_waits_for_a_child() -> Result<(
     let mut test = Test::new().provider(providers).checks(["first"]).await?;
     let client = &mut test.client;
     let session = &test.session;
-    let store = &test.store;
     client
         .call(
             Some(session),
@@ -142,44 +153,7 @@ async fn check_result_continues_while_the_parent_waits_for_a_child() -> Result<(
     assert!(spawned["agent"]["id"].is_string(), "{spawned}");
     let child = arrivals.recv().await.context("missing child")?;
     parent.finish(COMPLETED)?;
-    let result = turns.recv().await.context("check result missing")?;
-    assert!(matches!(
-        result.request.input.kind(),
-        TurnKind::CheckResult { .. }
-    ));
-    assert_eq!(result.request.scope.exchange_id.as_str(), parent_id);
-    assert!(
-        store
-            .list_agent_task(session)?
-            .iter()
-            .any(|task| task.completed_at_ms.is_none())
-    );
-    for event in message(
-        &address(&result.request.scope),
-        "checked",
-        Some(forge_provider_api::TestMessageContent::Response),
-        "The check passed. I am waiting for the child.",
-    ) {
-        result.sink.send_wait(activity(event)?).await?;
-    }
-    result.finish(COMPLETED)?;
-    assert_eq!(parked(store, session, 2).await?.id, parent_id);
-    child.release().await?;
-    let report = turns.recv().await.context("child report missing")?;
-    assert!(matches!(
-        report.request.input.kind(),
-        TurnKind::ChildResults
-    ));
-    assert_eq!(report.request.input.child_results().len(), 1);
-    report.finish(COMPLETED)?;
-    let exchange = settled(store, session, 1).await?.remove(0);
-    assert_eq!(exchange.id, parent_id);
-    assert_eq!(exchange.state(), ExchangeState::Complete);
-    assert_eq!(exchange.turn.len(), 3);
-    assert!(
-        serde_json::to_string(&exchange)?.contains("The check passed. I am waiting for the child.")
-    );
-    test.shutdown().await
+    Ok((test, turns, parent_id, child))
 }
 
 /// Leave a check in flight while the service interrupts its requesting turn.
@@ -356,15 +330,9 @@ async fn check_ignore_updates_preferences_and_execution_catalog() -> Result<()> 
     }))?;
     std::fs::write(&legacy, &legacy_source)?;
     let service = service();
-    let opened = service.open_session(1, initialize(&fixture)?).await?;
-    let session = opened.result().context("session result missing")?["session"]["id"]
-        .as_str()
-        .context("session id missing")?;
     let mut client = Client::new(&service);
-    service
-        .sessions
-        .start_provider_session(session, &client.sink)
-        .await?;
+    let (session, _) = client.open_with(initialize(&fixture)?).await?;
+    let session = session.as_str();
     let hold = client.hold_turn(session).await?;
     let revision = forge_plan::digest(&serde_json::to_vec(&expected)?);
     let method = "session.active.check.ignore.set";

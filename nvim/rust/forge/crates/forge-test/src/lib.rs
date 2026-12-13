@@ -4,8 +4,9 @@ pub mod checks;
 pub mod client;
 pub mod provider;
 mod setup;
+pub mod storage;
 pub use forge_test_support::{diagnostics, git_repository, protocol};
-pub use setup::{Setup, Submission, Test, TestState};
+pub use setup::{QueuedInput, Setup, Submission, Test, TestState};
 pub mod prelude {
     pub use crate::{
         Test, TestState,
@@ -63,11 +64,15 @@ pub fn descriptor() -> forge_provider_api::ProviderDescriptor {
 
 /// Give a scripted provider the default model expected by the test client.
 pub fn with_models(native: Arc<EventFixtureProvider>) -> Result<Arc<EventFixtureProvider>> {
-    native.with_models(vec![serde_json::from_value(json!({
-        "id":"fixture-model", "reasoning":["low","medium","high"],
-        "context_window":[], "vision":false, "is_default":true,
-    }))?]);
+    native.with_models(vec![model("fixture-model")?]);
     Ok(native)
+}
+
+fn model(id: &str) -> Result<forge_provider_api::ProviderModel> {
+    Ok(serde_json::from_value(json!({
+        "id":id, "reasoning":["low","medium","high"],
+        "context_window":[], "vision":false, "is_default":true,
+    }))?)
 }
 
 /// Read the matching response, skipping interleaved publication events.

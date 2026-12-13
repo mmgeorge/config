@@ -1,8 +1,8 @@
 use super::*;
 use crate::descriptor;
-use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
 use forge_test::provider::step::{barrier, tool};
-use forge_test::provider::{EventFixtureProvider, native_result};
+use forge_test::provider::{HeldTurn, held_provider, recording_provider};
+use forge_test::storage::WriteFailure;
 
 /// Lose an owner with one child running and another waiting for capacity.
 #[test]
@@ -39,27 +39,7 @@ fn interrupted_assignments_report_once_on_the_first_new_exchange() -> Result<()>
     })?;
     runtime()?.block_on(async {
         let providers = crate::MockProvider::default();
-        let (sender, mut delivered) = tokio::sync::mpsc::unbounded_channel();
-        let native = EventFixtureProvider::new(descriptor(), move |request, _, start, _| {
-            let sender = sender.clone();
-            async move {
-                start.observed(1).await?;
-                let reports = request
-                    .recovered_inputs
-                    .iter()
-                    .flat_map(|prior| prior.input.child_results())
-                    .chain(request.input.child_results())
-                    .cloned()
-                    .collect::<Vec<_>>();
-                sender.send(reports).unwrap();
-                Ok(native_result(
-                    &request,
-                    TurnOutcome::Completed {
-                        stop_reason: TurnCompletionReason::Normal,
-                    },
-                ))
-            }
-        });
+        let (native, mut delivered) = recording_provider(descriptor());
         providers.session(crate::with_models(native)?);
         let mut test = Test::new()
             .provider(providers)
@@ -77,14 +57,15 @@ fn interrupted_assignments_report_once_on_the_first_new_exchange() -> Result<()>
             test.store.list_exchange(&id)?[0].state(),
             ExchangeState::Interrupted
         );
-        test.client
-            .submit(&id, "resume", "Resume the investigation")
-            .await?;
-        settled(&test.store, &id, 2).await?;
-        let reports = delivered.try_recv()?;
-        assert_eq!(reports.len(), 2);
+        let reports = |request: forge_provider_api::PromptRequest| {
+            request.recovered_inputs.iter().flat_map(|prior| prior.input.child_results())
+                .chain(request.input.child_results()).cloned().collect::<Vec<_>>()
+        };
+        test.chat("Resume the investigation").await?;
+        let first = reports(delivered.try_recv()?);
+        assert_eq!(first.len(), 2);
         for task in &tasks {
-            assert!(reports.iter().any(|report| report.task_id == task.id
+            assert!(first.iter().any(|report| report.task_id == task.id
                 && report.status == "interrupted"
                 && report.error.is_some()));
         }
@@ -94,11 +75,24 @@ fn interrupted_assignments_report_once_on_the_first_new_exchange() -> Result<()>
                 .iter()
                 .all(|task| task.parent_reported)
         );
-        test.client.submit(&id, "next", "What else?").await?;
-        settled(&test.store, &id, 3).await?;
-        assert!(delivered.try_recv()?.is_empty());
+        test.chat("What else?").await?;
+        assert!(reports(delivered.try_recv()?).is_empty());
         test.shutdown().await
     })
+}
+
+// The resumed assignment has no tools. Its summary must still include this earlier call.
+async fn record_lookup(turn: &HeldTurn) -> Result<()> {
+    use forge_provider_api::{ItemCompletion, ItemEvent, ItemId, ItemStart, ToolCompletion, ToolDescriptor, ToolOutcome, InspectableArguments};
+    let id = ItemId::new("lookup")?;
+    turn.item(&id, ItemEvent::Started(ItemStart::ToolCall(ToolDescriptor {
+        name:"lookup".into(), title:"Read the task".into(), semantics: Default::default(),
+        arguments: InspectableArguments::new(json!({})),
+    }))).await?;
+    turn.item(&id, ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
+        outcome:ToolOutcome::Succeeded, descriptor:None, output:None, changes:Default::default(),
+    }))).await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -106,52 +100,16 @@ async fn rejected_child_messages_keep_their_assignment_across_resume() -> Result
     let mut test = open(Test::new(), 1).await?;
     let id = test.session.clone();
     let session = Some(id.as_str());
-    let (sender, mut started) = tokio::sync::mpsc::unbounded_channel();
-    let native =
-        EventFixtureProvider::new(descriptor(), move |request, sink, start, mut cancelled| {
-            let sender = sender.clone();
-            async move {
-                start.observed(1).await?;
-                // The resumed assignment has no tools. Its summary must still include this earlier call.
-                use forge_provider_api::{
-                    AdapterActivity, ItemCompletion, ItemEvent, ItemId, ItemStart, ToolCompletion,
-                    ToolDescriptor, ToolOutcome,
-                };
-                for event in [
-                    ItemEvent::Started(ItemStart::ToolCall(ToolDescriptor {
-                        name: "lookup".into(),
-                        title: "Read the task".into(),
-                        semantics: Default::default(),
-                        arguments: forge_provider_api::InspectableArguments::new(json!({})),
-                    })),
-                    ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
-                        outcome: ToolOutcome::Succeeded,
-                        descriptor: None,
-                        output: None,
-                        changes: Default::default(),
-                    })),
-                ] {
-                    sink.send_wait(AdapterActivity::Item {
-                        thread_id: request.thread_id.clone(),
-                        turn_id: request.turn_id.clone(),
-                        item_id: ItemId::new("lookup")?,
-                        event,
-                    })
-                    .await?;
-                }
-                sender.send(()).unwrap();
-                let _ = cancelled.wait_for(|cancelled| *cancelled).await;
-                Ok(native_result(&request, TurnOutcome::Interrupted))
-            }
-        })
-        .with_steering(|_| async { Err(forge_provider_api::ProviderError::NotConsumed) });
+    let (native, mut started) = held_provider(descriptor());
+    native.with_steering(|_| async { Err(forge_provider_api::ProviderError::NotConsumed) });
     test.providers.child(native);
     let first = test
         .client
         .call(session, START, assignment("inspect"))
         .await?;
     let target = &first["agent"]["id"];
-    started.recv().await.context("child did not start")?;
+    let turn = started.recv().await.context("child did not start")?;
+    record_lookup(&turn).await?;
     let note = json!({"operation_id":"pause","target":target,"message":"Pause for checks"});
     let pending = test.client.call(session, SEND, note.clone()).await?;
     assert_eq!(pending["outcome"], "pending", "{pending}");
@@ -234,19 +192,9 @@ async fn accepted_message_with_a_failed_receipt_stays_unconfirmed_after_reopen()
     let child = arrivals.recv().await.context("missing child")?;
     let message =
         json!({"operation_id":"lost","target":first["agent"]["id"],"message":"Read the change"});
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "reject one inbox receipt on the disposable history database"
-    )]
-    let db =
-        forge_harness_storage::database::HistoryConnection::open(&test.state.path().join("data"))?;
-    db.execute_batch(
-        "CREATE TRIGGER reject_message_delete BEFORE DELETE ON pending_messages
-        BEGIN SELECT RAISE(ABORT,'receipt unavailable'); END;",
-    )?;
+    let failure = test.reject_write(WriteFailure::MessageReceipt)?;
     let result = test.client.call(session, SEND, message.clone()).await;
-    db.execute_batch("DROP TRIGGER reject_message_delete")?;
-    drop(db);
+    failure.restore()?;
     assert!(result.is_err(), "{result:?}");
     child.release().await?;
     let tasks = wait_for_children(&test.store, &id, 1).await?;
@@ -277,20 +225,10 @@ async fn rejected_goal_progress_pauses_the_goal_and_releases_the_next_prompt() -
         )
         .await?;
     test.client.wait(&test.session, &hold).await?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "reject the progress update after admission on a disposable database"
-    )]
-    let db =
-        forge_harness_storage::database::HistoryConnection::open(&test.state.path().join("data"))?;
-    db.execute_batch(
-        "CREATE TRIGGER refuse_goal_observation BEFORE UPDATE OF task ON session
-        WHEN json_type(NEW.task,'$.observed_turn')='object'
-        BEGIN SELECT RAISE(ABORT,'goal observation refused'); END;",
-    )?;
+    let failure = test.reject_write(WriteFailure::GoalObservation)?;
     test.client.release(&test.session, &hold).await?;
     let failed = settled(&test.store, &test.session, 1).await?.remove(0);
-    db.execute_batch("DROP TRIGGER refuse_goal_observation")?;
+    failure.restore()?;
     assert_eq!(failed.state(), ExchangeState::Failed);
     loop {
         let state = test
@@ -302,10 +240,6 @@ async fn rejected_goal_progress_pauses_the_goal_and_releases_the_next_prompt() -
         }
         tokio::task::yield_now().await;
     }
-    test.client
-        .submit(&test.session, "next", "Check the failure")
-        .await?;
-    let exchanges = settled(&test.store, &test.session, 2).await?;
-    assert_eq!(exchanges[1].state(), ExchangeState::Complete);
+    assert_eq!(test.chat("Check the failure").await?.state(), ExchangeState::Complete);
     test.shutdown().await
 }

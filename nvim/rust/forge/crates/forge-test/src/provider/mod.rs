@@ -13,7 +13,7 @@ pub use events::{
 };
 pub use factory::{ChildPrompt, MockProvider, scripted};
 pub use fixture::{EventFixtureProvider, call_tool};
-pub use turns::{HeldTurn, held_provider};
+pub use turns::{HeldTurn, held_provider, recording_provider};
 
 use forge_provider_api::{registration::ProviderDefinition, registry::ProviderCatalog};
 use forge_provider_mock::REGISTRATION;

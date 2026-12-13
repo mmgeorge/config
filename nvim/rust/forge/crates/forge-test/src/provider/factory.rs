@@ -113,6 +113,22 @@ impl MockProvider {
         self.routes.lock().unwrap().child = Some(adapter(provider));
     }
 
+    /// Model discovery shuts down its adapter before launching the child.
+    pub fn child_with_catalog(&self, catalog: Arc<dyn Provider>, child: Arc<dyn Provider>) {
+        let catalog = Mutex::new(Some(catalog));
+        self.routes.lock().unwrap().child = Some(Arc::new(move |_, _, _| {
+            let adapter = catalog
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| child.clone());
+            Ok(ProviderInstance {
+                adapter,
+                test_control: None,
+            })
+        }));
+    }
+
     /// Arm each child's first input before exposing the child adapter.
     pub fn hold_children(&self) -> mpsc::UnboundedReceiver<ChildPrompt> {
         let (arrived, receiver) = mpsc::unbounded_channel();

@@ -38,8 +38,6 @@ mod prompt;
 pub(crate) mod question;
 mod recovery;
 mod retention;
-#[cfg(test)]
-use forge_harness_storage::schema;
 pub use retention::reclaim_idle_objects;
 pub(super) mod session;
 #[cfg(test)]

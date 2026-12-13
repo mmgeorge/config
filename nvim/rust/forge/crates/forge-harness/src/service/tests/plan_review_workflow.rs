@@ -6,7 +6,6 @@
 use super::super::{SessionController, SessionFixture};
 use super::bootstrap::{initialize, service};
 use super::output::Output;
-use crate::session::SessionStore;
 use crate::storage::SqliteStore;
 use anyhow::{Context, Result};
 use forge_protocol::message::Request;
@@ -204,14 +203,6 @@ impl ReviewFixture {
             crate::checks::configure_fixture(root.path());
         }
         let request = initialize(&root, "mock");
-        Self::open_session(root, request).await
-    }
-
-    /// Start the mock host with the scenario's workspace and storage locations.
-    async fn open_session(
-        root: tempfile::TempDir,
-        request: super::super::InitializeRequest,
-    ) -> Result<Self> {
         let service = service();
         service.open_session(1, request).await?;
         let registry = service.registry().await?;
@@ -290,28 +281,9 @@ impl ReviewFixture {
 
     /// Wait until no turn holds the session and the condition holds.
     async fn settled(&self, what: &str, condition: impl Fn(&Self) -> Result<bool>) -> Result<()> {
-        self.wait_until(what, true, condition).await
-    }
-
-    /// Wait until the condition holds while a held turn keeps the session busy.
-    async fn settled_while_running(
-        &self,
-        what: &str,
-        condition: impl Fn(&Self) -> Result<bool>,
-    ) -> Result<()> {
-        self.wait_until(what, false, condition).await
-    }
-
-    /// Wait until the condition holds, and also until no turn holds the session when `idle`.
-    async fn wait_until(
-        &self,
-        what: &str,
-        idle: bool,
-        condition: impl Fn(&Self) -> Result<bool>,
-    ) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
-                if (!idle || self.controller.coordinator.execution.available_permits() == 1)
+                if self.controller.coordinator.execution.available_permits() == 1
                     && condition(self)?
                 {
                     break Ok::<(), anyhow::Error>(());
@@ -887,107 +859,5 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
             );
         }
     }
-    fixture.finish().await
-}
-
-/// Keep the current amendment writable when saved directory settings refresh under Deny.
-#[tokio::test]
-async fn amendment_write_survives_settings_refresh_under_deny() -> Result<()> {
-    use crate::provider::mock_response::MockResponseCommand;
-    use crate::settings::{PortableSettings, SettingScope, SettingTarget, SettingsStore};
-    use forge_provider_api::testing::{TestPromptScript, TestPromptStep, TestPromptTerminal};
-
-    // A data root inside the workspace would grant the amendment ordinary repository access.
-    let storage = tempfile::tempdir()?;
-    let root = tempfile::tempdir()?;
-    crate::checks::configure_fixture(root.path());
-    let mut request = initialize(&root, "mock");
-    request.data_root = storage.path().display().to_string();
-    let fixture = ReviewFixture::open_session(root, request).await?;
-    let plan = fixture.plan_in_review().await?;
-    let session = fixture
-        .store()?
-        .load_session(&fixture.session_id)?
-        .context("missing session")?;
-    SettingsStore::open(&fixture.controller.data_root)?.patch(
-        SettingTarget {
-            scope: SettingScope::Session,
-            workspace: &session.workspace,
-            session: &fixture.session_id,
-        },
-        &PortableSettings {
-            access: Some(session.access),
-            ..Default::default()
-        },
-    )?;
-    let source = fixture.root.path().join("src/change.rs");
-    let amendment = crate::storage::state::directory(&fixture.controller.data_root)
-        .join("plan-workspaces")
-        .join(&fixture.session_id)
-        .join("amendments/1")
-        .join(&plan.id)
-        .join("files/src/change.rs");
-    let declaration = "/// Apply the requested behavior.\npub fn apply_change();\n";
-    fixture
-        .controller
-        .provider_handle()
-        .mock_response_control()
-        .context("mock controls missing")?
-        .dispatch(
-            &fixture.session_id,
-            MockResponseCommand::Script {
-                script: TestPromptScript {
-                    acceptance: Default::default(),
-                    steps: vec![
-                        TestPromptStep::FileWrite {
-                            path: source.display().to_string(),
-                            text: "pub fn apply_change() {}\n".into(),
-                        },
-                        TestPromptStep::FileWrite {
-                            path: amendment.display().to_string(),
-                            text: declaration.into(),
-                        },
-                        TestPromptStep::ToolCall {
-                            name: "plan_submit".into(),
-                            arguments: json!({"plan_id":plan.id,"reason":"Rename the callable."}),
-                        },
-                    ],
-                    terminal: TestPromptTerminal::Completed,
-                },
-            },
-        )
-        .await?;
-    fixture
-        .dispatch(
-            20,
-            "session.active.plan.accept",
-            json!({"plan_id":plan.id,"digest":plan.review_digest,
-                   "approval_mode":"deny","plan_compact":false}),
-        )
-        .await?;
-    let response = fixture.response(20).await?;
-    assert!(response.get("error").is_none(), "{response}");
-    fixture
-        .settled_while_running("implementation write", |fixture| {
-            let failed = fixture
-                .store()?
-                .latest_exchange(&fixture.session_id)?
-                .is_some_and(|exchange| exchange.state() == crate::exchange::ExchangeState::Failed);
-            let task = fixture.task()?;
-            Ok(failed
-                || (task.status() == crate::task::TaskStatus::Waiting
-                    && task.kind() == crate::task::TaskKind::Implement))
-        })
-        .await?;
-    assert_eq!(std::fs::read_to_string(amendment)?, declaration);
-    assert_eq!(
-        std::fs::read_to_string(source)?,
-        "pub fn apply_change() {}\n"
-    );
-    let submitted = fixture
-        .store()?
-        .load_plan(&plan.id)?
-        .context("missing plan")?;
-    assert_eq!(submitted.model_revision, 2);
     fixture.finish().await
 }

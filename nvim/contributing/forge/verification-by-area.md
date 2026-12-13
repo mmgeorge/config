@@ -21,7 +21,7 @@ On Windows, run `resolution::tests::` in `forge-shell` to check the names submit
 | Transcript folds | None | `harness::message_folds` |
 | Agent LSP tools | In `forge-tools`, run `every_semantic_tool_accepts_lua_selection` and `rename_tools_accept_lua_project_selection`. In `forge-harness`, run `tools::lsp::render::tests::workspace_listing_uses_paths_and_language_keys` | `workspace::lua_workspace_uses_configured_root_without_starting_server`, `root::marker_priority_matches_editor_configuration`, `semantic::mismatched_language_fails_before_document_requests`, `lsp::lua_project_selection_reaches_only_the_configured_server` |
 | Background generation | `compaction` and `commit_message::` in `forge` | `harness::background`, `commit_settings` |
-| Configuration controls | None | `picker::picker`, `settings::settings`, `commit_settings` |
+| Configuration controls | None | `picker`, `settings::settings`, `commit_settings` |
 | Provider registry | Run the registry and adapter selection tests with `cargo nextest run --cargo-profile dev --locked -p forge-providers --test catalog` | `client::provider_registry_config_reload` |
 | Host session routing | In `forge-harness-service`, run `--test service` for routing, initialization, settings, queue admission, cancellation, history, tasks and plan review. Run `cancellation::conversation_undo_rewinds_native_history_and_keeps_provider_session` for the undo receipt, native rewind and subsequent prompt. The `harness_broker_stdio` suite in `forge` checks lease conflict responses. | `harness::prompt_lifecycle` |
 | Harness tab labels | None | `harness::controller_native` |
@@ -59,8 +59,7 @@ For custom events, configure a fresh `MockProvider` with `session`, `child` or
 Use the public API of the crate that owns a lower-level invariant. Reserve
 private tests for cases where a public call cannot expose the defect, such
 as ordering between a journal write and publication to a second owner.
-The [Harness test review](test-audit/README.md) records the coverage and
-the reason for each exception.
+Explain the private invariant beside the test and why a public workflow cannot observe it.
 
 Use a plain temporary directory for ordinary broker and service workflows. For tests that need a committed worktree, use `forge_test_support::git_repository()`. The nextest `fixture-root` setup script ([`.config/fixture_root.nu`](../../rust/forge/.config/fixture_root.nu)) prepares one repository per run. Each test copies it without launching Git. Keep the session data root outside the copied worktree.
 

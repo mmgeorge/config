@@ -1,6 +1,7 @@
 mod activity;
 pub use forge_check_adapters as adapter;
 pub(crate) use forge_check_adapters::LiveCheckOutput;
+pub use forge_checks::explicit::{Builtin, Definition};
 pub(crate) use forge_checks::{ChangeInventory, CheckOverrides};
 pub use forge_checks::{
     CheckApplicability, CheckCategory, CheckConfig, CheckDefinition, CheckInput, CheckInputMap,
@@ -10,7 +11,7 @@ pub use forge_checks::{
 };
 use forge_checks::{applicability, config, invocation};
 mod effective;
-pub(crate) use effective::load_effective;
+pub(crate) use effective::{in_memory, load_effective};
 mod automatic;
 pub(crate) use forge_exchange::checks::completion;
 mod discovery;

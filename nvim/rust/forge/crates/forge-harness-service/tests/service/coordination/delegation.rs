@@ -5,6 +5,54 @@ use crate::descriptor;
 use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
 use forge_test::provider::{EventFixtureProvider, call_tool, native_result};
 
+/// The provider reports a usable checkpoint but refuses to copy its conversation.
+#[tokio::test]
+async fn failed_native_copy_does_not_admit_a_fresh_child() -> Result<()> {
+    use forge_provider_api::{CheckpointId, ForkSource, TurnResult};
+
+    let providers = crate::MockProvider::default();
+    let native = EventFixtureProvider::new(descriptor(), |request, _, start, _| async move {
+        start.observed(1).await?;
+        Ok(TurnResult::new(
+            TurnOutcome::Completed {
+                stop_reason: TurnCompletionReason::Normal,
+            },
+            2,
+            None,
+            request.input_coverage(),
+            Vec::new(),
+            Some(CheckpointId::new("first-checkpoint").unwrap()),
+        )
+        .expect("one accepted input"))
+    });
+    providers.session(crate::with_models(native.clone())?);
+    let mut test = open(Test::new().provider(providers), 1).await?;
+    let prompt = test.submit("Inspect first").await?;
+    assert_eq!(
+        test.settled(&prompt).await?.state(),
+        ExchangeState::Complete
+    );
+    let failure = test
+        .client
+        .call(Some(&test.session), START, assignment("cannot-copy"))
+        .await
+        .expect_err("copy failure was ignored");
+    assert!(
+        format!("{failure:#}").contains("agent_rejected"),
+        "{failure:#}"
+    );
+    let forks = native.take_forks();
+    let [fork] = forks.as_slice() else {
+        anyhow::bail!("expected one native copy request, got {forks:?}");
+    };
+    let ForkSource::Checkpoint { checkpoint, .. } = &fork.source else {
+        anyhow::bail!("expected a settled checkpoint, got {:?}", fork.source);
+    };
+    assert_eq!(checkpoint.as_str(), "first-checkpoint");
+    assert!(test.store.list_agent_task(&test.session)?.is_empty());
+    test.shutdown().await
+}
+
 #[tokio::test]
 async fn model_delegation_reports_each_interrupted_child_once() -> Result<()> {
     let providers = crate::MockProvider::default();
@@ -124,6 +172,80 @@ async fn root_failure_collects_a_running_child_without_a_synthesis_turn() -> Res
     assert!(tasks[0].completed_at_ms.is_some(), "{tasks:?}");
     assert!(!tasks[0].parent_reported);
     assert_eq!(tasks[0].parent_exchange_id, parent.id);
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn child_spawn_access_rechecks_authority_after_preparation() -> Result<()> {
+    let state = TestState::new()?;
+    let profiles = state.path().join(".rulesync/subagents");
+    std::fs::create_dir_all(&profiles)?;
+    let profile = profiles.join("writer.md");
+    let mut test = open(Test::new().state(state), 1).await?;
+    let mut access = test.client.state(&test.session).await?["session"]["access"].clone();
+    access["read_access"] = json!("workspace");
+    access["write_access"] = json!("workspace");
+    test.client
+        .call(
+            Some(&test.session),
+            "session.active.configure",
+            json!({"access":access}),
+        )
+        .await?;
+
+    const WRITER: &str = "---\nname: writer\nforge:\n  write_access: write\n---\nFix it.\n";
+    const READER: &str = "---\nname: writer\nforge:\n  write_access: read\n---\nInspect only.\n";
+    let request =
+        |operation: &str| json!({"operation_id":operation,"profile":"writer","text":"Fix it."});
+    for operation in ["downgrade", "remove", "unchanged"] {
+        let (catalog, _) = forge_test::provider::held_provider(descriptor());
+        let (child, mut turns) = forge_test::provider::held_provider(descriptor());
+        test.providers.child_with_catalog(
+            crate::with_models(catalog.clone())?,
+            crate::with_models(child)?,
+        );
+        std::fs::write(&profile, WRITER)?;
+        // The child resolves its model after selecting the profile and before reserving a slot.
+        let path = profile.clone();
+        catalog.with_model_list_answer(move || {
+            if operation == "downgrade" {
+                std::fs::write(&path, READER).unwrap();
+            } else if operation == "remove" {
+                std::fs::remove_file(&path).unwrap();
+            }
+            async { Ok(()) }
+        });
+        let result = test
+            .client
+            .call(Some(&test.session), START, request(operation))
+            .await;
+        if operation == "unchanged" {
+            result?;
+            turns
+                .recv()
+                .await
+                .context("missing writer")?
+                .finish(TurnOutcome::Completed {
+                    stop_reason: TurnCompletionReason::Normal,
+                })?;
+            assert_eq!(
+                wait_for_children(&test.store, &test.session, 1).await?[0].state,
+                ExchangeState::Complete
+            );
+            continue;
+        }
+        let failure = result.expect_err("admitted child with stale write authority");
+        assert!(
+            format!("{failure:#}").contains("agent_rejected"),
+            "{failure:#}"
+        );
+        if operation == "downgrade" {
+            assert_eq!(std::fs::read_to_string(&profile)?, READER);
+        } else {
+            assert!(!profile.try_exists()?);
+        }
+        assert!(test.store.list_agent_task(&test.session)?.is_empty());
+    }
     test.shutdown().await
 }
 

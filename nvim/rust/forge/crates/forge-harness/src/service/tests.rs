@@ -13,6 +13,7 @@ mod task_state;
 
 use super::*;
 use bootstrap::{initialize, service};
+use forge_test::response_for;
 
 /// Deliver direct request document changes through the idle session publisher.
 #[tokio::test]
@@ -78,138 +79,6 @@ async fn direct_document_changes_share_the_idle_session_batch() -> Result<()> {
 
     tokio::time::resume();
     service.shutdown(Duration::from_secs(5)).await
-}
-
-#[tokio::test]
-async fn lsp_callbacks_enforce_session_and_request_ownership() -> Result<()> {
-    async fn callback(
-        service: &SessionFixture,
-        session_id: &str,
-        request: Request,
-        sink: &MessageSender,
-        output: &mut forge_protocol::outbound::MessageReceiver,
-    ) -> Result<Value> {
-        let envelope = json!({"id":request.id,"method":request.method,
-            "params":request.params,"session_id":session_id});
-        service
-            .dispatch(Some(session_id.into()), request, sink)
-            .await?;
-        let response: Value = serde_json::from_slice(
-            output
-                .recv()
-                .await?
-                .context("LSP callback response missing")?
-                .bytes(),
-        )?;
-        assert_eq!(response["id"], envelope["id"]);
-        assert!(response.get("error").is_none(), "{response}");
-        Ok(response["result"].clone())
-    }
-
-    let fixture = tempfile::tempdir()?;
-    let source = "pub fn callback_source() {}\n";
-    let path = fixture.path().join("source.rs");
-    std::fs::write(&path, source)?;
-    let service = service();
-    let opened = service
-        .open_session(1, initialize(&fixture, "mock"))
-        .await?;
-    let session_id = opened.result().unwrap()["session"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let registry = service.registry().await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    registry.runtime.lsp.attach(sink.clone());
-    registry.runtime.lsp.set_enabled(&session_id, true);
-    let policy = Arc::new(
-        crate::permissions::matcher::CompiledPermissionDocument::compile(
-            crate::permissions::document::default_permission_document(),
-            fixture.path(),
-        ),
-    );
-    let (scope, lease) = registry.runtime.lsp.scope(
-        session_id.clone(),
-        "callback-interaction".into(),
-        registry.initialize.data_root.clone().into(),
-        fixture.path().into(),
-        policy,
-        tokio::sync::watch::channel(false).1,
-    );
-    let work = tokio::spawn(async move {
-        scope
-            .invoke(
-                "lsp_context",
-                json!({"path":"source.rs","line":1,"column":1}),
-            )
-            .await
-    });
-    let event: Value = serde_json::from_slice(
-        output
-            .recv()
-            .await?
-            .context("LSP editor request missing")?
-            .bytes(),
-    )?;
-    let editor_request_id = event["payload"]["id"]
-        .as_str()
-        .context("LSP editor identity missing")?;
-    let authorization = Request {
-        id: 2,
-        method: "session.active.lsp.authorize".into(),
-        params: json!({"id":editor_request_id,"paths":[path]}),
-    };
-    assert!(
-        service
-            .dispatch(
-                Some("unrelated-session".into()),
-                authorization.clone(),
-                &sink
-            )
-            .await
-            .is_err()
-    );
-    let authorized = callback(&service, &session_id, authorization, &sink, &mut output).await?;
-    assert_eq!(authorized[path.to_string_lossy().as_ref()], true);
-    let analyzed = callback(
-        &service,
-        &session_id,
-        Request {
-            id: 3,
-            method: "session.active.lsp.analyze".into(),
-            params: json!({"id":editor_request_id,"path":path,"source":source}),
-        },
-        &sink,
-        &mut output,
-    )
-    .await?;
-    assert!(
-        analyzed["declarations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|declaration| declaration["name"] == "callback_source")
-    );
-    let response = Request {
-        id: 4,
-        method: "session.active.lsp.respond".into(),
-        params: json!({"id":editor_request_id,"result":{"rows":[{"path":path,
-            "line":1,"column":8,"text":"pub fn callback_source()","modified":false}],"source":"buffer"}}),
-    };
-    assert_eq!(
-        callback(&service, &session_id, response.clone(), &sink, &mut output).await?["accepted"],
-        true
-    );
-    assert!(work.await??.contains("callback_source"));
-    assert!(
-        service
-            .dispatch(Some(session_id), response, &sink)
-            .await
-            .is_err()
-    );
-    drop(lease);
-    service.shutdown(Duration::from_secs(2)).await?;
-    Ok(())
 }
 
 /// Reject server catalog details addressed to a different or retired binding.
@@ -386,18 +255,4 @@ async fn context_inspection_server_catalog_requires_sampled_binding() -> Result<
     assert_eq!(detail_count.load(Ordering::Acquire), 3);
     service.shutdown(Duration::from_secs(1)).await?;
     Ok(())
-}
-
-/// Read one response for `id` from a sink, skipping interleaved events.
-async fn response_for(
-    output: &mut forge_protocol::outbound::MessageReceiver,
-    id: u64,
-) -> Result<Value> {
-    loop {
-        let frame = output.recv().await?.context("response stream closed")?;
-        let message: Value = serde_json::from_slice(frame.bytes())?;
-        if message["id"] == id {
-            return Ok(message);
-        }
-    }
 }

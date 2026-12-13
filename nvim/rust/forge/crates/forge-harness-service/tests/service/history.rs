@@ -44,9 +44,8 @@ async fn startup_and_resume_keep_the_session_already_opened_by_services() -> Res
 async fn forks_before_the_first_completed_turn_start_fresh() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
     let client = &mut test.client;
-    let session = &test.session;
+    let session = test.session.as_str();
     let store = &test.store;
-    let session = session.as_str();
     let hold = client.hold_turn(session).await?;
     let mut source = session.to_owned();
     for _ in 0..2 {
@@ -79,9 +78,8 @@ async fn forks_before_the_first_completed_turn_start_fresh() -> Result<()> {
 async fn undo_releases_automatic_names_and_preserves_chosen_names() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
     let client = &mut test.client;
-    let session = &test.session;
+    let session = test.session.as_str();
     let store = &test.store;
-    let session = session.as_str();
     let name = || -> Result<String> {
         Ok(store
             .load_session(session)?
@@ -117,35 +115,11 @@ async fn undo_releases_automatic_names_and_preserves_chosen_names() -> Result<()
 async fn stop_requires_an_explicit_resume_and_keeps_queued_text_in_recall_only() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
     let client = &mut test.client;
-    let session = &test.session;
+    let session = test.session.as_str();
     let store = &test.store;
-    let session = session.as_str();
     client.hold_turn(session).await?;
-    let queue = client
-        .call(Some(session), "session.active.input.get", json!({}))
-        .await?;
-    client
-        .call(
-            Some(session),
-            "session.active.input.apply",
-            json!({
-                "id":"queued","control_revision":queue["control_revision"],
-                "action":{"kind":"submit","message":{
-                    "id":"queued","text":"Keep this queued","intent":"queue","attachments":[]
-                }}
-            }),
-        )
-        .await?;
-    let queue = client
-        .call(Some(session), "session.active.input.get", json!({}))
-        .await?;
-    assert!(
-        queue["messages"]
-            .as_array()
-            .context("missing queue")?
-            .iter()
-            .any(|input| input["id"] == "queued")
-    );
+    let queue = client.queue(session, "queued", "Keep this queued").await?;
+    assert!(queue["messages"].as_array().context("missing queue")?.iter().any(|input| input["id"] == "queued"));
     let stopped = client
         .call(Some(session), "session.active.stop", json!({}))
         .await?;
@@ -156,8 +130,7 @@ async fn stop_requires_an_explicit_resume_and_keeps_queued_text_in_recall_only()
     let exchanges = store.list_exchange(session)?;
     assert_eq!(exchanges.len(), 1);
     assert_eq!(exchanges[0].state(), ExchangeState::Cancelled);
-    client
-        .request(Some(session), "session.active.state.get", json!({}))
+    client.state(session)
         .await
         .expect_err("a late read must not reopen a stopped session");
     let listed = client
@@ -206,14 +179,10 @@ async fn stop_requires_an_explicit_resume_and_keeps_queued_text_in_recall_only()
 async fn conversation_undo_can_target_the_running_turn_or_its_predecessor() -> Result<()> {
     for target in [0, 1] {
         let mut test = forge_test::Test::new().await?;
+        test.chat("A settled exchange").await?;
         let client = &mut test.client;
-        let session = &test.session;
+        let session = test.session.as_str();
         let store = &test.store;
-        let session = session.as_str();
-        client
-            .submit(session, "first", "A settled exchange")
-            .await?;
-        settled(store, session, 1).await?;
         client.hold_turn(session).await?;
         client
             .call(Some(session), "session.active.exchange.recovery", json!({}))
@@ -242,14 +211,10 @@ async fn conversation_undo_can_target_the_running_turn_or_its_predecessor() -> R
 #[tokio::test]
 async fn continue_without_a_workflow_rejects_the_latest_exchange() -> Result<()> {
     let mut test = forge_test::Test::new().await?;
-    let client = &mut test.client;
+    test.chat("An ordinary prompt").await?;
     let session = &test.session;
     let store = &test.store;
-    client
-        .submit(session, "ordinary", "An ordinary prompt")
-        .await?;
-    settled(store, session, 1).await?;
-    let result = client
+    let result = test.client
         .request(
             Some(session),
             "session.active.question.continue",

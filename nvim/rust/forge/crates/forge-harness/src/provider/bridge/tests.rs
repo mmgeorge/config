@@ -87,7 +87,6 @@ struct BridgeFixtureProvider {
             forge_provider_api::SessionHistory,
         )>,
     >,
-    open_instructions: Mutex<Vec<String>>,
     open_models: Mutex<Vec<Option<String>>>,
     input_failure: Mutex<Option<ProviderError>>,
     open_thread_override: Mutex<Option<forge_provider_api::ThreadId>>,
@@ -110,8 +109,6 @@ struct BridgeFixtureProvider {
     fork_started: tokio::sync::Notify,
     compact_watermark: std::sync::atomic::AtomicU64,
     compact_started: tokio::sync::Notify,
-    accept_input: std::sync::atomic::AtomicBool,
-    accepted_context: Mutex<Vec<forge_provider_api::forge::TurnContext>>,
 }
 
 impl BridgeFixtureProvider {
@@ -143,7 +140,6 @@ impl BridgeFixtureProvider {
             open_failure: Mutex::new(None),
             open_persistent_failure: Mutex::new(None),
             open_attempts: Mutex::new(Vec::new()),
-            open_instructions: Mutex::new(Vec::new()),
             open_models: Mutex::new(Vec::new()),
             input_failure: Mutex::new(None),
             open_thread_override: Mutex::new(None),
@@ -155,8 +151,6 @@ impl BridgeFixtureProvider {
             fork_started: tokio::sync::Notify::new(),
             compact_watermark: std::sync::atomic::AtomicU64::new(0),
             compact_started: tokio::sync::Notify::new(),
-            accept_input: std::sync::atomic::AtomicBool::new(false),
-            accepted_context: Mutex::new(Vec::new()),
         })
     }
 
@@ -323,10 +317,6 @@ impl NativeProvider for BridgeFixtureProvider {
             });
         }
         operation.check_admission(ProviderOperation::ThreadOpen)?;
-        self.open_instructions
-            .lock()
-            .unwrap()
-            .push(request.system_instructions.clone());
         self.open_models
             .lock()
             .unwrap()
@@ -525,20 +515,11 @@ impl NativeProvider for BridgeFixtureProvider {
         &self,
         operation: forge_provider_api::OperationContext,
         _: &BindingId,
-        request: forge_provider_api::PromptRequest,
+        _: forge_provider_api::PromptRequest,
     ) -> Result<forge_provider_api::InputAcceptance, ProviderError> {
         operation.check_admission(ProviderOperation::TurnStart)?;
         if let Some(error) = self.input_failure.lock().unwrap().clone() {
             return Err(error);
-        }
-        if self.accept_input.load(Ordering::Acquire) {
-            self.accepted_context
-                .lock()
-                .unwrap()
-                .push(request.context.clone());
-            return Ok(forge_provider_api::InputAcceptance {
-                submission_id: request.submission_id,
-            });
         }
         Err(provider_failure(
             ProviderOperation::TurnStart,
@@ -930,62 +911,6 @@ async fn rejection_releases_only_input_proven_unsent() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Deliver each context section once per change, keep rejected sections pending, and deliver
-/// everything again after history may have lost it.
-#[tokio::test]
-async fn accepted_turns_deliver_each_context_section_once_per_change() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let native = BridgeFixtureProvider::new(false);
-    native.accept_input.store(true, Ordering::Release);
-    let bridge = bridge(root.path(), native.clone()).await?;
-    let store = super::super::submission::SubmissionStore::open(
-        root.path(),
-        Arc::new(crate::trace::open(root.path())?),
-    )?;
-    let owner = provider_request(root.path()).owner()?;
-    let start = async |exchange: &str, approval: crate::session::ApprovalMode| {
-        let mut request = provider_request(root.path());
-        request.approval_mode = approval;
-        request.submission = Some(store.prepare(
-            &request,
-            forge_test::provider::catalog().nonselectable_id().unwrap(),
-        )?);
-        let scope = admit_turn_start(root.path(), &request, &bridge.descriptor().kind, exchange)?;
-        bridge.turn_start(request, scope).await?;
-        Ok::<_, anyhow::Error>(())
-    };
-    // Report which standing sections, permissions then task, one accepted turn delivered.
-    let sections = |index: usize| {
-        let context = native.accepted_context.lock().unwrap()[index].clone();
-        (context.permissions.is_some(), context.task.is_some())
-    };
-    let ask = crate::session::ApprovalMode::Ask;
-    let allow = crate::session::ApprovalMode::Allow;
-    start("first", ask).await?;
-    assert_eq!(sections(0), (true, true));
-    let open = native.open_instructions.lock().unwrap()[0].clone();
-    assert!(
-        open.contains("## Forge context") && !open.contains("Tool approval:"),
-        "open-time instructions explain the protocol and hold no changeable settings"
-    );
-    start("unchanged", ask).await?;
-    assert_eq!(sections(1), (false, false));
-    *native.input_failure.lock().unwrap() = Some(provider_failure(
-        ProviderOperation::TurnStart,
-        ProviderFailureKind::Rejected,
-    ));
-    assert!(start("rejected", allow).await.is_err());
-    native.input_failure.lock().unwrap().take();
-    start("retried", allow).await?;
-    assert_eq!(sections(2), (true, false));
-    // Compaction, rewind, and retraction clear the binding's record through this method.
-    bridge.session(owner.clone()).await.clear_context();
-    start("after-compaction", allow).await?;
-    assert_eq!(sections(3), (true, true));
-    bridge.shutdown().await?;
-    Ok(())
-}
-
 #[tokio::test]
 async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> anyhow::Result<()> {
     use crate::permissions::document::{CATEGORY_TOOL, PermissionDecision};
@@ -1171,7 +1096,6 @@ async fn provider_error_message_active_writer_conflict_releases_resume() -> anyh
             failure,
             message.map(str::to_owned),
         ));
-        native.accept_input.store(true, Ordering::Release);
         let bridge = bridge(root.path(), native.clone()).await?;
         let mut request = provider_request(root.path());
         request.provider_session_id = Some("fixture-thread".to_owned().try_into()?);
@@ -1201,7 +1125,6 @@ async fn provider_error_message_active_writer_conflict_releases_resume() -> anyh
         assert_ne!(attempts[0].0, attempts[1].0);
         assert_eq!(attempts[0].2, history);
         assert_eq!(attempts[1].2, history);
-        assert!(native.accepted_context.lock().unwrap().is_empty());
         assert_eq!(native.terminal_calls.load(Ordering::Acquire), 0);
     }
     Ok(())

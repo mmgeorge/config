@@ -7,20 +7,15 @@ mod pending;
 mod preferences;
 mod prompts;
 mod schema;
+mod snapshots;
 mod transcript;
 
 use anyhow::Result;
 use rusqlite::Connection;
 
 /// Create a disposable history store with the same foreign keys as a writable owner.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "each case owns an isolated in-memory history"
-)]
 fn database(sessions: &[&str]) -> Result<Connection> {
-    let mut connection = Connection::open_in_memory()?;
-    connection.pragma_update(None, "foreign_keys", true)?;
-    forge_harness_storage::schema::initialize_current(&mut connection)?;
+    let connection = forge_harness_storage::database::in_memory()?;
     for session in sessions {
         connection.execute(
             "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,

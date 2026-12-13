@@ -27,6 +27,50 @@ pub(crate) struct SkillResource {
     pub(crate) user_invocable: bool,
 }
 
+impl SkillResource {
+    pub(crate) fn parse(
+        source: &Path,
+        text: &str,
+        scope: Option<ResourceScope>,
+        namespace: &str,
+    ) -> Result<Self> {
+        let text = text.replace("\r\n", "\n");
+        let body = text
+            .strip_prefix("---\n")
+            .with_context(|| format!("skill frontmatter missing: {}", source.display()))?;
+        let (header, _) = body
+            .split_once("\n---")
+            .context("skill frontmatter closing delimiter missing")?;
+        let metadata: SkillMetadata = serde_yaml_ng::from_str(header)
+            .with_context(|| format!("skill frontmatter invalid: {}", source.display()))?;
+        ensure!(
+            !metadata.name.is_empty()
+                && metadata.name.chars().all(
+                    |character| character.is_ascii_alphanumeric() || "-_.:".contains(character)
+                ),
+            "skill name is invalid"
+        );
+        let identity = source.to_string_lossy().replace('\\', "/");
+        let identity = if cfg!(windows) {
+            identity.to_lowercase()
+        } else {
+            identity
+        };
+        Ok(Self {
+            id: format!(
+                "{namespace}:{}",
+                hex::encode(Sha256::digest(identity.as_bytes()))
+            ),
+            name: metadata.name,
+            description: metadata.description,
+            source: source.display().to_string(),
+            scope,
+            targets: metadata.targets,
+            user_invocable: metadata.user_invocable,
+        })
+    }
+}
+
 #[derive(Deserialize)]
 struct SkillMetadata {
     name: String,
@@ -361,43 +405,8 @@ impl ResourceCatalog {
             let source = directory.join("SKILL.md");
             if source.is_file() {
                 let text = std::fs::read_to_string(&source)?;
-                let text = text.replace("\r\n", "\n");
-                let body = text
-                    .strip_prefix("---\n")
-                    .with_context(|| format!("skill frontmatter missing: {}", source.display()))?;
-                let (header, _) = body
-                    .split_once("\n---")
-                    .context("skill frontmatter closing delimiter missing")?;
-                let metadata: SkillMetadata = serde_yaml_ng::from_str(header)
-                    .with_context(|| format!("skill frontmatter invalid: {}", source.display()))?;
-                ensure!(
-                    !metadata.name.is_empty()
-                        && metadata
-                            .name
-                            .chars()
-                            .all(|character| character.is_ascii_alphanumeric()
-                                || "-_.:".contains(character)),
-                    "skill name is invalid"
-                );
                 let source = dunce::canonicalize(source)?;
-                let identity = source.to_string_lossy().replace('\\', "/");
-                let identity = if cfg!(windows) {
-                    identity.to_lowercase()
-                } else {
-                    identity
-                };
-                resource.push(SkillResource {
-                    id: format!(
-                        "{namespace}:{}",
-                        hex::encode(Sha256::digest(identity.as_bytes()))
-                    ),
-                    name: metadata.name,
-                    description: metadata.description,
-                    source: source.display().to_string(),
-                    scope,
-                    targets: metadata.targets,
-                    user_invocable: metadata.user_invocable,
-                });
+                resource.push(SkillResource::parse(&source, &text, scope, namespace)?);
             } else {
                 for entry in std::fs::read_dir(directory)? {
                     let path = entry?.path();

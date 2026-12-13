@@ -345,6 +345,19 @@ impl ScopeBinding for Selector {
 }
 
 impl Definition {
+    /// Create a builtin with the same defaults and validation as a project definition.
+    pub fn for_builtin(name: impl Into<String>, builtin: Builtin) -> Result<Self> {
+        Self::try_from(RawDefinition {
+            name: name.into(),
+            serial_group: None,
+            directory: None,
+            before: Vec::new(),
+            _legacy_ignore: None,
+            command: None,
+            builtin: Some(builtin),
+        })
+    }
+
     /// Iterate over validated setup steps in authored order.
     pub fn before(&self) -> impl ExactSizeIterator<Item = (&[String], &str)> {
         self.before.iter().map(|step| {

@@ -480,6 +480,32 @@ impl ConfigSnapshot {
         workspace: &Path,
         definitions: &[super::explicit::Definition],
     ) -> Result<Self> {
+        Self::capture(definitions, || {
+            let mut helpers = BTreeMap::new();
+            let directory = checks_directory(workspace)?;
+            collect_helpers(&directory, &directory.join("checks"), &mut helpers)?;
+            Ok(helpers)
+        })
+    }
+
+    /// Build a catalog with no managed helper files and no workspace discovery.
+    pub fn in_memory(definitions: &[super::explicit::Definition]) -> Result<Self> {
+        // Individually validated definitions did not pass through the document loader.
+        let mut names = BTreeSet::new();
+        for definition in definitions {
+            ensure!(
+                names.insert(definition.name()),
+                "duplicate check name: {}",
+                definition.name()
+            );
+        }
+        Self::capture(definitions, || Ok(BTreeMap::new()))
+    }
+
+    fn capture(
+        definitions: &[super::explicit::Definition],
+        read_helpers: impl FnOnce() -> Result<BTreeMap<String, String>>,
+    ) -> Result<Self> {
         let explicit = definitions.to_vec();
         let mut definitions: Vec<_> = explicit
             .iter()
@@ -491,9 +517,7 @@ impl ConfigSnapshot {
             version: 2,
             definitions,
         };
-        let mut helper_digest = BTreeMap::new();
-        let directory = checks_directory(workspace)?;
-        collect_helpers(&directory, &directory.join("checks"), &mut helper_digest)?;
+        let helper_digest = read_helpers()?;
         let digest = digest(&serde_json::to_vec(&(&explicit, &helper_digest))?);
         Ok(Self {
             digest,

@@ -1545,3 +1545,32 @@ Terminal inventories arrive through normalized provider events. Check catalog vi
 Picker `on_dispose` releases owned subscriptions on every close, including confirmation and silent replacement. `on_close(resume, reason)` remains the optional user-workflow callback; `reason` is `"user"` only for the user's own close key and `"programmatic"` for every other close, including replacement by `Picker.open`, so an owner can tell a dismissal from a displacement. `Picker.when_idle` runs a callback once no picker is open.
 
 LSP requests observe cancellation, scope lease release, and tool-selection revisions through watch notifications. Structural analysis also observes the pending request lifetime, so dropping an editor request cancels its analysis without a periodic map lookup. Check workers consume the owner's cancellation stream and publish output only after new bytes arrive; the existing output coalescing delay does not wake or rewrite idle progress.
+
+## Embedded resources
+
+`Harness::in_memory()` builds an immutable resource snapshot from caller-supplied
+documents, check definitions and permission rules. It owns no native runtime,
+workspace directory, lease or history database. Use `checks()` for the effective
+check configuration, `profiles()` for child selection and `session(&descriptor)`
+to resolve skills for a provider's resource target.
+
+```rust
+let harness = forge_harness::Harness::in_memory()
+    .skill("review", "Review the change.")
+    .skill_file("review", "scripts/check.py", "print('ok')")
+    .build()?;
+let session = harness.session(&descriptor)?;
+let prompt = session.expand_prompt("$review Inspect the changes")?;
+```
+
+The embedded and disk-backed paths share skill parsing, selection, prompt
+expansion, command analysis and grant evaluation. The embedded catalog resolves
+only declared paths. Its synthetic paths are for policy decisions and must
+never be passed to an OS process. The live host retains filesystem discovery,
+canonicalization, directory rules, invocation lifetimes and user approvals.
+
+For assertions about persisted entities use the broker's typed `SqliteStore`
+interface. A test client opens its own read-only handle. For standalone
+history operations, `forge_harness_storage::database::in_memory()` initializes
+one SQLite connection with the history schema. File objects, state leases and
+reopening across owners still require a disposable root.

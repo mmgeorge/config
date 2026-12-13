@@ -5,6 +5,10 @@ use forge_provider_api::{ProviderFailureKind, testing::TestPromptTerminal};
 use forge_test::provider::step;
 const COMMAND: &str = "session.active.command.apply";
 const ACCEPT: &str = "session.active.plan.accept";
+fn plan_workspace(state: &forge_test::TestState, session: &str) -> std::path::PathBuf {
+    forge_harness_storage::state::directory(&state.path().join("data")).join("plan-workspaces").join(session)
+}
+
 async fn accept(client: &mut Client, session: &str, plan: &PlanRecord) -> Result<()> {
     client.call(Some(session),ACCEPT,json!({
         "plan_id":plan.id,"digest":plan.review_digest,"approval_mode":"allow","plan_compact":false
@@ -34,7 +38,7 @@ async fn answer(client: &mut Client, session: &str, plan: &PlanRecord) -> Result
 
 #[tokio::test]
 async fn a_stale_acceptance_reports_the_conflict_and_withdraws_questions() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = Test::new().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
@@ -94,7 +98,7 @@ async fn acceptance_keeps_a_pause_set_during_review() -> Result<()> {
 }
 
 async fn check_paused_acceptance(before: bool) -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = Test::new().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
@@ -201,14 +205,12 @@ async fn failed_draft_retries_and_review_survives_idle_stop_and_restart() -> Res
 
 #[tokio::test]
 async fn cancelled_plan_reopens_with_unsubmitted_draft_text() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = Test::new().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
     let client = &mut test.client;
-    let workspace = forge_harness_storage::state::directory(&test.state.path().join("data"))
-        .join("plan-workspaces")
-        .join(session);
+    let workspace = plan_workspace(&test.state, session);
     let overview = workspace.join(&plan.id).join("docs/overview.md");
     let draft = format!(
         "{}\n## Follow-up\n\nKeep the note.\n",
@@ -260,7 +262,7 @@ async fn revision_delivers_drift_annotations_skills_and_sources_to_the_planner()
     )?;
     std::fs::write(root.path().join("review-source.txt"), "Selected evidence")?;
     std::fs::write(root.path().join("replacement.txt"), "Replacement evidence")?;
-    let mut test = forge_test::Test::new().state(root).await?;
+    let mut test = Test::new().state(root).await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
 
@@ -298,11 +300,9 @@ async fn revision_delivers_drift_annotations_skills_and_sources_to_the_planner()
 }
 
 #[tokio::test]
-async fn delegated_implementation_reuses_the_worker_and_accepted_snapshot() -> Result<()> {
-    use super::super::coordination::wait_for_children;
-
-    let mut test = forge_test::Test::new().await?;
-    let plan = submit_plan(&mut test).await?;
+async fn implementor_cannot_start_before_acceptance() -> Result<()> {
+    let mut test = Test::new().await?;
+    submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
     let client = &mut test.client;
@@ -314,18 +314,33 @@ async fn delegated_implementation_reuses_the_worker_and_accepted_snapshot() -> R
             json!({"subagent_tools":true}),
         )
         .await?;
-    let assignment =
-        json!({"profile":"plan-implementor","text":"Inspect the proposed declaration."});
+    let assignment = implementor_assignment();
     let denied = client
-        .request(owner, "session.active.agent.start", assignment.clone())
+        .request(owner, "session.active.agent.start", assignment)
         .await?;
     assert!(denied.get("error").is_some(), "{denied}");
     assert!(store.list_agent_task(session)?.is_empty());
+    test.shutdown().await
+}
+
+fn implementor_assignment() -> Value {
+    json!({"profile":"plan-implementor","text":"Inspect the proposed declaration."})
+}
+
+#[tokio::test]
+async fn delegated_implementation_reuses_the_worker_and_accepted_snapshot() -> Result<()> {
+    use super::super::coordination::wait_for_children;
+    let mut test = Test::new().await?;
+    let plan = submit_plan(&mut test).await?;
+    let session = &test.session;
+    let store = &test.store;
+    let client = &mut test.client;
+    client.call(Some(session), "session.active.configure", json!({"subagent_tools":true})).await?;
     let mut children = test.providers.hold_children();
     client
         .provider(session)
         .turn([
-            step::tool("agent_spawn", assignment),
+            step::tool("agent_spawn", implementor_assignment()),
             step::tool(
                 "agent_followup",
                 json!({"target":"/root/plan-implementor-1","message":"Identify the planned test."}),
@@ -365,14 +380,12 @@ async fn delegated_implementation_reuses_the_worker_and_accepted_snapshot() -> R
 
 #[tokio::test]
 async fn planner_submits_an_uncaptured_workspace_with_wildcard_exports() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = Test::new().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
     let client = &mut test.client;
-    let workspace = forge_harness_storage::state::directory(&test.state.path().join("data"))
-        .join("plan-workspaces")
-        .join(session)
+    let workspace = plan_workspace(&test.state, session)
         .join(&plan.id);
     client.provider(session).turn([
         step::write_file(workspace.join("files/Cargo.toml"), "[workspace]\nmembers = []\n"),
@@ -408,7 +421,7 @@ async fn manual_acceptance_waits_for_revision_close() -> Result<()> {
 async fn revised_plan(automatic: bool) -> Result<()> {
     let mode = if automatic { "deny" } else { "allow" };
 
-    let mut test = forge_test::Test::new().await?;
+    let mut test = Test::new().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
@@ -428,9 +441,7 @@ async fn revised_plan(automatic: bool) -> Result<()> {
         PlanState::AwaitingReview
     );
     assert_eq!(store.list_exchange(session)?.len(), 1);
-    let workspace = forge_harness_storage::state::directory(&test.state.path().join("data"))
-        .join("plan-workspaces")
-        .join(session)
+    let workspace = plan_workspace(&test.state, session)
         .join(&plan.id);
     client.provider(session).turn([
         step::write_file(workspace.join("docs/overview.md"), "# Rename the callable\n\n## Objective\nRename the callable.\n\n## Design\nApply the rename at its owning boundary.\n"),
@@ -513,7 +524,7 @@ async fn rejecting_an_amendment_restarts_the_original_contract() -> Result<()> {
     amendment(Decision::Rejected).await
 }
 async fn amendment(decision: Decision) -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = Test::new().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
@@ -641,7 +652,7 @@ async fn amendment(decision: Decision) -> Result<()> {
 
 #[tokio::test]
 async fn resubmission_refreshes_changed_sources_without_reviving_deleted_proposals() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = Test::new().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
@@ -667,9 +678,7 @@ async fn resubmission_refreshes_changed_sources_without_reviving_deleted_proposa
         .await?;
     client.call(Some(session),COMMAND,json!({"action":"request_changes","operation_id":"revise","plan_id":plan.id,"comment":"Resubmit the draft."})).await?;
     client.wait(session, "captured").await?;
-    let proposals = forge_harness_storage::state::directory(&test.state.path().join("data"))
-        .join("plan-workspaces")
-        .join(session)
+    let proposals = plan_workspace(&test.state, session)
         .join(&plan.id)
         .join("files");
     let proposed = "/// Existing callable.\npub fn existing();\n/// Add a callable.\npub fn added();\nAlgorithm\n  return true\n";
@@ -713,7 +722,7 @@ async fn automatic_acceptance_requests_revision_for_a_saved_comment() -> Result<
 }
 
 async fn check_commented_acceptance(automatic: bool) -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = Test::new().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
@@ -780,7 +789,7 @@ async fn check_commented_acceptance(automatic: bool) -> Result<()> {
 
 #[tokio::test]
 async fn undo_preserves_a_review_until_the_plan_start_is_removed() -> Result<()> {
-    let mut test = forge_test::Test::new().await?;
+    let mut test = Test::new().await?;
     let plan = submit_plan(&mut test).await?;
     let session = &test.session;
     let store = &test.store;
@@ -823,7 +832,7 @@ async fn undo_preserves_a_review_until_the_plan_start_is_removed() -> Result<()>
 #[tokio::test]
 async fn revision_and_implementation_restart_in_their_original_exchange() -> Result<()> {
     for revision in [true, false] {
-        let mut test = forge_test::Test::new().await?;
+        let mut test = Test::new().await?;
         let plan = submit_plan(&mut test).await?;
         let session = &test.session;
         let store = &test.store;
@@ -872,27 +881,8 @@ async fn revision_and_implementation_restart_in_their_original_exchange() -> Res
 
 #[tokio::test]
 async fn undoing_a_check_selection_does_not_revise_the_accepted_contract() -> Result<()> {
-    let mut test = Test::new().await?;
-    let config = json!({"checks":[{"name":"build","command":{"type":"build","run":{
-        "select":[{"type":"all","argv":["must-not-run"]}]
-    }}}]});
-    std::fs::write(
-        test.state.path().join(".forge.json"),
-        serde_json::to_vec(&config)?,
-    )?;
-    test.client
-        .call(
-            Some(&test.session),
-            COMMAND,
-            json!({"operation_id":"plan","action":"plan","text":"Add an isolated callable"}),
-        )
-        .await?;
-    settled(&test.store, &test.session, 1).await?;
-    let mut plan = test
-        .store
-        .list_plan(&test.session)?
-        .pop()
-        .context("plan missing")?;
+    let mut test = Test::new().checks(["build"]).await?;
+    let mut plan = submit_plan(&mut test).await?;
     for invocations in [
         json!([{"check":"build","operation":"run","select":{"type":"all"}}]),
         json!([]),
@@ -913,9 +903,6 @@ async fn undoing_a_check_selection_does_not_revise_the_accepted_contract() -> Re
         test.store.load_plan(&plan.id)?.unwrap().accepted_revision,
         Some(1)
     );
-    test.client
-        .provider(&test.session)
-        .cancel_hold(&hold)
-        .await?;
+    test.provider().cancel_hold(&hold).await?;
     test.shutdown().await
 }

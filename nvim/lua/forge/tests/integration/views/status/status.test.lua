@@ -2246,57 +2246,59 @@ T["empty_diff_cursor"] = function()
   assert(host.stop(), "host was not collected")
 end
 
-T["file_revision"] = function()
-  local fixture = dofile(vim.fn.getcwd() .. "/nvim/lua/forge/tests/support/status_fixture.lua")
-
-  local forge = require("forge")
-  local status = require("forge.status")
-
+local function revision_source()
   local root = temp.directory("diffreview-file-revision-root")
-
-  local function command_key(command)
-    return table.concat(command, "\t")
-  end
-
-  local captured_notifications = notify.capture()
-  local function saw_notification_containing(needle)
-    for _, notification in ipairs(captured_notifications) do
-      if notification.message:find(needle, 1, true) then return true end
-    end
-    return false
-  end
-
-  --- Unified diff with one modified line ("old" -> "NEW") at line 2.
-  ---@param relpath string
-  ---@return string
-  local function modified_diff(relpath)
-    return table.concat({
-      "diff --git a/" .. relpath .. " b/" .. relpath,
-      "index 1111111..2222222 100644",
-      "--- a/" .. relpath,
-      "+++ b/" .. relpath,
-      "@@ -1,3 +1,3 @@",
-      " alpha " .. relpath,
-      "-old " .. relpath,
-      "+NEW " .. relpath,
-      " omega " .. relpath,
-    }, "\n")
-  end
-
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  stub(require("forge.git.git_provider"), "git_root_async", function(callback) callback(root) end)
+  require("forge").setup({ about_auto_generate = false })
   ---@param relpath string
   ---@return string[]
   local function original_lines(relpath)
     return { "alpha " .. relpath, "old " .. relpath, "omega " .. relpath }
   end
+  require("forge.source_document")._set_runner_for_test(function(method, params, callback)
+    assert(method == "repository.source.document", "revision must use shared native source route")
+    if params.operation ~= "open" then callback({ closed = true }) return end
+    local path = vim.base64.decode(params.path)
+    if path == "b.txt" or params.revision == "missingrev" then
+      callback(nil, "revision unavailable: " .. params.revision)
+      return
+    end
+    local object = params.revision == "feature" and "fff5678" or "abc1234"
+    callback({ object = object, title = path .. " @ " .. object, state = { state = "ready" }, more = false,
+      snapshot = { document = params.document, revision = 1, block = { { id = "historical", text = original_lines(path),
+        metadata = { target = {}, decoration = {}, editable_region = {}, visible_decoration = {} } } } } })
+  end)
+  return root
+end
 
-  local function status_snapshot_text()
-    return table.concat({
-      "1 .M N... 100644 100644 100644 1111111 2222222 a.txt\0",
-      "1 .M N... 100644 100644 100644 1111111 2222222 b.txt\0",
-      "1 M. N... 100644 100644 100644 1111111 2222222 c.txt\0",
-    })
-  end
+---@param expected_name string
+---@param expected_cursor_text string
+---@return integer buf
+local function assert_revision_buffer(expected_name, expected_cursor_text)
+  local buf = vim.api.nvim_get_current_buf()
+  local name = vim.api.nvim_buf_get_name(buf)
+  assert(name:find(expected_name, 1, true) ~= nil, "wrong revision buffer name: " .. name)
+  assert(vim.bo[buf].buftype == "nowrite", "revision buffer must be nowrite")
+  assert(vim.bo[buf].readonly, "revision buffer must be readonly")
+  assert(not vim.bo[buf].modifiable, "revision buffer must not be modifiable")
+  local row = vim.api.nvim_win_get_cursor(0)[1]
+  local line = buffer.line(buf, row)
+  assert(line == expected_cursor_text, ("cursor on %q, expected %q"):format(line, expected_cursor_text))
+  return buf
+end
 
+---@param buf integer
+---@param needle string
+---@return integer row
+local function row_containing(buf, needle)
+  return assert(buffer.find_row(buf, needle), "missing row: " .. needle .. "\n" .. buffer.text(buf))
+end
+
+local function open_revision_status()
+  local root = revision_source()
+  local fixture = dofile(vim.fn.getcwd() .. "/nvim/lua/forge/tests/support/status_fixture.lua")
+  local status = require("forge.status")
   ---@param target_list {id: string, start_row: integer, end_row: integer}[]
   ---@return table
   local function metadata(target_list)
@@ -2323,113 +2325,6 @@ T["file_revision"] = function()
     snapshot.section = { { kind = "unstaged", file = { 1, 2 } }, { kind = "staged", file = { 3 } } }
     return snapshot
   end
-
-  ---@type ForgeGitProvider
-  local provider = {}
-
-  function provider.systemlist(command)
-    local key = command_key(command)
-    if key == "git\trev-parse\t--show-toplevel" then
-      return { root }, 0
-    end
-    if key == "git\t-C\t" .. root .. "\trev-parse\t--short\tHEAD" then
-      return { "abc1234" }, 0
-    end
-    if key == "git\t-C\t" .. root .. "\trev-parse\t--abbrev-ref\tHEAD" then
-      return { "master" }, 0
-    end
-    if key == "git\t-C\t" .. root .. "\tlog\t-1\t--format=%s" then
-      return { "file revision test" }, 0
-    end
-    if key:find("@{upstream}", 1, true) or key:find("@{push}", 1, true) then
-      return {}, 1
-    end
-    if key == "git\t-C\t" .. root .. "\tls-files\t--others\t--exclude-standard" then
-      return {}, 0
-    end
-    if key == "git\t-C\t" .. root .. "\tdiff\t--name-status" then
-      return { "M\ta.txt", "M\tb.txt" }, 0
-    end
-    if key == "git\t-C\t" .. root .. "\tdiff\t--cached\t--name-status" then
-      return { "M\tc.txt" }, 0
-    end
-    if key == "git\t-C\t" .. root .. "\t-c\tcore.quotepath=false\tdiff\t--no-color\t--no-ext-diff\t--unified=0" then
-      return vim.split(modified_diff("a.txt") .. "\n" .. modified_diff("b.txt"), "\n", { plain = true }), 0
-    end
-    if key == "git\t-C\t" .. root .. "\t-c\tcore.quotepath=false\tdiff\t--no-color\t--no-ext-diff\t--unified=0\t--cached" then
-      return vim.split(modified_diff("c.txt"), "\n", { plain = true }), 0
-    end
-    if key == "git\t-C\t" .. root .. "\tshow\t:0:a.txt" then
-      return original_lines("a.txt"), 0
-    end
-    if key == "git\t-C\t" .. root .. "\tshow\tHEAD:c.txt" then
-      return original_lines("c.txt"), 0
-    end
-    if key == "git\t-C\t" .. root .. "\trev-parse\t--short\tfeature" then
-      return { "fff5678" }, 0
-    end
-    if key == "git\t-C\t" .. root .. "\tshow\tfeature:a.txt" then
-      return original_lines("a.txt"), 0
-    end
-    return {}, 1
-  end
-
-  function provider.systemlist_async(command, cb)
-    vim.defer_fn(function()
-      local output, code = provider.systemlist(command)
-      cb(output, code)
-    end, 3)
-  end
-
-  function provider.system(command)
-    local key = command_key(command)
-    local status_key = "git\t--no-optional-locks\t-C\t" .. root .. "\tstatus\t--porcelain=v2\t-z\t--untracked-files=all"
-    local diff_key = "git\t--no-optional-locks\t-C\t" .. root
-      .. "\t-c\tcore.quotepath=false\tdiff\t--no-color\t--no-ext-diff\t--unified=0"
-    local unstaged_key = diff_key .. "\t--diff-filter=MRC"
-    if key == status_key then return status_snapshot_text(), 0 end
-    if key == unstaged_key then return modified_diff("a.txt") .. "\n" .. modified_diff("b.txt"), 0 end
-    if key == diff_key .. "\t--cached\t--diff-filter=MRC" then return modified_diff("c.txt"), 0 end
-    if key:find("\tdiff\t", 1, true) and key:find("\t--numstat\t", 1, true) then return "", 0 end
-    return "unexpected command: " .. command_key(command), 1
-  end
-
-  function provider.system_async(command, input, cb)
-    vim.defer_fn(function()
-      local output, code = provider.system(command)
-      cb({ code = code, stdout = output, stderr = "", output = output })
-    end, 3)
-  end
-
-  function provider.delete()
-    return 0
-  end
-
-  ---@param expected_name string
-  ---@param expected_cursor_text string
-  ---@return integer buf
-  local function assert_revision_buffer(expected_name, expected_cursor_text)
-    local buf = vim.api.nvim_get_current_buf()
-    local name = vim.api.nvim_buf_get_name(buf)
-    assert(name:find(expected_name, 1, true) ~= nil, "wrong revision buffer name: " .. name)
-    assert(vim.bo[buf].buftype == "nowrite", "revision buffer must be nowrite")
-    assert(vim.bo[buf].readonly, "revision buffer must be readonly")
-    assert(not vim.bo[buf].modifiable, "revision buffer must not be modifiable")
-    local row = vim.api.nvim_win_get_cursor(0)[1]
-    local line = buffer.line(buf, row)
-    assert(line == expected_cursor_text, ("cursor on %q, expected %q"):format(line, expected_cursor_text))
-    return buf
-  end
-
-  ---@param buf integer
-  ---@param needle string
-  ---@return integer row
-  local function row_containing(buf, needle)
-    return assert(buffer.find_row(buf, needle), "missing row: " .. needle .. "\n" .. buffer.text(buf))
-  end
-
-  forge.set_git_provider(provider)
-  forge.setup({ about_auto_generate = false })
   status._set_runner_for_test(function(method, params, callback)
     assert(method == "repository.status.document", "file revision status must use the native route")
     if params.operation == "open" then
@@ -2470,33 +2365,28 @@ T["file_revision"] = function()
       error("unexpected native status operation: " .. params.operation)
     end
   end)
-  require("forge.source_document")._set_runner_for_test(function(method, params, callback)
-    assert(method == "repository.source.document", "revision must use shared native source route")
-    if params.operation ~= "open" then callback({ closed = true }) return end
-    local path = vim.base64.decode(params.path)
-    if path == "b.txt" or params.revision == "missingrev" then
-      callback(nil, "revision unavailable: " .. params.revision)
-      return
-    end
-    local object = params.revision == "feature" and "fff5678" or "abc1234"
-    callback({ object = object, title = path .. " @ " .. object, state = { state = "ready" }, more = false,
-      snapshot = { document = params.document, revision = 1, block = { { id = "historical", text = original_lines(path),
-        metadata = { target = {}, decoration = {}, editable_region = {}, visible_decoration = {} } } } } })
-  end)
-
   vim.wo.number, vim.wo.relativenumber = true, true
-  local status_state = forge.open()
+  local status_state = status.open()
   wait_until(function()
     return status_state.replica and buffer.find_row(status_state.replica.buffer, "Unstaged changes (2)") ~= nil
   end, "status did not render")
-  local status_buf = status_state.replica.buffer
-  -- ── open on an unstaged deleted line lands in the index revision ───────────
+  return status_state.replica.buffer
+end
+
+local function open_changed_line(status_buf, path, prefix)
   vim.api.nvim_win_set_buf(0, status_buf)
-  vim.api.nvim_win_set_cursor(0, { row_containing(status_buf, "a.txt +1 -1"), 0 })
+  vim.api.nvim_win_set_cursor(0, { row_containing(status_buf, path .. " +1 -1"), 0 })
   keymap.invoke("<Tab>", { buffer = status_buf })
-  wait_until(function() return buffer.find_row(status_buf, "old a.txt") ~= nil end, "a.txt hunk did not expand")
-  vim.api.nvim_win_set_cursor(0, { row_containing(status_buf, "old a.txt"), 0 })
+  local text = prefix .. " " .. path
+  wait_until(function() return buffer.find_row(status_buf, text) end, path .. " hunk did not expand")
+  vim.api.nvim_win_set_cursor(0, { row_containing(status_buf, text), 0 })
   keymap.invoke("<CR>", { buffer = status_buf })
+end
+
+T["file_revision"] = function()
+  local captured_notifications = notify.capture()
+  local status_buf = open_revision_status()
+  open_changed_line(status_buf, "a.txt", "old")
   wait_until(function()
     return vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf()):find("ForgeFileRevision", 1, true) ~= nil
   end, "open on unstaged deleted line did not open a revision buffer",
@@ -2506,7 +2396,6 @@ T["file_revision"] = function()
     vim.wo.winbar:find("a.txt @ abc1234", 1, true) ~= nil,
     "revision winbar header missing: " .. vim.wo.winbar
   )
-  -- ── the buffer stays alive, loaded, and listed once hidden ─────────────────
   vim.api.nvim_win_set_buf(0, status_buf)
   assert(
     vim.wo.winbar:find("read-only revision", 1, true) == nil,
@@ -2515,63 +2404,73 @@ T["file_revision"] = function()
   assert(vim.api.nvim_buf_is_valid(index_buf), "revision buffer must stay alive when hidden")
   assert(vim.api.nvim_buf_is_loaded(index_buf), "revision buffer must stay loaded when hidden")
   assert(vim.bo[index_buf].buflisted, "revision buffer must stay listed when hidden")
-  -- ── re-opening reuses the same buffer ──────────────────────────────────────
   vim.api.nvim_win_set_cursor(0, { row_containing(status_buf, "old a.txt"), 0 })
   keymap.invoke("<CR>", { buffer = status_buf })
   wait_until(function() return vim.api.nvim_get_current_buf() == index_buf end, "revision buffer was not reused")
-  -- ── open on a staged deleted line lands in the HEAD revision ───────────────
+end
+
+T["staged_deletion_opens_head_revision"] = function()
+  local status_buf = open_revision_status()
   vim.api.nvim_win_set_buf(0, status_buf)
   if not buffer.find_row(status_buf, "c.txt +1 -1") then
     vim.api.nvim_win_set_cursor(0, { row_containing(status_buf, "Staged changes (1)"), 0 })
     keymap.invoke("<Tab>", { buffer = status_buf })
   end
   wait_until(function() return buffer.find_row(status_buf, "c.txt +1 -1") ~= nil end, "staged section did not expand")
-  vim.api.nvim_win_set_cursor(0, { row_containing(status_buf, "c.txt +1 -1"), 0 })
-  keymap.invoke("<Tab>", { buffer = status_buf })
-  wait_until(function() return buffer.find_row(status_buf, "old c.txt") ~= nil end, "c.txt hunk did not expand")
-  vim.api.nvim_win_set_cursor(0, { row_containing(status_buf, "old c.txt"), 0 })
-  keymap.invoke("<CR>", { buffer = status_buf })
+  open_changed_line(status_buf, "c.txt", "old")
   wait_until(function()
     return vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf()):find("c.txt@", 1, true) ~= nil
   end, "open on staged deleted line did not open the HEAD revision")
   assert_revision_buffer("ForgeFileRevision://c.txt@abc1234", "old c.txt")
-  -- ── added lines still jump to the working-tree file ────────────────────────
+end
+
+T["added_line_opens_worktree_and_respects_window_overrides"] = function()
+  local status_buf = open_revision_status()
   vim.api.nvim_win_set_buf(0, status_buf)
   MiniTest.expect.equality({ vim.wo.number, vim.wo.relativenumber }, { false, false })
   vim.api.nvim_create_autocmd("BufWinEnter", { pattern = "a.txt", once = true, callback = function()
     vim.opt_local.number = false
   end })
-  vim.api.nvim_win_set_cursor(0, { row_containing(status_buf, "NEW a.txt"), 0 })
-  keymap.invoke("<CR>", { buffer = status_buf })
+  open_changed_line(status_buf, "a.txt", "NEW")
   wait_until(function()
     return vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf()):find("a.txt", 1, true) ~= nil
       and vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf()):find("ForgeFileRevision", 1, true) == nil
   end, "open on added line did not edit the working-tree file")
   MiniTest.expect.equality({ vim.wo.number, vim.wo.relativenumber }, { false, true })
-  -- ── failed base lookup falls back to the working-tree jump ─────────────────
-  vim.api.nvim_win_set_buf(0, status_buf)
-  vim.api.nvim_win_set_cursor(0, { row_containing(status_buf, "b.txt +1 -1"), 0 })
-  keymap.invoke("<Tab>", { buffer = status_buf })
-  wait_until(function() return buffer.find_row(status_buf, "old b.txt") ~= nil end, "b.txt hunk did not expand")
-  vim.api.nvim_win_set_cursor(0, { row_containing(status_buf, "old b.txt"), 0 })
-  keymap.invoke("<CR>", { buffer = status_buf })
+end
+
+T["deletion_without_a_base_opens_worktree"] = function()
+  local status_buf = open_revision_status()
+  open_changed_line(status_buf, "b.txt", "old")
   wait_until(function()
     local name = vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf())
     return name:find("b.txt", 1, true) ~= nil and name:find("ForgeFileRevision", 1, true) == nil
   end, "failed base lookup did not fall back to the working-tree file")
   MiniTest.expect.equality({ vim.wo.number, vim.wo.relativenumber }, { true, true })
-  -- ── :ForgeFileRevision entry point names the buffer with the short sha ───────
-  forge.open_file_revision(root .. "/a.txt", "feature")
+end
+
+T["file_revision_command_resolves_short_sha_and_quits"] = function()
+  local root = revision_source()
+  require("forge").open_file_revision(root .. "/a.txt", "feature")
   wait_until(function()
     return vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf()):find("@fff5678", 1, true) ~= nil
   end, "open_file_revision did not open the requested revision")
   assert_revision_buffer("ForgeFileRevision://a.txt@fff5678", "alpha a.txt")
-  -- ── q closes the revision buffer ───────────────────────────────────────────
   local q_buf = vim.api.nvim_get_current_buf()
   keymap.invoke("q", { buffer = q_buf })
   assert(not vim.api.nvim_buf_is_valid(q_buf), "q did not close the revision buffer")
-  -- ── command errors are reported ────────────────────────────────────────────
-  captured_notifications:clear()
+end
+
+T["file_revision_reports_missing_revision_and_arguments"] = function()
+  local root = revision_source()
+  local forge = require("forge")
+  local captured_notifications = notify.capture()
+  local function saw_notification_containing(needle)
+    for _, notification in ipairs(captured_notifications) do
+      if notification.message:find(needle, 1, true) then return true end
+    end
+    return false
+  end
   forge.open_file_revision(root .. "/a.txt", "missingrev")
   wait_until(function() return saw_notification_containing("missingrev") end, "missing revision error not notified")
 

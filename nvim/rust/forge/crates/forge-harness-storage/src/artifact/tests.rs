@@ -1,5 +1,4 @@
 use anyhow::Result;
-use rusqlite::Connection;
 
 use super::{CheckpointRecord, checkpoint_get, checkpoint_put, record::checkpoint_manifest};
 
@@ -7,13 +6,7 @@ use super::{CheckpointRecord, checkpoint_get, checkpoint_put, record::checkpoint
 fn checkpoints_share_matching_snapshots_and_keep_the_first_manifest() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let objects = crate::objects::open(directory.path())?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "exercise artifact writes against a disposable schema"
-    )]
-    let mut connection = Connection::open_in_memory()?;
-    connection.pragma_update(None, "foreign_keys", "ON")?;
-    connection.execute_batch(include_str!("../schema.sql"))?;
+    let mut connection = crate::database::in_memory()?;
     let mut manifest = CheckpointRecord {
         id: "capture".into(),
         session_id: "first-session".into(),

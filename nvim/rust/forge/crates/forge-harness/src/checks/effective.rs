@@ -1,6 +1,16 @@
 use anyhow::Result;
-use forge_checks::ConfigSnapshot;
-use std::path::Path;
+use forge_checks::{ConfigSnapshot, explicit::Definition};
+use std::{collections::BTreeSet, path::Path};
+
+/// Apply the same exclusions to a caller-supplied catalog without reading project files.
+pub(crate) fn in_memory(
+    definitions: &[Definition],
+    ignored: &BTreeSet<String>,
+) -> Result<ConfigSnapshot> {
+    let mut snapshot = ConfigSnapshot::in_memory(definitions)?;
+    snapshot.exclude_checks(ignored);
+    Ok(snapshot)
+}
 
 /// Apply the worktree's exclusions without changing the authored digest.
 pub(crate) fn load_effective(workspace: &Path, data_root: &Path) -> Result<ConfigSnapshot> {

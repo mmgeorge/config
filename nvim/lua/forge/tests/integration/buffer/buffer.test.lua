@@ -155,34 +155,32 @@ T["visual_line_with_gutter_highlights_wrapped_diff_padding"] = function()
   MiniTest.expect.equality({ native[2], native[3], native[4], native[6] }, { visual, visual, visual, added })
 end
 
-T["row_prefix"] = function()
+local function prefix_metadata(text, indent, source_indent)
+  local result = { target = {}, decoration = {}, editable_region = {},
+    layout = { indent = indent, source_indent = source_indent }, gutter = {} }
+  for row = 0, #text - 1 do
+    result.gutter[#result.gutter + 1] = { position = { row = row, column = 0 }, priority = 100,
+      chunk = { { text = "  8 ", capture = "LineNr" }, { text = "+ ", capture = "DiffAdd" } } }
+  end
+  return result
+end
+
+local function inline_marks(owner)
+  local result = {}
+  for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(owner.buffer, owner.namespace, 0, -1, { details = true })) do
+    if mark[4].virt_text_pos == "inline" then result[mark[2]] = (result[mark[2]] or 0) + 1 end
+  end
+  return result
+end
+
+local function prefix_selection()
   local replica = require("forge.buffer")
-  local gutter = require("forge.gutter")
   local commands = require("forge.document_commands")
   local owner = replica.open("row-prefix")
   local selection, clipboard
   vim.g.clipboard = { name = "Prefix fixture", copy = {
     ["+"] = function(lines) clipboard = lines end, ["*"] = function() end,
   }, paste = { ["+"] = function() return { {}, "V" } end, ["*"] = function() return { {}, "V" } end } }
-
-  local function metadata(text, indent, source_indent)
-    local result = { target = {}, decoration = {}, editable_region = {},
-      layout = { indent = indent, source_indent = source_indent }, gutter = {} }
-    for row = 0, #text - 1 do
-      result.gutter[#result.gutter + 1] = { position = { row = row, column = 0 }, priority = 100,
-        chunk = { { text = "  8 ", capture = "LineNr" }, { text = "+ ", capture = "DiffAdd" } } }
-    end
-    return result
-  end
-
-  local function inline_marks()
-    local result = {}
-    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(owner.buffer, owner.namespace, 0, -1, { details = true })) do
-      if mark[4].virt_text_pos == "inline" then result[mark[2]] = (result[mark[2]] or 0) + 1 end
-    end
-    return result
-  end
-
   MiniTest.finally(function()
     if selection then pcall(selection.close) end
     pcall(replica.close, owner)
@@ -190,14 +188,21 @@ T["row_prefix"] = function()
   vim.api.nvim_set_current_buf(owner.buffer)
   vim.wo.virtualedit = "all"
   selection = commands.attach_selection(owner, { normalize = true })
+  return owner, selection, function() return clipboard end
+end
+
+T["row_prefix"] = function()
+  local replica = require("forge.buffer")
+  local gutter = require("forge.gutter")
+  local owner, selection, copied = prefix_selection()
   local text = { "pub struct Player;", "    let nested = 1;", "", "\tlet tabbed = 2;", 'let 名字 = "🙂";' }
   for _, indent in ipairs({ 2, 4, 6 }) do
     local revision = indent
     assert(replica.apply_snapshot(owner, { document = owner.document, revision = revision, block = {
-      { id = "source", text = text, metadata = metadata(text, indent) },
+      { id = "source", text = text, metadata = prefix_metadata(text, indent) },
     } }).kind == "Applied")
     local expected = string.rep(" ", indent - 2) .. "  8 + "
-    local marks = inline_marks()
+    local marks = inline_marks(owner)
     for row, source in ipairs(text) do
       local bounds = assert(gutter.bounds(owner, row))
       assert(bounds.width == #expected and bounds.column == 0, "prefix width omitted timeline indentation")
@@ -212,13 +217,18 @@ T["row_prefix"] = function()
       assert(vim.fn.getreg('"') == source .. "\n", "ordinary yank included UI decoration")
       selection.start()
       keymap.invoke("<Space>l", { mode = "x" })
-      assert(vim.deep_equal(clipboard, { expected .. source, "" }), "copy omitted or duplicated prefix")
+      assert(vim.deep_equal(copied(), { expected .. source, "" }), "copy omitted or duplicated prefix")
     end
     assert(vim.deep_equal(vim.api.nvim_buf_get_lines(owner.buffer, 0, -1, true), text), "layout changed source bytes")
   end
+end
 
+T["patch_replaces_indented_prefix_and_keeps_sign_out_of_copy"] = function()
+  local replica = require("forge.buffer")
+  local gutter = require("forge.gutter")
+  local owner, selection, copied = prefix_selection()
   local text = { "  already indented", "tail" }
-  local details = metadata(text, 4, 2)
+  local details = prefix_metadata(text, 4, 2)
   details.gutter[#details.gutter + 1] = { position = { row = 0, column = 2 }, priority = 100,
     chunk = { { text = "→ ", capture = "Comment" } } }
   details.gutter[#details.gutter + 1] = { position = { row = 0, column = 0 }, priority = 200,
@@ -232,20 +242,23 @@ T["row_prefix"] = function()
   vim.api.nvim_win_set_cursor(0, { 1, 0 })
   selection.start()
   keymap.invoke("<Space>l", { mode = "x" })
-  assert(clipboard[1] == "  8 +   → already indented", "nonzero source insertion moved")
+  assert(copied()[1] == "  8 +   → already indented", "nonzero source insertion moved")
 
-  local updated = metadata({ "tail", "more" }, 6)
+  local updated = prefix_metadata({ "tail", "more" }, 6)
   assert(replica.apply_patch(owner, { document = owner.document, base = 8, next = 9,
     base_rows = 2, next_rows = 2, base_blocks = 1, next_blocks = 1, block_edit = {}, removed_block = {},
     text_edit = { { start_row = 0, removed_rows = 2, text = { "tail", "more" } } },
     metadata_edit = { { block = "source", row_count = 2, metadata = updated } },
   }).kind == "Applied")
-  assert(gutter.bounds(owner, 1).width == 10 and inline_marks()[0] == 1, "replacement retained stale prefix")
+  assert(gutter.bounds(owner, 1).width == 10 and inline_marks(owner)[0] == 1, "replacement retained stale prefix")
+end
 
-  selection.close()
-  selection = nil
-  replica.close(owner)
-  owner = replica.open("folded-prefix")
+T["fold_restores_one_prefix_per_source_line"] = function()
+  local replica = require("forge.buffer")
+  local gutter = require("forge.gutter")
+  local owner = replica.open("folded-prefix")
+  MiniTest.finally(function() pcall(replica.close, owner) end)
+  local updated = prefix_metadata({ "tail", "more" }, 6)
   vim.api.nvim_set_current_buf(owner.buffer)
   local heading = { target = {}, decoration = {}, editable_region = {}, fold = {
     { id = "body", start = { row = 0, column = 0 },
@@ -259,12 +272,14 @@ T["row_prefix"] = function()
   assert(replica.set_expansion(owner, "body", false))
   assert(owner.row_count == 1)
   assert(replica.set_expansion(owner, "body", true))
-  assert(owner.row_count == 3 and gutter.bounds(owner, 2).width == 10 and inline_marks()[1] == 1,
+  assert(owner.row_count == 3 and gutter.bounds(owner, 2).width == 10 and inline_marks(owner)[1] == 1,
     "fold rematerialization lost the shared prefix")
+end
 
+T["wrapped_source_does_not_repeat_line_number"] = function()
   local runtime = vim.fs.normalize(vim.fn.fnamemodify("nvim", ":p"))
   local child = MiniTest.new_child_neovim()
-  child.start()
+  child.start({ "-u", "NONE", "-i", "NONE" })
   MiniTest.finally(function() pcall(child.stop) end)
   child.api.nvim_ui_attach(44, 16, { rgb = true })
   child.lua([[

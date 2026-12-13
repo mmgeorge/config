@@ -1026,190 +1026,221 @@ T["last_acceptance_answer_on_a_paused_task_reports_the_recorded_acceptance"] = f
   eq(notices:messages(), {})
 end
 
-T["effort_selection"] = function()
+local function effort_scene()
+  local scene = { transition = {}, jumps = {}, timers = {} }
   local state = require("forge.session").harness
   local controller = require("forge.views.harness.controller")
-  local task = require("forge.views.harness.task")
   local keymaps = require("forge.shared.keymaps")
-  local transition = {}
-  local header = ""
-  local header_segments = {}
-  local jumps = {}
+  scene.state, scene.controller = state, controller
   mock_client.respond({
-    ["provider.model.jumplist.get"] = function(_, callback) callback(jumps) end,
+    ["provider.model.jumplist.get"] = function(_, callback) callback(scene.jumps) end,
     ["session.active.state.get"] = function(_, callback)
       callback({ session = state.session, capability = state.capability })
     end,
     ["session.active.configure"] = function(request_specification, callback)
-      transition[#transition + 1] = { params = request_specification.params or {}, callback = callback }
+      scene.transition[#scene.transition + 1] = { params = request_specification.params or {}, callback = callback }
     end,
   })
-  local errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  scene.errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
   require("forge.shared.keymaps").apply_view_winbar = function(_, _, _, _, segments)
-    header_segments = segments
-    header = table.concat(vim.tbl_map(function(segment) return segment.text end, segments))
+    scene.header_segments = segments
+    scene.header = table.concat(vim.tbl_map(function(segment) return segment.text end, segments))
   end
   controller.render, controller.attach_transcript = function() controller.refresh_winbar() end, function() end
   state.command_set = controller.command_set()
   state.transcript_win = vim.api.nvim_get_current_win()
   state.session = { id = "effort-test", provider = "fixture_alpha", model = "test", resolved_model = "test", effort = "medium" }
   state.capability = { effort_selection = true, fast_mode = true, ultrafast_mode = true }
-  for _, tier in ipairs({ "default", "fast", "ultrafast" }) do
-    state.session.service_tier = tier
-    controller.refresh_winbar()
-    local marker = ({ fast = "󱐌", ultrafast = "󱐋" })[tier]
-    assert(header:find((marker and marker .. " " or "") .. "test medium", 1, true), header)
-    for _, segment in ipairs(header_segments) do
-      if segment.text == marker then
-        eq(segment.group, (tier == "ultrafast" and "ForgeHarnessUltrafast" or "ForgeStatusLabel"))
-      end
-    end
-    assert(not header:find("+", 1, true), "legacy speed marker remains")
-    eq((header:find("󱐌", 1, true) ~= nil), (tier == "fast"))
-    eq((header:find("󱐋", 1, true) ~= nil), (tier == "ultrafast"))
-    assert(not header:find("unverified", 1, true) and not header:find("unsupported", 1, true), header)
-  end
-  -- Settings changes go straight to the host through `session.active.configure`. An idle change shows its
-  -- value at once, without the waiting marker, while the host validates and applies it.
   dofile("nvim/lua/forge/tests/support/activity.lua").set_busy(state, false)
-  state.session.model, state.session.resolved_model, state.session.effort = "test", "test", "medium"
-  state.session.service_tier = nil
   state.model_provider, state.model_list = "fixture_alpha", { { id = "test", reasoning = { "minimal", "low", "medium", "high" }, service_tiers = { "fast", "ultrafast" } } }
-  local function acknowledge(index)
-    local request = transition[index]
+  function scene.acknowledge(index)
+    local request = scene.transition[index]
     state.session = vim.tbl_extend("force", state.session, request.params)
     request.callback({})
   end
   local composer = buffer.scratch()
   keymaps.setup_view_keymaps(composer, "harness", state.command_set)
-  local function press_effort(command_id, mode)
+  function scene.press_effort(command_id, mode)
     local key = keymaps.view_keys_for("harness", command_id)[1]
     local mapping = keymap.get(key, { buffer = composer, mode = mode })
     assert(mapping.buffer == 1 and type(mapping.callback) == "function",
       command_id .. " must be mapped in " .. mode .. " mode")
     keymap.invoke(key, { buffer = composer, mode = mode })
   end
-  local timers = {}
   local original_defer = vim.defer_fn
   dofile("nvim/lua/forge/tests/support/stub.lua")(vim, "defer_fn", function(callback, delay)
     if delay ~= 400 then return original_defer(callback, delay) end
-    timers[#timers + 1] = callback
+    scene.timers[#scene.timers + 1] = callback
   end)
-  for _, mode in ipairs({ "i", "n" }) do
-    press_effort("effort_up", mode)
-    eq(#transition, 0)
-    assert(header:find("test high*", 1, true), header)
-    timers[#timers]()
-    assert(#transition == 1 and transition[1].params.effort == "high", vim.inspect(transition))
-    acknowledge(1)
-    press_effort("effort_down", mode)
-    timers[#timers]()
-    assert(#transition == 2 and transition[2].params.effort == "medium", vim.inspect(transition))
-    acknowledge(2)
-    transition = {}
-  end
-  state.session.effort = "high"
-  press_effort("effort_down", "n")
-  local superseded = timers[#timers]
-  press_effort("effort_down", "n")
-  assert(header:find("test low*", 1, true), header)
-  superseded()
-  eq(#transition, 0)
-  timers[#timers]()
-  assert(#transition == 1 and transition[1].params.effort == "low")
-  assert(header:find("test low", 1, true) and not header:find("*", 1, true), "idle effort change: " .. header)
-  acknowledge(1)
-  controller.refresh_winbar()
-  assert(header:find("test low", 1, true) and not header:find("*", 1, true), header)
-  transition = {}
+  return scene
+end
 
-  jumps = vim.json.decode(table.concat(vim.fn.readfile("nvim/lua/forge/tests/fixtures/protocol/model-jumplist.json"), "\n"))
-  local original_models = state.model_list
-  state.model_list = { { id = "sol", reasoning = { "low", "medium", "high", "xhigh" }, default_reasoning = "medium" },
+T["winbar_distinguishes_fast_and_ultrafast_service_tiers"] = function()
+  local scene = effort_scene()
+  for _, tier in ipairs({ "default", "fast", "ultrafast" }) do
+    scene.state.session.service_tier = tier
+    scene.controller.refresh_winbar()
+    local marker = ({ fast = "󱐌", ultrafast = "󱐋" })[tier]
+    assert(scene.header:find((marker and marker .. " " or "") .. "test medium", 1, true), scene.header)
+    for _, segment in ipairs(scene.header_segments) do
+      if segment.text == marker then
+        eq(segment.group, (tier == "ultrafast" and "ForgeHarnessUltrafast" or "ForgeStatusLabel"))
+      end
+    end
+    assert(not scene.header:find("+", 1, true), "legacy speed marker remains")
+    eq((scene.header:find("󱐌", 1, true) ~= nil), (tier == "fast"))
+    eq((scene.header:find("󱐋", 1, true) ~= nil), (tier == "ultrafast"))
+    assert(not scene.header:find("unverified", 1, true) and not scene.header:find("unsupported", 1, true), scene.header)
+  end
+end
+
+T["effort_keys_preview_then_send_in_insert_and_normal_modes"] = function()
+  local scene = effort_scene()
+  for _, mode in ipairs({ "i", "n" }) do
+    scene.press_effort("effort_up", mode)
+    eq(#scene.transition, 0)
+    assert(scene.header:find("test high*", 1, true), scene.header)
+    scene.timers[#scene.timers]()
+    assert(#scene.transition == 1 and scene.transition[1].params.effort == "high", vim.inspect(scene.transition))
+    scene.acknowledge(1)
+    scene.press_effort("effort_down", mode)
+    scene.timers[#scene.timers]()
+    assert(#scene.transition == 2 and scene.transition[2].params.effort == "medium", vim.inspect(scene.transition))
+    scene.acknowledge(2)
+    scene.transition = {}
+  end
+end
+
+T["superseded_effort_timer_never_sends_its_intermediate_choice"] = function()
+  local scene = effort_scene()
+  scene.state.session.effort = "high"
+  scene.press_effort("effort_down", "n")
+  local superseded = scene.timers[#scene.timers]
+  scene.press_effort("effort_down", "n")
+  assert(scene.header:find("test low*", 1, true), scene.header)
+  superseded()
+  eq(#scene.transition, 0)
+  scene.timers[#scene.timers]()
+  assert(#scene.transition == 1 and scene.transition[1].params.effort == "low")
+  assert(scene.header:find("test low", 1, true) and not scene.header:find("*", 1, true), "idle effort change: " .. scene.header)
+  scene.acknowledge(1)
+  scene.controller.refresh_winbar()
+  assert(scene.header:find("test low", 1, true) and not scene.header:find("*", 1, true), scene.header)
+end
+
+local function jumplist_scene()
+  local scene = effort_scene()
+  scene.jumps = vim.json.decode(table.concat(vim.fn.readfile("nvim/lua/forge/tests/fixtures/protocol/model-jumplist.json"), "\n"))
+  scene.state.model_list = { { id = "sol", reasoning = { "low", "medium", "high", "xhigh" }, default_reasoning = "medium" },
     { id = "astra", reasoning = { "high", "xhigh" }, default_reasoning = "high", service_tiers = { "fast" },
       default_context_window = "small", context_window = { { id = "small" }, { id = "large" } } } }
-  state.session.model, state.session.resolved_model, state.session.effort = "default", "sol", "default"
-  press_effort("effort_up", "n")
-  assert(header:find("sol high*", 1, true), header)
-  press_effort("effort_down", "n")
-  timers[#timers]()
-  eq(#transition, 0)
-  press_effort("effort_up", "n")
-  press_effort("effort_up", "n")
-  press_effort("effort_down", "n")
-  assert(header:find("sol low*", 1, true), header)
-  local first_timer = #timers
-  press_effort("effort_down", "n")
-  eq(#timers, first_timer)
-  press_effort("effort_up", "n")
-  press_effort("effort_up", "n")
-  assert(header:find("astra high*", 1, true), header)
-  local last_timer = #timers
-  press_effort("effort_up", "n")
-  eq(#timers, last_timer)
-  timers[#timers]()
-  eq(transition[1].params, { model = "astra", effort = "high", service_tier = "fast", context_window = "large" })
-  acknowledge(1)
-  transition = {}
-  state.session.service_tier = "default"
-  press_effort("effort_up", "n")
-  timers[#timers]()
-  eq(transition[1].params, { effort = "xhigh" })
-  acknowledge(1)
-  state.session.effort = "high"
-  table.insert(jumps, { model = "astra", effort = "high", service_tier = "default" })
-  transition = {}
-  press_effort("effort_down", "n")
-  timers[#timers]()
-  eq(transition[1].params, { effort = "high", service_tier = "fast" })
-  acknowledge(1)
-  table.insert(jumps, 4, { model = "astra", effort = "high", service_tier = "fast", context_window = "small" })
-  transition = {}
-  press_effort("effort_up", "n")
-  press_effort("effort_down", "n")
-  timers[#timers]()
-  eq(#transition, 0)
-  press_effort("effort_up", "n")
-  timers[#timers]()
-  eq(transition[1].params, { effort = "high", context_window = "small" })
-  acknowledge(1)
-  transition, jumps, state.model_list = {}, {}, original_models
-  state.session.service_tier = "default"
-  state.session.context_window = nil
-  state.session.model, state.session.resolved_model, state.session.effort = "test", "test", "low"
+  scene.state.session.model, scene.state.session.resolved_model, scene.state.session.effort = "default", "sol", "default"
+  return scene
+end
 
-  controller.toggle_service_tier("fast")
-  assert(#transition == 1 and transition[1].params.service_tier == "fast", vim.inspect(transition))
-  acknowledge(1)
-  controller.refresh_winbar()
-  assert(header:find("󱐌 test low", 1, true), header)
-  controller.toggle_service_tier("fast")
-  assert(#transition == 2 and transition[2].params.service_tier == "default", "toggling the active tier must restore default")
-  acknowledge(2)
-  transition = {}
+T["returning_to_the_resolved_default_effort_sends_no_change"] = function()
+  local scene = jumplist_scene()
+  scene.press_effort("effort_up", "n")
+  assert(scene.header:find("sol high*", 1, true), scene.header)
+  scene.press_effort("effort_down", "n")
+  scene.timers[#scene.timers]()
+  eq(#scene.transition, 0)
+end
 
-  local count = #transition
-  state.capability.ultrafast_mode = false
-  controller.toggle_service_tier("ultrafast")
-  assert(state.configuration_error:find("does not support ultrafast", 1, true))
-  assert(#transition == count, "an unsupported tier reached the host")
-  errors:assert_none()
+T["jumplist_stops_at_each_end_and_sends_the_entire_model_choice"] = function()
+  local scene = jumplist_scene()
+  scene.press_effort("effort_up", "n")
+  scene.press_effort("effort_up", "n")
+  scene.press_effort("effort_down", "n")
+  assert(scene.header:find("sol low*", 1, true), scene.header)
+  local first_timer = #scene.timers
+  scene.press_effort("effort_down", "n")
+  eq(#scene.timers, first_timer)
+  scene.press_effort("effort_up", "n")
+  scene.press_effort("effort_up", "n")
+  assert(scene.header:find("astra high*", 1, true), scene.header)
+  local last_timer = #scene.timers
+  scene.press_effort("effort_up", "n")
+  eq(#scene.timers, last_timer)
+  scene.timers[#scene.timers]()
+  eq(scene.transition[1].params, { model = "astra", effort = "high", service_tier = "fast", context_window = "large" })
+  scene.acknowledge(1)
+end
+
+T["jumplist_respects_service_tier_and_context_when_matching_the_current_model"] = function()
+  local scene = jumplist_scene()
+  local session = scene.state.session
+  session.model, session.resolved_model, session.effort = "astra", "astra", "high"
+  session.context_window = "large"
+  scene.state.session.service_tier = "default"
+  scene.press_effort("effort_up", "n")
+  scene.timers[#scene.timers]()
+  eq(scene.transition[1].params, { effort = "xhigh" })
+  scene.acknowledge(1)
+  scene.state.session.effort = "high"
+  table.insert(scene.jumps, { model = "astra", effort = "high", service_tier = "default" })
+  scene.transition = {}
+  scene.press_effort("effort_down", "n")
+  scene.timers[#scene.timers]()
+  eq(scene.transition[1].params, { effort = "high", service_tier = "fast" })
+  scene.acknowledge(1)
+  table.insert(scene.jumps, 4, { model = "astra", effort = "high", service_tier = "fast", context_window = "small" })
+  scene.transition = {}
+  scene.press_effort("effort_up", "n")
+  scene.press_effort("effort_down", "n")
+  scene.timers[#scene.timers]()
+  eq(#scene.transition, 0)
+  scene.press_effort("effort_up", "n")
+  scene.timers[#scene.timers]()
+  eq(scene.transition[1].params, { effort = "high", context_window = "small" })
+  scene.acknowledge(1)
+end
+
+T["toggling_the_active_service_tier_restores_default"] = function()
+  local scene = effort_scene()
+  scene.state.session.service_tier = "default"
+  scene.state.session.model, scene.state.session.resolved_model, scene.state.session.effort = "test", "test", "low"
+  scene.controller.toggle_service_tier("fast")
+  assert(#scene.transition == 1 and scene.transition[1].params.service_tier == "fast", vim.inspect(scene.transition))
+  scene.acknowledge(1)
+  scene.controller.refresh_winbar()
+  assert(scene.header:find("󱐌 test low", 1, true), scene.header)
+  scene.controller.toggle_service_tier("fast")
+  assert(#scene.transition == 2 and scene.transition[2].params.service_tier == "default", "toggling the active tier must restore default")
+  scene.acknowledge(2)
+end
+
+T["unsupported_provider_tier_never_reaches_the_host"] = function()
+  local scene = effort_scene()
+  scene.state.capability.ultrafast_mode = false
+  scene.controller.toggle_service_tier("ultrafast")
+  assert(scene.state.configuration_error:find("does not support ultrafast", 1, true))
+  eq(#scene.transition, 0)
+  scene.errors:assert_none()
+end
+
+T["rejected_configuration_preserves_applied_effort"] = function()
+  local scene = effort_scene()
+  scene.state.session.effort = "low"
   local applied
-  controller.configure({ effort = "unavailable" }, function(value) applied = value end)
-  transition[#transition].callback(nil, "reasoning effort unavailable")
-  assert(applied == false and state.session.effort == "low", "failed configuration replaced the applied setting")
-  assert(state.configuration_error, "failed configuration was not reported")
-  state.capability.ultrafast_mode = true
-  state.model_list = { { id = "test", service_tiers = { "fast" } } }
-  state.session.service_tier = "default"
-  local before_invalid = #transition
-  controller.configure_service_tier("ultrafast")
-  assert(#transition == before_invalid and state.session.service_tier == "default")
-  assert(errors[#errors].message:find("does not support ultrafast", 1, true))
-  state.session.service_tier = "ultrafast"
-  controller.refresh_winbar()
-  assert(header:find("󱐋 test low", 1, true) and not header:find("unsupported ultrafast", 1, true), header)
-  vim.api.nvim_buf_delete(composer, { force = true })
+  scene.controller.configure({ effort = "unavailable" }, function(value) applied = value end)
+  scene.transition[#scene.transition].callback(nil, "reasoning effort unavailable")
+  assert(applied == false and scene.state.session.effort == "low", "failed configuration replaced the applied setting")
+  eq(scene.errors:messages(), { "Configuration rejected: reasoning effort unavailable" })
+end
+
+T["unsupported_model_tier_is_rejected_but_an_existing_selection_stays_visible"] = function()
+  local scene = effort_scene()
+  scene.state.session.effort = "low"
+  scene.state.model_list = { { id = "test", service_tiers = { "fast" } } }
+  scene.state.session.service_tier = "default"
+  local before_invalid = #scene.transition
+  scene.controller.configure_service_tier("ultrafast")
+  assert(#scene.transition == before_invalid and scene.state.session.service_tier == "default")
+  assert(scene.errors[#scene.errors].message:find("does not support ultrafast", 1, true))
+  scene.state.session.service_tier = "ultrafast"
+  scene.controller.refresh_winbar()
+  assert(scene.header:find("󱐋 test low", 1, true) and not scene.header:find("unsupported ultrafast", 1, true), scene.header)
 end
 
 -- A task command empties the composer on submission rather than on the host's reply, which can

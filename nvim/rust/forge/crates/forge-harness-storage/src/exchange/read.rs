@@ -310,12 +310,7 @@ mod tests {
     use super::*;
     #[test]
     fn context_inspection_reads_only_local_visible_history() -> Result<()> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "verify read authorization against a disposable schema"
-        )]
-        let mut connection = Connection::open_in_memory()?;
-        connection.execute_batch(include_str!("../schema.sql"))?;
+        let mut connection = crate::database::in_memory()?;
         crate::tests::seed_session(&connection, "source")?;
         crate::tests::seed_session(&connection, "fork")?;
         connection.execute_batch(

@@ -3,7 +3,9 @@ mod agent_message;
 
 pub(crate) mod configuration;
 mod current;
+mod observations;
 pub use forge_harness_storage::database;
+pub use observations::CompactionRecord;
 mod event_store;
 pub(crate) use event_store::authored_prompt::PromptId;
 pub(crate) use event_store::authored_prompt::insert as authored_insert;

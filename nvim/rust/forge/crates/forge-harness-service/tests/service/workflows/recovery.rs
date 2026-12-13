@@ -147,10 +147,7 @@ async fn undo_and_reverse_restore_remain_available_while_a_turn_runs() -> Result
 #[tokio::test]
 async fn undo_uses_the_cancelled_turns_late_native_checkpoint() -> Result<()> {
     let mut test = Test::new().await?;
-    test.client
-        .submit(&test.session, "first", "Keep this exchange")
-        .await?;
-    settled(&test.store, &test.session, 1).await?;
+    test.chat("Keep this exchange").await?;
     test.client.hold_turn(&test.session).await?;
     while test
         .store
@@ -175,7 +172,7 @@ async fn undo_uses_the_cancelled_turns_late_native_checkpoint() -> Result<()> {
         .await?;
     let exchanges = settled(&test.store, &test.session, 3).await?;
     assert_eq!(exchanges[1].state(), ExchangeState::Cancelled);
-    let native = test.client.provider(&test.session).history().await?;
+    let native = test.provider().history().await?;
     let checkpoints = native["checkpoints"]
         .as_array()
         .context("missing history")?;
@@ -189,7 +186,7 @@ async fn undo_uses_the_cancelled_turns_late_native_checkpoint() -> Result<()> {
             &exchanges[2].id,
         )
         .await?;
-        let after = test.client.provider(&test.session).history().await?;
+        let after = test.provider().history().await?;
         assert_eq!(after["checkpoints"], json!(checkpoints[..i]));
     }
     test.shutdown().await
@@ -198,10 +195,7 @@ async fn undo_uses_the_cancelled_turns_late_native_checkpoint() -> Result<()> {
 #[tokio::test]
 async fn undo_across_a_paused_goal_removes_only_the_rewound_task_history() -> Result<()> {
     let mut test = Test::new().await?;
-    test.client
-        .submit(&test.session, "before", "Before the goal")
-        .await?;
-    settled(&test.store, &test.session, 1).await?;
+    test.chat("Before the goal").await?;
     for (index, method) in ["session.active.goal.set", "session.active.command.apply"]
         .into_iter()
         .enumerate()
@@ -309,10 +303,7 @@ fn host_loss_does_not_treat_offline_edits_as_a_closing_checkpoint() -> Result<()
 async fn losing_the_fork_reply_still_finishes_the_native_copy() -> Result<()> {
     use forge_harness::session::ProviderForkState;
     let mut test = Test::new().await?;
-    test.client
-        .submit(&test.session, "first", "Remember the word harbor")
-        .await?;
-    settled(&test.store, &test.session, 1).await?;
+    test.chat("Remember the word harbor").await?;
     let (sink, receiver) = forge_protocol::outbound::channel();
     drop(receiver);
     let request = forge_protocol::message::Request {
@@ -344,133 +335,81 @@ async fn losing_the_fork_reply_still_finishes_the_native_copy() -> Result<()> {
 }
 
 #[tokio::test]
-async fn switching_providers_keeps_the_source_live_and_sends_the_handoff_once() -> Result<()> {
-    let providers = crate::MockProvider::default();
-    use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
-    use forge_test::provider::{EventFixtureProvider, native_result};
-    let catalog = forge_test::provider::catalog();
-    let alternate = catalog.select("claude")?;
-    let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
-    let native = EventFixtureProvider::new(
-        catalog.descriptor(&alternate)?,
-        move |request, _, start, _| {
-            let send = send.clone();
-            async move {
-                start.observed(1).await?;
-                let _ = send.send(request.context.handoff.clone());
-                Ok(native_result(
-                    &request,
-                    TurnOutcome::Completed {
-                        stop_reason: TurnCompletionReason::Normal,
-                    },
-                ))
-            }
-        },
-    );
-    native.with_models(vec![serde_json::from_value(json!({
-        "id":"alternate-model","reasoning":["high"],"context_window":[],"vision":false,"is_default":true
-    }))?]);
-    providers.named(alternate, native);
-    let mut test = Test::new().provider(providers).await?;
-    let hold = test.client.hold(&test.session).await?;
-    test.client
-        .submit(&test.session, "first", "Remember the word harbor")
-        .await?;
-    test.client.wait(&test.session, &hold).await?;
-    let fork = |provider| json!({"source_session_id":test.session,"provider":provider,"fork":true,"wait_for_provider":true});
+async fn rejected_forks_leave_the_working_source_as_the_only_session() -> Result<()> {
+    let mut test = Test::new().await?;
+    let hold = test.client.hold_turn(&test.session).await?;
     for (provider, reason) in [
         ("claude", "while the chat is working"),
         ("mock", "only when the provider differs"),
     ] {
-        let error = test
-            .client
-            .request(Some(&test.session), "session.new", fork(provider))
-            .await
-            .unwrap_err();
+        let error = test.fork_to(provider).await.unwrap_err();
         assert!(format!("{error:#}").contains(reason), "{error:#}");
     }
     assert_eq!(test.store.list_session(None)?.len(), 1);
-    let other = test
-        .client
-        .call(
-            Some(&test.session),
-            "session.new",
-            json!({
-                "source_session_id":test.session,"provider":"claude","wait_for_provider":true,
-                "model":"alternate-model","reasoning_effort":"high"
-            }),
-        )
-        .await?;
-    assert_eq!(other["session"]["model"], "alternate-model", "{other}");
+    test.client.release(&test.session, &hold).await?;
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn opening_another_provider_leaves_the_source_turn_live() -> Result<()> {
+    let providers = crate::MockProvider::default();
+    providers.record_turns("claude", "alternate-model")?;
+    let mut test = Test::new().provider(providers).await?;
+    let hold = test.client.hold_turn(&test.session).await?;
+    let other = test.client.call(Some(&test.session), "session.new", json!({
+        "source_session_id": test.session, "provider": "claude",
+        "wait_for_provider": true, "model": "alternate-model", "reasoning_effort": "high"
+    })).await?;
+    assert_eq!(other["session"]["model"], "alternate-model");
     assert_eq!(other["session"]["effort"], "high");
-    assert_eq!(
-        test.client.state(&test.session).await?["status"]["kind"],
-        "working"
-    );
+    assert_eq!(test.client.state(&test.session).await?["status"]["kind"], "working");
     test.client.release(&test.session, &hold).await?;
     settled(&test.store, &test.session, 1).await?;
-    while test.client.state(&test.session).await?["status"]["kind"] != "idle" {
-        tokio::task::yield_now().await;
-    }
-    // An idle conversation may still have a check producing evidence for the source turn.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "seed an outstanding check without executing a command"
-    )]
-    let database = rusqlite::Connection::open(forge_harness::storage::state::database(
-        &test.state.path().join("data"),
-    ))?;
-    let exchange = test.store.list_exchange(&test.session)?.remove(0);
-    database.execute(
-        "INSERT INTO \"check\" (id,exchange_id,name,state,admitted_at_ms)
-         VALUES ('pending',?1,'review',1,10)",
-        [&exchange.id],
-    )?;
-    let error = test
-        .client
-        .request(Some(&test.session), "session.new", fork("claude"))
-        .await
-        .unwrap_err();
-    assert!(
-        format!("{error:#}").contains("checks are running"),
-        "{error:#}"
-    );
-    database.execute("UPDATE \"check\" SET state = 2 WHERE id = 'pending'", [])?;
-    drop(database);
-    let reply = test
-        .client
-        .call(Some(&test.session), "session.new", fork("claude"))
-        .await
-        .context("fork after release")?;
-    let child = reply["session"]["id"].as_str().context("missing fork")?;
-    assert_eq!(reply["session"]["provider"], "claude");
-    test.client.submit(child, "ask", "Which word?").await?;
-    settled(&test.store, child, 1).await?;
-    let handoff = received.recv().await.flatten().context("missing handoff")?;
+    assert_eq!(test.chat("Still here?").await?.state(), ExchangeState::Complete);
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn an_idle_source_cannot_fork_until_its_check_finishes() -> Result<()> {
+    let providers = crate::MockProvider::default();
+    providers.record_turns("claude", "alternate-model")?;
+    let mut test = Test::new().provider(providers).await?;
+    let exchange = test.chat("Review the change").await?;
+    test.wait_idle().await?;
+    let check = test.seed_running_check(&exchange, "review")?;
+    let error = test.fork_to("claude").await.unwrap_err();
+    assert!(format!("{error:#}").contains("checks are running"), "{error:#}");
+    check.finish()?;
+    test.fork_to("claude").await?;
+    test.shutdown().await
+}
+
+#[tokio::test]
+async fn provider_fork_sends_the_source_history_only_on_the_first_turn() -> Result<()> {
+    let providers = crate::MockProvider::default();
+    let mut turns = providers.record_turns("claude", "alternate-model")?;
+    let mut test = Test::new().provider(providers).await?;
+    test.chat("Remember the word harbor").await?;
+    test.wait_idle().await?;
+    let child = test.fork_to("claude").await?;
+
+    test.client.submit(&child, "ask", "Which word?").await?;
+    settled(&test.store, &child, 1).await?;
+    let handoff = turns.try_recv()?.context.handoff.context("missing handoff")?;
     assert_eq!(handoff.source_session_id, test.session);
     assert_eq!(handoff.from_provider, "mock");
-    let prompts: Vec<_> = handoff
-        .exchanges
-        .iter()
-        .flat_map(|e| &e.entries)
+    assert_eq!(handoff_prompts(&handoff), ["Remember the word harbor"]);
+
+    test.client.submit(&child, "thanks", "Thanks").await?;
+    settled(&test.store, &child, 2).await?;
+    assert!(turns.try_recv()?.context.handoff.is_none());
+    test.shutdown().await
+}
+
+fn handoff_prompts(handoff: &forge_provider_api::forge::Handoff) -> Vec<&str> {
+    handoff.exchanges.iter().flat_map(|exchange| &exchange.entries)
         .filter_map(|entry| match entry {
             forge_provider_api::forge::HandoffEntry::Prompt { text, .. } => Some(text.as_str()),
             _ => None,
-        })
-        .collect();
-    assert_eq!(prompts, ["Remember the word harbor"]);
-    test.client.submit(child, "thanks", "Thanks").await?;
-    settled(&test.store, child, 2).await?;
-    assert!(
-        received
-            .recv()
-            .await
-            .context("missing second prompt")?
-            .is_none()
-    );
-    test.client
-        .submit(&test.session, "follow-up", "Still here?")
-        .await?;
-    settled(&test.store, &test.session, 2).await?;
-    test.shutdown().await
+        }).collect()
 }

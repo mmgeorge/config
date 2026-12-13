@@ -5,7 +5,7 @@ use crate::{
     initialize,
     provider::MockProvider,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use forge_harness::{exchange::Exchange, storage::SqliteStore};
 use std::{
     future::{Future, IntoFuture},
@@ -105,6 +105,14 @@ pub struct Submission {
     input: String,
 }
 
+/// Identifies the exact queue revision acknowledged by the editor protocol.
+#[derive(Debug)]
+pub struct QueuedInput {
+    session: String,
+    id: String,
+    revision: u64,
+}
+
 impl Test {
     #[expect(
         clippy::new_ret_no_self,
@@ -126,6 +134,67 @@ impl Test {
             session: self.session.clone(),
             input,
         })
+    }
+
+    /// Submit one prompt and return the exchange that settled for that input.
+    pub async fn chat(&mut self, text: &str) -> Result<Exchange> {
+        let prompt = self.submit(text).await?;
+        self.settled(&prompt).await
+    }
+
+    /// Wait for the source owner to leave the foreground after durable settlement.
+    pub async fn wait_idle(&mut self) -> Result<()> {
+        while self.client.state(&self.session).await?["status"]["kind"] != "idle" {
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    /// Fork the source conversation while keeping the test client attached to it.
+    pub async fn fork_to(&mut self, provider: &str) -> Result<String> {
+        let reply = self.client.call(Some(&self.session), "session.new", serde_json::json!({
+            "source_session_id": self.session, "provider": provider,
+            "fork": true, "wait_for_provider": true
+        })).await?;
+        let session = &reply["session"];
+        anyhow::ensure!(session["provider"] == provider, "unexpected fork provider: {session}");
+        Ok(session["id"].as_str().context("missing fork ID")?.to_owned())
+    }
+
+    pub async fn queue(&mut self, text: &str) -> Result<QueuedInput> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let snapshot = self.client.queue(&self.session, &id, text).await?;
+        let revision = snapshot["messages"]
+            .as_array()
+            .and_then(|messages| messages.iter().find(|message| message["id"] == id))
+            .and_then(|message| message["revision"].as_u64())
+            .context("missing queued input revision")?;
+        Ok(QueuedInput {
+            session: self.session.clone(),
+            id,
+            revision,
+        })
+    }
+
+    /// Withdraw only if the input is still editable at its original revision.
+    pub async fn withdraw(&mut self, input: QueuedInput) -> Result<()> {
+        anyhow::ensure!(
+            input.session == self.session,
+            "queued input belongs to another session"
+        );
+        let result = self
+            .client
+            .call(
+                Some(&self.session),
+                "session.active.input.apply",
+                serde_json::json!({
+                    "id": uuid::Uuid::new_v4().to_string(),
+                    "action": {"kind": "remove", "id": input.id, "revision": input.revision}
+                }),
+            )
+            .await?;
+        anyhow::ensure!(result["error"].is_null(), "{result}");
+        Ok(())
     }
 
     pub async fn settled(&self, submission: &Submission) -> Result<Exchange> {
