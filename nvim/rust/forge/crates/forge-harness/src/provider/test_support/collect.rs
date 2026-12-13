@@ -54,7 +54,7 @@ impl ProviderTestSession {
     ) -> anyhow::Result<Self> {
         let trace = Arc::new(harness::trace::open(directory.path())?);
         let provider = Arc::new(harness::provider::Provider::new(
-            forge_provider_fixtures::catalog(),
+            forge_test::provider::catalog(),
             registration,
             permissions,
             trace.clone(),

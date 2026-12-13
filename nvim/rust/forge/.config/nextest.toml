@@ -21,6 +21,17 @@ fail-fast = false
 # two-second limit on a 24-thread machine, so parallelism is capped rather than the limit raised.
 test-threads = 8
 
+# Service and provider bridge tests repeatedly open independent history stores
+# and capture checkpoints. Limit concurrent Windows fixture I/O while leaving
+# other tests free to use all eight workers and keeping the same deadlines.
+[test-groups]
+session-storage = { max-threads = 3 }
+
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = '(package(=forge-harness-service) & binary(=service)) | (package(=forge-harness) & test(/^provider::bridge::tests::/))'
+test-group = 'session-storage'
+
 # Every package's tests create temporary directories, so every test gets the per-run root.
 [[profile.default.scripts]]
 filter = "all()"
@@ -65,7 +76,7 @@ slow-timeout = { period = "10s", terminate-after = 1 }
 # Checkpoint suite: capture runs `git status` and `git ls-files` each time, about 170 ms per
 # capture on Windows, and these tests verify that real Git view of the worktree.
 [[profile.default.overrides]]
-filter = "(package(=forge-checkpoint) & (test(/^capture::test::/) | binary(=checkpoint))) | (package(=forge-harness) & test(/^checkpoint::gate::test::/))"
+filter = "package(=forge-checkpoint) & (test(/^capture::test::/) | binary(=checkpoint))"
 slow-timeout = { period = "10s", terminate-after = 1 }
 
 # Broker suite: these tests drive turns, child agents, plans and checks through the real broker
@@ -86,20 +97,12 @@ slow-timeout = { period = "10s", terminate-after = 1 }
 filter = """
     (package(=forge-harness) & test(/^service::/)) | \
     (package(=forge-harness-service) & binary(=service) & (\
-        test(=routing::session_list_includes_a_session_new_created) | \
         test(=checks::check_deletion_preserves_other_definitions_and_rejects_stale_requests) | \
         test(=composer::composer_recall_seeks_one_draft_across_sessions) | \
         test(=lifecycle::initialization_reports_incomplete_current_schema) | \
         test(=lifecycle::session_new_validates_session_local_model) | \
         test(=lifecycle::session_list_reports_live_ownership) | \
         test(=lifecycle::reset_notice_is_reported_by_one_session_start)))"""
-slow-timeout = { period = "10s", terminate-after = 1 }
-
-# Storage concurrency suite: session lease ownership must hold across OS processes, so these tests
-# launch worker copies of the test executable that contend for one SQLite store. A run takes about
-# 0.3 s alone, but six worker startups compete with the full parallel run and can pass two seconds.
-[[profile.default.overrides]]
-filter = "package(forge-harness) & test(/^storage::concurrency_tests::/)"
 slow-timeout = { period = "10s", terminate-after = 1 }
 
 # Provider owner conformance suite: every scenario runs once for each owner implementation, and

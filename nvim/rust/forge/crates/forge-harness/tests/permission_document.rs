@@ -9,7 +9,7 @@ fn broker_fixture() -> (tempfile::TempDir, HarnessBroker) {
     let workspace = temporary.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let broker = HarnessBroker::initialize(
-        forge_provider_fixtures::catalog(),
+        forge_test::provider::catalog(),
         InitializeRequest {
             background: false,
             provider_launch_by_provider: Default::default(),
@@ -25,7 +25,7 @@ fn broker_fixture() -> (tempfile::TempDir, HarnessBroker) {
             workspace: workspace.to_string_lossy().into_owned(),
             client_id: "permission-test".into(),
             provider: ProviderLaunch {
-                kind: forge_provider_fixtures::catalog()
+                kind: forge_test::provider::catalog()
                     .nonselectable_id()
                     .expect("registry fixture"),
                 command: vec!["mock".into()],

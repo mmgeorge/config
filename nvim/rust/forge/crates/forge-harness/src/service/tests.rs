@@ -238,10 +238,10 @@ async fn context_inspection_server_catalog_requires_sampled_binding() -> Result<
     let detail_count = Arc::new(AtomicUsize::new(0));
     let reading = Arc::new(tokio::sync::Notify::new());
     let answer = Arc::new(tokio::sync::Notify::new());
-    let fixture_id = forge_provider_fixtures::catalog()
+    let fixture_id = forge_test::provider::catalog()
         .nonselectable_id()
         .context("mock provider id missing")?;
-    let descriptor = forge_provider_fixtures::catalog().descriptor(&fixture_id)?;
+    let descriptor = forge_test::provider::catalog().descriptor(&fixture_id)?;
     let native = EventFixtureProvider::new(descriptor, |_, _, _, _| async {
         panic!("context inspection must not start a turn")
     })

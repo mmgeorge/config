@@ -347,13 +347,19 @@ pub type Provider = super::bridge::ProviderBridge;
 
 /// Build a provider strategy from an explicit launch descriptor.
 pub fn build(
-    providers: forge_provider_api::registry::ProviderCatalog,
+    source: &forge_provider_api::registry::ProviderSource,
+    purpose: forge_provider_api::registry::ProviderPurpose,
     launch: ProviderLaunch,
     permission_coordinator: std::sync::Arc<approval::PermissionCoordinator>,
     trace: std::sync::Arc<forge_trace::TraceStore>,
     settings_root: std::path::PathBuf,
 ) -> Result<std::sync::Arc<Provider>> {
-    let native = providers.create(launch, crate::storage::state::directory(&settings_root))?;
+    let providers = source.catalog();
+    let native = source.create(
+        launch,
+        crate::storage::state::directory(&settings_root),
+        purpose,
+    )?;
     Ok(std::sync::Arc::new(super::bridge::ProviderBridge::new(
         providers,
         native,

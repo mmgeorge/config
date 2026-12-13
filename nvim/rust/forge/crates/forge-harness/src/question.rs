@@ -510,7 +510,7 @@ impl QuestionController {
     /// Create a controller using the session database's durable SQLite policy.
     #[cfg(test)]
     pub(crate) fn open(root: &Path, session_id: &str) -> Result<Self> {
-        Self::open_for_workspace(forge_provider_fixtures::catalog(), root, session_id, root)
+        Self::open_for_workspace(forge_test::provider::catalog(), root, session_id, root)
     }
 
     /// Create a controller bound to the question owner's workspace.

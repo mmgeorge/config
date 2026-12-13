@@ -2179,12 +2179,8 @@ mod owned_tests {
         let data = tempfile::tempdir()?;
         let mut broker = super::super::test::fixture_broker(workspace.path(), data.path());
         let owner = crate::provider::ThreadOwner::root(&broker.session.id);
-        let descriptor = forge_provider_fixtures::catalog()
-            .descriptor(
-                &forge_provider_fixtures::catalog()
-                    .nonselectable_id()
-                    .unwrap(),
-            )
+        let descriptor = forge_test::provider::catalog()
+            .descriptor(&forge_test::provider::catalog().nonselectable_id().unwrap())
             .unwrap();
         let native = crate::provider::test_support::EventFixtureProvider::new(
             descriptor,

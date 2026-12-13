@@ -1081,7 +1081,7 @@ mod tests {
             ]
         );
         let document = BufferDocument::new(DocumentId("status-layout:status".into()), vec![block])?;
-        forge_protocol_fixtures::assert_matches_recording(
+        forge_test_support::protocol::assert_matches_recording(
             "status-layout.json",
             &serde_json::to_value(document.snapshot())?,
         );
@@ -1265,7 +1265,7 @@ mod tests {
             );
         }
         let document = BufferDocument::new(DocumentId("status-agents:status".into()), vec![block])?;
-        forge_protocol_fixtures::assert_matches_recording(
+        forge_test_support::protocol::assert_matches_recording(
             "status-agents.json",
             &serde_json::to_value(document.snapshot())?,
         );
@@ -1328,7 +1328,7 @@ mod tests {
         assert!(!flag(&saving));
         let document =
             BufferDocument::new(DocumentId("status-stopping:status".into()), vec![stopping])?;
-        forge_protocol_fixtures::assert_matches_recording(
+        forge_test_support::protocol::assert_matches_recording(
             "status-stopping.json",
             &serde_json::to_value(document.snapshot())?,
         );

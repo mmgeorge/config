@@ -56,7 +56,7 @@ fn reserve(
         &request,
         &spawn,
         super::PreparedAgentSpawn::fresh(selection(
-            forge_provider_fixtures::catalog()
+            forge_test::provider::catalog()
                 .nonselectable_id()
                 .expect("registry supplies a nonselectable fixture identity"),
         )),
@@ -75,9 +75,7 @@ fn check_launch_hold_fences_reserved_children_until_collection() {
             &initial_request,
             &spawn,
             super::PreparedAgentSpawn::fresh(selection(
-                forge_provider_fixtures::catalog()
-                    .nonselectable_id()
-                    .unwrap(),
+                forge_test::provider::catalog().nonselectable_id().unwrap(),
             )),
             "parent",
             1,
@@ -99,9 +97,7 @@ fn check_launch_hold_fences_reserved_children_until_collection() {
                 &next_request,
                 &next_spawn,
                 super::PreparedAgentSpawn::fresh(selection(
-                    forge_provider_fixtures::catalog()
-                        .nonselectable_id()
-                        .unwrap()
+                    forge_test::provider::catalog().nonselectable_id().unwrap()
                 )),
                 "parent",
                 2,

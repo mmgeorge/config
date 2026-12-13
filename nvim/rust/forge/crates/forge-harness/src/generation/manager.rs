@@ -91,6 +91,7 @@ impl Drop for BackgroundLease {
 /// Owns Background operation lifetimes independently of interactive Harness startup.
 pub struct BackgroundManager {
     providers: forge_provider_api::registry::ProviderCatalog,
+    source: forge_provider_api::registry::ProviderSource,
     pub(super) repositories: Arc<RepositoryStore>,
     diff: Arc<DiffEngine>,
     syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
@@ -110,13 +111,15 @@ pub struct BackgroundManager {
 impl BackgroundManager {
     /// Share native repository and diff ownership with the host.
     pub fn new(
-        providers: forge_provider_api::registry::ProviderCatalog,
+        source: impl Into<forge_provider_api::registry::ProviderSource>,
         repositories: Arc<RepositoryStore>,
         diff: Arc<DiffEngine>,
         syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
     ) -> Arc<Self> {
+        let source = source.into();
         Arc::new(Self {
-            providers,
+            providers: source.catalog(),
+            source,
             repositories,
             diff,
             syntax,
@@ -705,7 +708,7 @@ impl BackgroundManager {
             return Err(error);
         }
         let runtime = BrokerRuntime::initialize(
-            self.providers,
+            self.source.clone(),
             &initialize,
             crate::workspace::WorkspaceKind::Git(PathBuf::from(&request.context.workspace)),
             Arc::clone(&self.repositories),

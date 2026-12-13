@@ -5076,9 +5076,10 @@ mod tests {
             let directory = tempfile::tempdir()?;
             let trace = Arc::new(crate::trace::open(directory.path())?);
             let provider: Arc<Provider> = crate::provider::build(
-                forge_provider_fixtures::catalog(),
+                &forge_test::provider::catalog().into(),
+                forge_provider_api::registry::ProviderPurpose::Session,
                 ProviderLaunch {
-                    kind: forge_provider_fixtures::catalog()
+                    kind: forge_test::provider::catalog()
                         .nonselectable_id()
                         .expect("registry supplies a nonselectable fixture identity"),
                     command: Vec::new(),

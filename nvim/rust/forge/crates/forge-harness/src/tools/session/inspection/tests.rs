@@ -280,7 +280,7 @@ fn admit_indexed_inspection_steer(
             approval_mode: crate::session::ApprovalMode::Ask,
         },
         ProviderInput::from_message(&message),
-        forge_provider_fixtures::catalog()
+        forge_test::provider::catalog()
             .nonselectable_id()
             .context("missing test provider")?,
         Some(id.into()),

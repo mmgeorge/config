@@ -459,7 +459,7 @@ mod tests {
         assert_eq!(profile.rows.len(), 1);
         assert_eq!(profile.rows[0].name, "explore");
         assert_eq!(profile.rows[0].credits.amount, Some(12.24));
-        forge_protocol_fixtures::assert_matches_recording(
+        forge_test_support::protocol::assert_matches_recording(
             "session-usage-breakdown.json",
             &serde_json::json!({
                 "model": report(View::Model), "profile": profile, "token_type": report(View::TokenType)

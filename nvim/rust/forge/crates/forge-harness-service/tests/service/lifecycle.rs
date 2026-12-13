@@ -147,7 +147,7 @@ async fn session_list_reports_live_ownership() -> Result<()> {
         .context("session identity missing")?
         .to_owned();
     let saved = prepare_new_session(
-        forge_provider_fixtures::catalog(),
+        forge_test::provider::catalog(),
         data_root,
         &options.client_id,
         "mock",

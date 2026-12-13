@@ -182,7 +182,7 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
         forked: false,
         profile: "worker".into(),
         instructions: String::new(),
-        provider: forge_provider_fixtures::catalog()
+        provider: forge_test::provider::catalog()
             .nonselectable_id()
             .expect("registry supplies a nonselectable fixture identity"),
         model: "mock-model".into(),
@@ -457,12 +457,12 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
 }
 
 /// Supply a bridge for cleanup or rejected steering after the original native turn is gone.
-fn idle_child_provider() -> std::sync::Arc<forge_provider_fixtures::EventFixtureProvider> {
-    let catalog = forge_provider_fixtures::catalog();
+fn idle_child_provider() -> std::sync::Arc<forge_test::provider::EventFixtureProvider> {
+    let catalog = forge_test::provider::catalog();
     let descriptor = catalog
         .descriptor(&catalog.nonselectable_id().unwrap())
         .unwrap();
-    forge_provider_fixtures::held_provider(descriptor).0
+    forge_test::provider::held_provider(descriptor).0
 }
 
 /// Admit one model-delegated child task under `parent`, persisting the delegation as the broker does.
@@ -486,7 +486,7 @@ pub(super) fn admit_model_task(
                 forked: false,
                 profile: "worker".into(),
                 instructions: String::new(),
-                provider: forge_provider_fixtures::catalog()
+                provider: forge_test::provider::catalog()
                     .nonselectable_id()
                     .expect("registry supplies a nonselectable fixture identity"),
                 model: "mock".into(),
@@ -945,7 +945,7 @@ async fn child_spawn_access_rechecks_authority_after_preparation() -> Result<()>
         .agent_provider_factory
         .select_spawn(
             &root,
-            forge_provider_fixtures::catalog().select(&broker.session.provider)?,
+            forge_test::provider::catalog().select(&broker.session.provider)?,
             &spawn,
         )?
         .selection;

@@ -1,5 +1,5 @@
 //! Observe document revisions at deterministic provider boundaries.
-use super::{Client, service, settled};
+use super::settled;
 use anyhow::{Context, Result};
 use forge_buffer::{
     identity::{DocumentId, ViewId},
@@ -7,17 +7,17 @@ use forge_buffer::{
     width::WidthProfile,
 };
 use forge_harness::buffer::session::PresentationRequest;
+use forge_provider_api::{TestMessageContent, Todo, TodoStatus, testing::TestPromptStep};
+use forge_test::provider::step::barrier;
 use serde_json::json;
-use std::time::Duration;
 
 #[tokio::test]
 async fn streamed_reply_keeps_one_row_and_live_todos_stay_out_of_history() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, store) = client.open_session(&root).await?;
-    let sink = client.sink.clone();
+    let mut test = forge_test::Test::new().await?;
+    let service = test.client.service.clone();
+    let sink = test.client.sink.clone();
     let document = DocumentId("streamed".into());
+    let session = test.session.clone();
     let call = |request| service.document(Some(session.clone()), request, &sink);
     let open = || PresentationRequest::Open {
         document: document.clone(),
@@ -36,31 +36,39 @@ async fn streamed_reply_keeps_one_row_and_live_todos_stay_out_of_history() -> Re
     };
     call(open()).await?;
     let prompt = "Explain the changes to this small module with a deliberately wrapped prompt";
-    client
-        .mock(
-            &session,
-            json!({"operation":"script","script":{
-                "steps":[
-                    {"kind":"todos","todos":[{"text":"Check parser","status":"pending"}]},
-                    {"kind":"unclassified_message_start","item":"answer","text":"A short"},
-                    {"kind":"barrier","id":"started"},
-                    {"kind":"message_delta","item":"answer","text":" answer"},
-                    {"kind":"todos","todos":[{"text":"Check parser","status":"completed"}]},
-                    {"kind":"barrier","id":"appended"},
-                    {"kind":"message_completion","item":"answer","content":"response"}
-                ],"terminal":"completed"
-            }}),
-        )
+    let progress = |status| TestPromptStep::Todos {
+        todos: vec![Todo {
+            text: "Check parser".into(),
+            status,
+        }],
+    };
+    test.provider()
+        .turn([
+            progress(TodoStatus::Pending),
+            TestPromptStep::UnclassifiedMessageStart {
+                item: "answer".into(),
+                text: "A short".into(),
+            },
+            barrier("started"),
+            TestPromptStep::MessageDelta {
+                item: "answer".into(),
+                text: " answer".into(),
+            },
+            progress(TodoStatus::Completed),
+            barrier("appended"),
+            TestPromptStep::MessageCompletion {
+                item: "answer".into(),
+                content: TestMessageContent::Response,
+            },
+        ])
         .await?;
-    client.submit(&session, "wrapped", prompt).await?;
+    test.client.submit(&test.session, "wrapped", prompt).await?;
     let mut first = None;
     for (id, expected, progress) in [
         ("started", "A short", "○ Check parser"),
         ("appended", "A short answer", "✓ Check parser"),
     ] {
-        client
-            .mock(&session, json!({"operation":"wait","id":id}))
-            .await?;
+        test.client.wait(&test.session, id).await?;
         let current = loop {
             let frame = snapshot().await?;
             let sync = call(PresentationRequest::Sync {
@@ -104,11 +112,9 @@ async fn streamed_reply_keeps_one_row_and_live_todos_stay_out_of_history() -> Re
         } else {
             first = Some((current.revision, block.id.clone()));
         }
-        client
-            .mock(&session, json!({"operation":"release","id":id}))
-            .await?;
+        test.client.release(&test.session, id).await?;
     }
-    settled(&store, &session, 1).await?;
+    settled(&test.store, &test.session, 1).await?;
     let reply = snapshot().await?;
     assert_eq!(text(&reply).matches("A short answer").count(), 1);
     assert!(!text(&reply).contains("Check parser"));
@@ -124,17 +130,22 @@ async fn streamed_reply_keeps_one_row_and_live_todos_stay_out_of_history() -> Re
             .as_ref()
             .is_none_or(|node| node.parent.is_none())
     );
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn concurrent_reviews_reject_stale_comments_and_preserve_the_submitted_revision() -> Result<()>
 {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, _store, plan) = super::plan_review::submit_plan(&root, &mut client).await?;
-    let call = |request| host.document(Some(session.clone()), request, &client.sink);
+    let mut test = forge_test::Test::new().await?;
+    let plan = super::plan_review::submit_plan(&mut test).await?;
+    let session = &test.session;
+
+    let client = &mut test.client;
+    let call = |request| {
+        client
+            .service
+            .document(Some(session.clone()), request, &client.sink)
+    };
     let open = |name: &str, revision| PresentationRequest::PlanOpen {
         document: DocumentId(name.into()),
         view: ViewId("review".into()),
@@ -181,30 +192,29 @@ async fn concurrent_reviews_reject_stale_comments_and_preserve_the_submitted_rev
     );
     let saved = call(open("submitted", Some(1))).await?;
     assert_eq!(saved["snapshot"]["block"], first["snapshot"]["block"]);
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn suggestion_pages_follow_the_reply_without_reloading_the_parent() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, store) = client.open_session(&root).await?;
+    let mut test = forge_test::Test::new().await?;
     let reply = format!(
         "Before.\n\n```suggestion 1-1\n{}```\n\nAfter.",
         "two\n".repeat(260)
     );
-    client.mock(&session, json!({"operation":"script","script":{
-        "steps":[{"kind":"message","content":"response","text":reply}],"terminal":"completed"
-    }})).await?;
-    client
-        .submit(&session, "suggestion", "```lua a.lua#L1-L1\none\n```")
+    test.provider().respond(reply).await?;
+    test.client
+        .submit(&test.session, "suggestion", "```lua a.lua#L1-L1\none\n```")
         .await?;
-    settled(&store, &session, 1).await?;
+    settled(&test.store, &test.session, 1).await?;
     let document = DocumentId("suggestion".into());
     let view = ViewId("suggestion-view".into());
     let width = WidthProfile::default();
-    let call = |request| host.document(Some(session.clone()), request, &client.sink);
+    let call = |request| {
+        test.client
+            .service
+            .document(Some(test.session.clone()), request, &test.client.sink)
+    };
     call(PresentationRequest::Open {
         document: document.clone(),
         view: view.clone(),
@@ -249,46 +259,20 @@ async fn suggestion_pages_follow_the_reply_without_reloading_the_parent() -> Res
                 .is_some_and(|patch| !patch.is_empty())
         );
     }
-    host.sessions.shutdown(Duration::from_secs(5)).await
-}
-
-#[tokio::test]
-async fn rollback_history_restores_the_full_multiline_plan_command() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, store) = client.open_session(&root).await?;
-    let request = "Add an isolated callable\nKeep the rounding rule.";
-    client
-        .call(
-            Some(&session),
-            "session.active.command.apply",
-            json!({
-                "operation_id":"multiline-plan","action":"plan","text":request
-            }),
-        )
-        .await?;
-    settled(&store, &session, 1).await?;
-    let rows = client
-        .call(Some(&session), "session.exchange.list", json!({}))
-        .await?;
-    assert_eq!(
-        rows[0]["task_command"],
-        format!("/plan {request}"),
-        "{rows}"
-    );
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn review_feedback_includes_only_each_comments_ancestors() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, _store, plan) = super::plan_review::submit_plan(&root, &mut client).await?;
+    let mut test = forge_test::Test::new().await?;
+    let plan = super::plan_review::submit_plan(&mut test).await?;
+    let session = &test.session;
+
+    let client = &mut test.client;
     let document = DocumentId("thread".into());
     let view = ViewId("review".into());
-    let opened = host
+    let opened = client
+        .service
         .document(
             Some(session.clone()),
             PresentationRequest::PlanOpen {
@@ -313,10 +297,10 @@ async fn review_feedback_includes_only_each_comments_ancestors() -> Result<()> {
             "id":id,"parent_id":parent,"source":{"start_line":1,"end_line":1,"body":body}
         })
     };
-    let hold = client.mock(&session, json!({"operation":"hold"})).await?;
+    let hold = client.hold(session).await?;
     client
         .call(
-            Some(&session),
+            Some(session),
             "session.active.plan.changes.request",
             json!({
                 "operation_id":"follow-ups", "review":{
@@ -334,9 +318,7 @@ async fn review_feedback_includes_only_each_comments_ancestors() -> Result<()> {
             }),
         )
         .await?;
-    let sent = client
-        .mock(&session, json!({"operation":"wait","id":hold["id"]}))
-        .await?;
+    let sent = client.wait(session, &hold).await?;
     let prompt = sent["prompt"].as_str().context("no review feedback sent")?;
     let nested = prompt
         .split("Include a worked example.")
@@ -352,7 +334,7 @@ async fn review_feedback_includes_only_each_comments_ancestors() -> Result<()> {
     );
     assert!(!nested.contains("Check overflow."), "{prompt}");
     assert_eq!(prompt.matches("Include a worked example.").count(), 1);
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 fn text(snapshot: &BufferSnapshot) -> String {

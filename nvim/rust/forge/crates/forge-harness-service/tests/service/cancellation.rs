@@ -1,45 +1,40 @@
-use super::{Client, history::undo, initialize, service, settled};
+use super::{history::undo, settled};
 use anyhow::{Context, Result};
 use forge_harness::{exchange::HistoryDisposition, session::SessionStore};
 use serde_json::json;
-use std::time::Duration;
 
 /// Undo rewinds native history without replaying the retained exchange into the next prompt.
 #[tokio::test]
 async fn conversation_undo_rewinds_native_history_and_keeps_provider_session() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, store) = client.open_session(&root).await?;
+    let mut test = forge_test::Test::new().await?;
+    let client = &mut test.client;
+    let session = &test.session;
+    let store = &test.store;
     client
-        .submit(&session, "kept-input", "Keep this exchange")
+        .submit(session, "kept-input", "Keep this exchange")
         .await?;
-    settled(&store, &session, 1).await?;
+    settled(store, session, 1).await?;
     client
-        .submit(&session, "removed-input", "Roll back this exchange")
+        .submit(session, "removed-input", "Roll back this exchange")
         .await?;
-    let exchanges = settled(&store, &session, 2).await?;
-    let native = client
-        .mock(&session, json!({"operation":"history"}))
-        .await?;
+    let exchanges = settled(store, session, 2).await?;
+    let native = client.provider(session).history().await?;
     let checkpoints = native["checkpoints"]
         .as_array()
         .context("history checkpoints missing")?;
     assert_eq!(checkpoints.len(), 2, "{native}");
     assert_eq!(exchanges[0].native_checkpoint(), checkpoints[0].as_str());
     let provider = store
-        .load_session(&session)?
+        .load_session(session)?
         .context("session missing")?
         .provider_session_id;
     assert!(provider.is_some());
 
-    undo(&mut client, &session, &exchanges[1].id, &exchanges[1].id).await?;
-    let after = client
-        .mock(&session, json!({"operation":"history"}))
-        .await?;
+    undo(client, session, &exchanges[1].id, &exchanges[1].id).await?;
+    let after = client.provider(session).history().await?;
     assert_eq!(after["checkpoints"], json!([checkpoints[0]]));
     let saved = store
-        .load_session(&session)?
+        .load_session(session)?
         .context("session missing after undo")?;
     assert_eq!(saved.provider_session_id, provider);
     assert_eq!(
@@ -47,57 +42,46 @@ async fn conversation_undo_rewinds_native_history_and_keeps_provider_session() -
         checkpoints[0].as_str()
     );
     assert_eq!(
-        store.list_exchange(&session)?[1].disposition(),
+        store.list_exchange(session)?[1].disposition(),
         HistoryDisposition::RolledBack
     );
 
-    let hold = client.mock(&session, json!({"operation":"hold"})).await?;
+    let hold = client.hold(session).await?;
     client
-        .submit(&session, "after-undo", "Continue after undo")
+        .submit(session, "after-undo", "Continue after undo")
         .await?;
-    let pending = client
-        .mock(&session, json!({"operation":"wait","id":hold["id"]}))
-        .await?;
+    let pending = client.wait(session, &hold).await?;
     let prompt = pending["prompt"].as_str().context("held prompt missing")?;
     assert!(prompt.contains("Continue after undo"), "{prompt}");
     assert!(
         !prompt.contains("Roll back this exchange") && !prompt.contains("Keep this exchange"),
         "{prompt}"
     );
-    client
-        .mock(&session, json!({"operation":"release","id":hold["id"]}))
-        .await?;
-    settled(&store, &session, 3).await?;
-    drop(store);
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    client.release(session, &hold).await?;
+    settled(store, session, 3).await?;
+    test.shutdown().await
 }
 
 /// Reconnect captures every earlier wake. Exiting from that running state cancels
 /// the exchange in the history the next editor opens.
 #[tokio::test]
 async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, store) = client.open_session(&root).await?;
-    let hold = client.mock(&session, json!({"operation":"hold"})).await?;
+    let mut test = forge_test::Test::new().await?;
+    let client = &mut test.client;
+    let session = &test.session;
+    let store = &test.store;
+    let hold = client.hold(session).await?;
 
     // Keep interleaved wakes on the same connection as the reconnect response.
-    client.pending.clear();
+    client.discard_buffered_notifications();
     client
         .send(
-            Some(&session),
+            Some(session),
             "session.active.prompt.submit",
             json!({"operation_id":"running-input","text":"Stay running"}),
         )
         .await?;
-    client
-        .send(
-            Some(&session),
-            "session.active.provider.mock_response",
-            json!({"operation":"wait","id":hold["id"]}),
-        )
-        .await?;
+    client.send_wait(session, &hold).await?;
     let mut latest = None;
     let mut requested = None;
     let snapshot = loop {
@@ -120,7 +104,7 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
             if requested.is_none() {
                 requested = Some(
                     client
-                        .send(Some(&session), "session.active.state.get", json!({}))
+                        .send(Some(session), "session.active.state.get", json!({}))
                         .await?,
                 );
             }
@@ -139,22 +123,21 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
     assert!(response["live_publication"]["sequence"].is_u64());
     assert!(response.get("owner_publication").is_none());
 
-    let running = store.list_exchange(&session)?;
+    let running = store.list_exchange(session)?;
     assert_eq!(running.len(), 1);
     assert!(!running[0].is_finished());
-    drop(store);
-    service.sessions.shutdown(Duration::from_secs(5)).await?;
-    let restarted = super::service();
-    let mut options = initialize(&root)?;
-    options.session_id = Some(session.clone());
-    let reopened = restarted.open_session(1, options).await?;
-    reopened
-        .result()
-        .context("could not reopen stopped session")?;
-    let exchanges = Client::new(&restarted)
+    let state = test.state.clone();
+    let session = session.clone();
+    test.shutdown().await?;
+    let mut reopened = forge_test::Test::new()
+        .state(state)
+        .resume(session.clone())
+        .await?;
+    let exchanges = reopened
+        .client
         .call(Some(&session), "session.exchange.list", json!({}))
         .await?;
     assert_eq!(exchanges[0]["id"], running[0].id);
     assert_eq!(exchanges[0]["state"], "cancelled", "{exchanges}");
-    restarted.sessions.shutdown(Duration::from_secs(5)).await
+    reopened.shutdown().await
 }

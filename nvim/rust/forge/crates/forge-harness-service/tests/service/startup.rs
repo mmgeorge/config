@@ -174,7 +174,7 @@ fn provisional_open_cancellation() -> ProviderError {
     .into()
 }
 
-async fn startup_notice(client: &mut Client<'_>) -> Result<String> {
+async fn startup_notice(client: &mut Client) -> Result<String> {
     loop {
         let event = client.frame().await?;
         if event["event"] == "provider_event" && event["payload"]["kind"] == "error" {
@@ -188,6 +188,7 @@ async fn startup_notice(client: &mut Client<'_>) -> Result<String> {
 
 /// Establish real native history, then resume it with an adapter that cannot open it.
 async fn resume(provisional: bool) -> Result<()> {
+    let providers = crate::MockProvider::default();
     let root = tempfile::tempdir()?;
     let first = service();
     let mut client = Client::new(&first);
@@ -204,8 +205,8 @@ async fn resume(provisional: bool) -> Result<()> {
         provisional,
         ..Default::default()
     });
-    let _binding = forge_provider_fixtures::install(root.path(), native.clone());
-    let host = service();
+    providers.session(native.clone());
+    let host = crate::service_with(&providers);
     let mut client = Client::new(&host);
     let mut options = initialize(&root)?;
     options.session_id = Some(session.clone());
@@ -260,6 +261,7 @@ async fn missing_native_history_reports_the_cause_and_preserves_the_checkpoint()
 
 #[tokio::test]
 async fn duplicate_mcp_sources_are_reported_before_provider_open() -> Result<()> {
+    let providers = crate::MockProvider::default();
     let fixture = tempfile::tempdir()?;
     let root = fixture.path();
     let workspace = root.join("workspace");
@@ -275,10 +277,10 @@ async fn duplicate_mcp_sources_are_reported_before_provider_open() -> Result<()>
             serde_json::to_vec(&json!({"mcpServers":{"play-mcp":{"command":command}}}))?,
         )?;
     }
-    let host = service();
+    let host = crate::service_with(&providers);
     let mut client = Client::new(&host);
     let native = Arc::new(StartupProvider::default());
-    let _binding = forge_provider_fixtures::install(root, native.clone());
+    providers.session(native.clone());
     let options = serde_json::from_value(json!({
         "workspace":workspace,"data_root":root.join("data"),"config_dir":root,
         "client_id":"duplicate-mcp-fixture","provider":{"kind":"copilot","command":[]}

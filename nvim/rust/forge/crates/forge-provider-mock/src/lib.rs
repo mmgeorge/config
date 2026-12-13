@@ -2541,7 +2541,51 @@ struct MockControl {
     terminated: tokio::sync::Notify,
 }
 
+/// Create a scripted adapter whose first prompt waits for an explicit release.
+/// Arm the hold before exposing the adapter, even if dispatch begins immediately.
+pub fn held_instance(
+    root: std::path::PathBuf,
+    owner: &ThreadId,
+) -> Result<
+    (
+        forge_provider_api::registration::ProviderInstance,
+        TestHoldId,
+    ),
+    ProviderError,
+> {
+    let provider = MockProvider::new(root)?;
+    let id = provider.control.hold(owner, None, true)?;
+    Ok((
+        forge_provider_api::registration::ProviderInstance {
+            test_control: Some(provider.fixture_control()),
+            adapter: Arc::new(provider),
+        },
+        id,
+    ))
+}
+
 impl MockControl {
+    fn hold(
+        &self,
+        owner: &ThreadId,
+        mode: Option<ExecutionMode>,
+        any_owner: bool,
+    ) -> Result<TestHoldId, ProviderError> {
+        let id = TestHoldId::new(uuid::Uuid::new_v4().to_string())
+            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Unknown))?;
+        let (state, _) = watch::channel(HoldState::Armed);
+        self.holds.lock().unwrap().push_back(Arc::new(ResponseHold {
+            scripted: false,
+            id: id.clone(),
+            owner: owner.clone(),
+            any_owner,
+            mode,
+            operation: HeldOperation::Prompt,
+            state,
+        }));
+        Ok(id)
+    }
+
     /// Wait at an already selected native response barrier.
     async fn arrive_hold(
         &self,
@@ -2623,22 +2667,9 @@ impl ProviderTestControl for MockControl {
         command: TestControlCommand,
     ) -> Result<TestControlResult, ProviderError> {
         match command {
-            TestControlCommand::Hold { mode, any_owner } => {
-                let id = TestHoldId::new(uuid::Uuid::new_v4().to_string()).map_err(|_| {
-                    failure(ProviderOperation::TurnStart, ProviderFailureKind::Unknown)
-                })?;
-                let (state, _) = watch::channel(HoldState::Armed);
-                self.holds.lock().unwrap().push_back(Arc::new(ResponseHold {
-                    scripted: false,
-                    id: id.clone(),
-                    owner: owner.clone(),
-                    any_owner,
-                    mode,
-                    operation: HeldOperation::Prompt,
-                    state,
-                }));
-                Ok(TestControlResult::Held { id })
-            }
+            TestControlCommand::Hold { mode, any_owner } => Ok(TestControlResult::Held {
+                id: self.hold(owner, mode, any_owner)?,
+            }),
             TestControlCommand::HoldRewind => {
                 let id = TestHoldId::new(uuid::Uuid::new_v4().to_string()).map_err(|_| {
                     failure(

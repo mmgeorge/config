@@ -169,7 +169,7 @@ fn explicit_session_initialization_validates_before_leasing_and_resumes_exact_id
     );
 
     let mut alternate = request.clone();
-    let catalog = forge_provider_fixtures::catalog();
+    let catalog = forge_test::provider::catalog();
     let kind = catalog
         .alternate_id(&request.provider.kind)
         .context("alternate registered provider")?;
@@ -204,7 +204,7 @@ fn explicit_session_initialization_validates_before_leasing_and_resumes_exact_id
 /// Verify direct and preselected permission changes against every registered capability set.
 #[tokio::test]
 async fn yolo_restores_sandbox_only_where_supported() -> Result<()> {
-    for registration in forge_provider_fixtures::catalog().descriptors() {
+    for registration in forge_test::provider::catalog().descriptors() {
         let workspace = tempfile::tempdir()?;
         let data = tempfile::tempdir()?;
         let mut initialize = request(workspace.path(), data.path());
@@ -389,7 +389,7 @@ fn request(workspace: &Path, data: &Path) -> InitializeRequest {
         workspace: workspace.to_string_lossy().into_owned(),
         client_id: "source-client".into(),
         provider: ProviderLaunch {
-            kind: forge_provider_fixtures::catalog()
+            kind: forge_test::provider::catalog()
                 .nonselectable_id()
                 .expect("mock provider"),
             command: vec!["mock".into()],
@@ -405,7 +405,7 @@ fn request(workspace: &Path, data: &Path) -> InitializeRequest {
 /// Open the broker at the supplied session timestamp.
 fn open(request: InitializeRequest, now: i64) -> Result<HarnessBroker> {
     HarnessBroker::initialize_with_clock(
-        forge_provider_fixtures::catalog(),
+        forge_test::provider::catalog(),
         request,
         Box::new(FixedClock(now)),
     )

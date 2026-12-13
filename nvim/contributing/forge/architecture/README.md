@@ -28,7 +28,7 @@ Use the [workspace manifest](../../../rust/forge/Cargo.toml) for package depende
 | Commands | `forge-permissions` evaluates rules. `forge-shell` analyzes and resolves commands. `forge-process` owns process launch, containment and collection. |
 | Analysis and documents | `forge-syntax` analyzes source. `forge-diff` computes differences. `forge-buffer` defines document operations. `forge-diff-view` renders differences. `forge-source-view` owns standalone source and saved diff documents. `forge-markdown` renders Markdown and `forge-spelling` supplies spelling services. |
 | Repository and review | `forge-git` performs repository operations. `forge-git-status` owns status documents and staging. `forge-github` handles remote requests. `forge-github-review`, `forge-github-issues` and `forge-github-notifications` own their respective workflows. `forge-walkthrough` handles local walkthroughs. |
-| Test support | `forge-protocol-fixtures` compares host output with recorded payloads. `forge-test-support` shares diagnostic capture and copies the seeded Git worktree. `forge-provider-fixtures` pairs native declarations with the scripted provider for Harness tests. All three stay outside the executable’s normal dependency graph. |
+| Test support | `forge-test-support` compares recorded payloads, captures diagnostics and copies the seeded Git worktree. `forge-test` drives Harness with `forge-provider-mock`. Only the scripted runtime ships in the executable. |
 
 ## Request and publication lifecycle
 

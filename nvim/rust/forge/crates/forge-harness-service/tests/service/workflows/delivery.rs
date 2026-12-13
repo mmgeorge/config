@@ -1,104 +1,99 @@
 use super::*;
+use forge_provider_api::{ProviderFailureKind, testing::TestPromptTerminal};
+use forge_test::provider::step;
 
 #[tokio::test]
 async fn idle_interrupt_keeps_input_unchanged_and_permission_replays_are_idempotent() -> Result<()>
 {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, _) = client.open_session(&root).await?;
-    let before = client.state(&session).await?;
-    let reply = client
-        .call(Some(&session), "session.active.turn.interrupt", json!({}))
+    let mut test = Test::new().await?;
+    let before = test.client.state(&test.session).await?;
+    let reply = test
+        .client
+        .call(
+            Some(&test.session),
+            "session.active.turn.interrupt",
+            json!({}),
+        )
         .await?;
     assert_eq!(reply["outcome"]["result"]["disposition"], "no_work");
-    client.cancel_turn(&session).await?;
-    let idle = client.state(&session).await?;
+    test.client.cancel_turn(&test.session).await?;
+    let idle = test.client.state(&test.session).await?;
     assert_eq!(idle["status"]["kind"], "idle");
     assert_eq!(idle["input"]["messages"], before["input"]["messages"]);
     let initial = &before["session"]["access"]["write_access"];
-    for operation in ["first", "second", "first"] {
-        client
+    for (operation, changed) in [("first", true), ("second", false), ("first", false)] {
+        test.client
             .call(
-                Some(&session),
+                Some(&test.session),
                 "session.active.permission.set",
                 json!({
                     "operation_id":operation,"change":{"kind":"toggle_write_enabled"}
                 }),
             )
             .await?;
-        let current = client.state(&session).await?;
+        let current = test.client.state(&test.session).await?;
         let write = &current["session"]["access"]["write_access"];
-        if operation == "second" {
-            assert_eq!(write, initial);
-        }
+        assert_eq!(write != initial, changed, "operation {operation}");
     }
-    assert_eq!(
-        client.state(&session).await?["session"]["access"]["write_access"],
-        *initial
-    );
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn usage_and_context_inspection_leave_the_live_prompt_alone() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, store) = client.open_session(&root).await?;
-    let hold = client.hold_turn(&session).await?;
-    let owner = Some(session.as_str());
-    let before = client
+    let mut test = Test::new().await?;
+    let hold = test.client.hold_turn(&test.session).await?;
+    let owner = Some(test.session.as_str());
+    let before = test
+        .client
         .call(owner, "session.active.input.get", json!({}))
         .await?;
-    let report = client
+    let report = test
+        .client
         .call(
             owner,
             "session.active.provider.context.get",
             json!({"kind":"snapshot"}),
         )
         .await?;
-    assert_eq!(report["session_id"], session);
+    assert_eq!(report["session_id"], test.session);
     assert_eq!(
-        client
+        test.client
             .call(owner, "session.active.provider.usage.get", json!({}))
             .await?,
         Value::Null
     );
     assert!(
-        client
+        test.client
             .call(owner, "session.usage.tokens.get", json!({}))
             .await?["main"]
             .is_array()
     );
-    let after = client
+    let after = test
+        .client
         .call(owner, "session.active.input.get", json!({}))
         .await?;
     assert_eq!(before["messages"], after["messages"]);
-    client
-        .release(&session, hold["id"].as_str().unwrap())
-        .await?;
-    assert_eq!(settled(&store, &session, 1).await?[0].turn.len(), 1);
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.client.release(&test.session, &hold).await?;
+    assert_eq!(
+        settled(&test.store, &test.session, 1).await?[0].turn.len(),
+        1
+    );
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn retry_after_pre_dispatch_failure_keeps_one_authored_prompt() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, _) = client.open_session(&root).await?;
-    let hold = client.hold_turn(&session).await?;
-    client
-        .script(
-            &session,
-            json!([]),
-            json!({"rejected_before_dispatch":"timeout"}),
+    let mut test = Test::new().await?;
+    let hold = test.client.hold_turn(&test.session).await?;
+    test.provider()
+        .outcome(
+            [],
+            TestPromptTerminal::RejectedBeforeDispatch(ProviderFailureKind::Timeout),
         )
         .await?;
-    client
+    test.client
         .call(
-            Some(&session),
+            Some(&test.session),
             "session.active.input.apply",
             json!({
                 "id":"queue-retry","action":{"kind":"submit","message":{
@@ -107,11 +102,9 @@ async fn retry_after_pre_dispatch_failure_keeps_one_authored_prompt() -> Result<
             }),
         )
         .await?;
-    client
-        .release(&session, hold["id"].as_str().unwrap())
-        .await?;
+    test.client.release(&test.session, &hold).await?;
     let failed = loop {
-        let state = client.state(&session).await?;
+        let state = test.client.state(&test.session).await?;
         if let Some(message) = state["input"]["messages"]
             .as_array()
             .unwrap()
@@ -131,22 +124,28 @@ async fn retry_after_pre_dispatch_failure_keeps_one_authored_prompt() -> Result<
         clippy::disallowed_methods,
         reason = "verify the retry keeps the authored prompt record"
     )]
-    let database =
-        forge_harness_storage::database::HistoryConnection::read_only(&root.path().join("data"))?;
+    let database = forge_harness_storage::database::HistoryConnection::read_only(
+        &test.state.path().join("data"),
+    )?;
     let authored: i64 = database.query_row(
         "SELECT MAX(id) FROM prompt WHERE session_id = ?1",
-        [&session],
+        [&test.session],
         |row| row.get(0),
     )?;
     let retry = json!({"id":"retry","action":{"kind":"retry","id":"retry-message","revision":failed["revision"]}});
     for _ in 0..2 {
-        let response = client
-            .call(Some(&session), "session.active.input.apply", retry.clone())
+        let response = test
+            .client
+            .call(
+                Some(&test.session),
+                "session.active.input.apply",
+                retry.clone(),
+            )
             .await?;
         assert!(response["error"].is_null(), "{response}");
     }
     loop {
-        let state = client.state(&session).await?;
+        let state = test.client.state(&test.session).await?;
         if state["input"]["messages"] == json!([]) && state["status"]["kind"] == "idle" {
             break;
         }
@@ -154,46 +153,51 @@ async fn retry_after_pre_dispatch_failure_keeps_one_authored_prompt() -> Result<
     }
     let delivered: (usize,i64) = database.query_row(
         "SELECT count(*), MAX(opening_prompt_id) FROM exchange WHERE session_id=?1 AND opening_input_id='retry-message' AND state=3",
-        [&session], |row| Ok((row.get(0)?,row.get(1)?)))?;
+        [&test.session], |row| Ok((row.get(0)?,row.get(1)?)))?;
     assert_eq!(delivered, (1, authored));
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn steering_a_child_report_continuation_keeps_the_parent_exchange() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, store) = client.open_session(&root).await?;
-    client
+    let mut test = Test::new().await?;
+    test.client
         .call(
-            Some(&session),
+            Some(&test.session),
             "session.active.configure",
             json!({"subagent_tools":true}),
         )
         .await?;
-    client.script(&session,json!([
-        {"kind":"barrier","id":"before-delegation"},
-        {"kind":"tool_call","name":"agent_spawn","arguments":{"profile":"worker","text":"Inspect the sources"}},
-        {"kind":"message","content":"response","text":"Waiting for the child"}
-    ]), json!("completed")).await?;
-    client
-        .submit(&session, "delegate", "Delegate an inspection")
+    test.provider()
+        .turn([
+            step::barrier("before-delegation"),
+            step::tool(
+                "agent_spawn",
+                json!({"profile":"worker","text":"Inspect the sources"}),
+            ),
+            step::response("Waiting for the child"),
+        ])
         .await?;
-    client.wait(&session, "before-delegation").await?;
-    let hold = client.hold(&session).await?;
-    client.release(&session, "before-delegation").await?;
-    let report = client.wait(&session, &hold).await?;
+    test.client
+        .submit(&test.session, "delegate", "Delegate an inspection")
+        .await?;
+    test.client.wait(&test.session, "before-delegation").await?;
+    let hold = test.client.hold(&test.session).await?;
+    test.client
+        .release(&test.session, "before-delegation")
+        .await?;
+    let report = test.client.wait(&test.session, &hold).await?;
     assert!(
         report["prompt"].as_str().unwrap().contains("final_answer"),
         "{report}"
     );
     for id in ["Name the exported types", "Include source paths"] {
-        client.submit(&session, id, id).await?;
+        test.client.submit(&test.session, id, id).await?;
     }
     loop {
-        let queue = client
-            .call(Some(&session), "session.active.input.get", json!({}))
+        let queue = test
+            .client
+            .call(Some(&test.session), "session.active.input.get", json!({}))
             .await?;
         if queue["messages"]
             .as_array()
@@ -205,42 +209,39 @@ async fn steering_a_child_report_continuation_keeps_the_parent_exchange() -> Res
         }
         tokio::task::yield_now().await;
     }
-    client.release(&session, &hold).await?;
-    let exchanges = settled(&store, &session, 1).await?;
+    test.client.release(&test.session, &hold).await?;
+    let exchanges = settled(&test.store, &test.session, 1).await?;
     assert_eq!(exchanges[0].state(), ExchangeState::Complete);
     let content = serde_json::to_string(&exchanges[0])?;
     for expected in ["Name the exported types", "Include source paths"] {
         assert!(content.contains(expected), "{content}");
     }
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn automatic_handoff_never_publishes_idle_between_turns() -> Result<()> {
     for goal in [false, true] {
-        let root = tempfile::tempdir()?;
-        let host = service();
-        let mut client = Client::new(&host);
-        let (session, _) = client.open_session(&root).await?;
-        let first = client.hold(&session).await?;
+        let mut test = Test::new().await?;
+        let first = test.client.hold(&test.session).await?;
         if goal {
-            client
+            test.client
                 .call(
-                    Some(&session),
+                    Some(&test.session),
                     "session.active.goal.set",
                     json!({"operation_id":"start-goal","objective":"Keep working"}),
                 )
                 .await?;
         } else {
-            client
-                .submit(&session, "first", "Inspect the sources")
+            test.client
+                .submit(&test.session, "first", "Inspect the sources")
                 .await?;
         }
-        client.wait(&session, &first).await?;
+        test.client.wait(&test.session, &first).await?;
         if !goal {
-            client
+            test.client
                 .call(
-                    Some(&session),
+                    Some(&test.session),
                     "session.active.input.apply",
                     json!({
                         "id":"queue-next","action":{"kind":"submit","message":{
@@ -250,31 +251,18 @@ async fn automatic_handoff_never_publishes_idle_between_turns() -> Result<()> {
                 )
                 .await?;
         }
-        let next = client.hold(&session).await?;
+        let next = test.client.hold(&test.session).await?;
         // Only publications after the hold reply describe the handoff.
-        client.pending.clear();
-        let method = "session.active.provider.mock_response";
-        client
-            .send(
-                Some(&session),
-                method,
-                json!({"operation":"release","id":first}),
-            )
-            .await?;
-        let waiting = client
-            .send(
-                Some(&session),
-                method,
-                json!({"operation":"wait","id":next}),
-            )
-            .await?;
+        test.client.discard_buffered_notifications();
+        test.client.send_release(&test.session, &first).await?;
+        let waiting = test.client.send_wait(&test.session, &next).await?;
         // Delivery of the RPC reply is independent of the visual publication lane.
         // Observe the actual transition through the first working frame of the successor.
         let mut handoff = false;
         let mut working = false;
         let mut reached = false;
         while !(reached && working) {
-            let message = client.frame().await?;
+            let message = test.client.frame().await?;
             if message["id"] == waiting {
                 assert!(message["error"].is_null(), "{message}");
                 reached = true;
@@ -292,10 +280,11 @@ async fn automatic_handoff_never_publishes_idle_between_turns() -> Result<()> {
                 working = true;
             }
         }
-        client
-            .mock(&session, json!({"operation":"cancel","id":next}))
+        test.client
+            .provider(&test.session)
+            .cancel_hold(&next)
             .await?;
-        host.sessions.shutdown(Duration::from_secs(5)).await?;
+        test.shutdown().await?;
     }
     Ok(())
 }

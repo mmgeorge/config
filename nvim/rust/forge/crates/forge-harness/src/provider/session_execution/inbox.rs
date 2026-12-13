@@ -661,7 +661,7 @@ mod tests {
             let entered = started.clone();
             let native = crate::provider::test_support::EventFixtureProvider::new(
                 forge_provider_api::ProviderDescriptor {
-                    kind: forge_provider_fixtures::catalog()
+                    kind: forge_test::provider::catalog()
                         .nonselectable_id()
                         .expect("registry supplies fixture identity"),
                     label: "Watchdog collection fixture".into(),

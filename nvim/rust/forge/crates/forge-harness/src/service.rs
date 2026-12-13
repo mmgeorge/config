@@ -191,6 +191,7 @@ pub struct SessionRuntime {
     check_commands: Arc<dyn crate::checks::CheckCommandExecutor>,
     /// Adapter declarations supplied by the executable.
     pub providers: forge_provider_api::registry::ProviderCatalog,
+    source: forge_provider_api::registry::ProviderSource,
     repositories: Arc<RepositoryStore>,
     diff: Arc<DiffEngine>,
     syntax: Arc<SourceAnalysis>,
@@ -344,16 +345,18 @@ impl SessionRuntime {
 
     /// Construct the owner without discovering repositories, opening stores, or launching providers.
     pub fn new(
-        providers: forge_provider_api::registry::ProviderCatalog,
+        source: impl Into<forge_provider_api::registry::ProviderSource>,
         repositories: Arc<RepositoryStore>,
         diff: Arc<DiffEngine>,
         syntax: Arc<SourceAnalysis>,
     ) -> Self {
+        let source = source.into();
         Self {
-            providers,
+            providers: source.catalog(),
+            source: source.clone(),
             check_commands: Arc::new(crate::checks::LocalCheckCommands),
             background: crate::generation::BackgroundManager::new(
-                providers,
+                source.clone(),
                 Arc::clone(&repositories),
                 Arc::clone(&diff),
                 Arc::clone(&syntax),
@@ -363,7 +366,7 @@ impl SessionRuntime {
             syntax,
             markdown_math: None,
             registry: Mutex::new(None),
-            generation: generation::GenerationRuntimes::new(providers),
+            generation: generation::GenerationRuntimes::new(source),
             accepting: AtomicBool::new(true),
             activity: RwLock::new(()),
         }
@@ -1011,7 +1014,7 @@ impl SessionRuntime {
             registry.runtime.clone()
         } else {
             let request = initialize.clone();
-            let providers = self.providers;
+            let providers = self.source.clone();
             let repositories = Arc::clone(&self.repositories);
             let diff = Arc::clone(&self.diff);
             let check_commands = self.check_commands.clone();

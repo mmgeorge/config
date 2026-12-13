@@ -39,7 +39,7 @@ fn hand_off_reads_working_without_a_clock_and_carries_the_hand_off_flag() -> Res
     assert!(hand_off.metadata.status.as_ref().unwrap().handoff);
     assert!(!working.metadata.status.as_ref().unwrap().handoff);
     let document = BufferDocument::new(DocumentId("status-handoff:status".into()), vec![hand_off])?;
-    forge_protocol_fixtures::assert_matches_recording(
+    forge_test_support::protocol::assert_matches_recording(
         "status-handoff.json",
         &serde_json::to_value(document.snapshot())?,
     );

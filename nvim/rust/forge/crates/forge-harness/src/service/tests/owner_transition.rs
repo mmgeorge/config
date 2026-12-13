@@ -40,11 +40,8 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
     let finished = release.clone();
     let coverage = Arc::new(std::sync::Mutex::new(Vec::new()));
     let delivered = coverage.clone();
-    let mut descriptor = forge_provider_fixtures::catalog().descriptor(
-        &forge_provider_fixtures::catalog()
-            .nonselectable_id()
-            .unwrap(),
-    )?;
+    let mut descriptor = forge_test::provider::catalog()
+        .descriptor(&forge_test::provider::catalog().nonselectable_id().unwrap())?;
     descriptor.capability.native_conversation_rewind = false;
     let provider =
         EventFixtureProvider::new(descriptor, move |request, _, start, mut cancelled| {
@@ -424,11 +421,8 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
     let interrupt_received = Arc::new(tokio::sync::Notify::new());
     let interrupted = interrupt_received.clone();
     let native = EventFixtureProvider::new(
-        forge_provider_fixtures::catalog().descriptor(
-            &forge_provider_fixtures::catalog()
-                .nonselectable_id()
-                .unwrap(),
-        )?,
+        forge_test::provider::catalog()
+            .descriptor(&forge_test::provider::catalog().nonselectable_id().unwrap())?,
         move |request, sink, start, mut cancelled| {
             let started = started.clone();
             let covered = covered.clone();

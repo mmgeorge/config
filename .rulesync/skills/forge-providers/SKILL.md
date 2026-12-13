@@ -30,7 +30,7 @@ caller through the provider boundary. Paths below start at the repository root.
    `nvim/rust/forge/crates/forge-providers/src/registry.rs`. Follow each entry to
    `forge-provider-<name>/definition/src/lib.rs` for declared support, to
    `src/registration.rs` for its factory, and to the native implementation
-   for negotiated support. Keep the ordered catalog in `forge-provider-fixtures`
+   for negotiated support. Keep the ordered catalog in `forge-test`
    in sync when adding an adapter. Antigravity uses ACP in
    `forge-provider-antigravity`. The shared execution code lives in
    `forge-provider-runtime`. The mock exercises Harness behavior and cannot
@@ -61,7 +61,7 @@ inherited default and implement every supported adapter in the same change.
 For example, a best-effort session rename may wait for a native thread to become
 ready. Sending a chat prompt to simulate a rename would start a turn.
 
-Test the shared path and each affected adapter at its native boundary. For
+Use `forge-testing` for Rust fixture selection. Test the shared path and each affected adapter at its native boundary. For
 negotiated features, cover both advertised and absent support. Verify the actual
 request or observable effect. A passing mock or a successful build can miss an
 adapter that silently uses the default.

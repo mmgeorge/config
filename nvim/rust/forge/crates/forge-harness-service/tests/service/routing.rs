@@ -121,25 +121,6 @@ async fn provider_selection_survives_initialization_and_a_rejected_update() -> R
     host.sessions.shutdown(Duration::from_secs(2)).await
 }
 
-/// Retain typed answers through normalization and transport admission.
-#[tokio::test]
-async fn batch_is_prepared_before_owner_lookup() -> Result<()> {
-    let host = service();
-    let params = json!({"operation_id":"dismiss-questions", "answers":[
-        {"question_id":"question-1","revision":1,"action":{"kind":"dismiss"}}
-    ]});
-    let mut request = Request {
-        id: 2,
-        method: "session.active.question.answer_batch".into(),
-        params: params.clone(),
-    };
-    assert!(host.normalize_request(None, &mut request).await?.is_some());
-    assert_eq!(request.method, "session.active.question.answer");
-    assert_eq!(request.params["batch"], params);
-    assert!(host.prepare_owner(None, &request).await.is_err());
-    Ok(())
-}
-
 /// Preserve the transport receipt identity on repeated normalization of an alias.
 #[tokio::test]
 async fn task_alias_reuses_the_command_identity() -> Result<()> {
@@ -163,22 +144,21 @@ async fn task_alias_reuses_the_command_identity() -> Result<()> {
 /// Queries and edits to other sessions must still complete while the provider holds a turn.
 #[tokio::test]
 async fn session_queries_complete_during_a_running_turn() -> Result<()> {
-    let fixture = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (id, _store) = client.open_session(&fixture).await?;
-    let options = initialize(&fixture)?;
+    let mut test = forge_test::Test::new().await?;
+    let client = &mut test.client;
+    let id = &test.session;
+    let options = initialize(&test.state)?;
     let inactive = forge_harness::broker::prepare_new_session(
-        forge_provider_fixtures::catalog(),
+        forge_test::provider::catalog(),
         std::path::Path::new(&options.data_root),
         &options.client_id,
         "mock",
         false,
-        &id,
+        id,
         &json!({"name":"inactive deletion target"}),
         0,
     )?;
-    let hold = client.hold_turn(&id).await?;
+    let hold = client.hold_turn(id).await?;
     let session = Some(id.as_str());
     client
         .call(
@@ -225,8 +205,6 @@ async fn session_queries_complete_during_a_running_turn() -> Result<()> {
             .context("new session missing")?,
         id
     );
-    client
-        .mock(&id, json!({"operation":"release","id":hold["id"]}))
-        .await?;
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    client.release(id, &hold).await?;
+    test.shutdown().await
 }

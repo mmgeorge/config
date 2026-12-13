@@ -1895,6 +1895,7 @@ pub struct DispatchResult {
 /// Owns workspace services and retains one provider runtime per provider.
 pub struct BrokerRuntime {
     check_commands: Arc<dyn crate::checks::CheckCommandExecutor>,
+    pub(crate) source: forge_provider_api::registry::ProviderSource,
     pub(crate) providers: forge_provider_api::registry::ProviderCatalog,
     _state_lease: crate::storage::state::StateLease,
     pub(crate) lsp: Arc<crate::tools::lsp::LspService>,
@@ -2008,7 +2009,7 @@ impl BrokerRuntime {
     /// Builds provider infrastructure for a workspace already resolved by the caller.
     /// Session controllers reuse its workspace, permission scope, and caller-owned analysis engine.
     pub fn initialize(
-        providers: forge_provider_api::registry::ProviderCatalog,
+        source: impl Into<forge_provider_api::registry::ProviderSource>,
         request: &InitializeRequest,
         workspace_kind: WorkspaceKind,
         repositories: Arc<forge_git::store::RepositoryStore>,
@@ -2037,8 +2038,10 @@ impl BrokerRuntime {
 
         let mut provider_launch_by_id = request.provider_launch_by_provider.clone();
         provider_launch_by_id.insert(request.provider.kind.clone(), request.provider.clone());
+        let source = source.into();
         Ok(Arc::new(Self {
-            providers,
+            providers: source.catalog(),
+            source,
             _state_lease: state_lease,
             check_commands,
             lsp: Arc::new(Default::default()),
@@ -2088,7 +2091,8 @@ impl BrokerRuntime {
         self.provider_features
             .apply(self.providers, &mut configured);
         let provider = crate::provider::build(
-            self.providers,
+            &self.source,
+            forge_provider_api::registry::ProviderPurpose::Session,
             configured,
             self.permission_coordinator.clone(),
             self.trace.clone(),
@@ -3056,7 +3060,7 @@ impl HarnessBroker {
             runtime.provider_features.apply(runtime.providers, launch);
         }
         let agent_provider_factory = crate::agent::AgentProviderFactory::new(
-            runtime.providers,
+            runtime.source.clone(),
             root_launch,
             child_launches,
             permission_coordinator.clone(),

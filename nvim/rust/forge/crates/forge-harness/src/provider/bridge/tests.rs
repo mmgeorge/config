@@ -162,7 +162,7 @@ impl BridgeFixtureProvider {
 
     fn descriptor(&self) -> forge_provider_api::ProviderDescriptor {
         forge_provider_api::ProviderDescriptor {
-            kind: forge_provider_fixtures::catalog()
+            kind: forge_test::provider::catalog()
                 .nonselectable_id()
                 .expect("fixture provider identity"),
             label: "bridge fixture".into(),
@@ -627,7 +627,7 @@ async fn bridge(
     let descriptor = native.descriptor();
     crate::storage::layout::prepare(root)?;
     Ok(ProviderBridge::new(
-        forge_provider_fixtures::catalog(),
+        forge_test::provider::catalog(),
         forge_provider_api::registry::RegisteredProvider::new(descriptor, native, None),
         PermissionCoordinator::load(root.join("permissions.json"), root)?,
         Arc::new(crate::trace::open(root)?),
@@ -860,14 +860,10 @@ async fn assert_native_rejection(rejection: ProviderError, unconsumed: bool) -> 
     )?;
     let mut request = provider_request(root.path());
     let owner = request.owner()?;
-    request.submission = Some(
-        store.prepare(
-            &request,
-            forge_provider_fixtures::catalog()
-                .nonselectable_id()
-                .unwrap(),
-        )?,
-    );
+    request.submission = Some(store.prepare(
+        &request,
+        forge_test::provider::catalog().nonselectable_id().unwrap(),
+    )?);
     let scope = admit_turn_start(
         root.path(),
         &request,
@@ -950,14 +946,10 @@ async fn accepted_turns_deliver_each_context_section_once_per_change() -> anyhow
     let start = async |exchange: &str, approval: crate::session::ApprovalMode| {
         let mut request = provider_request(root.path());
         request.approval_mode = approval;
-        request.submission = Some(
-            store.prepare(
-                &request,
-                forge_provider_fixtures::catalog()
-                    .nonselectable_id()
-                    .unwrap(),
-            )?,
-        );
+        request.submission = Some(store.prepare(
+            &request,
+            forge_test::provider::catalog().nonselectable_id().unwrap(),
+        )?);
         let scope = admit_turn_start(root.path(), &request, &bridge.descriptor().kind, exchange)?;
         bridge.turn_start(request, scope).await?;
         Ok::<_, anyhow::Error>(())

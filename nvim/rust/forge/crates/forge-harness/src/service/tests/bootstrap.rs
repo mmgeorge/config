@@ -24,16 +24,12 @@ impl std::ops::Deref for SessionFixture {
 
 impl SessionFixture {
     pub(crate) fn new(
+        providers: forge_provider_api::registry::ProviderSource,
         repository: Arc<RepositoryStore>,
         diff: Arc<DiffEngine>,
         syntax: Arc<SourceAnalysis>,
     ) -> Self {
-        Self(SessionRuntime::new(
-            forge_provider_fixtures::catalog(),
-            repository,
-            diff,
-            syntax,
-        ))
+        Self(SessionRuntime::new(providers, repository, diff, syntax))
     }
 
     pub(crate) async fn open_session(
@@ -165,9 +161,18 @@ pub(super) fn drain_output(
 
 /// Create the isolated service runtime used by owner workflows.
 pub(super) fn service() -> SessionFixture {
+    service_with(&Default::default())
+}
+
+pub(super) fn service_with(providers: &forge_test::provider::MockProvider) -> SessionFixture {
     let diff = DiffEngine::new(CacheLimits::default(), 1);
     let syntax = SourceAnalysis::new(diff.analysis_pool());
-    SessionFixture::new(Arc::new(RepositoryStore::default()), diff, syntax)
+    SessionFixture::new(
+        providers.source(),
+        Arc::new(RepositoryStore::default()),
+        diff,
+        syntax,
+    )
 }
 
 /// Create mock session settings rooted in the scenario directory.

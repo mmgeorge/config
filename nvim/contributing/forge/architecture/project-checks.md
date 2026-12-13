@@ -109,6 +109,8 @@ On Windows, each test adapter CLI runs in its own job. When the CLI exits, Forge
 
 Adapter process output defaults to text. An adapter can declare `json` or `jsonl` for its stdout. The live capture keeps the stdout format alongside the raw streams so the timeline can format an expanded preview. Nextest declares JSONL for execution.
 
+The `forge-test` setup installs a `CheckCommandExecutor` before opening a session. Declare commands with `Test::new().checks(["first", "second"])` and await `test.checks.started("first")` to select one by name. The fixture buffers other arrivals. The test controls command exit independently of cancellation while the supervisor owns admission, collection and delivery.
+
 Each running check has a five-minute inactivity deadline, including the interval after the last case reports its result. Nonempty stdout or stderr and adapter progress refresh the deadline. The test adapter updates counts and running membership as case events arrive. Output-only events can refresh inactivity while retaining the same immutable progress snapshot. Status queries and empty event-file polls leave the deadline in place. On expiry, Forge stops and collects the command, reports a critical timeout, and retains the results received so far. The absolute execution deadline still applies during sustained output.
 
 Windows shell and Git launchers create their kill-on-close job before spawning and pass it through `PROC_THREAD_ATTRIBUTE_JOB_LIST`. The job handle is not inheritable. This removes their separate suspended-spawn/assignment interval; it does not register the job in the repository journal. Abrupt-launcher-death coverage checks that a child exits after its launcher is forcibly terminated, separately from normal cancellation.

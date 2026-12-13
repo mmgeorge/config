@@ -59,6 +59,7 @@ impl PreparedAgentSpawn {
 #[derive(Clone)]
 pub struct AgentProviderFactory {
     providers: ProviderCatalog,
+    source: forge_provider_api::registry::ProviderSource,
     launch_by_provider: HashMap<ProviderId, ProviderLaunch>,
     permission: Arc<crate::provider::approval::PermissionCoordinator>,
     trace: Arc<forge_trace::TraceStore>,
@@ -144,7 +145,7 @@ impl AgentProviderFactory {
     }
 
     pub fn new(
-        providers: ProviderCatalog,
+        source: forge_provider_api::registry::ProviderSource,
         root: ProviderLaunch,
         configured: HashMap<ProviderId, ProviderLaunch>,
         permission: Arc<crate::provider::approval::PermissionCoordinator>,
@@ -155,7 +156,8 @@ impl AgentProviderFactory {
         let mut launch_by_provider = configured;
         launch_by_provider.insert(root.kind.clone(), root);
         Self {
-            providers,
+            providers: source.catalog(),
+            source,
             launch_by_provider,
             permission,
             trace,
@@ -178,7 +180,8 @@ impl AgentProviderFactory {
             "configured child adapter has a different provider kind"
         );
         crate::provider::build(
-            self.providers,
+            &self.source,
+            forge_provider_api::registry::ProviderPurpose::Child,
             launch,
             self.permission.clone(),
             self.trace.clone(),

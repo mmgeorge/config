@@ -1,6 +1,6 @@
 //! Exercise child callbacks while their parent and siblings retain independent authority.
 use super::*;
-use crate::{descriptor, install};
+use crate::descriptor;
 use forge_harness::turn::TurnState;
 use forge_harness_storage::{database::HistoryConnection, pending_messages};
 use forge_provider_api::{
@@ -10,7 +10,7 @@ use forge_provider_api::{
     permissions::{PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget},
     turn::{TurnCompletionReason, TurnOutcome},
 };
-use forge_provider_fixtures::{HeldTurn, call_tool, held_provider};
+use forge_test::provider::{HeldTurn, call_tool, held_provider};
 use forge_thread_identity::ScopeOwner;
 
 const COMPLETED: TurnOutcome = TurnOutcome::Completed {
@@ -19,12 +19,12 @@ const COMPLETED: TurnOutcome = TurnOutcome::Completed {
 
 /// Give each child its own binding and wait for the observed start before choosing the next fixture.
 async fn spawn(
-    root: &tempfile::TempDir,
+    providers: &crate::MockProvider,
     parent: &HeldTurn,
     access: &str,
 ) -> Result<(String, HeldTurn)> {
     let (native, mut turns) = held_provider(descriptor());
-    let _registration = install(root, native)?;
+    providers.child(crate::with_models(native)?);
     let receipt = call_tool(
         &parent.request,
         "agent_spawn",
@@ -42,28 +42,26 @@ async fn spawn(
 /// Verify the actual policies submitted to the planner and both classes of child.
 #[tokio::test]
 async fn managed_children_inherit_active_plan_access_roots() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
+    let providers = crate::MockProvider::default();
     let (native, mut turns) = held_provider(descriptor());
-    let registration = install(&root, native)?;
-    let (id, store) = open(&mut client, &root, 2).await?;
-    drop(registration);
-    let session = Some(id.as_str());
-    let state = client
+    providers.session(crate::with_models(native)?);
+    let mut test = open(Test::new().provider(providers), 2).await?;
+    let session = Some(test.session.as_str());
+    let state = test
+        .client
         .call(session, "session.active.state.get", json!({}))
         .await?;
     let mut access = state["session"]["access"].clone();
     access["read_access"] = json!("workspace");
     access["write_access"] = json!("workspace");
-    client
+    test.client
         .call(
             session,
             "session.active.configure",
             json!({"access":access}),
         )
         .await?;
-    client
+    test.client
         .call(
             session,
             "session.active.command.apply",
@@ -71,20 +69,24 @@ async fn managed_children_inherit_active_plan_access_roots() -> Result<()> {
         )
         .await?;
     let parent = turns.recv().await.context("missing planner")?;
-    let plan = store.list_plan(&id)?.pop().context("missing plan")?;
-    let data = forge_harness_storage::state::directory(&root.path().join("data"));
+    let plan = test
+        .store
+        .list_plan(&test.session)?
+        .pop()
+        .context("missing plan")?;
+    let data = forge_harness_storage::state::directory(&test.state.path().join("data"));
     let path = |area: &str| {
         data.join(area)
-            .join(&id)
+            .join(&test.session)
             .join(&plan.id)
             .to_string_lossy()
             .into_owned()
     };
     let draft = path("plan-workspaces");
     let baseline = path("plans");
-    let (_, writer) = spawn(&root, &parent, "write").await?;
-    let (_, reader) = spawn(&root, &parent, "read").await?;
-    let workspace = root.path().to_string_lossy();
+    let (_, writer) = spawn(&test.providers, &parent, "write").await?;
+    let (_, reader) = spawn(&test.providers, &parent, "read").await?;
+    let workspace = test.state.path().to_string_lossy();
     for turn in [&parent, &writer, &reader] {
         let policy = &turn.request.configuration.access;
         assert_eq!(policy.read_access, DirectoryScope::Workspace);
@@ -106,8 +108,8 @@ async fn managed_children_inherit_active_plan_access_roots() -> Result<()> {
     assert!(policy.writable_roots(&workspace).is_empty());
     writer.finish(COMPLETED)?;
     reader.finish(COMPLETED)?;
-    wait_for_children(&store, &id, 2).await?;
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    wait_for_children(&test.store, &test.session, 2).await?;
+    test.shutdown().await
 }
 
 /// Ask for identical native permissions through distinct child invocations.
@@ -158,26 +160,23 @@ fn assert_revoked(answer: PermissionResponse) {
 #[tokio::test]
 async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_approval()
 -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
+    let providers = crate::MockProvider::default();
     let (native, mut turns) = held_provider(descriptor());
-    let registration = install(&root, native)?;
-    let (id, store) = open(&mut client, &root, 2).await?;
-    drop(registration);
-    client
-        .submit(&id, "delegate", "Inspect both modules")
+    providers.session(crate::with_models(native)?);
+    let mut test = open(Test::new().provider(providers), 2).await?;
+    test.client
+        .submit(&test.session, "delegate", "Inspect both modules")
         .await?;
     let parent = turns.recv().await.context("missing parent")?;
-    let (first_id, first) = spawn(&root, &parent, "read").await?;
-    let (sibling_id, sibling) = spawn(&root, &parent, "read").await?;
+    let (first_id, first) = spawn(&test.providers, &parent, "read").await?;
+    let (sibling_id, sibling) = spawn(&test.providers, &parent, "read").await?;
 
     // A pending permission changes the child's activity without altering its native history.
     let mut answers = Vec::new();
     for (target, turn) in [(&first_id, &first), (&sibling_id, &sibling)] {
         let task = turn.request.scope.exchange_id.as_str();
         let before = loop {
-            if let Some(exchange) = store.load_exchange(task)?
+            if let Some(exchange) = test.store.load_exchange(task)?
                 && !exchange.turn.is_empty()
             {
                 break serde_json::to_value(exchange.turn)?;
@@ -186,10 +185,13 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
         };
         let mut answer = ask(turn);
         let requested = tokio::select! {
-            frame = client.wait_for_frame(|frame| frame["payload"]["kind"] == "approval_requested") => frame?,
+            frame = test.client.wait_for_frame(|frame| frame["payload"]["kind"] == "approval_requested") => frame?,
             result = &mut answer => anyhow::bail!("child permission returned before asking: {result:?}"),
         };
-        let saved = store.load_exchange(task)?.context("child disappeared")?;
+        let saved = test
+            .store
+            .load_exchange(task)?
+            .context("child disappeared")?;
         assert_eq!(serde_json::to_value(saved.turn)?, before);
         let data = &requested["payload"]["data"];
         assert_eq!(
@@ -207,9 +209,9 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
     }
 
     // The first cancellation must preserve the other callback and its activity marker.
-    client
+    test.client
         .call(
-            Some(&id),
+            Some(&test.session),
             INTERRUPT,
             json!({"operation_id":"interrupt","target":first_id}),
         )
@@ -220,13 +222,14 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
     assert!(!awaiting(&parent, &first_id).await?);
     assert!(awaiting(&parent, &sibling_id).await?);
     // A stopped child suppresses further observations. The sibling still owns its original request.
-    let resolved = client.call(Some(&id), "session.active.approval.resolve", json!({
+    let resolved = test.client.call(Some(&test.session), "session.active.approval.resolve", json!({
         "approval_id":request["request_id"],
         "answer_list":[{"item_id":request["targets"][0]["target_id"],"choice_id":"allow_once"}]
     })).await?;
     assert_eq!(resolved["resolved"], true);
     assert!(matches!(answer.await?, PermissionResponse::Allow));
-    let resolved = client
+    let resolved = test
+        .client
         .wait_for_frame(|frame| frame["payload"]["kind"] == "approval_resolved")
         .await?;
     assert_eq!(
@@ -235,19 +238,19 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
     );
     assert!(!awaiting(&parent, &sibling_id).await?);
     sibling.finish(TurnOutcome::uncertain_failure())?;
-    client
+    test.client
         .wait_for_frame(|frame| {
             frame["payload"]["kind"] == "agent_updated"
                 && frame["payload"]["data"]["summary"][&sibling_id]["state"] == "failed"
         })
         .await?;
     assert!(
-        !client
-            .pending
-            .iter()
+        !test
+            .client
+            .buffered_frames()
             .any(|frame| frame["payload"]["kind"] == "approval_requested")
     );
-    let tasks = wait_for_children(&store, &id, 2).await?;
+    let tasks = wait_for_children(&test.store, &test.session, 2).await?;
     assert!(
         tasks
             .iter()
@@ -258,7 +261,7 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
             .iter()
             .any(|task| task.agent_id == sibling_id && task.state == ExchangeState::Failed)
     );
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 /// Publish only the child's terminal result after its background command exits.
@@ -275,14 +278,12 @@ async fn managed_child_stop_releases_background_terminal_wait() -> Result<()> {
 
 /// Check opening identity and the single pending report on either terminal path.
 async fn background_terminal(stop: bool) -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (id, store) = open(&mut client, &root, 1).await?;
+    let mut test = open(Test::new(), 1).await?;
     let (native, mut turns) = held_provider(descriptor());
-    let _registration = install(&root, native.clone())?;
-    let receipt = client
-        .call(Some(&id), START, assignment("background"))
+    test.providers.child(crate::with_models(native.clone())?);
+    let receipt = test
+        .client
+        .call(Some(&test.session), START, assignment("background"))
         .await?;
     let agent = receipt["agent"]["id"].as_str().context("missing child")?;
     let task = receipt["task"]["id"]
@@ -320,7 +321,10 @@ async fn background_terminal(stop: bool) -> Result<()> {
 
     // The native turn has completed, but its running terminal still owns the assignment.
     loop {
-        let exchange = store.load_exchange(task)?.context("assignment missing")?;
+        let exchange = test
+            .store
+            .load_exchange(task)?
+            .context("assignment missing")?;
         if exchange
             .turn
             .first()
@@ -340,16 +344,19 @@ async fn background_terminal(stop: bool) -> Result<()> {
         clippy::disallowed_methods,
         reason = "observe the committed report independently of the owner"
     )]
-    let history = HistoryConnection::read_only(&root.path().join("data"))?;
+    let history = HistoryConnection::read_only(&test.state.path().join("data"))?;
     let report_id = AgentTask::report_id(task);
     let report_count = || -> Result<usize> {
-        Ok(pending_messages::load_for_recipient(&history, &id)?
-            .iter()
-            .filter(|message| message.id == report_id)
-            .count())
+        Ok(
+            pending_messages::load_for_recipient(&history, &test.session)?
+                .iter()
+                .filter(|message| message.id == report_id)
+                .count(),
+        )
     };
     let saved_identity = || -> Result<Option<String>> {
-        Ok(store
+        Ok(test
+            .store
             .load_session(agent)?
             .context("missing child")?
             .provider_session_id)
@@ -359,9 +366,9 @@ async fn background_terminal(stop: bool) -> Result<()> {
 
     // Release the original invocation through its retained sink or interrupt the child.
     if stop {
-        client
+        test.client
             .call(
-                Some(&id),
+                Some(&test.session),
                 INTERRUPT,
                 json!({"operation_id":"stop","target":agent}),
             )
@@ -380,7 +387,7 @@ async fn background_terminal(stop: bool) -> Result<()> {
             )))
             .await?;
     }
-    let tasks = wait_for_children(&store, &id, 1).await?;
+    let tasks = wait_for_children(&test.store, &test.session, 1).await?;
     assert_eq!(
         tasks[0].state,
         if stop {
@@ -391,5 +398,5 @@ async fn background_terminal(stop: bool) -> Result<()> {
     );
     assert_eq!(saved_identity()?.as_deref(), Some(opened.as_str()));
     assert_eq!(report_count()?, 1);
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }

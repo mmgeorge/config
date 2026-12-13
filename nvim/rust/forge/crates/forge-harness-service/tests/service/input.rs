@@ -1,10 +1,9 @@
 //! Exercise queue admission, authored history, and delivery through one service client.
 
-use super::{Client, initialize, service};
 use anyhow::{Context, Result};
 use forge_protocol::message::Request;
+use forge_test::{Test, TestState};
 use serde_json::{Value, json};
-use std::time::Duration;
 
 const APPLY: &str = "session.active.input.apply";
 const GET: &str = "session.active.input.get";
@@ -12,10 +11,9 @@ const GET: &str = "session.active.input.get";
 /// Replay the same submission after a lost response, then reject fresh operations on its removed ID.
 #[tokio::test]
 async fn removed_prompt_id_cannot_requeue_in_the_same_owner() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let session = hold_opening(&mut client, &root).await?;
+    let mut test = held_opening(TestState::new()?).await?;
+    let client = &mut test.client;
+    let session = &test.session;
     let owner = Some(session.as_str());
     let submit = |operation: &str| {
         json!({"id": operation, "action":{"kind":"submit","message":{
@@ -23,16 +21,18 @@ async fn removed_prompt_id_cannot_requeue_in_the_same_owner() -> Result<()> {
         }}})
     };
     let (sink, unread) = forge_protocol::outbound::channel();
-    host.dispatch(
-        Some(session.clone()),
-        Request {
-            id: 1,
-            method: APPLY.into(),
-            params: submit("first-send"),
-        },
-        &sink,
-    )
-    .await?;
+    client
+        .service
+        .dispatch(
+            Some(session.clone()),
+            Request {
+                id: 1,
+                method: APPLY.into(),
+                params: submit("first-send"),
+            },
+            &sink,
+        )
+        .await?;
     drop(unread);
     let initial = client.call(owner, GET, json!({})).await?;
     let replay = client.call(owner, APPLY, submit("first-send")).await?;
@@ -69,19 +69,19 @@ async fn removed_prompt_id_cannot_requeue_in_the_same_owner() -> Result<()> {
         .await?;
     assert_eq!(latest["entry"]["draft"]["text"], "Retain this draft");
     assert_eq!(older["entry"]["draft"]["text"], "Hold the opening turn");
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 /// Omit unavailable attachments and recover only the authored history after the owner exits.
 #[tokio::test]
 async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = TestState::new()?;
     let source = root.path().join("資料.txt");
     std::fs::write(&source, "retained notes")?;
     let session = {
-        let host = service();
-        let mut client = Client::new(&host);
-        let session = hold_opening(&mut client, &root).await?;
+        let mut test = held_opening(root.clone()).await?;
+        let session = test.session.clone();
+        let client = &mut test.client;
         let submit = |id: &str, attachments: Value| {
             json!({
                 "id":format!("submit-{id}"), "action":{"kind":"submit","message":{
@@ -89,16 +89,18 @@ async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
                 }}
             })
         };
-        host.dispatch(
-            Some(session.clone()),
-            Request {
-                id: 2,
-                method: APPLY.into(),
-                params: submit("first", json!([root.path().join("missing.txt"), source])),
-            },
-            &client.sink,
-        )
-        .await?;
+        client
+            .service
+            .dispatch(
+                Some(session.clone()),
+                Request {
+                    id: 2,
+                    method: APPLY.into(),
+                    params: submit("first", json!([root.path().join("missing.txt"), source])),
+                },
+                &client.sink,
+            )
+            .await?;
         let mut warning = false;
         let mut acknowledged = false;
         while !warning || !acknowledged {
@@ -127,17 +129,13 @@ async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
             assert_eq!(draft["text"], format!("draft {id}"));
             assert_eq!(draft["attachments"], json!([source]));
         }
-        host.sessions.shutdown(Duration::from_secs(5)).await?;
+        test.shutdown().await?;
         session
     };
     std::fs::remove_file(&source)?;
-    let host = service();
-    let mut settings = initialize(&root)?;
-    settings.session_id = Some(session.clone());
-    let opened = host.open_session(3, settings).await?;
-    opened.result().context("session failed to reopen")?;
-    let mut client = Client::new(&host);
-    let owner = Some(session.as_str());
+    let mut test = Test::new().state(root).resume(session).await?;
+    let client = &mut test.client;
+    let owner = Some(test.session.as_str());
     let queue = client.call(owner, GET, json!({})).await?;
     assert_eq!(queue["messages"], json!([]));
     let mut cursor = json!({});
@@ -149,26 +147,24 @@ async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
         assert_eq!(reply["entry"]["draft"]["attachments"], json!([source]));
         cursor = json!({"before":reply["entry"]["cursor"]});
     }
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 /// A failed entry remains available for explicit retry while a new prompt resumes delivery.
 #[tokio::test]
 async fn prompt_after_a_failed_exchange_runs_and_leaves_the_failure_to_retry() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    std::fs::write(root.path().join(".forge.json"), r#"{"checks":[]}"#)?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let opened = host.open_session(1, initialize(&root)?).await?;
-    let session = opened.result().context("session did not open")?["session"]["id"]
-        .as_str()
-        .context("missing session id")?;
-    host.sessions
-        .start_provider_session(session, &client.sink)
+    let mut test = Test::new().await?;
+    let session = test.session.as_str();
+    let client = &mut test.client;
+    client
+        .provider(session)
+        .outcome(
+            [],
+            forge_provider_api::testing::TestPromptTerminal::RejectedBeforeDispatch(
+                forge_provider_api::ProviderFailureKind::Runtime,
+            ),
+        )
         .await?;
-    client.mock(session, json!({
-        "operation":"script","script":{"steps":[],"terminal":{"rejected_before_dispatch":"runtime"}}
-    })).await?;
     client
         .submit(session, "failed-prompt", "Prompt whose exchange fails")
         .await?;
@@ -190,11 +186,7 @@ async fn prompt_after_a_failed_exchange_runs_and_leaves_the_failure_to_retry() -
     client
         .submit(session, "next-prompt", "Prompt after the failure")
         .await?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "observe completed exchanges from an independent reader"
-    )]
-    let store = forge_harness::storage::SqliteStore::read_only(&root.path().join("data"))?;
+    let store = &test.store;
     loop {
         let exchanges = store.list_exchange(session)?;
         if let Some(next) = exchanges.iter().find(|exchange| {
@@ -211,7 +203,7 @@ async fn prompt_after_a_failed_exchange_runs_and_leaves_the_failure_to_retry() -
         }
         tokio::task::yield_now().await;
     }
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 /// Ignore the held opening turn, which can still be visible as a delivering input.
@@ -225,23 +217,12 @@ fn queued_drafts(snapshot: &Value) -> Result<Vec<&Value>> {
 }
 
 /// Hold delivery at the mock provider so the queue remains available until owner shutdown.
-async fn hold_opening(client: &mut Client<'_>, root: &tempfile::TempDir) -> Result<String> {
-    std::fs::write(root.path().join(".forge.json"), r#"{"checks":[]}"#)?;
-    let opened = client.service.open_session(1, initialize(root)?).await?;
-    let session = opened.result().context("session did not open")?["session"]["id"]
-        .as_str()
-        .context("missing session id")?;
-    client
-        .service
-        .sessions
-        .start_provider_session(session, &client.sink)
+async fn held_opening(state: TestState) -> Result<Test> {
+    let mut test = Test::new().state(state).await?;
+    let hold = test.client.hold(&test.session).await?;
+    test.client
+        .submit(&test.session, "opening", "Hold the opening turn")
         .await?;
-    let hold = client.mock(session, json!({"operation":"hold"})).await?;
-    client
-        .submit(session, "opening", "Hold the opening turn")
-        .await?;
-    client
-        .mock(session, json!({"operation":"wait","id":hold["id"]}))
-        .await?;
-    Ok(session.to_owned())
+    test.client.wait(&test.session, &hold).await?;
+    Ok(test)
 }

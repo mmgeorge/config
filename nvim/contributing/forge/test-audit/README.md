@@ -8,6 +8,23 @@ This review follows the tests in `forge-harness` and `forge-harness-service` fro
 
 Library cases discovered on Windows fell from **995 to 215**. Integration cases rose from **78 to 264**. Within `forge-harness/src/service/tests/` itself, 195 attributes produced 206 Windows cases before the review. The directory now holds 26 attributes and 26 cases. The service module totals below also include sibling files and tests embedded in implementation modules.
 
+## Service setup and pruning
+
+The `forge-test` migration reduced the service suite from 194 to 192 cases. The
+suite shares a real service client, host-specific provider routes and controlled
+check execution. Tests of pre-session initialization, raw reopen replies and
+services without a running provider can still construct a client explicitly.
+
+| Previous service case | Decision |
+| --- | --- |
+| `routing::batch_is_prepared_before_owner_lookup` | Removed the assertion about the normalized intermediate request. The question workflows submit real batches through dispatch, verify the answer reaches the intended turn and check replay without a duplicate turn. |
+| `projection::rollback_history_restores_the_full_multiline_plan_command` | Moved the full command comparison into `plan_review::abandoned_revision_preserves_the_discussion_and_saved_comments` before the first revision. Both read the command from `session.exchange.list`. |
+
+The owner shutdown case now observes cancellation in durable history before
+releasing a blocked send and checks that collection leaves the exchange cancelled.
+The permission replay case checks that the first toggle changed access before
+checking the replay.
+
 ## Follow-up migrations
 
 The service suite now covers the following cases from the retained rows. Paths

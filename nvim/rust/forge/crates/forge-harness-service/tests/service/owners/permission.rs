@@ -1,16 +1,19 @@
-use super::{
-    Client, Context, Duration, EventFixtureProvider, Result, descriptor, install, json, service,
-    settled,
-};
+use super::{Client, Context, Duration, EventFixtureProvider, Result, descriptor, json, settled};
 use forge_harness::exchange::ExchangeState;
 use forge_provider_api::permissions::{
     PermissionRequest, PermissionResponse, PermissionSubject, PermissionTarget,
 };
-use forge_provider_fixtures::{call_tool, native_result, wait_gate};
+use forge_provider_api::testing::{TestPromptStep, TestPromptTerminal, TestToolEvent};
+use forge_test::provider::{
+    call_tool, native_result,
+    step::{barrier, response, write_file},
+    wait_gate,
+};
 
 #[tokio::test]
 async fn permission_refresh_updates_writes_without_disabling_unrelated_control_tools() -> Result<()>
 {
+    let providers = crate::MockProvider::default();
     let root = tempfile::tempdir()?;
     std::fs::write(root.path().join(".forge.json"), r#"{"checks":[]}"#)?;
     let mut initialization = super::super::initialize(&root)?;
@@ -36,8 +39,8 @@ async fn permission_refresh_updates_writes_without_disabling_unrelated_control_t
             }
         });
 
-    let _registration = install(&root, native)?;
-    let service = service();
+    providers.session(crate::with_models(native)?);
+    let service = crate::service_with(&providers);
     let mut client = Client::new(&service);
     let opened = service.open_session(1, initialization).await?;
     let session = opened.result().context("opening failed")?["session"]["id"]
@@ -124,22 +127,22 @@ async fn permission_refresh_updates_writes_without_disabling_unrelated_control_t
 
 #[tokio::test]
 async fn rejected_replay_reports_failure_but_commits_the_new_write_scope() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, store) = client.open_session(&root).await?;
-    client.hold_turn(&session).await?;
+    let mut test = forge_test::Test::new().await?;
+    let session = &test.session;
+    let client = &mut test.client;
+    client.hold_turn(session).await?;
     client
-        .mock(
-            &session,
-            json!({"operation":"script","script":{
-                "steps":[], "terminal":{"rejected_before_dispatch":"rejected"}
-            }}),
+        .provider(session)
+        .outcome(
+            [],
+            TestPromptTerminal::RejectedBeforeDispatch(
+                forge_provider_api::ProviderFailureKind::Rejected,
+            ),
         )
         .await?;
     let result = client
         .call(
-            Some(&session),
+            Some(session),
             "session.active.permission.set",
             json!({
                 "operation_id":"reject-replay","change":{"kind":"toggle_write_enabled"}
@@ -148,47 +151,42 @@ async fn rejected_replay_reports_failure_but_commits_the_new_write_scope() -> Re
         .await?;
     assert_eq!(result["state"], "failed", "{result}");
     assert!(result["error_code"].is_string(), "{result}");
-    let exchanges = settled(&store, &session, 1).await?;
+    let exchanges = settled(&test.store, session, 1).await?;
     assert_eq!(exchanges[0].turn.len(), 1);
-    client
-        .submit(&session, "next", "Continue read-only")
-        .await?;
-    let exchanges = settled(&store, &session, 2).await?;
+    client.submit(session, "next", "Continue read-only").await?;
+    let exchanges = settled(&test.store, session, 2).await?;
     assert_eq!(exchanges[1].state(), ExchangeState::Complete);
     assert_eq!(exchanges[1].turn[0].access_label(), Some("rx"));
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test(start_paused = true)]
 async fn changing_model_during_native_compaction_hides_its_unconfirmed_row() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, store) = client.open_session(&root).await?;
+    let mut test = forge_test::Test::new().await?;
+    let session = &test.session;
+    let client = &mut test.client;
     client
-        .mock(
-            &session,
-            json!({"operation":"script","script":{"steps":[
-        {"kind":"compaction_started","id":"native-compaction"},
-        {"kind":"barrier","id":"compacting"}
-    ],"terminal":"completed"}}),
-        )
+        .provider(session)
+        .turn([
+            TestPromptStep::CompactionStarted {
+                id: "native-compaction".into(),
+            },
+            barrier("compacting"),
+        ])
         .await?;
     client
-        .submit(&session, "prompt", "Keep working after changing models")
+        .submit(session, "prompt", "Keep working after changing models")
         .await?;
-    client
-        .mock(&session, json!({"operation":"wait","id":"compacting"}))
-        .await?;
+    client.wait(session, "compacting").await?;
     tokio::time::sleep(Duration::from_secs(1)).await;
     client
         .call(
-            Some(&session),
+            Some(session),
             "session.active.configure",
             json!({"model":"mock-alternate"}),
         )
         .await?;
-    let exchanges = settled(&store, &session, 1).await?;
+    let exchanges = settled(&test.store, session, 1).await?;
     assert_eq!(exchanges[0].turn.len(), 2);
     let compaction = exchanges[0]
         .compactions()
@@ -206,25 +204,22 @@ async fn changing_model_during_native_compaction_hides_its_unconfirmed_row() -> 
             .map(forge_provider_api::ProviderFailure::kind),
         Some(forge_provider_api::ProviderFailureKind::Cancelled)
     );
-    let text = client.transcript(&session).await?;
+    let text = client.transcript(session).await?;
     assert!(!text.contains("Context compaction"), "{text}");
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test(start_paused = true)]
 async fn stop_supersedes_a_write_scope_change_before_the_replacement_turn() -> Result<()> {
     use forge_harness::session::{SessionStore, WriteScope};
-    let root = tempfile::tempdir()?;
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, store) = client.open_session(&root).await?;
-    client.hold_turn(&session).await?;
-    client
-        .mock(&session, json!({"operation":"hold_interrupt"}))
-        .await?;
-    let mut editor = Client::new(&service);
+    let mut test = forge_test::Test::new().await?;
+    let session = &test.session;
+    let client = &mut test.client;
+    client.hold_turn(session).await?;
+    client.provider(session).hold_interrupt().await?;
+    let mut editor = client.observer();
     let change = client.request(
-        Some(&session),
+        Some(session),
         "session.active.permission.set",
         json!({
             "operation_id":"write-scope", "change":{"kind":"toggle_write_enabled"}
@@ -232,47 +227,38 @@ async fn stop_supersedes_a_write_scope_change_before_the_replacement_turn() -> R
     );
     let stop = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        editor.stop(&session, "stop-settings").await
+        editor.stop(session, "stop-settings").await
     };
     let (change, _) = tokio::try_join!(change, stop)?;
     assert_ne!(change["result"]["state"], "completed", "{change}");
-    let exchanges = settled(&store, &session, 1).await?;
+    let exchanges = settled(&test.store, session, 1).await?;
     assert_eq!(exchanges[0].state(), ExchangeState::Cancelled);
     assert_eq!(exchanges[0].turn.len(), 1);
     assert_eq!(
-        store
-            .load_session(&session)?
+        test.store
+            .load_session(session)?
             .context("missing session")?
             .access
             .write_access,
         WriteScope::Workspace
     );
     tokio::time::sleep(Duration::from_secs(30)).await;
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test(start_paused = true)]
 async fn write_scope_replay_waits_for_admitted_tools_and_preserves_input() -> Result<()> {
     use forge_harness::session::SessionStore;
-    use forge_provider_api::testing::{
-        TestHoldId, TestMessageContent, TestPromptScript, TestPromptStep, TestPromptTerminal,
-        TestToolEvent,
-    };
 
-    let root = tempfile::tempdir()?;
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, store) = client.open_session(&root).await?;
-    let written = root.path().join("written.txt");
-    let path = written.to_string_lossy().into_owned();
+    let mut test = forge_test::Test::new().await?;
+    let session = &test.session;
+    let client = &mut test.client;
+    let written = test.state.path().join("written.txt");
     let tool = forge_provider_api::ItemId::new("in-flight")?;
-    let script = TestPromptScript {
-        acceptance: Default::default(),
-        steps: vec![
-            TestPromptStep::FileWrite {
-                path: path.clone(),
-                text: "first".into(),
-            },
+    client
+        .provider(session)
+        .turn([
+            write_file(&written, "first"),
             TestPromptStep::ToolEvent {
                 id: tool.clone(),
                 event: TestToolEvent::Announced {
@@ -288,34 +274,23 @@ async fn write_scope_replay_waits_for_admitted_tools_and_preserves_input() -> Re
                 id: tool.clone(),
                 event: TestToolEvent::ExecutionStarted,
             },
-            TestPromptStep::Message {
-                content: TestMessageContent::Response,
-                text: "Reply from the replaced turn".into(),
-            },
-            TestPromptStep::Barrier {
-                id: TestHoldId::new("while-tool-runs")?,
-            },
+            response("Reply from the replaced turn"),
+            barrier("while-tool-runs"),
             TestPromptStep::ToolEvent {
-                id: tool.clone(),
+                id: tool,
                 event: TestToolEvent::Completed {
                     outcome: forge_provider_api::ToolOutcome::Succeeded,
                 },
             },
-            TestPromptStep::Barrier {
-                id: TestHoldId::new("after-tool")?,
-            },
-        ],
-        terminal: TestPromptTerminal::Completed,
-    };
-    client
-        .mock(&session, json!({"operation":"script","script":script}))
+            barrier("after-tool"),
+        ])
         .await?;
-    let attachment = root.path().join("input.txt");
+    let attachment = test.state.path().join("input.txt");
     std::fs::write(&attachment, "attached evidence")?;
     let original = "Keep my original request";
     client
         .call(
-            Some(&session),
+            Some(session),
             "session.active.input.apply",
             json!({
                 "id":"original", "action":{"kind":"submit","message":{
@@ -324,45 +299,32 @@ async fn write_scope_replay_waits_for_admitted_tools_and_preserves_input() -> Re
             }),
         )
         .await?;
-    client
-        .mock(&session, json!({"operation":"wait","id":"while-tool-runs"}))
-        .await?;
+    client.wait(session, "while-tool-runs").await?;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let before = store
-        .load_session(&session)?
+    let before = test
+        .store
+        .load_session(session)?
         .context("session missing")?
         .provider_session_id;
     assert!(before.is_some());
     client
-        .mock(
-            &session,
-            json!({"operation":"script","script":{
-                "steps":[{"kind":"barrier","id":"replacement"}], "terminal":"completed"
-            }}),
-        )
+        .provider(session)
+        .turn([barrier("replacement")])
         .await?;
-    let mut editor = Client::new(&service);
-    let change = editor.call(
-        Some(&session),
+    let mut editor = client.observer();
+    let mut change = Box::pin(editor.call(
+        Some(session),
         "session.active.permission.set",
         json!({
             "operation_id":"active-write-toggle","change":{"kind":"toggle_write_enabled"}
         }),
-    );
-    tokio::pin!(change);
+    ));
     tokio::select! {
         result = &mut change => anyhow::bail!("policy changed before admitted tool settled: {result:?}"),
         _ = tokio::time::sleep(Duration::from_secs(1)) => {}
     }
-    client
-        .mock(
-            &session,
-            json!({"operation":"release","id":"while-tool-runs"}),
-        )
-        .await?;
-    let replay = client
-        .mock(&session, json!({"operation":"wait","id":"replacement"}))
-        .await?;
+    client.release(session, "while-tool-runs").await?;
+    let replay = client.wait(session, "replacement").await?;
     let prompt = replay["prompt"]
         .as_str()
         .context("replacement prompt missing")?;
@@ -371,10 +333,8 @@ async fn write_scope_replay_waits_for_admitted_tools_and_preserves_input() -> Re
         "{prompt}"
     );
     assert_eq!(change.await?["state"], "completed");
-    client
-        .mock(&session, json!({"operation":"release","id":"replacement"}))
-        .await?;
-    let exchanges = settled(&store, &session, 1).await?;
+    client.release(session, "replacement").await?;
+    let exchanges = settled(&test.store, session, 1).await?;
     let exchange = &exchanges[0];
     assert_eq!(exchange.prompt, original);
     assert!(exchange.response().is_none());
@@ -392,21 +352,21 @@ async fn write_scope_replay_waits_for_admitted_tools_and_preserves_input() -> Re
     assert_eq!(scopes, [Some("rxw"), Some("rx")]);
     assert_eq!(std::fs::read_to_string(written)?, "first");
     assert_eq!(
-        store
-            .load_session(&session)?
+        test.store
+            .load_session(session)?
             .context("session missing")?
             .provider_session_id,
         before
     );
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test(start_paused = true)]
 async fn failed_reconfiguration_stop_releases_the_parked_exchange() -> Result<()> {
+    let providers = crate::MockProvider::default();
     use forge_provider_api::{
         ProviderError, ProviderFailureKind, ProviderOperation, turn::TurnOutcome,
     };
-    let root = tempfile::tempdir()?;
     let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
     let native = EventFixtureProvider::new(
         descriptor(),
@@ -445,35 +405,33 @@ async fn failed_reconfiguration_stop_releases_the_parked_exchange() -> Result<()
             Ok(())
         }
     });
-    let _registration = install(&root, native)?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, store) = client.open_session(&root).await?;
-    client
-        .submit(&session, "original", "Hold this turn")
-        .await?;
+    providers.session(crate::with_models(native)?);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let session = &test.session;
+    let client = &mut test.client;
+    client.submit(session, "original", "Hold this turn").await?;
     starts.recv().await.context("original never started")?;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let response = client
         .request(
-            Some(&session),
+            Some(session),
             "session.active.configure",
             json!({"effort":"high"}),
         )
         .await?;
     assert!(response["error"].is_object(), "{response}");
     tokio::time::sleep(Duration::from_secs(60)).await;
-    let history = store.list_exchange(&session)?;
+    let history = test.store.list_exchange(session)?;
     assert_eq!(history[0].state(), ExchangeState::Failed);
     assert!(history[0].finalization_error.is_some());
     assert!(history[0].execution_started_at_ms().is_none());
     client
-        .submit(&session, "next", "Prompt after restart")
+        .submit(session, "next", "Prompt after restart")
         .await?;
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert_eq!(
-        store.list_exchange(&session)?[1].state(),
+        test.store.list_exchange(session)?[1].state(),
         ExchangeState::Complete
     );
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }

@@ -262,7 +262,7 @@ impl SqliteStore {
             &request,
             &|answer, workspace, provider| {
                 answer.prepare_prompt(
-                    forge_provider_fixtures::catalog(),
+                    forge_test::provider::catalog(),
                     &data_root,
                     workspace,
                     session_id,

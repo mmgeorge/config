@@ -19,7 +19,7 @@ async fn failed_deletion_evicts_the_stopping_controller() -> Result<()> {
     let registry = service.registry().await?;
     let source = registry.initial_session_id().to_owned();
     let target = prepare_new_session(
-        forge_provider_fixtures::catalog(),
+        forge_test::provider::catalog(),
         std::path::Path::new(&registry.initialize.data_root),
         &registry.initialize.client_id,
         "mock",

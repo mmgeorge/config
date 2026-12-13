@@ -54,14 +54,13 @@ toml = { workspace = true }
 uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]
+forge-test = { workspace = true }
 forge-test-support = { workspace = true }
-forge-provider-fixtures = { workspace = true }
 forge-exchange = { workspace = true, features = ["test-fixtures"] }
 forge-provider-runtime = { workspace = true, features = ["test-fixtures"] }
 forge-plan = { workspace = true, features = ["test-fixtures"] }
 forge-plan-review = { workspace = true, features = ["test-fixtures"] }
 forge-git = { workspace = true, features = ["test-fixtures"] }
-forge-protocol-fixtures = { workspace = true }
 rusqlite = { workspace = true, features = ["hooks"] }
 tokio = { workspace = true, features = ["test-util"] }
 

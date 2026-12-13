@@ -1,11 +1,8 @@
 //! Recover steers only when the replacement never crossed the native dispatch boundary.
-use super::{
-    Client, Context, Duration, EventFixtureProvider, Result, descriptor, install, json, service,
-    settled,
-};
+use super::{Client, Context, Duration, EventFixtureProvider, Result, descriptor, json, settled};
 use forge_harness::exchange::ExchangeState;
 use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
-use forge_provider_fixtures::{native_result, wait_gate};
+use forge_test::provider::{native_result, wait_gate};
 use std::sync::{Arc, atomic::Ordering};
 
 /// A steer admitted during collection belongs to the replacement's initial input.
@@ -38,6 +35,7 @@ enum ReplacementStart {
 }
 
 async fn steering_interrupt_during_collection(replacement_start: ReplacementStart) -> Result<()> {
+    let providers = crate::MockProvider::default();
     let root = tempfile::tempdir()?;
     let workspace = if replacement_start == ReplacementStart::Success {
         forge_test_support::git_repository()
@@ -123,8 +121,8 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
         }
     });
 
-    let _registration = install(&root, native)?;
-    let service = service();
+    providers.session(crate::with_models(native)?);
+    let service = crate::service_with(&providers);
     let mut client = Client::new(&service);
     let mut options = super::super::initialize(&root)?;
     options.workspace = workspace.path().to_string_lossy().into_owned();
@@ -298,10 +296,10 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
 /// The old turn confirms the pending steer during cancellation, leaving nothing to resend.
 #[tokio::test(start_paused = true)]
 async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Result<()> {
+    let providers = crate::MockProvider::default();
     use forge_provider_api::{
         CoveredInput, ItemEvent, ItemId, ItemStart, ProviderEvent, UserMessageStart,
     };
-    let root = tempfile::tempdir()?;
     let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
     let (received, mut steers) = tokio::sync::mpsc::unbounded_channel();
     let receipt = Arc::new(std::sync::Mutex::new(None::<CoveredInput>));
@@ -329,7 +327,7 @@ async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Re
                     .unwrap()
                     .take()
                     .expect("steer reached native turn");
-                sink.send_wait(forge_provider_fixtures::activity(ProviderEvent::Item {
+                sink.send_wait(forge_test::provider::activity(ProviderEvent::Item {
                     thread_id: request.thread_id.clone(),
                     turn_id: request.turn_id.clone(),
                     item_id: ItemId::new("echo")?,
@@ -365,21 +363,19 @@ async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Re
             Ok(())
         }
     });
-    let _registration = install(&root, native)?;
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, store) = client.open_session(&root).await?;
-    client
-        .submit(&session, "opening", "Opening request")
-        .await?;
+    providers.session(crate::with_models(native)?);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let session = &test.session;
+    let client = &mut test.client;
+    client.submit(session, "opening", "Opening request").await?;
     let opening = starts.recv().await.context("opening did not start")?;
     client
-        .submit(&session, "echoed-steer", "Use the verified approach")
+        .submit(session, "echoed-steer", "Use the verified approach")
         .await?;
     steers.recv().await.context("steer never arrived")?;
     tokio::time::sleep(Duration::from_millis(100)).await;
     client
-        .call(Some(&session), "session.active.turn.interrupt", json!({}))
+        .call(Some(session), "session.active.turn.interrupt", json!({}))
         .await?;
     let replacement = starts
         .recv()
@@ -387,7 +383,7 @@ async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Re
         .context("interrupted exchange never resumed")?;
     assert_eq!(replacement.scope.exchange_id, opening.scope.exchange_id);
     assert!(replacement.input.restarted_steering_ids().next().is_none());
-    let history = settled(&store, &session, 1).await?;
+    let history = settled(&test.store, session, 1).await?;
     assert!(
         history[0]
             .input_node("echoed-steer")
@@ -396,5 +392,5 @@ async fn steering_interrupt_resumes_when_the_old_turn_echoes_every_steer() -> Re
     assert_eq!(history[0].node_list.iter().filter(|node| {
         matches!(node, forge_harness::exchange::ExchangeNode::ExchangeInput { prompt } if prompt.id == "echoed-steer")
     }).count(),1);
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }

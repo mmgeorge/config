@@ -6,23 +6,20 @@ use std::time::Duration;
 
 #[tokio::test]
 async fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() -> Result<()> {
-    let fixture = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, _) = client.open_session(&fixture).await?;
+    let mut test = forge_test::Test::new().await?;
     #[expect(
         clippy::disallowed_methods,
         reason = "seed a malformed neighboring body in the disposable history"
     )]
     let connection = rusqlite::Connection::open(forge_harness::storage::state::database(
-        &fixture.path().join("data"),
+        &test.state.path().join("data"),
     ))?;
     connection.execute(
         "INSERT INTO notice (id, session_id, display_at_ms, kind, heading, path,
              body_stream_id, body_end_byte, body_text)
          VALUES (2, ?1, 11, 9, 'Deferred notice', '/other',
              'deferred-notice', 1, CAST(X'FF' AS TEXT));",
-        [&session],
+        [&test.session],
     )?;
     let edge = forge_harness::buffer::sections::PAGE_BYTES - 1;
     let prefix = format!("Beginning\n{}", "a".repeat(edge - "Beginning\n".len()));
@@ -31,12 +28,13 @@ async fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() 
         "INSERT INTO notice (id, session_id, display_at_ms, kind, heading, path,
              body_stream_id, body_end_byte, body_text)
          VALUES (1, ?3, 10, 9, 'Paged notice', '/paged', 'paged-notice', ?1, ?2)",
-        rusqlite::params![i64::try_from(source.len())?, source, session],
+        rusqlite::params![i64::try_from(source.len())?, source, test.session],
     )?;
 
     drop(connection);
-    let transcript = client
-        .call(Some(&session), "session.transcript.get", json!({}))
+    let transcript = test
+        .client
+        .call(Some(&test.session), "session.transcript.get", json!({}))
         .await?;
     let target = transcript["target"]
         .as_array()
@@ -45,15 +43,17 @@ async fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() 
         .find(|target| target["block_id"] == "notice:1")
         .context("missing paged notice target")?;
     let method = "session.transcript.detail.get";
-    let first = client
-        .call(Some(&session), method, json!({"target":target}))
+    let first = test
+        .client
+        .call(Some(&test.session), method, json!({"target":target}))
         .await?;
     assert_eq!(first["status"], "ok");
     let next = &first["target"][0];
     assert_eq!(next["next_offset"], edge);
     assert_eq!(next["prefix"], prefix);
-    let last = client
-        .call(Some(&session), method, json!({"target":next}))
+    let last = test
+        .client
+        .call(Some(&test.session), method, json!({"target":next}))
         .await?;
     assert_eq!(last["status"], "ok");
     assert_eq!(last["target"], serde_json::json!([]));
@@ -61,15 +61,16 @@ async fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() 
     assert!(rows.contains("Beginning"));
     assert!(rows.contains("💡"));
     assert!(rows.contains("last line"));
-    host.sessions.shutdown(Duration::from_secs(2)).await
+    test.shutdown().await
 }
 
 /// The service sends credentials to the adapter while showing only sanitized resource status.
 #[tokio::test]
 async fn resources_isolate_unavailable_servers_and_keep_launch_credentials_private() -> Result<()> {
+    let providers = crate::MockProvider::default();
     use forge_provider_api::session::McpTransport;
-    use forge_provider_fixtures::EventFixtureProvider;
-    let catalog = forge_provider_fixtures::catalog();
+    use forge_test::provider::EventFixtureProvider;
+    let catalog = forge_test::provider::catalog();
     for registration in catalog
         .descriptors()
         .into_iter()
@@ -108,8 +109,8 @@ async fn resources_isolate_unavailable_servers_and_keep_launch_credentials_priva
                 let _ = sent.send(request.configuration.resources);
                 async { Ok(()) }
             });
-        let _registration = crate::install(&root, native)?;
-        let host = service();
+        providers.session(crate::with_models(native)?);
+        let host = crate::service_with(&providers);
         let mut client = Client::new(&host);
         let (session, _) = client.open_with(options).await?;
         let launch = received
@@ -214,16 +215,13 @@ async fn resources_isolate_unavailable_servers_and_keep_launch_credentials_priva
 async fn session_catalog_filters_background_work_and_reports_visible_activity() -> Result<()> {
     use forge_harness::{plan::PlanState, storage::state};
     use forge_harness_storage::state_code::StateCode;
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, _store) = client.open_session(&root).await?;
+    let mut test = forge_test::Test::new().await?;
     {
         #[expect(
             clippy::disallowed_methods,
             reason = "seed saved and inherited conversations with deliberately different creation and activity clocks"
         )]
-        let mut db = rusqlite::Connection::open(state::database(&root.path().join("data")))?;
+        let mut db = rusqlite::Connection::open(state::database(&test.state.path().join("data")))?;
         let tx = db.transaction()?;
         for (id, kind, created, updated, parent) in [
             ("older", 0, 10, 90, None),
@@ -233,7 +231,7 @@ async fn session_catalog_filters_background_work_and_reports_visible_activity() 
         ] {
             tx.execute("INSERT INTO session (id, workspace_path, name, session_type, parent_id, provider, settings, deleted, created_at_ms, updated_at_ms)
                  SELECT ?1, workspace_path, ?1, ?2, ?3, provider, settings, 0, ?4, ?5 FROM session WHERE id=?6",
-                 rusqlite::params![id,kind,parent,created,updated,session])?;
+                 rusqlite::params![id,kind,parent,created,updated,test.session])?;
         }
         tx.execute_batch(
             "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind)
@@ -254,14 +252,15 @@ async fn session_catalog_filters_background_work_and_reports_visible_activity() 
         }
         tx.commit()?;
     }
-    let listed = client
+    let listed = test
+        .client
         .call(None, "session.list", json!({"scope":"all"}))
         .await?;
     let rows = listed
         .as_array()
         .context("missing session rows")?
         .iter()
-        .filter(|row| row["id"] != session)
+        .filter(|row| row["id"] != test.session)
         .collect::<Vec<_>>();
     assert_eq!(
         rows.iter()
@@ -275,35 +274,62 @@ async fn session_catalog_filters_background_work_and_reports_visible_activity() 
     assert_eq!(rows[2]["has_conversation"], true);
     assert_eq!(rows[2]["last_activity_at_ms"], 50);
     assert_eq!(rows[2]["artifact_count"], 3);
-    host.sessions.shutdown(Duration::from_secs(2)).await
+    test.shutdown().await
 }
 
 /// A completed exchange reopens with the provider's interleaved prose, read and accounting.
 #[tokio::test]
 async fn streamed_history_reopens_in_provider_order_with_final_usage() -> Result<()> {
     use forge_harness::exchange::ExchangeState;
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, store) = client.open_session(&root).await?;
-    client.mock(&session, json!({"operation":"script","script":{
-        "steps":[
-            {"kind":"unclassified_message_start","item":"intro","text":"Inspect "},
-            {"kind":"message_delta","item":"intro","text":"the source."},
-            {"kind":"message_completion","item":"intro","content":"commentary"},
-            {"kind":"file_read","path":"source.rs"},
-            {"kind":"usage","report":{"report_id":"usage","observed_at_ms":30,"usage":{"input":41,"output":13}}},
-            {"kind":"message","content":"response","text":"The answer is 終."}
-        ],
-        "terminal":"completed"
-    }})).await?;
-    client
-        .submit(&session, "inspect", "Read the source")
+    let mut test = forge_test::Test::new().await?;
+    use forge_provider_api::{
+        TestMessageContent, TurnUsageReport, UsageReportId, testing::TestPromptStep,
+        usage::TokenUsage,
+    };
+    use forge_test::provider::step::{read_file, response};
+    let report = TurnUsageReport::accounting(
+        UsageReportId::new("usage")?,
+        30,
+        Some(TokenUsage {
+            input: Some(41),
+            output: Some(13),
+            ..Default::default()
+        }),
+        None,
+    )?;
+    test.provider()
+        .turn([
+            TestPromptStep::UnclassifiedMessageStart {
+                item: "intro".into(),
+                text: "Inspect ".into(),
+            },
+            TestPromptStep::MessageDelta {
+                item: "intro".into(),
+                text: "the source.".into(),
+            },
+            TestPromptStep::MessageCompletion {
+                item: "intro".into(),
+                content: TestMessageContent::Commentary,
+            },
+            read_file("source.rs"),
+            TestPromptStep::Usage { report },
+            response("The answer is 終."),
+        ])
         .await?;
-    let exchange = super::settled(&store, &session, 1).await?.remove(0);
+    test.client
+        .submit(&test.session, "inspect", "Read the source")
+        .await?;
+    let exchange = super::settled(&test.store, &test.session, 1)
+        .await?
+        .remove(0);
     assert_eq!(exchange.state(), ExchangeState::Complete);
-    host.sessions.shutdown(Duration::from_secs(2)).await?;
-    let saved = store
+    let state = test.state.clone();
+    test.shutdown().await?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "verify saved ordering through a fresh reader after closing the session"
+    )]
+    let saved = forge_harness::storage::SqliteStore::read_only(&state.path().join("data"))?
         .load_exchange(&exchange.id)?
         .context("saved exchange missing")?;
     let [turn] = saved.turn.as_slice() else {
@@ -338,11 +364,10 @@ async fn streamed_history_reopens_in_provider_order_with_final_usage() -> Result
 #[tokio::test]
 async fn session_token_spend_matches_editor_recording() -> Result<()> {
     use forge_harness::storage::state;
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let client = Client::new(&host);
-    let (session, _store) = client.open_session(&root).await?;
-    host.sessions.shutdown(Duration::from_secs(2)).await?;
+    let original = forge_test::Test::new().await?;
+    let root = original.state.clone();
+    let session = original.session.clone();
+    original.shutdown().await?;
     {
         #[expect(
             clippy::disallowed_methods,
@@ -394,7 +419,7 @@ async fn session_token_spend_matches_editor_recording() -> Result<()> {
     let result = client
         .call(Some(&session), "session.usage.tokens.get", json!({}))
         .await?;
-    forge_protocol_fixtures::assert_matches_recording("session-token-spend.json", &result);
+    forge_test_support::protocol::assert_matches_recording("session-token-spend.json", &result);
     reader.sessions.shutdown(Duration::from_secs(2)).await
 }
 

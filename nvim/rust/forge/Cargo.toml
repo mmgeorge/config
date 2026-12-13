@@ -30,7 +30,6 @@ members = [
   "crates/forge-plan-review",
   "crates/forge-process",
   "crates/forge-protocol",
-  "crates/forge-protocol-fixtures",
   "crates/forge-provider-antigravity",
   "crates/forge-provider-antigravity/definition",
   "crates/forge-provider-api",
@@ -41,7 +40,6 @@ members = [
   "crates/forge-provider-codex/definition",
   "crates/forge-provider-copilot",
   "crates/forge-provider-copilot/definition",
-  "crates/forge-provider-fixtures",
   "crates/forge-provider-mock",
   "crates/forge-provider-runtime",
   "crates/forge-providers",
@@ -53,6 +51,7 @@ members = [
   "crates/forge-stream",
   "crates/forge-syntax",
   "crates/forge-thread-identity",
+  "crates/forge-test",
   "crates/forge-test-support",
   "crates/forge-tools",
   "crates/forge-trace",
@@ -95,7 +94,6 @@ forge-plan = { path = "crates/forge-plan" }
 forge-plan-review = { path = "crates/forge-plan-review" }
 forge-process = { path = "crates/forge-process" }
 forge-protocol = { path = "crates/forge-protocol" }
-forge-protocol-fixtures = { path = "crates/forge-protocol-fixtures" }
 forge-provider-antigravity = { path = "crates/forge-provider-antigravity" }
 forge-provider-antigravity-definition = { path = "crates/forge-provider-antigravity/definition" }
 forge-provider-api = { path = "crates/forge-provider-api" }
@@ -106,7 +104,6 @@ forge-provider-codex = { path = "crates/forge-provider-codex" }
 forge-provider-codex-definition = { path = "crates/forge-provider-codex/definition" }
 forge-provider-copilot = { path = "crates/forge-provider-copilot" }
 forge-provider-copilot-definition = { path = "crates/forge-provider-copilot/definition" }
-forge-provider-fixtures = { path = "crates/forge-provider-fixtures" }
 forge-provider-mock = { path = "crates/forge-provider-mock" }
 forge-provider-runtime = { path = "crates/forge-provider-runtime" }
 forge-providers = { path = "crates/forge-providers" }
@@ -118,6 +115,7 @@ forge-spelling = { path = "crates/forge-spelling" }
 forge-stream = { path = "crates/forge-stream" }
 forge-syntax = { path = "crates/forge-syntax" }
 forge-thread-identity = { path = "crates/forge-thread-identity" }
+forge-test = { path = "crates/forge-test" }
 forge-test-support = { path = "crates/forge-test-support" }
 forge-tools = { path = "crates/forge-tools" }
 forge-trace = { path = "crates/forge-trace" }
@@ -239,7 +237,7 @@ tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "ne
 tracing = { workspace = true }
 
 [dev-dependencies]
-forge-protocol-fixtures = { workspace = true }
+forge-test-support = { workspace = true }
 forge-git = { workspace = true, features = ["test-fixtures"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

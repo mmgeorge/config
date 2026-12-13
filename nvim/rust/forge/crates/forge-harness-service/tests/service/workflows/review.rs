@@ -59,10 +59,7 @@ fn open(
 
 #[tokio::test]
 async fn visual_file_review_moves_only_selected_files_in_one_request() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let client = Client::new(&host);
-    let (session, _) = client.open_session(&root).await?;
+    let test = Test::new().await?;
     let mut plan = forge_plan::document::test_fixture("review", "Review multiple files.");
     let mut design = forge_plan::DeclarationDesign::scratch(
         ["a", "b", "c"]
@@ -79,8 +76,12 @@ async fn visual_file_review_moves_only_selected_files_in_one_request() -> Result
     design.document.requirements = vec!["Track each file.".into()];
     design.document.design = "Add three functions.".into();
     plan.design = Some(design);
-    let digest = save_revision(&root, &session, &plan)?;
-    let call = |request| host.document(Some(session.clone()), request, &client.sink);
+    let digest = save_revision(&test.state, &test.session, &plan)?;
+    let call = |request| {
+        test.client
+            .service
+            .document(Some(test.session.clone()), request, &test.client.sink)
+    };
     let snapshot: BufferSnapshot =
         serde_json::from_value(call(open("batch", &digest, &plan)).await?["snapshot"].clone())?;
     let headings: Vec<_> = snapshot
@@ -132,16 +133,13 @@ async fn visual_file_review_moves_only_selected_files_in_one_request() -> Result
     let boundary = index("plan:section:changes:viewed");
     assert!(index(&changed[0].id.0) < boundary && index(&changed[1].id.0) > boundary);
     assert!(index(file) < boundary && index(&format!("{file}:review-viewed")) > boundary);
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn saved_narrative_fence_highlights_survive_reflow() -> Result<()> {
     use forge_buffer::{patch::apply_snapshot_reference, width::WidthProfile};
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let client = Client::new(&host);
-    let (session, _) = client.open_session(&root).await?;
+    let test = Test::new().await?;
     let mut plan = forge_plan::document::test_fixture("review", "Review the example.");
     let mut design = forge_plan::DeclarationDesign::scratch(
         [(
@@ -161,8 +159,12 @@ async fn saved_narrative_fence_highlights_survive_reflow() -> Result<()> {
         .into(),
     );
     plan.design = Some(design);
-    let digest = save_revision(&root, &session, &plan)?;
-    let call = |request| host.document(Some(session.clone()), request, &client.sink);
+    let digest = save_revision(&test.state, &test.session, &plan)?;
+    let call = |request| {
+        test.client
+            .service
+            .document(Some(test.session.clone()), request, &test.client.sink)
+    };
     let snapshot: BufferSnapshot = serde_json::from_value(
         call(open("fence-review", &digest, &plan)).await?["snapshot"].clone(),
     )?;
@@ -204,17 +206,14 @@ async fn saved_narrative_fence_highlights_survive_reflow() -> Result<()> {
     assert_ne!(patch.next_rows, patch.base_rows);
     let reflowed = apply_snapshot_reference(&snapshot, &patch)?;
     assert_eq!(require_highlight(&reflowed)?, anchor);
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn behavior_bodies_open_in_full_and_fold_at_their_signatures() -> Result<()> {
     use forge_buffer::{block::TextPosition, identity::InputSequence, input::DocumentInput};
     use forge_plan::{DeclarationDesign, DeclarationFile, FunctionBehavior, FunctionBody};
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let client = Client::new(&host);
-    let (session, _) = client.open_session(&root).await?;
+    let test = Test::new().await?;
     let path = "app.rs";
     let old = concat!(
         "pub fn app() -> App;\npub fn changed() -> u32;\npub fn removed();\n",
@@ -225,7 +224,7 @@ async fn behavior_bodies_open_in_full_and_fold_at_their_signatures() -> Result<(
         "    operation: ProviderOperation,\n",
         ") -> Result<Value, ProviderError>;\n",
     );
-    std::fs::write(root.path().join(path), old)?;
+    std::fs::write(test.state.path().join(path), old)?;
     let new = concat!(
         "pub fn app() -> App;\npub fn changed() -> u64;\n",
         "pub fn initialize(\n",
@@ -279,8 +278,12 @@ async fn behavior_bodies_open_in_full_and_fold_at_their_signatures() -> Result<(
     design.document.design = "Update its behavior and change the counter type.".into();
     let mut plan = forge_plan::document::test_fixture("review", "Update the application.");
     plan.design = Some(design);
-    let digest = save_revision(&root, &session, &plan)?;
-    let call = |request| host.document(Some(session.clone()), request, &client.sink);
+    let digest = save_revision(&test.state, &test.session, &plan)?;
+    let call = |request| {
+        test.client
+            .service
+            .document(Some(test.session.clone()), request, &test.client.sink)
+    };
     let result = call(open("review", &digest, &plan)).await?;
     let snapshot: BufferSnapshot = serde_json::from_value(result["snapshot"].clone())?;
     let visible = |text| {
@@ -515,12 +518,12 @@ async fn behavior_bodies_open_in_full_and_fold_at_their_signatures() -> Result<(
         .iter()
         .find(|block| block.text.row(0) == Some("pub fn app() -> App;"))
         .context("missing baseline comment anchor")?;
-    forge_protocol_fixtures::assert_matches_recording(
+    forge_test_support::protocol::assert_matches_recording(
         "plan-review-behavior-signature.json",
         &json!({
             "baseline": baseline.metadata.conceal,
             "signature": app.metadata.gutter,
         }),
     );
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }

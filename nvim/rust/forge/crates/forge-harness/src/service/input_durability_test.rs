@@ -6,7 +6,7 @@ async fn detached_recovery_delivers_completed_check_on_next_exchange() -> Result
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
     let broker = HarnessBroker::initialize(
-        forge_provider_fixtures::catalog(),
+        forge_test::provider::catalog(),
         serde_json::from_value(json!({
             "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"check-results",
             "provider":{"kind":"mock","command":[]},
@@ -178,7 +178,7 @@ async fn receipt_test_controller_with_session(
     root: &std::path::Path,
     session: &str,
 ) -> Result<Arc<SessionController>> {
-    SessionController::new(HarnessBroker::initialize(forge_provider_fixtures::catalog(), serde_json::from_value(json!({
+    SessionController::new(HarnessBroker::initialize(forge_test::provider::catalog(), serde_json::from_value(json!({
         "workspace":root,"data_root":root.join("data"),"client_id":"check-results","session_id":session,
         "provider":{"kind":"mock","command":[]},
     }))?)?).await
@@ -876,7 +876,7 @@ fn queued_offer_input(
 /// Create the real session owner without starting input dispatch or a live native process.
 async fn receipt_test_controller(root: &std::path::Path) -> Result<Arc<SessionController>> {
     SessionController::new(HarnessBroker::initialize(
-        forge_provider_fixtures::catalog(),
+        forge_test::provider::catalog(),
         serde_json::from_value(json!({
             "workspace":root,"data_root":root.join("data"),"client_id":"owner-receipts",
             "provider":{"kind":"mock","command":[]},
@@ -901,7 +901,7 @@ impl DelegatingSession {
         let root = tempfile::tempdir()?;
         crate::checks::configure_fixture(root.path());
         let controller = SessionController::new(HarnessBroker::initialize(
-            forge_provider_fixtures::catalog(),
+            forge_test::provider::catalog(),
             serde_json::from_value(json!({
                 "workspace":root.path(),"data_root":root.path().join("data"),"client_id":client_id,
                 "provider":{"kind":"mock","command":[]},

@@ -1074,11 +1074,11 @@ dependencies = [
  "forge-harness-service",
  "forge-markdown",
  "forge-protocol",
- "forge-protocol-fixtures",
  "forge-providers",
  "forge-source-view",
  "forge-spelling",
  "forge-syntax",
+ "forge-test-support",
  "forge-trace",
  "forge-walkthrough",
  "merman",
@@ -1250,8 +1250,8 @@ dependencies = [
  "forge-diff",
  "forge-diff-view",
  "forge-git",
- "forge-protocol-fixtures",
  "forge-syntax",
+ "forge-test-support",
  "gix",
  "serde",
  "serde_json",
@@ -1317,8 +1317,8 @@ dependencies = [
  "forge-git",
  "forge-github",
  "forge-markdown",
- "forge-protocol-fixtures",
  "forge-syntax",
+ "forge-test-support",
  "hex",
  "serde",
  "serde_json",
@@ -1350,14 +1350,13 @@ dependencies = [
  "forge-plan-review",
  "forge-process",
  "forge-protocol",
- "forge-protocol-fixtures",
  "forge-provider-api",
  "forge-provider-bridge",
- "forge-provider-fixtures",
  "forge-provider-runtime",
  "forge-session-view",
  "forge-shell",
  "forge-syntax",
+ "forge-test",
  "forge-test-support",
  "forge-thread-identity",
  "forge-tools",
@@ -1399,12 +1398,10 @@ dependencies = [
  "forge-harness-storage",
  "forge-plan",
  "forge-protocol",
- "forge-protocol-fixtures",
  "forge-provider-api",
- "forge-provider-fixtures",
- "forge-provider-mock",
  "forge-shell",
  "forge-syntax",
+ "forge-test",
  "forge-test-support",
  "forge-thread-identity",
  "rusqlite",
@@ -1426,8 +1423,9 @@ dependencies = [
  "forge-git",
  "forge-plan",
  "forge-protocol",
- "forge-protocol-fixtures",
  "forge-provider-api",
+ "forge-test",
+ "forge-test-support",
  "forge-thread-identity",
  "hex",
  "junction",
@@ -1531,13 +1529,6 @@ dependencies = [
  "serde_stacker",
  "thiserror",
  "tokio",
-]
-
-[[package]]
-name = "forge-protocol-fixtures"
-version = "0.1.0"
-dependencies = [
- "serde_json",
 ]
 
 [[package]]
@@ -1719,25 +1710,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "forge-provider-fixtures"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "forge-provider-antigravity-definition",
- "forge-provider-api",
- "forge-provider-claude-definition",
- "forge-provider-codex-definition",
- "forge-provider-copilot-definition",
- "forge-provider-mock",
- "forge-provider-runtime",
- "forge-thread-identity",
- "futures-util",
- "serde_json",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "forge-provider-mock"
 version = "0.1.0"
 dependencies = [
@@ -1777,8 +1749,8 @@ dependencies = [
  "forge-provider-claude",
  "forge-provider-codex",
  "forge-provider-copilot",
- "forge-provider-fixtures",
  "forge-provider-mock",
+ "forge-test",
  "tempfile",
 ]
 
@@ -1834,8 +1806,8 @@ dependencies = [
  "forge-diff",
  "forge-diff-view",
  "forge-git",
- "forge-protocol-fixtures",
  "forge-syntax",
+ "forge-test-support",
  "serde",
  "serde_json",
  "tokio",
@@ -1906,9 +1878,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-test"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "forge-buffer",
+ "forge-checks",
+ "forge-diff",
+ "forge-git",
+ "forge-harness",
+ "forge-harness-service",
+ "forge-protocol",
+ "forge-provider-antigravity-definition",
+ "forge-provider-api",
+ "forge-provider-claude-definition",
+ "forge-provider-codex-definition",
+ "forge-provider-copilot-definition",
+ "forge-provider-mock",
+ "forge-provider-runtime",
+ "forge-syntax",
+ "forge-test-support",
+ "forge-thread-identity",
+ "futures-util",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "forge-test-support"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "tempfile",
  "tracing",
  "tracing-subscriber",
@@ -1930,8 +1933,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "forge-checks",
- "forge-protocol-fixtures",
  "forge-provider-api",
+ "forge-test-support",
  "jsonschema",
  "schemars 1.2.2",
  "serde",
@@ -1970,10 +1973,10 @@ dependencies = [
  "forge-exchange",
  "forge-markdown",
  "forge-plan",
- "forge-protocol-fixtures",
  "forge-provider-api",
  "forge-shell",
  "forge-syntax",
+ "forge-test-support",
  "serde",
  "serde_json",
  "strip-ansi-escapes",

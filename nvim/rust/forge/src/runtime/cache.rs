@@ -53,7 +53,7 @@ mod tests {
     #[tokio::test]
     async fn empty_cache_snapshot_matches_editor_recording() -> anyhow::Result<()> {
         let runtime = ForgeRuntime::new()?;
-        forge_protocol_fixtures::assert_matches_recording(
+        forge_test_support::protocol::assert_matches_recording(
             "cache-usage.json",
             &runtime.cache_usage().await,
         );

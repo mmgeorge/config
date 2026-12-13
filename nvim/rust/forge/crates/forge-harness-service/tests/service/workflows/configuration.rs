@@ -1,5 +1,5 @@
 use super::*;
-use crate::{descriptor, install};
+use crate::descriptor;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -17,10 +17,10 @@ async fn stop_overtakes_configuration_while_the_provider_is_starting() -> Result
 }
 
 async fn deferred_change(replay: bool, stop: bool) -> Result<()> {
+    let providers = crate::MockProvider::default();
     use forge_provider_api::{
         AdapterActivity, AgentMessageStart, ItemEvent, ItemId, ItemStart, MessageClassification,
     };
-    let root = tempfile::tempdir()?;
     let execution_count = Arc::new(AtomicUsize::new(0));
     let replay_interrupted_before_start = Arc::new(AtomicBool::new(false));
     let replay_start = Arc::new(tokio::sync::Notify::new());
@@ -29,7 +29,7 @@ async fn deferred_change(replay: bool, stop: bool) -> Result<()> {
         let execution_count = execution_count.clone();
         let replay_interrupted_before_start = replay_interrupted_before_start.clone();
         let replay_start = replay_start.clone();
-        forge_provider_fixtures::EventFixtureProvider::new(
+        forge_test::provider::EventFixtureProvider::new(
             descriptor(),
             move |request, writer, start, mut cancelled| {
                 let execution = execution_count.fetch_add(1, Ordering::AcqRel);
@@ -41,7 +41,7 @@ async fn deferred_change(replay: bool, stop: bool) -> Result<()> {
                         // The opening turn starts and streams output, then runs until stopped.
                         0 if replay => {
                             start.observed(1).await?;
-                            let address = forge_provider_fixtures::address(&request.scope);
+                            let address = forge_test::provider::address(&request.scope);
                             writer
                                 .send_wait(AdapterActivity::Item {
                                     thread_id: address.thread_id.clone(),
@@ -91,41 +91,46 @@ async fn deferred_change(replay: bool, stop: bool) -> Result<()> {
                             }
                         }
                     };
-                    Ok(forge_provider_fixtures::native_result(&request, outcome))
+                    Ok(forge_test::provider::native_result(&request, outcome))
                 }
             },
         )
     };
-    let _registration = install(&root, native)?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, store) = client.open_session(&root).await?;
-    let owner = Some(session.as_str());
-    client.submit(&session, "opening", "First prompt").await?;
+    providers.session(crate::with_models(native)?);
+    let mut test = Test::new().provider(providers).await?;
+    let owner = Some(test.session.as_str());
+    test.client
+        .submit(&test.session, "opening", "First prompt")
+        .await?;
     if replay {
         assert_eq!(milestones.recv().await, Some("opening output"));
-        client
+        test.client
             .call(owner, "session.active.configure", json!({"effort":"high"}))
             .await?;
     }
     assert_eq!(milestones.recv().await, Some("replay accepted"));
     let effort = if replay { "low" } else { "high" };
-    let mut settings = Client::new(&host);
-    let change = settings.call(owner, "session.active.configure", json!({"effort":effort}));
-    tokio::pin!(change);
-    tokio::select! {
-        result = &mut change => anyhow::bail!("configuration completed before native start: {result:?}"),
-        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+    {
+        let mut settings = test.client.observer();
+        let change = settings.call(owner, "session.active.configure", json!({"effort":effort}));
+        tokio::pin!(change);
+        tokio::select! {
+            result = &mut change => anyhow::bail!("configuration completed before native start: {result:?}"),
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        assert!(!replay_interrupted_before_start.load(Ordering::Acquire));
+        if stop {
+            test.client.cancel_turn(&test.session).await?;
+        } else {
+            replay_start.notify_one();
+        }
+        change.await?;
     }
-    assert!(!replay_interrupted_before_start.load(Ordering::Acquire));
-    if stop {
-        client.cancel_turn(&session).await?;
-    } else {
-        replay_start.notify_one();
-    }
-    change.await?;
-    assert_eq!(client.state(&session).await?["session"]["effort"], effort);
-    let history = settled(&store, &session, 1).await?;
+    assert_eq!(
+        test.client.state(&test.session).await?["session"]["effort"],
+        effort
+    );
+    let history = settled(&test.store, &test.session, 1).await?;
     if stop {
         assert!(replay_interrupted_before_start.load(Ordering::Acquire));
         assert_eq!(execution_count.load(Ordering::Acquire), 1);
@@ -133,15 +138,15 @@ async fn deferred_change(replay: bool, stop: bool) -> Result<()> {
         assert_eq!(history[0].state(), ExchangeState::Complete);
         assert_eq!(history[0].turn.len(), 2 + usize::from(replay));
     }
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test(start_paused = true)]
 async fn stopping_an_unsent_goal_resume_does_not_consume_future_attempts() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let providers = crate::MockProvider::default();
     let (running, mut starts) = tokio::sync::mpsc::unbounded_channel();
     let (held, mut holds) = tokio::sync::mpsc::unbounded_channel();
-    let native = forge_provider_fixtures::EventFixtureProvider::new(
+    let native = forge_test::provider::EventFixtureProvider::new(
         descriptor(),
         move |request, _, start, mut cancelled| {
             let running = running.clone();
@@ -152,7 +157,7 @@ async fn stopping_an_unsent_goal_resume_does_not_consume_future_attempts() -> Re
                     .wait_for(|stopped| *stopped)
                     .await
                     .map_err(|_| forge_provider_api::ProviderError::Cancelled)?;
-                Ok(forge_provider_fixtures::native_result(
+                Ok(forge_test::provider::native_result(
                     &request,
                     forge_provider_api::turn::TurnOutcome::Interrupted,
                 ))
@@ -171,12 +176,10 @@ async fn stopping_an_unsent_goal_resume_does_not_consume_future_attempts() -> Re
             Ok(())
         }
     });
-    let _registration = install(&root, native)?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, _) = client.open_session(&root).await?;
-    let owner = Some(session.as_str());
-    client
+    providers.session(crate::with_models(native)?);
+    let mut test = Test::new().provider(providers).await?;
+    let owner = Some(test.session.as_str());
+    test.client
         .call(
             owner,
             "session.active.goal.set",
@@ -184,14 +187,14 @@ async fn stopping_an_unsent_goal_resume_does_not_consume_future_attempts() -> Re
         )
         .await?;
     starts.recv().await.context("goal did not start")?;
-    client.cancel_turn(&session).await?;
-    let mut attempt = Client::new(&host);
+    test.client.cancel_turn(&test.session).await?;
+    let mut attempt = test.client.observer();
     let resume = "session.active.goal.resume";
     let (reply, stop) = tokio::join!(
         attempt.request(owner, resume, json!({"operation_id":"unsent"})),
         async {
             holds.recv().await.context("first resume not held")?;
-            client.cancel_turn(&session).await
+            test.client.cancel_turn(&test.session).await
         }
     );
     stop?;
@@ -201,24 +204,27 @@ async fn stopping_an_unsent_goal_resume_does_not_consume_future_attempts() -> Re
         "{reply}"
     );
     for id in ["second", "third"] {
-        client
+        test.client
             .call(owner, resume, json!({"operation_id":id}))
             .await?;
         starts.recv().await.context("goal did not resume")?;
-        assert_eq!(client.state(&session).await?["input"]["suspended"], true);
-        client.cancel_turn(&session).await?;
+        assert_eq!(
+            test.client.state(&test.session).await?["input"]["suspended"],
+            true
+        );
+        test.client.cancel_turn(&test.session).await?;
     }
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn startup_and_first_prompt_share_one_native_binding() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let native = forge_provider_fixtures::EventFixtureProvider::new(
+    let providers = crate::MockProvider::default();
+    let native = forge_test::provider::EventFixtureProvider::new(
         descriptor(),
         |request, _, start, _| async move {
             start.observed(1).await?;
-            Ok(forge_provider_fixtures::native_result(
+            Ok(forge_test::provider::native_result(
                 &request,
                 forge_provider_api::turn::TurnOutcome::Completed {
                     stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
@@ -238,26 +244,24 @@ async fn startup_and_first_prompt_share_one_native_binding() -> Result<()> {
             async { Ok(()) }
         }
     });
-    let _registration = forge_provider_fixtures::install(root.path(), native.clone());
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, store) = client.open_session(&root).await?;
+    providers.session(native.clone());
+    let mut test = Test::new().provider(providers).await?;
 
     while opens.load(Ordering::Acquire) == 0 {
         tokio::task::yield_now().await;
     }
-    assert!(store.list_exchange(&session)?.is_empty());
-    client
-        .submit(&session, "first", "Open the conversation")
+    assert!(test.store.list_exchange(&test.session)?.is_empty());
+    test.client
+        .submit(&test.session, "first", "Open the conversation")
         .await?;
     assert_eq!(
-        settled(&store, &session, 1).await?[0].state(),
+        settled(&test.store, &test.session, 1).await?[0].state(),
         ExchangeState::Complete
     );
     assert_eq!(opens.load(Ordering::Acquire), 1);
     use forge_provider_api::terminal::{BackgroundTerminal, TerminalId, TerminalInventory};
-    let owner = forge_thread_identity::ThreadOwner::root(&session);
-    while client.state(&session).await?["status"]["kind"] != "idle" {
+    let owner = forge_thread_identity::ThreadOwner::root(&test.session);
+    while test.client.state(&test.session).await?["status"]["kind"] != "idle" {
         tokio::task::yield_now().await;
     }
     let native_events = native.event_sink(&owner).await?;
@@ -273,14 +277,14 @@ async fn startup_and_first_prompt_share_one_native_binding() -> Result<()> {
         })
         .await?;
     loop {
-        let event = client.frame().await?;
+        let event = test.client.frame().await?;
         if event["payload"]["kind"] == "terminals_changed"
             && event.to_string().contains("held-terminal")
         {
             break;
         }
     }
-    client.cancel_turn(&session).await?;
+    test.client.cancel_turn(&test.session).await?;
     let tag = "Still attached after Stop";
     native_events
         .send_wait(forge_provider_api::AdapterActivity::Warning(
@@ -294,7 +298,7 @@ async fn startup_and_first_prompt_share_one_native_binding() -> Result<()> {
         ))
         .await?;
     loop {
-        let event = client.frame().await?;
+        let event = test.client.frame().await?;
         if event["payload"]["kind"] == "terminals_changed" {
             assert!(event.to_string().contains("held-terminal"));
         }
@@ -302,18 +306,18 @@ async fn startup_and_first_prompt_share_one_native_binding() -> Result<()> {
             break;
         }
     }
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn losing_observation_after_acceptance_fails_the_turn_without_resending() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let providers = crate::MockProvider::default();
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let release = Arc::new(tokio::sync::Notify::new());
     let loss = release.clone();
     let native =
-        forge_provider_fixtures::EventFixtureProvider::new(descriptor(), move |_, _, start, _| {
+        forge_test::provider::EventFixtureProvider::new(descriptor(), move |_, _, start, _| {
             let loss = loss.clone();
             count.fetch_add(1, Ordering::AcqRel);
             async move {
@@ -324,17 +328,15 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
                 ))
             }
         });
-    let _registration = install(&root, native)?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, store) = client.open_session(&root).await?;
-    client
-        .submit(&session, "observe", "Keep this submitted request")
+    providers.session(crate::with_models(native)?);
+    let mut test = Test::new().provider(providers).await?;
+    test.client
+        .submit(&test.session, "observe", "Keep this submitted request")
         .await?;
     // Complete submission before failing the provider's observation stream.
     release.notify_one();
     loop {
-        let event = client.frame().await?;
+        let event = test.client.frame().await?;
         if event
             .to_string()
             .contains("native lifecycle observation is unavailable")
@@ -343,22 +345,22 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
         }
     }
     assert_eq!(
-        settled(&store, &session, 1).await?[0].state(),
+        settled(&test.store, &test.session, 1).await?[0].state(),
         ExchangeState::Failed
     );
     // The exchange close commits before the owner retracts the delivery.
     loop {
-        let state = client.state(&session).await?;
+        let state = test.client.state(&test.session).await?;
         if state["input"]["messages"] == json!([]) {
             break;
         }
         tokio::task::yield_now().await;
     }
-    let text = client.transcript(&session).await?;
+    let text = test.client.transcript(&test.session).await?;
     assert!(!text.contains("Thinking"), "{text}");
     assert!(text.contains("Failed"), "{text}");
     // Shutdown can collect a pending observation failure or find it already consumed.
-    if let Err(error) = host.sessions.shutdown(Duration::from_secs(5)).await {
+    if let Err(error) = test.shutdown().await {
         assert!(
             format!("{error:#}").contains("native lifecycle observation is unavailable"),
             "{error:#}"
@@ -371,20 +373,20 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
 #[tokio::test]
 async fn rejected_configuration_preserves_settings_and_labels_an_invalidated_binding() -> Result<()>
 {
+    let providers = crate::MockProvider::default();
     use forge_provider_api::{
         FailureDisposition, ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation,
         ProviderPhase,
     };
 
-    let provider_id = forge_provider_fixtures::catalog()
+    let provider_id = forge_test::provider::catalog()
         .nonselectable_id()
         .context("no fixture provider")?;
-    let descriptor = forge_provider_fixtures::catalog().descriptor(&provider_id)?;
+    let descriptor = forge_test::provider::catalog().descriptor(&provider_id)?;
     let fail_catalog = Arc::new(AtomicBool::new(true));
-    let native =
-        forge_provider_fixtures::EventFixtureProvider::new(descriptor, |_, _, _, _| async {
-            panic!("model configuration must not dispatch a native prompt")
-        });
+    let native = forge_test::provider::EventFixtureProvider::new(descriptor, |_, _, _, _| async {
+        panic!("model configuration must not dispatch a native prompt")
+    });
     native.with_models(vec![serde_json::from_value(json!({
         "id":"fixture-model", "reasoning":["low","high"],
         "context_window":[], "vision":false, "is_default":true,
@@ -408,14 +410,12 @@ async fn rejected_configuration_preserves_settings_and_labels_an_invalidated_bin
             }
         }
     });
-    let root = tempfile::tempdir()?;
-    let _registration = forge_provider_fixtures::install(root.path(), native.clone());
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, _) = client.open_session(&root).await?;
-    let owner = Some(session.as_str());
+    providers.session(native.clone());
+    let mut test = Test::new().provider(providers).await?;
+    let owner = Some(test.session.as_str());
     let change = json!({"model":"fixture-model","effort":"high","session_policy":true});
-    let rejected = client
+    let rejected = test
+        .client
         .request(owner, "session.active.configure", change.clone())
         .await?;
     assert_eq!(
@@ -432,7 +432,7 @@ async fn rejected_configuration_preserves_settings_and_labels_an_invalidated_bin
     );
     assert!(text.contains("Existing settings remain active"), "{text}");
     fail_catalog.store(false, Ordering::Release);
-    client
+    test.client
         .call(owner, "session.active.configure", change)
         .await?;
     for (disposition, message, code, reminder) in [
@@ -460,7 +460,8 @@ async fn rejected_configuration_preserves_settings_and_labels_an_invalidated_bin
             ))
         });
         let config = json!({"model":"fixture-model","effort":"low","session_policy":true});
-        let reply = client
+        let reply = test
+            .client
             .request(owner, "session.active.configure", config)
             .await?;
         assert_eq!(reply["error"]["code"], code, "{reply}");
@@ -469,17 +470,21 @@ async fn rejected_configuration_preserves_settings_and_labels_an_invalidated_bin
             .context("missing error")?;
         assert_eq!(text.matches(message).count(), 1, "{text}");
         assert!(text.contains(reminder), "{text}");
-        assert_eq!(client.state(&session).await?["session"]["effort"], "high");
+        assert_eq!(
+            test.client.state(&test.session).await?["session"]["effort"],
+            "high"
+        );
     }
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test(start_paused = true)]
 async fn session_open_does_not_wait_for_a_slow_model_list() -> Result<()> {
+    let providers = crate::MockProvider::default();
     let root = tempfile::tempdir()?;
 
     let (answer, answered) = tokio::sync::watch::channel(false);
-    let native = forge_provider_fixtures::EventFixtureProvider::new(
+    let native = forge_test::provider::EventFixtureProvider::new(
         descriptor(),
         |_request, _sink, _start, _cancelled| async move {
             Err(forge_provider_api::ProviderError::Cancelled)
@@ -499,7 +504,7 @@ async fn session_open_does_not_wait_for_a_slow_model_list() -> Result<()> {
             Ok(())
         }
     });
-    let host = service();
+    let host = crate::service_with(&providers);
     host.initialize_services(1, initialize(&root)?).await?;
     let mut client = Client::new(&host);
     client
@@ -511,7 +516,7 @@ async fn session_open_does_not_wait_for_a_slow_model_list() -> Result<()> {
             }),
         )
         .await?;
-    let _registration = forge_provider_fixtures::install(root.path(), native);
+    providers.session(native);
     let (session, _) = client.open_session(&root).await?;
     assert_eq!(client.state(&session).await?["session"]["effort"], "xhigh");
     answer.send_replace(true);

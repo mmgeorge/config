@@ -23,7 +23,7 @@ impl MockOwnerFixture {
         let root = tempfile::tempdir()?;
         crate::checks::configure_fixture(root.path());
         let controller = SessionController::new(HarnessBroker::initialize(
-            forge_provider_fixtures::catalog(),
+            forge_test::provider::catalog(),
             serde_json::from_value(json!({
                 "workspace":root.path(),"data_root":root.path().join("data"),"client_id":client_id,
                 "provider":{"kind":"mock","command":[]},

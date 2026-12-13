@@ -48,7 +48,7 @@ pub(in crate::broker) fn fixture_broker(repository: &Path, data_root: &Path) -> 
         ).unwrap();
     }
     HarnessBroker::initialize_with_clock(
-        forge_provider_fixtures::catalog(),
+        forge_test::provider::catalog(),
         InitializeRequest {
             background: false,
             provider_launch_by_provider: Default::default(),
@@ -58,7 +58,7 @@ pub(in crate::broker) fn fixture_broker(repository: &Path, data_root: &Path) -> 
             workspace: repository.to_string_lossy().into_owned(),
             client_id: "planning-question-client".into(),
             provider: ProviderLaunch {
-                kind: forge_provider_fixtures::catalog()
+                kind: forge_test::provider::catalog()
                     .nonselectable_id()
                     .expect("registry supplies a nonselectable fixture identity"),
                 command: vec!["mock".into()],
@@ -101,7 +101,7 @@ pub(super) fn admit_child_fixture(
         forked: false,
         profile: "worker".into(),
         instructions: String::new(),
-        provider: forge_provider_fixtures::catalog()
+        provider: forge_test::provider::catalog()
             .nonselectable_id()
             .expect("registry supplies a nonselectable fixture identity"),
         model: "mock".into(),

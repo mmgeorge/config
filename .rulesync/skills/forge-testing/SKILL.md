@@ -1,0 +1,55 @@
+---
+name: forge-testing
+description: Use when writing, migrating, reviewing or diagnosing Forge Rust tests, selecting fixtures, mocking providers or checks, reproducing races or deciding whether to retain a private test.
+---
+
+# Forge Rust tests
+
+**Write an integration test by default.** Put it in the owning crate’s `tests/` directory, even when exercising a single public function. First decide whether the test is worth keeping. Delete low-value tests outright. Moving a getter, a forwarding call or a predictable field mapping into `tests/` does not add value. Start with a plausible regression. Drive the smallest real public boundary, mock the external collaborator, wait for a specific milestone and assert the effect visible to the caller. If no meaningful regression comes to mind, skip the test.
+
+For a service workflow, import `forge_test::prelude::*` and start with `let mut test = Test::new().await?`. Use `test.provider().respond("Done").await?`, then `let prompt = test.submit("Review").await?` and `test.settled(&prompt).await?`. Assert the saved outcome and finish with `test.shutdown().await`. See [working examples](references/recipes.md).
+
+Each call to `test.provider().turn([...]).await?` queues one sequence of `TestPromptStep` actions for the next provider invocation. Use `step::run_check("first")`, `step::barrier("waiting")` and `step::response("Done")` for ordinary actions. Use `respond` for a single reply. Queue behavior before submitting. Keep raw mock command JSON inside `forge-test`. Use `step::tool` with real tool arguments only when no dedicated helper fits. Check names and arbitrary tool arguments are validated at runtime.
+
+## Choose the owner
+
+Extend an existing integration suite when possible. Group related cases under `<crate>/tests/<suite>/main.rs`.
+
+| Behavior | Location and boundary |
+| --- | --- |
+| Session, Stop, check delivery, agent coordination | `forge-harness-service/tests/service/` with `forge-test` |
+| Provider wire classification or ordering | Adapter's own `tests/` and native peer. Use `forge-providers` for provider semantics. |
+| Saved protocol payload, logs or Git template only | Owning crate's `tests/` with `forge-test-support` |
+| Private implementation invariant | Apply every exception criterion below before keeping a test under `src/`. |
+| Editor interaction | Use `mini-test` and `neovim-lua-dev` for Lua placement and isolation. |
+
+## Decide what deserves coverage
+
+Use the behavior under test to choose among three outcomes.
+
+| Decision | Examples |
+| --- | --- |
+| Keep a focused unit test | A complex algorithm mishandles a boundary, a data structure loses entries during rebalancing, or a binary decoder accepts a truncated frame. |
+| Write an integration test | A late provider event affects a successor, an interrupted check loses its result, or reopening a session replays input twice. Exercise the real components together with a controlled external peer. |
+| Delete or skip | A constructor copies fields, a getter returns a value, a wrapper forwards arguments, a literal maps to an obvious enum, or an assertion restates setup. Even unique coverage of this kind needs no replacement. |
+
+## Require a specific reason for each unit test
+
+Treat any Rust case under `src/` as a unit test, including a separate test-only file or directory. Keep or add one only when **all** of the following hold.
+
+1. It protects a nontrivial private invariant with a concrete failure mode. Examples include an algorithm’s boundary condition, a data structure losing entries, a decoder accepting truncated bytes, transaction atomicity or a forbidden SQL read on a live path.
+2. An integration test using the public API, a scripted peer, an injected failure or a paused clock cannot detect that failure. A difficult setup, access to private fields or a shorter unit test is insufficient justification.
+3. It asserts an independently known result. Avoid mirroring the implementation, inspecting incidental lock state, or adding production test hooks.
+4. A brief comment explains what would break and why public observations miss it. For example, a correct transcript alone cannot reveal an extra SQL read during streaming.
+
+A parser, algorithm or data structure with a usable public interface still belongs in `tests/`. Exercise races, cancellation, retries, provider events, permissions and recovery through integration tests with controlled mocks. Use a held interrupt to prove Stop acknowledges before collection. Reserve private concurrency tests for an invariant that remains invisible through those controls.
+
+When reviewing old tests, delete obvious construction checks, simple getters, pass-throughs and duplicates. For a duplicate, identify the surviving case and the same failure it detects. Replace a private workflow test only when it catches a meaningful behavioral failure. Preserve distinct failure paths and platform-specific coverage. Avoid adding a public API solely to move a test.
+
+## Control ordering
+
+Arm holds before launch. A dispatch, provider acceptance, editor acknowledgement and durable commit are distinct observations. Keep the exact turn when injecting late events. Preserve unrelated replies and notifications through the shared client. Use a paused Tokio clock for deadlines.
+
+Reject trivial getter tests, mock self-checks and duplicate assertions with no distinct failure mode. Never manufacture real contention, run check commands, sleep for races, mutate internal locks, register global fixture paths or introduce production test hooks. A Stop test must observe acknowledgement while collection is still blocked.
+
+Follow the Rust and nextest skills for language and runner details. Inside Harness use configured checks. Outside Harness follow `nvim/contributing/forge/building-and-testing.md`.

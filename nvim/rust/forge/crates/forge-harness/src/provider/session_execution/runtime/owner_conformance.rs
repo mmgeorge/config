@@ -91,8 +91,8 @@ impl Fixture {
         let coverage_for_prompt = coverage_by_scope.clone();
         let dispatch_count = Arc::new(AtomicUsize::new(0));
         let dispatches = dispatch_count.clone();
-        let mut descriptor = forge_provider_fixtures::catalog().descriptor(
-            &forge_provider_fixtures::catalog()
+        let mut descriptor = forge_test::provider::catalog().descriptor(
+            &forge_test::provider::catalog()
                 .nonselectable_id()
                 .context("fixture identity missing")?,
         )?;
@@ -212,7 +212,7 @@ impl Fixture {
         };
         history.admit_provider_scope(
             request,
-            forge_provider_fixtures::catalog()
+            forge_test::provider::catalog()
                 .nonselectable_id()
                 .context("fixture provider is unavailable")?
                 .as_str(),
@@ -243,7 +243,7 @@ impl Fixture {
             forked: false,
             profile: child.definition.clone(),
             instructions: "Inspect the workspace".into(),
-            provider: forge_provider_fixtures::catalog()
+            provider: forge_test::provider::catalog()
                 .nonselectable_id()
                 .context("fixture provider is unavailable")?,
             model: request.model.clone(),
@@ -342,15 +342,11 @@ fn steering(fixture: &Fixture, owner: &ThreadOwner) -> Result<SteeringInput> {
     Ok(SteeringInput::User {
         text: "continue".into(),
         attachments: vec![],
-        submission: Some(
-            fixture.store.prepare_steering(
-                &catalog,
-                ProviderInput::from_user_text("continue"),
-                forge_provider_fixtures::catalog()
-                    .nonselectable_id()
-                    .unwrap(),
-            )?,
-        ),
+        submission: Some(fixture.store.prepare_steering(
+            &catalog,
+            ProviderInput::from_user_text("continue"),
+            forge_test::provider::catalog().nonselectable_id().unwrap(),
+        )?),
     })
 }
 

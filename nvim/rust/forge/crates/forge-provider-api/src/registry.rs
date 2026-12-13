@@ -58,6 +58,80 @@ pub struct ProviderCatalog {
     entries: &'static [ProviderDefinition],
 }
 
+/// Identify the owner requesting an adapter before the first binding opens.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProviderPurpose {
+    /// A session's primary adapter.
+    Session,
+    /// A delegated agent's independent adapter.
+    Child,
+    /// An isolated generation runtime.
+    Generation,
+    /// An adapter opened solely for settings discovery.
+    Discovery,
+}
+
+type Constructor = dyn Fn(
+        crate::ProviderLaunch,
+        PathBuf,
+        ProviderPurpose,
+    ) -> Result<crate::registration::ProviderInstance, crate::ProviderError>
+    + Send
+    + Sync;
+
+/// Pair immutable provider metadata with the host's adapter construction policy.
+#[derive(Clone)]
+pub struct ProviderSource {
+    catalog: ProviderCatalog,
+    constructor: Option<Arc<Constructor>>,
+}
+
+impl From<ProviderCatalog> for ProviderSource {
+    fn from(catalog: ProviderCatalog) -> Self {
+        Self {
+            catalog,
+            constructor: None,
+        }
+    }
+}
+
+impl ProviderSource {
+    /// Construct adapters with resources owned by the embedding host.
+    pub fn new(
+        catalog: ProviderCatalog,
+        constructor: impl Fn(
+            crate::ProviderLaunch,
+            PathBuf,
+            ProviderPurpose,
+        )
+            -> Result<crate::registration::ProviderInstance, crate::ProviderError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            catalog,
+            constructor: Some(Arc::new(constructor)),
+        }
+    }
+
+    /// Read the same declarations used to validate launches.
+    pub fn catalog(&self) -> ProviderCatalog {
+        self.catalog
+    }
+
+    /// Resolve the registered identity before constructing a new instance.
+    pub fn create(
+        &self,
+        launch: crate::ProviderLaunch,
+        runtime_root: PathBuf,
+        purpose: ProviderPurpose,
+    ) -> Result<RegisteredProvider, crate::ProviderError> {
+        self.catalog
+            .create_provider(launch, runtime_root, purpose, self.constructor.as_deref())
+    }
+}
+
 /// Explain why the host cannot assemble its provider declarations.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CatalogError {
@@ -91,7 +165,7 @@ impl ProviderCatalog {
         launch: crate::ProviderLaunch,
         runtime_root: PathBuf,
     ) -> Result<RegisteredProvider, crate::ProviderError> {
-        self.create_provider(launch, runtime_root, false)
+        self.create_provider(launch, runtime_root, ProviderPurpose::Session, None)
     }
 
     /// Build a dedicated owner that may share a CLI across temporary conversations.
@@ -100,14 +174,15 @@ impl ProviderCatalog {
         launch: crate::ProviderLaunch,
         runtime_root: PathBuf,
     ) -> Result<RegisteredProvider, crate::ProviderError> {
-        self.create_provider(launch, runtime_root, true)
+        self.create_provider(launch, runtime_root, ProviderPurpose::Generation, None)
     }
 
     fn create_provider(
         self,
         launch: crate::ProviderLaunch,
         runtime_root: PathBuf,
-        generation_only: bool,
+        purpose: ProviderPurpose,
+        constructor: Option<&Constructor>,
     ) -> Result<RegisteredProvider, crate::ProviderError> {
         let entry = self.lookup(launch.kind.as_str()).ok_or_else(|| {
             crate::ProviderError::failure(
@@ -115,7 +190,10 @@ impl ProviderCatalog {
                 crate::ProviderFailureKind::Initialization,
             )
         })?;
-        let instance = (entry.create)(launch, runtime_root, generation_only)?;
+        let instance = match constructor {
+            Some(create) => create(launch, runtime_root, purpose)?,
+            None => (entry.create)(launch, runtime_root, purpose == ProviderPurpose::Generation)?,
+        };
         Ok(RegisteredProvider::new(
             entry.registration().descriptor(),
             instance.adapter,

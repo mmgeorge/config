@@ -4,7 +4,7 @@ use super::*;
 pub(super) async fn controller_fixture() -> Result<(tempfile::TempDir, Arc<SessionController>)> {
     let root = tempfile::tempdir()?;
     let broker = HarnessBroker::initialize(
-        forge_provider_fixtures::catalog(),
+        forge_test::provider::catalog(),
         serde_json::from_value(json!({
             "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"question-owner-events",
             "provider":{"kind":"mock","command":[]},

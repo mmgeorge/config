@@ -250,7 +250,7 @@ fn row_append_patch_matches_editor_recording() -> Result<()> {
         apply_reference(&identity, DocumentRevision(0), &["λ".into()], &patch)?,
         ["λ🦀", "next"]
     );
-    forge_protocol_fixtures::assert_matches_recording(
+    forge_test_support::protocol::assert_matches_recording(
         "buffer-row-append.json",
         &serde_json::to_value(&patch.text_edit)?,
     );
@@ -269,7 +269,7 @@ fn mapped_markdown_matches_editor_recording() -> Result<()> {
             "| A | B |\n| --- | --- |\n| red | one two |",
         )?
         .block;
-    forge_protocol_fixtures::assert_matches_recording(
+    forge_test_support::protocol::assert_matches_recording(
         "mapped-markdown.json",
         &serde_json::to_value(block)?,
     );

@@ -1,6 +1,6 @@
 //! Drive native callbacks between a confirmed start and a chosen terminal outcome.
 
-use crate::{EventFixtureProvider, native_result};
+use super::{EventFixtureProvider, native_result};
 use forge_provider_api::{
     AdapterActivityWriter, PromptRequest, ProviderDescriptor, ProviderError, turn::TurnOutcome,
 };

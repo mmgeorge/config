@@ -42,7 +42,7 @@ See [Extending project checks](extending-project-checks.md) when changing input 
 
 ## Rust fixture setup
 
-Use the `Client` in `forge-harness-service/tests/service/main.rs` for workflows
+Use `forge_test::client::Client` for workflows
 that begin with an editor request. It sends requests through `HarnessService`
 with a scripted provider and reads the matching response from the output
 channel. Use `request` to inspect a rejection and `call` to require a result.
@@ -50,13 +50,11 @@ Check receipt identity separately from the live queue snapshot, which can
 advance during replay. To verify saved navigation, reopen the session through
 a fresh service so the test reads persisted rows.
 
-For an event sequence the standard mock cannot produce, install a scripted
-provider with `forge_provider_fixtures::install` before opening the session.
-Pass the fixture's temporary root and keep the registration guard alive
-through shutdown. Use `register` when each launch needs a distinct provider,
-as in a child session or a restart. The fixture catalog selects the nearest
-registered root above the runtime directory. Other sessions use the usual
-mock provider.
+For custom events, configure a fresh `MockProvider` with `session`, `child` or
+`generation` before the corresponding launch. Pass it to
+`Test::new().provider(provider).await?`. Each host owns its routes. Use
+`sessions` for a different peer on each launch. Drop the receiver returned by
+`hold_children` once all intended children arrive so later launches run normally.
 
 Use the public API of the crate that owns a lower-level invariant. Reserve
 private tests for cases where a public call cannot expose the defect, such

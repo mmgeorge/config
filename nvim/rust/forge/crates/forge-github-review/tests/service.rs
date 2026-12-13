@@ -665,7 +665,7 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
     }
     assert!(remote.writes.lock().unwrap().is_empty());
     assert!(remote.inline_creation.lock().unwrap().is_empty());
-    forge_protocol_fixtures::assert_matches_recording(
+    forge_test_support::protocol::assert_matches_recording(
         "review-semantic.json",
         &stable_commit_ids(
             serde_json::json!({"initial":initial,"transition":transition}),
@@ -3062,7 +3062,7 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
     assert!(remote.inline_creation.lock().unwrap().is_empty());
     assert_eq!(diff.analysis_pool().usage().admitted_jobs, 0);
     assert_eq!(syntax.usage().active_jobs, 0);
-    forge_protocol_fixtures::assert_matches_recording(
+    forge_test_support::protocol::assert_matches_recording(
         "review-commit-semantic.json",
         &stable_commit_ids(
             serde_json::json!({"initial":initial,"transition":transitions}),

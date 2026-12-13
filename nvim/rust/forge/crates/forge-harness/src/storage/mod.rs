@@ -926,7 +926,7 @@ pub(crate) mod test {
             forked: false,
             profile: profile.to_owned(),
             instructions: "Inspect the workspace.".into(),
-            provider: forge_provider_fixtures::catalog()
+            provider: forge_test::provider::catalog()
                 .nonselectable_id()
                 .context("fixture provider is available")?,
             model: "mock".into(),

@@ -70,7 +70,8 @@ fn workspace_adapter(
             command: Vec::new(),
         });
     crate::provider::build(
-        registry.runtime.providers,
+        &registry.runtime.source,
+        forge_provider_api::registry::ProviderPurpose::Discovery,
         launch,
         Arc::new(crate::provider::approval::PermissionCoordinator::new(
             registry.runtime.permission_store.clone(),

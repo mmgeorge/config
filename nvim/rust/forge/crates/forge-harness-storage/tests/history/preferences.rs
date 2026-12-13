@@ -57,7 +57,7 @@ fn model_jumplist_preserves_order_and_rejects_stale_edits() -> Result<()> {
         ]
     });
     let saved = list.replace(serde_json::from_value(change.clone())?)?;
-    forge_protocol_fixtures::assert_matches_recording(
+    forge_test_support::protocol::assert_matches_recording(
         "model-jumplist.json",
         &serde_json::to_value(&saved)?,
     );

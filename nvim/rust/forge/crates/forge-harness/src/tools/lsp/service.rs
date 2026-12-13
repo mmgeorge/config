@@ -774,6 +774,9 @@ mod tests {
         .expect("valid diagnostic selector");
         let value = diagnostic_arguments(&arguments, vec![PathBuf::from("<workspace>/lib.rs")])
             .expect("diagnostic arguments serialize");
-        forge_protocol_fixtures::assert_matches_recording("lsp-diagnostic-refresh.json", &value);
+        forge_test_support::protocol::assert_matches_recording(
+            "lsp-diagnostic-refresh.json",
+            &value,
+        );
     }
 }

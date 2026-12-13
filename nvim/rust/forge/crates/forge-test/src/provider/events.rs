@@ -174,13 +174,14 @@ pub struct FailedRestart {
     pub finish: tokio::sync::oneshot::Sender<()>,
     /// Inputs delivered after the editor reopens the conversation.
     pub resumed: tokio::sync::mpsc::UnboundedReceiver<String>,
-    _registration: crate::RegistrationGuard,
+    /// Adapter shared by the original and resumed session.
+    pub provider: std::sync::Arc<super::EventFixtureProvider>,
 }
 
 /// Install a session that cannot recover automatically after a protocol failure.
-pub fn failed_restart(root: &std::path::Path) -> FailedRestart {
+pub fn failed_restart() -> FailedRestart {
     use forge_provider_api::{ProviderFailureKind, ProviderOperation, turn::TurnOutcome};
-    let catalog = crate::catalog();
+    let catalog = super::catalog();
     let descriptor = catalog
         .descriptor(&catalog.nonselectable_id().unwrap())
         .unwrap();
@@ -188,7 +189,7 @@ pub fn failed_restart(root: &std::path::Path) -> FailedRestart {
     let (finish, gate) = tokio::sync::oneshot::channel();
     let turn = std::sync::Mutex::new(Some((entered, gate)));
     let (delivered, resumed) = tokio::sync::mpsc::unbounded_channel();
-    let provider = crate::EventFixtureProvider::new(descriptor, move |request, sink, start, _| {
+    let provider = super::EventFixtureProvider::new(descriptor, move |request, sink, start, _| {
         let turn = turn.lock().unwrap().take();
         let delivered = delivered.clone();
         async move {
@@ -240,6 +241,6 @@ pub fn failed_restart(root: &std::path::Path) -> FailedRestart {
         started,
         finish,
         resumed,
-        _registration: crate::install(root, provider),
+        provider,
     }
 }

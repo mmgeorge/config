@@ -137,7 +137,7 @@ Call `fixture_evidence.release(passed)` only after the host process exits, becau
 
 A Lua adapter test that replays host responses reads them from a recorded fixture committed under `nvim/lua/forge/tests/fixtures/protocol/`. A Rust test never writes a file that a Lua test reads. Generated files make the Lua test depend on which Rust tests ran last, they go stale silently when the wire format changes, and they land in the checkout.
 
-The Rust test that produces the same payload checks the recording instead of writing it. It passes its output to `forge_protocol_fixtures::assert_matches_recording`, which normalizes microsecond timings, UUIDs, and workspace paths, then compares the result with the committed file. On a mismatch the test writes the new output under the OS temporary directory's `forge/recorded-fixtures` folder and fails with the command that copies it over the recording. Nothing rewrites a recording automatically.
+The Rust test that produces the same payload checks the recording instead of writing it. It passes its output to `forge_test_support::protocol::assert_matches_recording`, which normalizes microsecond timings, UUIDs, and workspace paths, then compares the result with the committed file. On a mismatch the test writes the new output under the OS temporary directory's `forge/recorded-fixtures` folder and fails with the command that copies it over the recording. Nothing rewrites a recording automatically.
 
 Any change to a payload the host sends to Lua must keep its recordings current in the same change:
 

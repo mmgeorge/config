@@ -1,7 +1,7 @@
 use super::*;
-use crate::{descriptor, install};
+use crate::descriptor;
 use forge_provider_api::ProviderEvent;
-use forge_provider_fixtures::{EventFixtureProvider, activity, address, message, wait_gate};
+use forge_test::provider::{EventFixtureProvider, activity, address, message, wait_gate};
 
 /// When the fixture reports the steered input's consumption relative to its acknowledgement.
 #[derive(Clone, Copy, PartialEq)]
@@ -24,19 +24,19 @@ async fn steering_reports_keep_one_consumed_input_in_the_original_exchange() -> 
         ConsumptionReport::AfterAnswer,
         ConsumptionReport::Never,
     ] {
-        let root = tempfile::tempdir()?;
-        let host = service();
-        let mut client = Client::new(&host);
+        let providers = crate::MockProvider::default();
         let started = Arc::new(tokio::sync::Semaphore::new(0));
         let native = steering_provider(report, started.clone());
-        let _registration = install(&root, native)?;
-        let (id, store) = client.open_session(&root).await?;
-        client.submit(&id, "original", "Explain").await?;
-        started.acquire().await?.forget();
-        client
-            .submit(&id, "steer-message", "prefer the short form")
+        providers.session(crate::with_models(native)?);
+        let mut test = Test::new().provider(providers).await?;
+        test.client
+            .submit(&test.session, "original", "Explain")
             .await?;
-        let exchange = settled(&store, &id, 1).await?.remove(0);
+        started.acquire().await?.forget();
+        test.client
+            .submit(&test.session, "steer-message", "prefer the short form")
+            .await?;
+        let exchange = settled(&test.store, &test.session, 1).await?.remove(0);
         assert_eq!(exchange.state(), ExchangeState::Complete);
         assert_eq!(exchange.turn.len(), 1);
         assert_eq!(
@@ -54,7 +54,7 @@ async fn steering_reports_keep_one_consumed_input_in_the_original_exchange() -> 
                 .count(),
             1
         );
-        host.sessions.shutdown(Duration::from_secs(5)).await?;
+        test.shutdown().await?;
     }
     Ok(())
 }

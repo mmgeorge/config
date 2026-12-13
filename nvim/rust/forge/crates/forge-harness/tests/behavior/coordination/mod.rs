@@ -14,7 +14,7 @@ fn profile_overrides_follow_the_root_provider_and_reject_stale_edits() -> Result
     let path = directory.join("audit.md");
     fs::write(&path, definition)?;
     let open = |provider: &str| -> Result<_> {
-        let catalog = forge_provider_fixtures::catalog();
+        let catalog = forge_test::provider::catalog();
         Ok(AgentProfileStore::new(
             catalog,
             root.path().join("data"),
@@ -92,7 +92,7 @@ fn profile_discovery_keeps_sources_independent_and_reserves_builtin_names() -> R
             format!("---\nname: {name}\ndescription: {description}\n---\nExplore."),
         )?;
     }
-    let catalog = forge_provider_fixtures::catalog();
+    let catalog = forge_test::provider::catalog();
     let profiles = AgentProfileStore::new(
         catalog,
         data,

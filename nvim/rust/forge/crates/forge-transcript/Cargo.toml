@@ -23,4 +23,4 @@ tree-sitter = { workspace = true }
 [dev-dependencies]
 forge-exchange = { workspace = true, features = ["test-fixtures"] }
 forge-plan = { workspace = true }
-forge-protocol-fixtures = { workspace = true }
+forge-test-support = { workspace = true }

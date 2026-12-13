@@ -33,9 +33,11 @@ the public operation and check an outcome a caller depends on. Extend an
 existing suite when it already sets up that operation. Group related modules
 under `tests/<suite>/main.rs` so they share a test binary.
 
-Keep a test beside private code when it checks an important invariant that a
-caller cannot observe directly, such as parent links after a tree splice.
-Explain what failure the check catches. Avoid exposing internals just to move
+Delete low-value cases such as trivial field checks, pass-throughs or assertions
+that repeat setup. They need no integration replacement. Keep a unit test only
+for a nontrivial private invariant, such as parent links after a tree splice or
+a binary decoder consuming an incomplete frame. Explain the failure and why
+a public integration test with controlled collaborators cannot detect it. Avoid exposing internals just to move
 a test. When replacing several cases with one scenario, preserve the distinct
 failure paths and check that the scenario would fail for each regression.
 
@@ -44,16 +46,22 @@ the real adapter through its [transport boundary](architecture/providers.md#tran
 and send native frames from a local peer. Check both the outgoing requests
 and the normalized events that reach Harness.
 
-For host behavior, use the service client in `forge-harness-service/tests/service/`.
+For host behavior, import `forge_test::prelude::*` and open a session with
+`let mut test = Test::new().await?`. Queue the mock provider's next reply with
+`test.provider().respond("Done").await?`. For a turn that invokes a tool, use
+`test.provider().turn([step::run_check("first"), step::response("Started")]).await?`.
+Submitting a prompt triggers those actions. Use `test.client` for raw service requests.
+For recording comparisons, diagnostic capture or a seeded Git repository alone,
+depend on `forge-test-support`. It leaves Harness out of lightweight tests.
 Use `send` and `response` to separate dispatch from reply collection. The client
 preserves interleaved frames for `frame` or `wait_for_frame`. Use
-`forge_provider_fixtures::held_provider` to obtain a started turn, issue
+`forge_test::provider::held_provider` to obtain a started turn, issue
 callbacks through its request and send activity through its scoped writer.
 Wait for the relevant editor event or saved record before releasing the next
 operation. Sending an event alone does not establish that Harness applied it.
 
-To hold or cancel an explicit command check, supply a `CheckCommandExecutor`
-as in `tests/service/checks.rs`. Leave admission, cancellation, collection
+To hold or cancel an explicit command check, use `Test::new().checks(["first"]).await?`.
+Use `test.checks.started("first").await?` to select the admitted command by name and send its exit code through `finish`. Leave admission, cancellation, collection
 and delivery to the real supervisor. Never run a configured command in a test.
 
 Lua tests that launch Forge require a current executable. Run `lua-host-test`

@@ -39,7 +39,7 @@ async fn background_hosts_keep_separate_conversations_and_reopen_each_others_his
     let syntax = forge_syntax::syntax::SourceAnalysis::new(diff.analysis_pool());
     let manager = || {
         BackgroundManager::new(
-            forge_provider_fixtures::catalog(),
+            forge_test::provider::catalog(),
             repositories.clone(),
             diff.clone(),
             syntax.clone(),

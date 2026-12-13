@@ -657,7 +657,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         crate::checks::configure_fixture(root.path());
         let broker = crate::broker::HarnessBroker::initialize(
-            forge_provider_fixtures::catalog(),
+            forge_test::provider::catalog(),
             serde_json::from_value(serde_json::json!({
                 "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"ordered",
                 "provider":{"kind":"mock","command":[]}

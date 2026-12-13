@@ -1,6 +1,6 @@
 //! A prepared steer can outlive the turn it captured while the failed owner awaits replacement.
 
-use super::bootstrap::{drain_output, initialize, service};
+use super::bootstrap::{drain_output, initialize, service_with};
 use anyhow::{Context, Result};
 use std::time::Duration;
 
@@ -8,8 +8,10 @@ use std::time::Duration;
 async fn a_failed_turn_refuses_steering_captured_while_it_ran() -> Result<()> {
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
-    let failure = forge_provider_fixtures::failed_restart(root.path());
-    let service = service();
+    let failure = forge_test::provider::failed_restart();
+    let providers = forge_test::provider::MockProvider::default();
+    providers.session(failure.provider.clone());
+    let service = service_with(&providers);
     service.open_session(1, initialize(&root, "mock")).await?;
     let registry = service.registry().await?;
     let session = registry.initial_session_id();

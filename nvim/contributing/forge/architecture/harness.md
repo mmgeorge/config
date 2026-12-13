@@ -16,7 +16,7 @@ This chapter covers the session lifecycle, from process ownership through input 
 
 Harness opens a trace through `forge_harness::trace::open`. For a new writer it reads the saved level, acquires a state lease and supplies the leased directory and preference writer to `forge-trace`. The trace writer shares one queue per canonical data root, keeps the lease through its final drain and never opens the history database. See [Protocol trace](../debugging.md#protocol-trace) for level selection, redaction and log paths.
 
-The host passes its provider catalog to `HarnessService` at construction. The session runtime shares those definitions with brokers, child agents, saved reads, settings validation and generation. Session records keep the selected provider ID. They never persist a catalog or adapter handle. Harness tests use `forge-provider-fixtures` to pair those same declarations with the scripted provider. Only the native adapters and their integration tests need the native constructors.
+The host passes its provider catalog to `HarnessService` at construction. The session runtime shares those definitions with brokers, child agents, saved reads, settings validation and generation. Session records keep the selected provider ID. They never persist a catalog or adapter handle. Harness tests use `forge-test` to pair those same declarations with the scripted provider. Only the native adapters and their integration tests need the native constructors.
 
 ## Terms
 

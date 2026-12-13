@@ -4,7 +4,7 @@ use crate::provider::{Compaction, CompactionResult, CompactionState, EventScope,
 
 fn observation_descriptor() -> forge_provider_api::ProviderDescriptor {
     forge_provider_api::ProviderDescriptor {
-        kind: forge_provider_fixtures::catalog()
+        kind: forge_test::provider::catalog()
             .nonselectable_id()
             .expect("mock fixture identity"),
         label: "session observation fixture".into(),
@@ -117,7 +117,7 @@ async fn open_root_binding_through_prompt(
 async fn session_observation_intake_does_not_block_on_foreground_broker() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let mut broker = HarnessBroker::initialize(
-        forge_provider_fixtures::catalog(),
+        forge_test::provider::catalog(),
         serde_json::from_value(json!({
             "workspace":fixture.path(), "data_root":fixture.path().join("data"),
             "client_id":"observation-fixture", "provider":{"kind":"mock","command":[]},
@@ -318,7 +318,7 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
     crate::checks::configure_fixture(fixture.path());
     let data_root = fixture.path().join("data");
     let mut broker = HarnessBroker::initialize(
-        forge_provider_fixtures::catalog(),
+        forge_test::provider::catalog(),
         serde_json::from_value(json!({
             "workspace":fixture.path(), "data_root":data_root,
             "client_id":"shutdown-observation-fixture", "provider":{"kind":"mock","command":[]},
@@ -530,7 +530,7 @@ impl BackgroundTerminalFixture {
         let workspace = tempfile::tempdir()?;
         crate::checks::configure_fixture(workspace.path());
         let mut broker = HarnessBroker::initialize(
-            forge_provider_fixtures::catalog(),
+            forge_test::provider::catalog(),
             serde_json::from_value(json!({
                 "workspace": workspace.path(), "data_root": workspace.path().join("data"),
                 "client_id": "background-retention", "provider": {"kind":"mock","command":[]},

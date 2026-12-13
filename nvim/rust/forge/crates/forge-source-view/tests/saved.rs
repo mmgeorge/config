@@ -171,7 +171,7 @@ async fn saved_diff_controls_preserve_unclassified_patch_and_independent_options
     );
     assert_eq!(syntax.usage().active_jobs, 0);
     assert_eq!(diff.analysis_pool().usage().admitted_jobs, 0);
-    forge_protocol_fixtures::assert_matches_recording(
+    forge_test_support::protocol::assert_matches_recording(
         "saved-diff-controls.json",
         &serde_json::json!({"initial":initial,"transition":transition}),
     );

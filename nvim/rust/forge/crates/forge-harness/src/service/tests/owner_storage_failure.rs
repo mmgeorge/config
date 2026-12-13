@@ -20,12 +20,8 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Semaphore::new(0));
     let collected = Arc::new(AtomicBool::new(false));
-    let descriptor = forge_provider_fixtures::catalog()
-        .descriptor(
-            &forge_provider_fixtures::catalog()
-                .nonselectable_id()
-                .unwrap(),
-        )
+    let descriptor = forge_test::provider::catalog()
+        .descriptor(&forge_test::provider::catalog().nonselectable_id().unwrap())
         .unwrap();
     let native = crate::provider::test_support::EventFixtureProvider::new(descriptor, {
         let invoked = invoked.clone();
@@ -69,10 +65,8 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
         "id":"mock-model", "reasoning":["low","medium","high"],
         "context_window":[], "vision":false, "is_default":true,
     }))?]);
-    let mut broker = HarnessBroker::initialize(
-        forge_provider_fixtures::catalog(),
-        initialize(&root, "mock"),
-    )?;
+    let mut broker =
+        HarnessBroker::initialize(forge_test::provider::catalog(), initialize(&root, "mock"))?;
     broker.set_provider_for_test(crate::provider::test_support::host_fixture_provider(
         &broker.data_root,
         broker.permission_coordinator(),

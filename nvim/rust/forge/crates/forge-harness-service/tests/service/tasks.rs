@@ -11,20 +11,28 @@ use forge_harness::{
     exchange::{ExchangeOpening, ExchangeState},
     session::SessionStore,
 };
+use forge_provider_api::{
+    ReasoningKind, TestMessageContent,
+    testing::{TestPromptStep, TestPromptTerminal},
+};
+use forge_test::provider::step::{
+    barrier, collection_barrier, commentary, read_file, response, tool,
+};
 use serde_json::json;
 use std::time::Duration;
 
 #[tokio::test]
 async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let service = service();
-    let mut client = Client::new(&service);
-    let (id, store) = client.open_session(&root).await?;
+    let mut test = forge_test::Test::new().await?;
+    let client = &mut test.client;
+    let id = &test.session;
+    let store = &test.store;
     let session = id.as_str();
     let sink = client.sink.clone();
     let document = DocumentId("thought-transcript".into());
     let view = ViewId("transcript".into());
     let width = WidthProfile::default();
+    let service = client.service.clone();
     let call = |request| service.document(Some(session.to_owned()), request, &sink);
     let open = || PresentationRequest::Open {
         document: document.clone(),
@@ -67,32 +75,44 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
     };
     call(open()).await?;
 
-    client.mock(session, json!({
-        "operation": "script", "script": {
-            "steps": [
-                {"kind":"native_subagent","name":"search","text":"Found the parser."},
-                {"kind":"message","content":{"reasoning":"summary"},"text":"Status-only reasoning summary"},
-                {"kind":"message","content":{"reasoning":"full"},"text":"Reasoning-only fixture text"},
-                {"kind":"message","content":"commentary","text":"Visible progress update"},
-                {"kind":"file_read","path":"notes.txt"},
-                {"kind":"unclassified_message_start","item":"unclassified","text":"Another progress"},
-                {"kind":"message_delta","item":"unclassified","text":" update"},
-                {"kind":"barrier","id":"after-live-thought"},
-                {"kind":"message_completion","item":"unclassified","content":"commentary"},
-                {"kind":"message","content":"response","text":"Final answer"}
-            ],
-            "terminal":"completed"
-        }
-    })).await?;
+    client
+        .provider(session)
+        .turn([
+            TestPromptStep::NativeSubagent {
+                name: "search".into(),
+                text: "Found the parser.".into(),
+                finishes_after_cancel: false,
+            },
+            TestPromptStep::Message {
+                content: TestMessageContent::Reasoning(ReasoningKind::Summary),
+                text: "Status-only reasoning summary".into(),
+            },
+            TestPromptStep::Message {
+                content: TestMessageContent::Reasoning(ReasoningKind::Full),
+                text: "Reasoning-only fixture text".into(),
+            },
+            commentary("Visible progress update"),
+            read_file("notes.txt"),
+            TestPromptStep::UnclassifiedMessageStart {
+                item: "unclassified".into(),
+                text: "Another progress".into(),
+            },
+            TestPromptStep::MessageDelta {
+                item: "unclassified".into(),
+                text: " update".into(),
+            },
+            barrier("after-live-thought"),
+            TestPromptStep::MessageCompletion {
+                item: "unclassified".into(),
+                content: TestMessageContent::Commentary,
+            },
+            response("Final answer"),
+        ])
+        .await?;
     client
         .submit(session, "prompt", "Review the result")
         .await?;
-    client
-        .mock(
-            session,
-            json!({"operation":"wait","id":"after-live-thought"}),
-        )
-        .await?;
+    client.wait(session, "after-live-thought").await?;
     let live = loop {
         let live = snapshot().await?;
         if contains(&live, "Another progress update") {
@@ -111,13 +131,8 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
     };
     assert_filtered(&live);
     call(expand(&live)?).await?;
-    client
-        .mock(
-            session,
-            json!({"operation":"release","id":"after-live-thought"}),
-        )
-        .await?;
-    let exchanges = settled(&store, session, 1).await?;
+    client.release(session, "after-live-thought").await?;
+    let exchanges = settled(store, session, 1).await?;
     assert_eq!(exchanges[0].state(), ExchangeState::Complete);
     assert!(store.list_agent_task(session)?.is_empty());
 
@@ -145,17 +160,17 @@ async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Resu
         .call(Some(session), "session.active.state.get", json!({}))
         .await?;
     assert_eq!(state["observed_agents"], json!([]));
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn goal_continuation_runs_before_queued_follow_up() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let service = service();
-    let mut client = Client::new(&service);
-    let (id, store) = client.open_session(&root).await?;
+    let mut test = forge_test::Test::new().await?;
+    let client = &mut test.client;
+    let id = &test.session;
+    let store = &test.store;
     let session = id.as_str();
-    let first = client.mock(session, json!({"operation":"hold"})).await?;
+    let first = client.hold(session).await?;
     client
         .call(
             Some(session),
@@ -165,21 +180,15 @@ async fn goal_continuation_runs_before_queued_follow_up() -> Result<()> {
             }),
         )
         .await?;
-    client
-        .mock(session, json!({"operation":"wait","id":first["id"]}))
-        .await?;
+    client.wait(session, &first).await?;
     client.call(Some(session), "session.active.input.apply", json!({
         "id":"queue-after-goal", "action":{"kind":"submit","message":{
             "id":"follow-up","text":"Run this after the goal","intent":"queue","attachments":[]
         }}
     })).await?;
-    let successor = client.mock(session, json!({"operation":"hold"})).await?;
-    client
-        .mock(session, json!({"operation":"release","id":first["id"]}))
-        .await?;
-    client
-        .mock(session, json!({"operation":"wait","id":successor["id"]}))
-        .await?;
+    let successor = client.hold(session).await?;
+    client.release(session, &first).await?;
+    client.wait(session, &successor).await?;
     let exchanges = store.list_exchange(session)?;
     assert_eq!(exchanges.len(), 2);
     assert_eq!(exchanges[0].state(), ExchangeState::Complete);
@@ -196,47 +205,44 @@ async fn goal_continuation_runs_before_queued_follow_up() -> Result<()> {
     assert_eq!(messages.len(), 1, "task input leaked into the shared queue");
     assert_eq!(messages[0]["id"], "follow-up");
     assert_eq!(messages[0]["delivery"], "queued");
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn goal_requests_wait_for_native_completion_and_collection() -> Result<()> {
-    for (tool, arguments, terminal) in [
+    for (name, arguments, terminal) in [
         (
             "goal_complete",
             json!({"summary":"Goal finished"}),
-            "completed",
+            TestPromptTerminal::Completed,
         ),
         (
             "goal_blocked",
             json!({"reason":"Needs external input"}),
-            "completed",
+            TestPromptTerminal::Completed,
         ),
         (
             "goal_complete",
             json!({"summary":"Goal finished"}),
-            "cancelled",
+            TestPromptTerminal::Cancelled,
         ),
     ] {
-        let root = tempfile::tempdir()?;
-        let service = service();
-        let mut client = Client::new(&service);
-        let (id, store) = client.open_session(&root).await?;
+        let mut test = forge_test::Test::new().await?;
+        let client = &mut test.client;
+        let id = &test.session;
+        let store = &test.store;
         let session = id.as_str();
+        let cancelled = terminal == TestPromptTerminal::Cancelled;
         client
-            .mock(
-                session,
-                json!({
-                    "operation":"script", "script":{
-                        "steps":[
-                            {"kind":"tool_call","name":tool,"arguments":arguments},
-                            {"kind":"collection_barrier","id":"goal-collected"},
-                            {"kind":"barrier","id":"goal-requested"},
-                            {"kind":"message","content":"response","text":"Final response"}
-                        ],
-                        "terminal":terminal
-                    }
-                }),
+            .provider(session)
+            .outcome(
+                [
+                    tool(name, arguments),
+                    collection_barrier("goal-collected"),
+                    barrier("goal-requested"),
+                    response("Final response"),
+                ],
+                terminal,
             )
             .await?;
         client
@@ -249,31 +255,27 @@ async fn goal_requests_wait_for_native_completion_and_collection() -> Result<()>
             )
             .await?;
         for barrier in ["goal-requested", "goal-collected"] {
-            client
-                .mock(session, json!({"operation":"wait","id":barrier}))
-                .await?;
+            client.wait(session, barrier).await?;
             let state = client
                 .call(Some(session), "session.active.state.get", json!({}))
                 .await?;
             assert_eq!(
                 state["session"]["active_task"]["status"], "running",
-                "{tool} at {barrier}"
+                "{name} at {barrier}"
             );
-            client
-                .mock(session, json!({"operation":"release","id":barrier}))
-                .await?;
+            client.release(session, barrier).await?;
         }
-        let exchanges = settled(&store, session, 1).await?;
+        let exchanges = settled(store, session, 1).await?;
         let state = client
             .call(Some(session), "session.active.state.get", json!({}))
             .await?;
         let task = &state["session"]["active_task"];
-        if terminal == "cancelled" {
+        if cancelled {
             assert_eq!(exchanges[0].state(), ExchangeState::Interrupted);
             assert_eq!(task["status"], "running");
         } else {
             assert_eq!(exchanges[0].state(), ExchangeState::Complete);
-            if tool == "goal_blocked" {
+            if name == "goal_blocked" {
                 assert_eq!(task["status"], "blocked");
                 assert_eq!(state["status"]["kind"], "blocked");
                 assert_eq!(
@@ -286,31 +288,29 @@ async fn goal_requests_wait_for_native_completion_and_collection() -> Result<()>
                     .submit(session, "after-goal", "Continue after completion")
                     .await?;
                 assert_eq!(
-                    settled(&store, session, 2).await?[1].state(),
+                    settled(store, session, 2).await?[1].state(),
                     ExchangeState::Complete
                 );
             }
         }
-        service.sessions.shutdown(Duration::from_secs(5)).await?;
+        test.shutdown().await?;
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn queued_compaction_runs_between_follow_up_prompts() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let service = service();
-    let mut client = Client::new(&service);
-    let (id, store) = client.open_session(&root).await?;
+    let mut test = forge_test::Test::new().await?;
+    let client = &mut test.client;
+    let id = &test.session;
+    let store = &test.store;
     let session = id.as_str();
-    let first = client.mock(session, json!({"operation":"hold"})).await?;
+    let first = client.hold(session).await?;
     client
         .submit(session, "first", "Start before compaction")
         .await?;
-    client
-        .mock(session, json!({"operation":"wait","id":first["id"]}))
-        .await?;
-    let last = client.mock(session, json!({"operation":"hold"})).await?;
+    client.wait(session, &first).await?;
+    let last = client.hold(session).await?;
     for (id, action) in [
         ("submit-compact", json!({"kind":"compact","id":"compact"})),
         (
@@ -343,8 +343,9 @@ async fn queued_compaction_runs_between_follow_up_prompts() -> Result<()> {
         clippy::disallowed_methods,
         reason = "check compaction commit order from a read-only connection"
     )]
-    let connection =
-        forge_harness_storage::database::HistoryConnection::read_only(&root.path().join("data"))?;
+    let connection = forge_harness_storage::database::HistoryConnection::read_only(
+        &test.state.path().join("data"),
+    )?;
     let successful_compactions = || {
         connection.query_row(
             "SELECT count(*) FROM compaction WHERE session_id = ?1 AND state = 1",
@@ -353,28 +354,23 @@ async fn queued_compaction_runs_between_follow_up_prompts() -> Result<()> {
         )
     };
     assert_eq!(successful_compactions()?, 0);
-    client
-        .mock(session, json!({"operation":"release","id":first["id"]}))
-        .await?;
-    client
-        .mock(session, json!({"operation":"wait","id":last["id"]}))
-        .await?;
+    client.release(session, &first).await?;
+    client.wait(session, &last).await?;
     assert_eq!(successful_compactions()?, 1);
-    client
-        .mock(session, json!({"operation":"release","id":last["id"]}))
-        .await?;
-    settled(&store, session, 2).await?;
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    client.release(session, &last).await?;
+    settled(store, session, 2).await?;
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn child_prompt_settings_and_sources_follow_the_child() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = forge_test::TestState::new()?;
     let source = root.path().join("child & source.txt");
     std::fs::write(&source, "Child requirements")?;
-    let service = service();
-    let mut client = Client::new(&service);
-    let (id, store) = client.open_session(&root).await?;
+    let mut test = forge_test::Test::new().state(root).await?;
+    let client = &mut test.client;
+    let id = &test.session;
+    let store = &test.store;
     let session = Some(id.as_str());
     client
         .call(
@@ -394,13 +390,13 @@ async fn child_prompt_settings_and_sources_follow_the_child() -> Result<()> {
         )
         .await?;
     let child = store
-        .list_agent_task(&id)?
+        .list_agent_task(id)?
         .into_iter()
         .next()
         .context("spawn assignment missing")?
         .agent_id;
     assert_ne!(
-        store.load_session(&id)?.context("parent missing")?.model,
+        store.load_session(id)?.context("parent missing")?.model,
         "mock-alternate"
     );
     client
@@ -420,7 +416,7 @@ async fn child_prompt_settings_and_sources_follow_the_child() -> Result<()> {
     client
         .call(session, "session.active.agent.followup", followup.clone())
         .await?;
-    let assignments = store.list_agent_task(&id)?;
+    let assignments = store.list_agent_task(id)?;
     assert_eq!(assignments.len(), 2);
     for task in &assignments {
         assert_eq!(task.agent_id, child);
@@ -434,8 +430,9 @@ async fn child_prompt_settings_and_sources_follow_the_child() -> Result<()> {
         clippy::disallowed_methods,
         reason = "inspect the selection committed for this assignment"
     )]
-    let connection =
-        forge_harness_storage::database::HistoryConnection::read_only(&root.path().join("data"))?;
+    let connection = forge_harness_storage::database::HistoryConnection::read_only(
+        &test.state.path().join("data"),
+    )?;
     let selection = forge_harness_storage::delegation::managed_assignment_selection(
         &connection,
         &child,
@@ -453,8 +450,8 @@ async fn child_prompt_settings_and_sources_follow_the_child() -> Result<()> {
     client
         .call(session, "session.active.agent.followup", followup)
         .await?;
-    assert_eq!(store.list_agent_task(&id)?.len(), 2);
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    assert_eq!(store.list_agent_task(id)?.len(), 2);
+    test.shutdown().await
 }
 
 #[tokio::test]
@@ -481,17 +478,13 @@ async fn opens_saved_managed_child_after_main_timeline_refresh() -> Result<()> {
     let view = ViewId("transcript".into());
     let width = WidthProfile::default();
     client
-        .mock(
-            &session_id,
+        .provider(&session_id)
+        .turn([tool(
+            "agent_spawn",
             json!({
-                "operation":"script","script":{
-                    "steps":[{"kind":"tool_call","name":"agent_spawn","arguments":{
-                        "profile":"reader","text":"Inspect the entry point."
-                    }}],
-                    "terminal":"completed"
-                }
+                "profile":"reader","text":"Inspect the entry point."
             }),
-        )
+        )])
         .await?;
     client
         .submit(&session_id, "delegate", "Delegate an investigation.")

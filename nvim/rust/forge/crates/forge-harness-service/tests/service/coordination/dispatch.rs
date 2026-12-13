@@ -1,12 +1,12 @@
 use super::*;
-use crate::{descriptor, install};
+use crate::descriptor;
 use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
-use forge_provider_fixtures::EventFixtureProvider;
+use forge_test::provider::EventFixtureProvider;
 
 #[tokio::test]
 async fn rejected_tool_requests_keep_their_reasons_in_the_exchange() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let native = forge_provider_fixtures::EventFixtureProvider::new(
+    let providers = crate::MockProvider::default();
+    let native = forge_test::provider::EventFixtureProvider::new(
         descriptor(),
         |request, sink, start, _cancelled| async move {
             use forge_provider_api::permissions::{
@@ -40,9 +40,7 @@ async fn rejected_tool_requests_keep_their_reasons_in_the_exchange() -> Result<(
                         &request.scope,
                         PermissionRequest {
                             id: format!("permission-{index}"),
-                            provider: forge_provider_fixtures::catalog()
-                                .nonselectable_id()
-                                .unwrap(),
+                            provider: forge_test::provider::catalog().nonselectable_id().unwrap(),
                             subject: PermissionSubject::Tool(item_id.clone()),
                             reason: None,
                             target_list: vec![PermissionTarget::Command {
@@ -74,7 +72,7 @@ async fn rejected_tool_requests_keep_their_reasons_in_the_exchange() -> Result<(
                 )))
                 .await?;
             }
-            Ok(forge_provider_fixtures::native_result(
+            Ok(forge_test::provider::native_result(
                 &request,
                 forge_provider_api::turn::TurnOutcome::Completed {
                     stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
@@ -82,21 +80,23 @@ async fn rejected_tool_requests_keep_their_reasons_in_the_exchange() -> Result<(
             ))
         },
     );
-    let _registration = install(&root, native)?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (id, store) = client.open_session(&root).await?;
-    client
+    providers.session(crate::with_models(native)?);
+    let mut test = Test::new().provider(providers).await?;
+    test.client
         .call(
-            Some(&id),
+            Some(&test.session),
             "session.active.configure",
             json!({"approval_mode":"deny"}),
         )
         .await?;
-    client
-        .submit(&id, "reject", "Reject unsupported and disallowed commands")
+    test.client
+        .submit(
+            &test.session,
+            "reject",
+            "Reject unsupported and disallowed commands",
+        )
         .await?;
-    let exchange = settled(&store, &id, 1).await?.remove(0);
+    let exchange = settled(&test.store, &test.session, 1).await?.remove(0);
     assert_eq!(exchange.state(), ExchangeState::Complete);
     assert_eq!(exchange.tools().count(), 3);
     for ((_, tool), reason) in exchange.tools().zip([
@@ -111,17 +111,17 @@ async fn rejected_tool_requests_keep_their_reasons_in_the_exchange() -> Result<(
             "{tool:?}"
         );
     }
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn preparation_barrier_keeps_the_opening_visible_until_acceptance() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let providers = crate::MockProvider::default();
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let native = EventFixtureProvider::new(descriptor(), |request, _, start, _| async move {
         start.observed(1).await?;
-        Ok(forge_provider_fixtures::native_result(
+        Ok(forge_test::provider::native_result(
             &request,
             TurnOutcome::Completed {
                 stop_reason: TurnCompletionReason::Normal,
@@ -141,50 +141,60 @@ async fn preparation_barrier_keeps_the_opening_visible_until_acceptance() -> Res
             }
         }
     });
-    let _registration = install(&root, native)?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (id, store) = client.open_session(&root).await?;
+    providers.session(crate::with_models(native)?);
+    let mut test = Test::new().provider(providers).await?;
     let prompt = "Visible before provider preparation";
-    client.submit(&id, "start", prompt).await?;
+    test.client.submit(&test.session, "start", prompt).await?;
     entered.notified().await;
-    let opening = store.list_exchange(&id)?;
+    let opening = test.store.list_exchange(&test.session)?;
     assert_eq!(opening.len(), 1);
     assert_eq!(opening[0].prompt, prompt);
     assert_eq!(opening[0].state(), ExchangeState::Running);
     release.notify_one();
-    let completed = settled(&store, &id, 1).await?.remove(0);
+    let completed = settled(&test.store, &test.session, 1).await?.remove(0);
     assert_eq!(completed.id, opening[0].id);
     assert_eq!(completed.state(), ExchangeState::Complete);
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn a_generated_title_cannot_replace_a_committed_manual_name() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let providers = crate::MockProvider::default();
     let native = EventFixtureProvider::new(descriptor(), |request, _, start, _| async move {
         start.observed(1).await?;
-        Ok(forge_provider_fixtures::native_result(
+        Ok(forge_test::provider::native_result(
             &request,
             TurnOutcome::Completed {
                 stop_reason: TurnCompletionReason::Normal,
             },
         ))
     });
-    let _registration = install(&root, native.clone())?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (id, store) = client.open_session(&root).await?;
-    client.submit(&id, "open", "First prompt").await?;
-    settled(&store, &id, 1).await?;
-    let rename = "session.active.rename";
-    client
-        .call(Some(&id), rename, json!({"session_id":id, "name":"Manual"}))
+    providers.session(crate::with_models(native.clone())?);
+    let mut test = Test::new().provider(providers).await?;
+    test.client
+        .submit(&test.session, "open", "First prompt")
         .await?;
-    let stale = json!({"session_id":id,"name":"Generated","expected_name":""});
-    assert!(client.call(Some(&id), rename, stale).await.is_err());
+    settled(&test.store, &test.session, 1).await?;
+    let rename = "session.active.rename";
+    test.client
+        .call(
+            Some(&test.session),
+            rename,
+            json!({"session_id":test.session, "name":"Manual"}),
+        )
+        .await?;
+    let stale = json!({"session_id":test.session,"name":"Generated","expected_name":""});
+    assert!(
+        test.client
+            .call(Some(&test.session), rename, stale)
+            .await
+            .is_err()
+    );
     assert_eq!(
-        store.load_session(&id)?.context("missing session")?.name,
+        test.store
+            .load_session(&test.session)?
+            .context("missing session")?
+            .name,
         "Manual"
     );
     let names = native.take_names();
@@ -193,20 +203,17 @@ async fn a_generated_title_cannot_replace_a_committed_manual_name() -> Result<()
         "Manual"
     );
     assert!(!names.iter().any(|(_, name)| name == "Generated"));
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn child_failure_waits_for_provider_collection() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (id, store) = open(&mut client, &root, 1).await?;
+    let mut test = open(Test::new(), 1).await?;
     let collecting = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let native = EventFixtureProvider::new(descriptor(), |request, _, start, _| async move {
         start.observed(1).await?;
-        Ok(forge_provider_fixtures::native_result(
+        Ok(forge_test::provider::native_result(
             &request,
             TurnOutcome::Failed {
                 error: forge_provider_api::ProviderFailure::new(
@@ -230,16 +237,18 @@ async fn child_failure_waits_for_provider_collection() -> Result<()> {
             }
         }
     });
-    let _registration = forge_provider_fixtures::install(root.path(), native);
-    client.call(Some(&id), START, assignment("fail")).await?;
+    test.providers.child(native);
+    test.client
+        .call(Some(&test.session), START, assignment("fail"))
+        .await?;
     collecting.notified().await;
-    let tasks = store.list_agent_task(&id)?;
+    let tasks = test.store.list_agent_task(&test.session)?;
     assert_eq!(tasks.len(), 1);
     assert!(tasks[0].completed_at_ms.is_none());
     release.notify_one();
     assert_eq!(
-        wait_for_children(&store, &id, 1).await?[0].state,
+        wait_for_children(&test.store, &test.session, 1).await?[0].state,
         ExchangeState::Failed
     );
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }

@@ -859,9 +859,7 @@ mod tests {
         context.bind_context(Some(&tools))?;
         let request = |write| PermissionRequest {
             id: "file-request".into(),
-            provider: forge_provider_fixtures::catalog()
-                .nonselectable_id()
-                .unwrap(),
+            provider: forge_test::provider::catalog().nonselectable_id().unwrap(),
             subject: forge_provider_api::permissions::PermissionSubject::Unattached,
             reason: None,
             target_list: vec![if write {

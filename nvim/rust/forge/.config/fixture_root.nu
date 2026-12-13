@@ -36,7 +36,7 @@ def main [] {
   let template = ($run | path join "git-template")
   mkdir $template
   ^git -C $template init -q
-  # Matches `git_repository()` in `crates/forge-harness/src/broker/test/test_support.rs`.
+  # forge_test_support::git_repository copies this seed for each worktree test.
   # A user-level fsmonitor setting creates a socket that cannot be copied into fixtures.
   "[core]\n\tautocrlf = false\n\tfsmonitor = false\n[user]\n\temail = harness@example.invalid\n\tname = Harness Test\n"
   | save --append ($template | path join ".git" "config")

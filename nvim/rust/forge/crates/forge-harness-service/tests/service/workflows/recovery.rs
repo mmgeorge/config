@@ -2,13 +2,14 @@
 use super::*;
 use crate::initialize;
 use forge_harness::exchange::HistoryDisposition;
+use forge_test::provider::step;
 
 const RECOVERY: &str = "session.active.exchange.recovery";
 const PREPARE: &str = "session.active.exchange.rollback.prepare";
 const APPLY: &str = "session.active.exchange.rollback.apply";
 
 async fn open(
-    client: &Client<'_>,
+    client: &Client,
     workspace: &tempfile::TempDir,
     data: &tempfile::TempDir,
 ) -> Result<(String, SqliteStore)> {
@@ -20,24 +21,20 @@ async fn open(
 
 /// A second client can observe the restore while the native adapter holds rewind.
 async fn fail_rewind(
-    client: &mut Client<'_>,
+    client: &mut Client,
     session: &str,
     method: &str,
     params: Value,
 ) -> Result<()> {
-    let mut observer = Client::new(client.service);
-    let hold = observer
-        .mock(session, json!({"operation":"hold_rewind"}))
-        .await?;
-    let id = hold["id"].as_str().context("missing rewind hold")?;
+    let mut observer = client.observer();
+    let hold = observer.provider(session).hold_rewind().await?;
+    let id = hold.as_str();
     let (response, ()) = tokio::try_join!(client.request(Some(session), method, params), async {
         observer.wait(session, id).await?;
         let status = observer.call(Some(session), RECOVERY, json!({})).await?;
         assert_eq!(status["pending"], false, "{status}");
         assert_eq!(status["applying"], true, "{status}");
-        observer
-            .mock(session, json!({"operation":"cancel","id":id}))
-            .await?;
+        observer.provider(session).cancel_hold(id).await?;
         Ok::<_, anyhow::Error>(())
     })?;
     let message = response["error"].to_string();
@@ -149,116 +146,111 @@ async fn undo_and_reverse_restore_remain_available_while_a_turn_runs() -> Result
 
 #[tokio::test]
 async fn undo_uses_the_cancelled_turns_late_native_checkpoint() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, store) = client.open_session(&root).await?;
-    client
-        .submit(&session, "first", "Keep this exchange")
+    let mut test = Test::new().await?;
+    test.client
+        .submit(&test.session, "first", "Keep this exchange")
         .await?;
-    settled(&store, &session, 1).await?;
-    client.hold_turn(&session).await?;
-    while store
-        .list_exchange(&session)?
+    settled(&test.store, &test.session, 1).await?;
+    test.client.hold_turn(&test.session).await?;
+    while test
+        .store
+        .list_exchange(&test.session)?
         .get(1)
         .is_none_or(|exchange| exchange.turn.is_empty())
     {
         tokio::task::yield_now().await;
     }
-    client
+    test.client
         .call(
-            Some(&session),
+            Some(&test.session),
             "session.active.turn.cancel",
             json!({
                 "operation_id":"cancel-second","restore_prompt_if_no_output":false
             }),
         )
         .await?;
-    settled(&store, &session, 2).await?;
-    client
-        .submit(&session, "last", "Roll back the third exchange")
+    settled(&test.store, &test.session, 2).await?;
+    test.client
+        .submit(&test.session, "last", "Roll back the third exchange")
         .await?;
-    let exchanges = settled(&store, &session, 3).await?;
+    let exchanges = settled(&test.store, &test.session, 3).await?;
     assert_eq!(exchanges[1].state(), ExchangeState::Cancelled);
-    let native = client
-        .mock(&session, json!({"operation":"history"}))
-        .await?;
+    let native = test.client.provider(&test.session).history().await?;
     let checkpoints = native["checkpoints"]
         .as_array()
         .context("missing history")?;
     assert_eq!(checkpoints.len(), 3);
     assert_eq!(exchanges[1].native_checkpoint(), checkpoints[1].as_str());
     for i in [2, 1] {
-        crate::history::undo(&mut client, &session, &exchanges[i].id, &exchanges[2].id).await?;
-        let after = client
-            .mock(&session, json!({"operation":"history"}))
-            .await?;
+        crate::history::undo(
+            &mut test.client,
+            &test.session,
+            &exchanges[i].id,
+            &exchanges[2].id,
+        )
+        .await?;
+        let after = test.client.provider(&test.session).history().await?;
         assert_eq!(after["checkpoints"], json!(checkpoints[..i]));
     }
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn undo_across_a_paused_goal_removes_only_the_rewound_task_history() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, store) = client.open_session(&root).await?;
-    client.submit(&session, "before", "Before the goal").await?;
-    settled(&store, &session, 1).await?;
+    let mut test = Test::new().await?;
+    test.client
+        .submit(&test.session, "before", "Before the goal")
+        .await?;
+    settled(&test.store, &test.session, 1).await?;
     for (index, method) in ["session.active.goal.set", "session.active.command.apply"]
         .into_iter()
         .enumerate()
     {
         let barrier = format!("output-{index}");
-        client
-            .script(
-                &session,
-                json!([
-                    {"kind":"message","content":"response","text":"I updated a file"},
-                    {"kind":"barrier","id":barrier}
-                ]),
-                json!("completed"),
-            )
+        test.provider()
+            .turn([step::response("I updated a file"), step::barrier(&barrier)])
             .await?;
         let params = if index == 0 {
             json!({"operation_id":"goal","text":"Finish the edits"})
         } else {
             json!({"operation_id":"resume","action":"resume"})
         };
-        client.call(Some(&session), method, params).await?;
-        client.wait(&session, &barrier).await?;
-        while store
-            .list_exchange(&session)?
+        test.client
+            .call(Some(&test.session), method, params)
+            .await?;
+        test.client.wait(&test.session, &barrier).await?;
+        while test
+            .store
+            .list_exchange(&test.session)?
             .get(index + 1)
             .is_none_or(|e| e.is_output_free_continuation())
         {
             tokio::task::yield_now().await;
         }
-        client
+        test.client
             .call(
-                Some(&session),
+                Some(&test.session),
                 "session.active.goal.pause",
                 json!({"operation_id":format!("pause-{index}")}),
             )
             .await?;
-        settled(&store, &session, index + 2).await?;
+        settled(&test.store, &test.session, index + 2).await?;
     }
-    let exchanges = store.list_exchange(&session)?;
+    let exchanges = test.store.list_exchange(&test.session)?;
     let current = &exchanges[2].id;
-    crate::history::undo(&mut client, &session, current, current).await?;
-    let restored = store.list_exchange(&session)?;
+    crate::history::undo(&mut test.client, &test.session, current, current).await?;
+    let restored = test.store.list_exchange(&test.session)?;
     assert_eq!(restored[2].state(), ExchangeState::Cancelled);
     assert_eq!(restored[2].disposition(), HistoryDisposition::RolledBack);
-    let state = client.state(&session).await?;
+    let state = test.client.state(&test.session).await?;
     assert_eq!(
         state["session"]["active_task"]["status"], "paused",
         "{state}"
     );
-    crate::history::undo(&mut client, &session, &exchanges[1].id, current).await?;
-    let state = client.state(&session).await?;
+    crate::history::undo(&mut test.client, &test.session, &exchanges[1].id, current).await?;
+    let state = test.client.state(&test.session).await?;
     assert!(state["session"]["active_task"].is_null(), "{state}");
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 /// Drop the first runtime without shutdown, leaving a running exchange on disk.
@@ -316,31 +308,31 @@ fn host_loss_does_not_treat_offline_edits_as_a_closing_checkpoint() -> Result<()
 #[tokio::test]
 async fn losing_the_fork_reply_still_finishes_the_native_copy() -> Result<()> {
     use forge_harness::session::ProviderForkState;
-    let fixture = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (source, store) = client.open_session(&fixture).await?;
-    client
-        .submit(&source, "first", "Remember the word harbor")
+    let mut test = Test::new().await?;
+    test.client
+        .submit(&test.session, "first", "Remember the word harbor")
         .await?;
-    settled(&store, &source, 1).await?;
+    settled(&test.store, &test.session, 1).await?;
     let (sink, receiver) = forge_protocol::outbound::channel();
     drop(receiver);
     let request = forge_protocol::message::Request {
         id: 2,
         method: "session.fork".into(),
-        params: json!({"session_id":source}),
+        params: json!({"session_id":test.session}),
     };
     assert!(
-        host.dispatch(Some(source.clone()), request, &sink)
+        test.client
+            .service
+            .dispatch(Some(test.session.clone()), request, &sink)
             .await
             .is_err()
     );
     loop {
-        let child = store
+        let child = test
+            .store
             .list_session(None)?
             .into_iter()
-            .find(|s| s.id != source)
+            .find(|s| s.id != test.session)
             .context("child not persisted")?;
         match child.provider_fork_state {
             ProviderForkState::Preparing { .. } => tokio::task::yield_now().await,
@@ -348,18 +340,15 @@ async fn losing_the_fork_reply_still_finishes_the_native_copy() -> Result<()> {
             state => anyhow::bail!("fork did not finish: {state:?}"),
         }
     }
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn switching_providers_keeps_the_source_live_and_sends_the_handoff_once() -> Result<()> {
-    use forge_provider_api::{
-        registration::ProviderInstance,
-        turn::{TurnCompletionReason, TurnOutcome},
-    };
-    use forge_provider_fixtures::{EventFixtureProvider, native_result};
-    let root = tempfile::tempdir()?;
-    let catalog = forge_provider_fixtures::catalog();
+    let providers = crate::MockProvider::default();
+    use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
+    use forge_test::provider::{EventFixtureProvider, native_result};
+    let catalog = forge_test::provider::catalog();
     let alternate = catalog.select("claude")?;
     let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
     let native = EventFixtureProvider::new(
@@ -381,53 +370,46 @@ async fn switching_providers_keeps_the_source_live_and_sends_the_handoff_once() 
     native.with_models(vec![serde_json::from_value(json!({
         "id":"alternate-model","reasoning":["high"],"context_window":[],"vision":false,"is_default":true
     }))?]);
-    let _registration =
-        forge_provider_fixtures::register(root.path(), move |launch, path, generation| {
-            if launch.kind == alternate && !generation {
-                Ok(ProviderInstance {
-                    adapter: native.clone(),
-                    test_control: None,
-                })
-            } else {
-                (forge_provider_mock::REGISTRATION.create)(launch, path, generation)
-            }
-        });
-    let host = service();
-    let mut client = Client::new(&host);
-    let (source, store) = client.open_session(&root).await?;
-    let hold = client.hold(&source).await?;
-    client
-        .submit(&source, "first", "Remember the word harbor")
+    providers.named(alternate, native);
+    let mut test = Test::new().provider(providers).await?;
+    let hold = test.client.hold(&test.session).await?;
+    test.client
+        .submit(&test.session, "first", "Remember the word harbor")
         .await?;
-    client.wait(&source, &hold).await?;
-    let fork = |provider| json!({"source_session_id":source,"provider":provider,"fork":true,"wait_for_provider":true});
+    test.client.wait(&test.session, &hold).await?;
+    let fork = |provider| json!({"source_session_id":test.session,"provider":provider,"fork":true,"wait_for_provider":true});
     for (provider, reason) in [
         ("claude", "while the chat is working"),
         ("mock", "only when the provider differs"),
     ] {
-        let error = client
-            .request(Some(&source), "session.new", fork(provider))
+        let error = test
+            .client
+            .request(Some(&test.session), "session.new", fork(provider))
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains(reason), "{error:#}");
     }
-    assert_eq!(store.list_session(None)?.len(), 1);
-    let other = client
+    assert_eq!(test.store.list_session(None)?.len(), 1);
+    let other = test
+        .client
         .call(
-            Some(&source),
+            Some(&test.session),
             "session.new",
             json!({
-                "source_session_id":source,"provider":"claude","wait_for_provider":true,
+                "source_session_id":test.session,"provider":"claude","wait_for_provider":true,
                 "model":"alternate-model","reasoning_effort":"high"
             }),
         )
         .await?;
     assert_eq!(other["session"]["model"], "alternate-model", "{other}");
     assert_eq!(other["session"]["effort"], "high");
-    assert_eq!(client.state(&source).await?["status"]["kind"], "working");
-    client.release(&source, &hold).await?;
-    settled(&store, &source, 1).await?;
-    while client.state(&source).await?["status"]["kind"] != "idle" {
+    assert_eq!(
+        test.client.state(&test.session).await?["status"]["kind"],
+        "working"
+    );
+    test.client.release(&test.session, &hold).await?;
+    settled(&test.store, &test.session, 1).await?;
+    while test.client.state(&test.session).await?["status"]["kind"] != "idle" {
         tokio::task::yield_now().await;
     }
     // An idle conversation may still have a check producing evidence for the source turn.
@@ -436,16 +418,17 @@ async fn switching_providers_keeps_the_source_live_and_sends_the_handoff_once() 
         reason = "seed an outstanding check without executing a command"
     )]
     let database = rusqlite::Connection::open(forge_harness::storage::state::database(
-        &root.path().join("data"),
+        &test.state.path().join("data"),
     ))?;
-    let exchange = store.list_exchange(&source)?.remove(0);
+    let exchange = test.store.list_exchange(&test.session)?.remove(0);
     database.execute(
         "INSERT INTO \"check\" (id,exchange_id,name,state,admitted_at_ms)
          VALUES ('pending',?1,'review',1,10)",
         [&exchange.id],
     )?;
-    let error = client
-        .request(Some(&source), "session.new", fork("claude"))
+    let error = test
+        .client
+        .request(Some(&test.session), "session.new", fork("claude"))
         .await
         .unwrap_err();
     assert!(
@@ -454,16 +437,17 @@ async fn switching_providers_keeps_the_source_live_and_sends_the_handoff_once() 
     );
     database.execute("UPDATE \"check\" SET state = 2 WHERE id = 'pending'", [])?;
     drop(database);
-    let reply = client
-        .call(Some(&source), "session.new", fork("claude"))
+    let reply = test
+        .client
+        .call(Some(&test.session), "session.new", fork("claude"))
         .await
         .context("fork after release")?;
     let child = reply["session"]["id"].as_str().context("missing fork")?;
     assert_eq!(reply["session"]["provider"], "claude");
-    client.submit(child, "ask", "Which word?").await?;
-    settled(&store, child, 1).await?;
+    test.client.submit(child, "ask", "Which word?").await?;
+    settled(&test.store, child, 1).await?;
     let handoff = received.recv().await.flatten().context("missing handoff")?;
-    assert_eq!(handoff.source_session_id, source);
+    assert_eq!(handoff.source_session_id, test.session);
     assert_eq!(handoff.from_provider, "mock");
     let prompts: Vec<_> = handoff
         .exchanges
@@ -475,8 +459,8 @@ async fn switching_providers_keeps_the_source_live_and_sends_the_handoff_once() 
         })
         .collect();
     assert_eq!(prompts, ["Remember the word harbor"]);
-    client.submit(child, "thanks", "Thanks").await?;
-    settled(&store, child, 2).await?;
+    test.client.submit(child, "thanks", "Thanks").await?;
+    settled(&test.store, child, 2).await?;
     assert!(
         received
             .recv()
@@ -484,7 +468,9 @@ async fn switching_providers_keeps_the_source_live_and_sends_the_handoff_once() 
             .context("missing second prompt")?
             .is_none()
     );
-    client.submit(&source, "follow-up", "Still here?").await?;
-    settled(&store, &source, 2).await?;
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.client
+        .submit(&test.session, "follow-up", "Still here?")
+        .await?;
+    settled(&test.store, &test.session, 2).await?;
+    test.shutdown().await
 }

@@ -86,7 +86,7 @@ fn lua_selection_matches_editor_recording() {
         }),
     )
     .expect("valid Lua selector");
-    forge_protocol_fixtures::assert_matches_recording(
+    forge_test_support::protocol::assert_matches_recording(
         "lsp-lua-selection.json",
         &json!({
             "workspace":"<workspace>", "arguments":arguments

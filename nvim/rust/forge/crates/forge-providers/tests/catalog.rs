@@ -90,7 +90,7 @@ fn unknown_or_unresolved_identities_never_construct_an_adapter() {
 /// Exercise the same selectable providers and launch metadata with no native processes.
 #[test]
 fn harness_fixtures_keep_the_host_catalog_and_use_scripted_owners() {
-    let fixtures = forge_provider_fixtures::catalog();
+    let fixtures = forge_test::provider::catalog();
     assert_eq!(fixtures.descriptors(), catalog().descriptors());
     assert_eq!(fixtures.default_id(), catalog().default_id());
     assert_eq!(

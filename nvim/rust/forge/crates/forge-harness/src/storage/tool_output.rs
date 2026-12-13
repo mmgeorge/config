@@ -179,7 +179,7 @@ mod tests {
             forked: false,
             profile: "worker".into(),
             instructions: "Produce output".into(),
-            provider: forge_provider_fixtures::catalog()
+            provider: forge_test::provider::catalog()
                 .nonselectable_id()
                 .context("fixture provider")?,
             model: "mock".into(),

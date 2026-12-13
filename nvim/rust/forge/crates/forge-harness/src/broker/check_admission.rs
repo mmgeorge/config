@@ -629,7 +629,7 @@ mod tests {
             )?,
         )?;
         let mut broker = HarnessBroker::initialize(
-            forge_provider_fixtures::catalog(),
+            forge_test::provider::catalog(),
             serde_json::from_value(json!({
                 "workspace":workspace.path(),"data_root":data.path(),"client_id":"disabled-checks",
                 "provider":{"kind":"mock","command":[]}

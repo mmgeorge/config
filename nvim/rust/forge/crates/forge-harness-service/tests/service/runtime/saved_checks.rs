@@ -1,7 +1,4 @@
-use super::{
-    super::{Client, service, settled},
-    native::capture,
-};
+use super::{super::settled, native::capture};
 use anyhow::{Context, Result};
 use forge_harness::{
     checks::{CheckRun, CheckState},
@@ -9,9 +6,9 @@ use forge_harness::{
     storage::{SqliteStore, objects, state},
 };
 use forge_harness_storage::check::runtime::{admit_live_check, finish_live_check};
-use forge_provider_fixtures::call_tool;
+use forge_test::provider::call_tool;
 use serde_json::json;
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 /// Save check results through the history writer, without executing a check command.
 fn save_results(data: &Path, source: HarnessSession, elsewhere: &Path) -> Result<()> {
@@ -66,19 +63,19 @@ fn save_results(data: &Path, source: HarnessSession, elsewhere: &Path) -> Result
 
 #[tokio::test]
 async fn saved_check_detail_pages_only_runs_owned_by_this_workspace() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let providers = crate::MockProvider::default();
     let other = tempfile::tempdir()?;
-    let (_registration, mut turns) = capture(&root)?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, store) = client.open_session(&root).await?;
+    let mut turns = capture(&providers)?;
+    let mut test = forge_test::Test::new().provider(providers).await?;
     save_results(
-        &root.path().join("data"),
-        store.load_session(&session)?.context("session missing")?,
+        &test.state.path().join("data"),
+        test.store
+            .load_session(&test.session)?
+            .context("session missing")?,
         other.path(),
     )?;
-    client
-        .submit(&session, "details", "Read the saved verification")
+    test.client
+        .submit(&test.session, "details", "Read the saved verification")
         .await?;
     let (turn, _, release) = turns.recv().await.context("missing provider callback")?;
     drop(turns);
@@ -122,6 +119,6 @@ async fn saved_check_detail_pages_only_runs_owned_by_this_workspace() -> Result<
     assert_eq!(seen.len(), 101);
     let _ = release.send(());
     drop(turn);
-    settled(&store, &session, 1).await?;
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    settled(&test.store, &test.session, 1).await?;
+    test.shutdown().await
 }

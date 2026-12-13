@@ -22,10 +22,8 @@ async-trait = { workspace = true }
 forge-checks = { workspace = true }
 forge-harness-storage = { workspace = true }
 forge-plan = { workspace = true, features = ["test-fixtures"] }
-forge-protocol-fixtures = { workspace = true }
-forge-provider-fixtures = { workspace = true }
-forge-provider-mock = { workspace = true }
 forge-shell = { workspace = true }
+forge-test = { workspace = true }
 forge-test-support = { workspace = true }
 forge-thread-identity = { workspace = true }
 rusqlite = { workspace = true }

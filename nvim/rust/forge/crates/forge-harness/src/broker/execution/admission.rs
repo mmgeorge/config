@@ -2510,10 +2510,8 @@ mod tests {
                 "model": "mock-model", "effort": "low",
             }))
         };
-        let mut broker = HarnessBroker::initialize(
-            forge_provider_fixtures::catalog(),
-            initialize("first", None)?,
-        )?;
+        let mut broker =
+            HarnessBroker::initialize(forge_test::provider::catalog(), initialize("first", None)?)?;
         let session = broker.session.id.clone();
         let queue = broker.observer().input.clone();
         let input = crate::exchange::command::InputId::new("opening-input")?;
@@ -2606,7 +2604,7 @@ mod tests {
         drop(broker);
 
         let recovered = HarnessBroker::initialize(
-            forge_provider_fixtures::catalog(),
+            forge_test::provider::catalog(),
             initialize("replacement", Some(&session))?,
         )?;
         let exchanges = recovered.store.list_exchange(&session)?;

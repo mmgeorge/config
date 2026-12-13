@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 use tracing::{Instrument, instrument::WithSubscriber};
 
 pub(super) struct GenerationRuntimes {
-    providers: forge_provider_api::registry::ProviderCatalog,
+    providers: forge_provider_api::registry::ProviderSource,
     state: Mutex<GenerationState>,
 }
 
@@ -48,7 +48,7 @@ struct GenerationRuntime {
 
 impl GenerationRuntimes {
     /// Share the host catalog across generation selections.
-    pub(super) fn new(providers: forge_provider_api::registry::ProviderCatalog) -> Self {
+    pub(super) fn new(providers: forge_provider_api::registry::ProviderSource) -> Self {
         Self {
             providers,
             state: Mutex::default(),
@@ -64,7 +64,7 @@ impl GenerationRuntimes {
     ) -> Result<()> {
         let selection = GenerationSelection::new(config, workspace, purpose)?;
         let mut state = self.state.lock().await;
-        let runtime = state.activate(self.providers, &selection)?;
+        let runtime = state.activate(self.providers.clone(), &selection)?;
         if !state
             .spare
             .as_ref()
@@ -88,7 +88,7 @@ impl GenerationRuntimes {
         let selection = GenerationSelection::new(config, workspace, purpose)?;
         let (runtime, prepared) = {
             let mut state = self.state.lock().await;
-            let runtime = state.activate(self.providers, &selection)?;
+            let runtime = state.activate(self.providers.clone(), &selection)?;
             let prepared = match state.spare.take().filter(PreparedGeneration::available) {
                 Some(prepared) => prepared,
                 None => runtime.prepare(&selection, request_id)?,
@@ -196,7 +196,7 @@ impl GenerationSelection {
 impl GenerationState {
     fn activate(
         &mut self,
-        providers: forge_provider_api::registry::ProviderCatalog,
+        providers: forge_provider_api::registry::ProviderSource,
         selection: &GenerationSelection,
     ) -> Result<Arc<GenerationRuntime>> {
         ensure!(!self.closed, "repository generation is shutting down");
@@ -219,7 +219,7 @@ impl GenerationState {
 
 impl GenerationRuntime {
     fn new(
-        providers: forge_provider_api::registry::ProviderCatalog,
+        providers: forge_provider_api::registry::ProviderSource,
         key: &GenerationKey,
     ) -> Result<Self> {
         let permission_directory = tempfile::tempdir()?;
@@ -231,16 +231,17 @@ impl GenerationRuntime {
             std::sync::RwLock::new(permission_store),
         )));
         let trace = Arc::new(crate::trace::open(&key.data_root)?);
-        let native = providers.create_for_generation(
+        let native = providers.create(
             provider::ProviderLaunch {
                 kind: key.provider.clone(),
                 command: key.command.clone(),
             },
             crate::storage::state::directory(&key.data_root),
+            forge_provider_api::registry::ProviderPurpose::Generation,
         )?;
         Ok(Self {
             provider: provider::Provider::new(
-                providers,
+                providers.catalog(),
                 native,
                 permission,
                 trace.clone(),

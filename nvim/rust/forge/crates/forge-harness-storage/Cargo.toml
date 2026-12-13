@@ -29,7 +29,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 [dev-dependencies]
 forge-exchange = { workspace = true, features = ["test-fixtures"] }
 rusqlite = { workspace = true, features = ["hooks"] }
-forge-protocol-fixtures = { workspace = true }
+forge-test = { workspace = true }
+forge-test-support = { workspace = true }
 
 
 [target.'cfg(windows)'.dev-dependencies]

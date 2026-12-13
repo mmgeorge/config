@@ -19,7 +19,7 @@ fn dispatch(before_send: bool) -> Result<Dispatch> {
     let (dispatched, prompts) = mpsc::unbounded_channel();
     let (release, receiver) = oneshot::channel();
     let first = std::sync::Mutex::new(Some(receiver));
-    let native = forge_provider_fixtures::EventFixtureProvider::new(
+    let native = forge_test::provider::EventFixtureProvider::new(
         descriptor(),
         move |request, sink, start, cancelled| {
             let dispatched = dispatched.clone();
@@ -32,7 +32,7 @@ fn dispatch(before_send: bool) -> Result<Dispatch> {
                 start.observed(1).await?;
                 // A provider that was interrupted before its response stops without output.
                 if *cancelled.borrow() {
-                    return Ok(forge_provider_fixtures::native_result(
+                    return Ok(forge_test::provider::native_result(
                         &request,
                         forge_provider_api::turn::TurnOutcome::Interrupted,
                     ));
@@ -44,16 +44,16 @@ fn dispatch(before_send: bool) -> Result<Dispatch> {
                 }
                 // Each turn replies under its own message identity, as a provider does.
                 let reply_id = format!("reply-{}", address.turn_id.as_str());
-                for event in forge_provider_fixtures::message(
+                for event in forge_test::provider::message(
                     &address,
                     reply_id,
                     Some(forge_provider_api::TestMessageContent::Response),
                     "Reply",
                 ) {
-                    sink.send_wait(forge_provider_fixtures::activity(event)?)
+                    sink.send_wait(forge_test::provider::activity(event)?)
                         .await?;
                 }
-                Ok(forge_provider_fixtures::native_result(
+                Ok(forge_test::provider::native_result(
                     &request,
                     forge_provider_api::turn::TurnOutcome::Completed {
                         stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
@@ -101,73 +101,72 @@ fn dispatch(before_send: bool) -> Result<Dispatch> {
 
 #[tokio::test]
 async fn direct_input_is_admitted_during_dispatch_and_delivered_once() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let providers = crate::MockProvider::default();
     let mut dispatch = dispatch(false)?;
-    let _registration = forge_provider_fixtures::install(root.path(), dispatch.native);
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, _) = client.open_session(&root).await?;
-    client.submit(&session, "first", "First prompt").await?;
+    providers.session(dispatch.native);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let session = &test.session;
+    let client = &mut test.client;
+    client.submit(session, "first", "First prompt").await?;
     dispatch.held.recv().await.context("no held send")?;
-    client.submit(&session, "second", "Second prompt").await?;
+    client.submit(session, "second", "Second prompt").await?;
     assert!(dispatch.prompts.try_recv().is_err());
     dispatch.release.send(Ok(())).unwrap();
     for expected in ["First prompt", "Second prompt"] {
         let prompt = dispatch.prompts.recv().await.context("missing delivery")?;
         assert!(prompt.ends_with(expected), "{prompt}");
     }
-    service.sessions.shutdown(Duration::from_secs(5)).await?;
+    test.shutdown().await?;
     assert!(dispatch.prompts.try_recv().is_err());
     Ok(())
 }
 
 #[tokio::test]
 async fn stop_acknowledges_during_an_uncertain_send_without_replaying_it() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let providers = crate::MockProvider::default();
     let mut dispatch = dispatch(false)?;
-    let _registration = forge_provider_fixtures::install(root.path(), dispatch.native);
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, store) = client.open_session(&root).await?;
-    client.submit(&session, "first", "First prompt").await?;
+    providers.session(dispatch.native);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let session = &test.session;
+    let client = &mut test.client;
+    client.submit(session, "first", "First prompt").await?;
     dispatch.held.recv().await.context("no held send")?;
-    let stopped = client.stop(&session, "during-send").await?;
+    let stopped = client.stop(session, "during-send").await?;
     assert_eq!(stopped["input"]["messages"], json!([]), "{stopped}");
     assert_eq!(
-        store.list_exchange(&session)?[0].state(),
+        test.store.list_exchange(session)?[0].state(),
         ExchangeState::Cancelled
     );
     let _ = dispatch
         .release
         .send(Err(ProviderError::MutationUnconfirmed));
-    client.submit(&session, "second", "Second prompt").await?;
+    client.submit(session, "second", "Second prompt").await?;
     assert_eq!(
         dispatch.prompts.recv().await.as_deref(),
         Some("Second prompt")
     );
-    let exchanges = settled(&store, &session, 2).await?;
+    let exchanges = settled(&test.store, session, 2).await?;
     assert_eq!(exchanges[1].state(), ExchangeState::Complete);
     assert!(dispatch.prompts.try_recv().is_err());
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test(start_paused = true)]
 async fn model_change_waits_for_dispatch_without_sending_the_prompt_twice() -> Result<()> {
     for before_send in [true, false] {
-        let root = tempfile::tempdir()?;
+        let providers = crate::MockProvider::default();
         let mut dispatch = dispatch(before_send)?;
-        let _registration = forge_provider_fixtures::install(root.path(), dispatch.native);
-        let service = service();
-        let mut client = Client::new(&service);
-        let (session, _) = client.open_session(&root).await?;
-        client.submit(&session, "first", "First prompt").await?;
+        providers.session(dispatch.native);
+        let mut test = forge_test::Test::new().provider(providers).await?;
+        let session = &test.session;
+        let client = &mut test.client;
+        client.submit(session, "first", "First prompt").await?;
         dispatch.held.recv().await.context("no held send")?;
-        let change = client.call(
-            Some(&session),
+        let mut change = Box::pin(client.call(
+            Some(session),
             "session.active.configure",
             json!({"model":"fixture-model-next"}),
-        );
-        tokio::pin!(change);
+        ));
         tokio::select! {
             result = &mut change => anyhow::bail!("configuration overtook dispatch: {result:?}"),
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
@@ -177,7 +176,7 @@ async fn model_change_waits_for_dispatch_without_sending_the_prompt_twice() -> R
         assert_eq!(result["state"], "completed", "{result}");
         let first = dispatch.prompts.recv().await.context("opening was lost")?;
         assert!(first.ends_with("First prompt"), "{first}");
-        service.sessions.shutdown(Duration::from_secs(5)).await?;
+        test.shutdown().await?;
         assert!(dispatch.prompts.try_recv().is_err());
     }
     Ok(())
@@ -185,31 +184,48 @@ async fn model_change_waits_for_dispatch_without_sending_the_prompt_twice() -> R
 
 #[tokio::test(start_paused = true)]
 async fn shutdown_collects_an_in_flight_send() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let providers = crate::MockProvider::default();
     let mut dispatch = dispatch(false)?;
-    let _registration = forge_provider_fixtures::install(root.path(), dispatch.native);
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, _) = client.open_session(&root).await?;
-    client.submit(&session, "first", "First prompt").await?;
+    providers.session(dispatch.native);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let session = &test.session;
+    let client = &mut test.client;
+    client.submit(session, "first", "First prompt").await?;
     dispatch.held.recv().await.context("no held send")?;
-    let (closed, ()) = tokio::join!(service.sessions.shutdown(Duration::from_secs(5)), async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let _ = dispatch.release.send(Ok(()));
-    });
-    closed
+    let shutdown = client.service.sessions.shutdown(Duration::from_secs(5));
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            result = &mut shutdown => anyhow::bail!("shutdown returned with a pending send: {result:?}"),
+            _ = tokio::task::yield_now() => {
+                if test.store.list_exchange(session)?[0].cancellation_requested {
+                    break;
+                }
+            }
+        }
+    }
+    dispatch
+        .release
+        .send(Ok(()))
+        .expect("send was dropped before collection");
+    shutdown.await?;
+    assert_eq!(
+        test.store.list_exchange(session)?[0].state(),
+        ExchangeState::Cancelled
+    );
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]
 async fn deferred_followup_can_start_checks() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let providers = crate::MockProvider::default();
     let missing_check = || json!({"check":"missing","operation":"run","select":{"type":"all"}});
     let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
     let (checked, mut checks) = tokio::sync::mpsc::unbounded_channel();
     let (steered, mut steering) = tokio::sync::mpsc::unbounded_channel();
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let provider_gate = gate.clone();
-    let native = forge_provider_fixtures::EventFixtureProvider::new(
+    let native = forge_test::provider::EventFixtureProvider::new(
         descriptor(),
         move |request, _sink, start, _cancelled| {
             let started = started.clone();
@@ -221,15 +237,15 @@ async fn deferred_followup_can_start_checks() -> Result<()> {
                     matches!(input, forge_provider_api::PromptInput::Text(text) if text == "Initial input")
                 }) {
                     let _ = started.send(request.clone());
-                    forge_provider_fixtures::wait_gate(&gate).await?;
+                    forge_test::provider::wait_gate(&gate).await?;
                 } else {
                     // The owner rejects this ID after admission, without launching a process.
                     let result =
-                        forge_provider_fixtures::call_tool(&request, "check_run", missing_check())
+                        forge_test::provider::call_tool(&request, "check_run", missing_check())
                             .await;
                     let _ = checked.send((request.scope.clone(), result));
                 }
-                Ok(forge_provider_fixtures::native_result(
+                Ok(forge_test::provider::native_result(
                     &request,
                     forge_provider_api::turn::TurnOutcome::Completed {
                         stop_reason: forge_provider_api::turn::TurnCompletionReason::Normal,
@@ -246,15 +262,15 @@ async fn deferred_followup_can_start_checks() -> Result<()> {
         }
     });
 
-    let _registration = super::install(&root, native)?;
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, _) = client.open_session(&root).await?;
-    client.submit(&session, "initial", "Initial input").await?;
+    providers.session(crate::with_models(native)?);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let session = &test.session;
+    let client = &mut test.client;
+    client.submit(session, "initial", "Initial input").await?;
     let initial = starts.recv().await.context("initial invocation missing")?;
     tokio::time::sleep(Duration::from_secs(1)).await;
     client
-        .submit(&session, "followup", "Continue with checks")
+        .submit(session, "followup", "Continue with checks")
         .await?;
     steering
         .recv()
@@ -273,15 +289,15 @@ async fn deferred_followup_can_start_checks() -> Result<()> {
         "{result}"
     );
     assert!(initial.tools.iter().any(|tool| tool.name == "check_run"));
-    let stale = forge_provider_fixtures::call_tool(&initial, "check_run", missing_check()).await;
+    let stale = forge_test::provider::call_tool(&initial, "check_run", missing_check()).await;
     assert!(stale.is_err(), "predecessor callback must remain revoked");
 
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test(start_paused = true)]
 async fn failed_interrupt_before_dispatch_returns_the_prompt_and_accepts_new_work() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let providers = crate::MockProvider::default();
     let mut dispatch = dispatch(true)?;
     dispatch.native.with_interrupt_settlement(|_| async {
         Err(forge_provider_api::ProviderFailure::new(
@@ -290,13 +306,13 @@ async fn failed_interrupt_before_dispatch_returns_the_prompt_and_accepts_new_wor
         )
         .into())
     });
-    let _registration = forge_provider_fixtures::install(root.path(), dispatch.native);
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, store) = client.open_session(&root).await?;
-    client.submit(&session, "before", "First prompt").await?;
+    providers.session(dispatch.native);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let session = &test.session;
+    let client = &mut test.client;
+    client.submit(session, "before", "First prompt").await?;
     dispatch.held.recv().await.context("no held preparation")?;
-    let stopped = client.stop(&session, "cancel-before").await?;
+    let stopped = client.stop(session, "cancel-before").await?;
     assert_eq!(stopped["input_suspended"], true, "{stopped}");
     assert_eq!(
         stopped["restored_drafts"][0]["text"], "First prompt",
@@ -313,10 +329,10 @@ async fn failed_interrupt_before_dispatch_returns_the_prompt_and_accepts_new_wor
         }
     }
     client
-        .submit(&session, "next", "New prompt after Stop")
+        .submit(session, "next", "New prompt after Stop")
         .await?;
     tokio::time::sleep(Duration::from_secs(30)).await;
-    let history = store.list_exchange(&session)?;
+    let history = test.store.list_exchange(session)?;
     assert!(history.iter().any(
         |exchange| exchange.input_message_id.as_deref() == Some("next")
             && exchange.state() == ExchangeState::Complete
@@ -327,7 +343,7 @@ async fn failed_interrupt_before_dispatch_returns_the_prompt_and_accepts_new_wor
             "unexpected replay: {prompt}"
         );
     }
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
@@ -382,14 +398,14 @@ async fn corrupt_pending_receipt_rejects_prompts_with_the_recovery_cause() -> Re
 
 #[tokio::test(start_paused = true)]
 async fn failed_restart_rejects_queued_and_later_configuration_without_retry() -> Result<()> {
+    let providers = crate::MockProvider::default();
     use forge_provider_api::{ProviderFailureKind, ProviderOperation};
-    let root = tempfile::tempdir()?;
     let mut dispatch = dispatch(false)?;
-    let _registration = forge_provider_fixtures::install(root.path(), dispatch.native.clone());
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, _) = client.open_session(&root).await?;
-    client.submit(&session, "first", "First prompt").await?;
+    providers.session(dispatch.native.clone());
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let session = &test.session;
+    let client = &mut test.client;
+    client.submit(session, "first", "First prompt").await?;
     dispatch.held.recv().await.context("no held send")?;
     // Restart can reuse the adapter. Fail the next native open on that adapter.
     let (retry, mut retries) = mpsc::unbounded_channel();
@@ -405,7 +421,7 @@ async fn failed_restart_rejects_queued_and_later_configuration_without_retry() -
     let method = "session.active.configure";
     let model = json!({"model":"fixture-model-next"});
     let (queued, ()) = tokio::join!(
-        client.request(Some(&session), method, model.clone()),
+        client.request(Some(session), method, model.clone()),
         async {
             tokio::time::sleep(Duration::from_millis(100)).await;
             dispatch
@@ -414,7 +430,7 @@ async fn failed_restart_rejects_queued_and_later_configuration_without_retry() -
                 .unwrap();
         }
     );
-    let later = client.request(Some(&session), method, model).await;
+    let later = client.request(Some(session), method, model).await;
     for result in [queued, later] {
         let failure = match result {
             Ok(response) => response.to_string(),
@@ -425,12 +441,12 @@ async fn failed_restart_rejects_queued_and_later_configuration_without_retry() -
     retries.try_recv().context("no restart attempt")?;
     assert!(retries.try_recv().is_err());
     assert!(dispatch.prompts.try_recv().is_err());
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test(start_paused = true)]
 async fn stop_during_native_open_preserves_the_later_conversation() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let providers = crate::MockProvider::default();
     let mut dispatch = dispatch(false)?;
     dispatch.release.send(Ok(())).unwrap();
     let (entered, mut opens) = mpsc::unbounded_channel();
@@ -449,23 +465,23 @@ async fn stop_during_native_open_preserves_the_later_conversation() -> Result<()
             Ok(())
         }
     });
-    let _registration = forge_provider_fixtures::install(root.path(), dispatch.native);
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, store) = client.open_session(&root).await?;
-    client.submit(&session, "first", "First prompt").await?;
+    providers.session(dispatch.native);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let session = &test.session;
+    let client = &mut test.client;
+    client.submit(session, "first", "First prompt").await?;
     opens.recv().await.context("native session never opened")?;
-    client.stop(&session, "stop-open").await?;
+    client.stop(session, "stop-open").await?;
     release.notify_one();
     for (id, text) in [("second", "Second prompt"), ("third", "Follow-up")] {
-        client.submit(&session, id, text).await?;
+        client.submit(session, id, text).await?;
         tokio::time::sleep(Duration::from_secs(1)).await;
         let delivered = dispatch
             .prompts
             .try_recv()
             .context("native delivery missing")?;
         assert!(delivered.ends_with(text), "{delivered}");
-        let history = store.list_exchange(&session)?;
+        let history = test.store.list_exchange(session)?;
         assert!(
             history
                 .iter()
@@ -474,25 +490,27 @@ async fn stop_during_native_open_preserves_the_later_conversation() -> Result<()
         );
     }
     assert!(dispatch.prompts.try_recv().is_err());
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 /// A replacement owner must invalidate the old document and leave unsent drafts in recall.
 #[tokio::test(start_paused = true)]
 async fn resuming_a_failed_owner_reopens_history_without_sending_old_drafts() -> Result<()> {
+    let providers = crate::MockProvider::default();
     use super::PresentationRequest;
     use forge_buffer::identity::{DocumentId, ViewId};
-    let root = tempfile::tempdir()?;
-    let mut failure = forge_provider_fixtures::failed_restart(root.path());
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, store) = client.open_session(&root).await?;
+    let mut failure = forge_test::provider::failed_restart();
+    providers.session(failure.provider.clone());
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let session = &test.session;
+    let client = &mut test.client;
     let resume = json!({"session_id":session});
     let before = client
-        .call(Some(&session), "session.resume", resume.clone())
+        .call(Some(session), "session.resume", resume.clone())
         .await?;
     let document = DocumentId("failed-owner".into());
-    service
+    client
+        .service
         .document(
             Some(session.clone()),
             PresentationRequest::Open {
@@ -503,16 +521,16 @@ async fn resuming_a_failed_owner_reopens_history_without_sending_old_drafts() ->
             &client.sink,
         )
         .await?;
-    client.submit(&session, "failed", "This turn fails").await?;
+    client.submit(session, "failed", "This turn fails").await?;
     failure.started.await?;
-    client.queue(&session, "later", "Queued follow-up").await?;
+    client.queue(session, "later", "Queued follow-up").await?;
     client
-        .submit(&session, "auto", "Unconfirmed steering")
+        .submit(session, "auto", "Unconfirmed steering")
         .await?;
     failure.finish.send(()).unwrap();
     tokio::time::sleep(Duration::from_secs(60)).await;
     let queue = client
-        .call(Some(&session), "session.active.input.get", json!({}))
+        .call(Some(session), "session.active.input.get", json!({}))
         .await?;
     let messages = queue["messages"].as_array().context("missing queue")?;
     assert_eq!(
@@ -520,9 +538,7 @@ async fn resuming_a_failed_owner_reopens_history_without_sending_old_drafts() ->
         ["auto", "later"],
         "{queue}"
     );
-    let resumed = client
-        .call(Some(&session), "session.resume", resume)
-        .await?;
+    let resumed = client.call(Some(session), "session.resume", resume).await?;
     let epoch = resumed["runtime_epoch"]
         .as_str()
         .context("missing replacement epoch")?;
@@ -532,7 +548,8 @@ async fn resuming_a_failed_owner_reopens_history_without_sending_old_drafts() ->
             .context("missing original epoch")?,
         epoch
     );
-    let error = service
+    let error = client
+        .service
         .document(
             Some(session.clone()),
             PresentationRequest::Snapshot { document },
@@ -544,27 +561,28 @@ async fn resuming_a_failed_owner_reopens_history_without_sending_old_drafts() ->
         format!("{error:#}").contains("session presentation is not open"),
         "{error:#}"
     );
-    service
+    client
+        .service
         .sessions
-        .start_provider_session(&session, &client.sink)
+        .start_provider_session(session, &client.sink)
         .await?;
-    let restored = client.transcript(&session).await?;
+    let restored = client.transcript(session).await?;
     assert!(restored.contains("This turn fails"), "{restored}");
     let queue = client
-        .call(Some(&session), "session.active.input.get", json!({}))
+        .call(Some(session), "session.active.input.get", json!({}))
         .await?;
     assert_eq!(queue["messages"], json!([]), "{queue}");
     client
-        .submit(&session, "after", "Answer after the reopen")
+        .submit(session, "after", "Answer after the reopen")
         .await?;
     tokio::time::sleep(Duration::from_secs(5)).await;
-    let history = store.list_exchange(&session)?;
+    let history = test.store.list_exchange(session)?;
     assert_eq!(history.len(), 2);
     let after = history
         .iter()
         .find(|item| item.input_message_id.as_deref() == Some("after"))
         .context("new input missing after recovery")?;
-    let transcript = client.transcript(&session).await?;
+    let transcript = client.transcript(session).await?;
     assert_eq!(after.state(), ExchangeState::Complete, "{transcript}");
     let delivered = failure
         .resumed
@@ -579,5 +597,5 @@ async fn resuming_a_failed_owner_reopens_history_without_sending_old_drafts() ->
         transcript.contains("Answer after the reopen"),
         "{transcript}"
     );
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }

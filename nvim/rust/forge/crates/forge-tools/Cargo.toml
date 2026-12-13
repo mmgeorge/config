@@ -18,4 +18,4 @@ serde_stacker = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-forge-protocol-fixtures = { workspace = true }
+forge-test-support = { workspace = true }

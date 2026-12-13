@@ -1,7 +1,6 @@
 //! Deadlines and policy choices must reach both the provider and the editor.
 use super::{
-    Client, Context, Duration, EventFixtureProvider, Result, Value, descriptor, install, json,
-    service, settled,
+    Client, Context, Duration, EventFixtureProvider, Result, Value, descriptor, json, settled,
 };
 use anyhow::ensure;
 use forge_harness::exchange::{Exchange, ExchangeState};
@@ -75,9 +74,7 @@ async fn run_command_requesting(
             &request.scope,
             PermissionRequest {
                 id: format!("fixture-approval-{}", request.turn_id),
-                provider: forge_provider_fixtures::catalog()
-                    .nonselectable_id()
-                    .unwrap(),
+                provider: forge_test::provider::catalog().nonselectable_id().unwrap(),
                 subject: PermissionSubject::Tool(item_id.clone()),
                 reason: None,
                 target_list: vec![target],
@@ -142,7 +139,7 @@ fn finished_turn(
     )
 }
 
-async fn wait_for_approval(client: &mut Client<'_>) -> Result<()> {
+async fn wait_for_approval(client: &mut Client) -> Result<()> {
     loop {
         let frame = client.frame().await?;
         if frame["payload"]["kind"] == "approval_requested"
@@ -160,7 +157,7 @@ async fn run_expiring_approval(
     Vec<forge_provider_api::forge::TurnKind>,
     Vec<String>,
 )> {
-    let root = tempfile::tempdir()?;
+    let providers = crate::MockProvider::default();
     let (continued, mut continuations) = tokio::sync::mpsc::unbounded_channel();
     let runs = Arc::new(AtomicUsize::new(0));
     let native =
@@ -178,26 +175,26 @@ async fn run_expiring_approval(
             }
         });
 
-    let _registration = install(&root, native)?;
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, store) = client.open_session(&root).await?;
+    providers.session(crate::with_models(native)?);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let session = &test.session;
+    let client = &mut test.client;
     client
-        .submit(&session, "expiry", "Run the gated command")
+        .submit(session, "expiry", "Run the gated command")
         .await?;
     tokio::time::sleep(Duration::from_secs(3600)).await;
     let mut kinds = Vec::new();
     while let Ok(kind) = continuations.try_recv() {
         kinds.push(kind);
     }
-    let exchanges = store.list_exchange(&session)?;
+    let exchanges = test.store.list_exchange(session)?;
     let rows = client
-        .transcript(&session)
+        .transcript(session)
         .await?
         .lines()
         .map(str::to_owned)
         .collect();
-    service.sessions.shutdown(Duration::from_secs(5)).await?;
+    test.shutdown().await?;
     Ok((exchanges, kinds, rows))
 }
 
@@ -315,7 +312,7 @@ async fn steering_preserves_pending_approval_until_the_selected_mode_decides_it(
 }
 
 async fn resolve_pending(mode: &str) -> Result<(PermissionResponse, Value)> {
-    let root = tempfile::tempdir()?;
+    let providers = crate::MockProvider::default();
     let (decided, mut decisions) = tokio::sync::mpsc::unbounded_channel();
     let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
     let runs = Arc::new(AtomicUsize::new(0));
@@ -366,14 +363,14 @@ async fn resolve_pending(mode: &str) -> Result<(PermissionResponse, Value)> {
             Ok(())
         }
     });
-    let _registration = install(&root, native)?;
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, store) = client.open_session(&root).await?;
-    client.submit(&session, "gated", "Run gated tool").await?;
-    wait_for_approval(&mut client).await?;
+    providers.session(crate::with_models(native)?);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let session = &test.session;
+    let client = &mut test.client;
+    client.submit(session, "gated", "Run gated tool").await?;
+    wait_for_approval(client).await?;
     client
-        .submit(&session, "steer", "Use a read-only approach")
+        .submit(session, "steer", "Use a read-only approach")
         .await?;
     tokio::time::timeout(Duration::from_secs(2), received.recv())
         .await?
@@ -382,21 +379,21 @@ async fn resolve_pending(mode: &str) -> Result<(PermissionResponse, Value)> {
         decisions.try_recv().is_err(),
         "steering cleared the approval"
     );
-    client.call(Some(&session), "session.active.command.apply", json!({
+    client.call(Some(session), "session.active.command.apply", json!({
         "operation_id":"mode", "action":"permission","change":{"kind":"set_approval","mode":mode}
     })).await?;
     let response = decisions.recv().await.context("no approval answer")?;
-    let exchanges = settled(&store, &session, 1).await?;
+    let exchanges = settled(&test.store, session, 1).await?;
     assert_eq!(runs.load(Ordering::Acquire), 1);
     assert_eq!(exchanges[0].state(), ExchangeState::Complete);
     let resolution = serde_json::to_value(&exchanges[0].approval_resolution)?;
-    service.sessions.shutdown(Duration::from_secs(5)).await?;
+    test.shutdown().await?;
     Ok((response, resolution))
 }
 
 #[tokio::test(start_paused = true)]
 async fn tool_watchdog_reports_one_timeout_and_returns_to_idle() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let providers = crate::MockProvider::default();
     let native = EventFixtureProvider::new(
         descriptor(),
         move |request, sink, start, mut cancelled| async move {
@@ -465,12 +462,12 @@ async fn tool_watchdog_reports_one_timeout_and_returns_to_idle() -> Result<()> {
         }
     });
 
-    let _registration = install(&root, native)?;
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, store) = client.open_session(&root).await?;
+    providers.session(crate::with_models(native)?);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let session = &test.session;
+    let client = &mut test.client;
     client
-        .submit(&session, "held-command", "Run the held command")
+        .submit(session, "held-command", "Run the held command")
         .await?;
     tokio::time::timeout(Duration::from_secs(800), interrupted.notified()).await?;
     let mut notices = 0;
@@ -493,23 +490,23 @@ async fn tool_watchdog_reports_one_timeout_and_returns_to_idle() -> Result<()> {
         }
     }
     assert_eq!(notices, 1);
-    let exchanges = settled(&store, &session, 1).await?;
+    let exchanges = settled(&test.store, session, 1).await?;
     assert_eq!(exchanges[0].state(), ExchangeState::Failed);
     assert_eq!(
         exchanges[0].tool_timeout[0].item_id.as_str(),
         "held-command"
     );
-    let text = client.transcript(&session).await?;
+    let text = client.transcript(session).await?;
     assert!(
         text.contains("Held fixture command") && text.contains("timed out after 10m"),
         "{text}"
     );
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test(start_paused = true)]
 async fn approval_expiry_continuation_does_not_lose_a_queued_follow_up() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let providers = crate::MockProvider::default();
     let (delivered, mut deliveries) = tokio::sync::mpsc::unbounded_channel();
     let runs = Arc::new(AtomicUsize::new(0));
     let turn_deliveries = delivered.clone();
@@ -573,16 +570,16 @@ async fn approval_expiry_continuation_does_not_lose_a_queued_follow_up() -> Resu
             }
         });
 
-    let _registration = install(&root, native)?;
-    let service = service();
-    let mut client = Client::new(&service);
-    let (session, store) = client.open_session(&root).await?;
+    providers.session(crate::with_models(native)?);
+    let mut test = forge_test::Test::new().provider(providers).await?;
+    let session = &test.session;
+    let client = &mut test.client;
     client
-        .submit(&session, "expiry", "Run the gated command")
+        .submit(session, "expiry", "Run the gated command")
         .await?;
-    wait_for_approval(&mut client).await?;
+    wait_for_approval(client).await?;
     client
-        .queue(&session, "follow-up", "Check the next file")
+        .queue(session, "follow-up", "Check the next file")
         .await?;
     tokio::time::sleep(Duration::from_secs(3600)).await;
     let mut inputs = Vec::new();
@@ -598,20 +595,21 @@ async fn approval_expiry_continuation_does_not_lose_a_queued_follow_up() -> Resu
         "{inputs:?}"
     );
     assert!(
-        store
-            .list_exchange(&session)?
+        test.store
+            .list_exchange(session)?
             .iter()
             .all(|exchange| exchange.is_finished())
     );
-    service.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test(start_paused = true)]
 async fn antigravity_denial_explains_policy_without_replaying_the_request() -> Result<()> {
+    let providers = crate::MockProvider::default();
     let root = tempfile::tempdir()?;
     let mut options = super::super::initialize(&root)?;
     options.provider.kind = forge_provider_api::ProviderId::new("antigravity")?;
-    let descriptor = forge_provider_fixtures::catalog()
+    let descriptor = forge_test::provider::catalog()
         .descriptor(&options.provider.kind)
         .unwrap();
     let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -634,8 +632,8 @@ async fn antigravity_denial_explains_policy_without_replaying_the_request() -> R
             completed_turn(&request, Vec::new())
         }
     });
-    let _registration = install(&root, native)?;
-    let service = service();
+    providers.session(crate::with_models(native)?);
+    let service = crate::service_with(&providers);
     let mut client = Client::new(&service);
     std::fs::write(root.path().join(".forge.json"), r#"{"checks":[]}"#)?;
     let opened = service.open_session(1, options).await?;

@@ -37,7 +37,7 @@ pub struct HarnessService {
 impl HarnessService {
     /// Construct the service without opening a session or launching a provider.
     pub fn new(
-        providers: forge_provider_api::registry::ProviderCatalog,
+        providers: impl Into<forge_provider_api::registry::ProviderSource>,
         repositories: Arc<RepositoryStore>,
         diff: Arc<DiffEngine>,
         syntax: Arc<SourceAnalysis>,

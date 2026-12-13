@@ -5,71 +5,63 @@ use forge_buffer::{
     width::WidthProfile,
 };
 use forge_harness::buffer::session::PresentationRequest;
-use forge_provider_api::testing::{TestHoldId, TestMessageContent, TestPromptStep};
+use forge_provider_api::{
+    ProviderFailureKind,
+    testing::{TestMessageContent, TestPromptStep, TestPromptTerminal},
+};
+use forge_test::provider::step;
 
 #[tokio::test]
 async fn provider_failure_is_shown_once_and_does_not_leak_into_the_next_answer() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, store) = client.open_session(&root).await?;
+    let mut test = Test::new().await?;
     let message = "The amber ledger declined revision Ω42.";
-    client
-        .script(
-            &session,
-            json!([]),
-            json!({"failed_with_message":{"kind":"unknown","message":message}}),
+    test.provider()
+        .outcome(
+            [],
+            TestPromptTerminal::FailedWithMessage {
+                kind: ProviderFailureKind::Unknown,
+                message: message.into(),
+            },
         )
         .await?;
-    client.submit(&session, "first", "First question").await?;
-    assert_eq!(
-        settled(&store, &session, 1).await?[0].state(),
-        ExchangeState::Failed
-    );
-    let live = client.transcript(&session).await?;
+    let first = test.submit("First question").await?;
+    assert_eq!(test.settled(&first).await?.state(), ExchangeState::Failed);
+    let live = test.client.transcript(&test.session).await?;
     assert_eq!(live.matches(message).count(), 1, "{live}");
-    client
-        .script(
-            &session,
-            json!([{"kind":"message","content":"response","text":"Second answer."}]),
-            json!("completed"),
-        )
-        .await?;
-    client.submit(&session, "second", "Second question").await?;
-    let history = settled(&store, &session, 2).await?;
-    assert_eq!(history[1].state(), ExchangeState::Complete);
-    let text = client.transcript(&session).await?;
+    test.provider().respond("Second answer.").await?;
+    let second = test.submit("Second question").await?;
+    assert_eq!(
+        test.settled(&second).await?.state(),
+        ExchangeState::Complete
+    );
+    let text = test.client.transcript(&test.session).await?;
     assert!(text.contains("Second answer."), "{text}");
     assert_eq!(text.matches(message).count(), 1, "{text}");
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn streaming_prose_preserves_completed_fence() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, _) = client.open_session(&root).await?;
+    let mut test = Test::new().await?;
     let document = DocumentId("streaming".into());
-    host.document(
-        Some(session.clone()),
-        PresentationRequest::Open {
-            document: document.clone(),
-            view: ViewId("stream".into()),
-            width: WidthProfile::default(),
-        },
-        &client.sink,
-    )
-    .await?;
-    let incomplete = TestHoldId::new("incomplete")?;
-    let code = TestHoldId::new("code")?;
-    let prose = TestHoldId::new("prose")?;
-    let steps = vec![
+    test.client
+        .service
+        .document(
+            Some(test.session.clone()),
+            PresentationRequest::Open {
+                document: document.clone(),
+                view: ViewId("stream".into()),
+                width: WidthProfile::default(),
+            },
+            &test.client.sink,
+        )
+        .await?;
+    let steps = [
         TestPromptStep::UnclassifiedMessageStart {
             item: "answer".into(),
             text: "Intro\n\n```rust\nfn sta".into(),
         },
-        TestPromptStep::Barrier { id: incomplete },
+        step::barrier("incomplete"),
         TestPromptStep::MessageDelta {
             item: "answer".into(),
             text: "ble() {}".into(),
@@ -78,23 +70,23 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
             item: "answer".into(),
             text: "\n```\n\nMore".into(),
         },
-        TestPromptStep::Barrier { id: code },
+        step::barrier("code"),
         TestPromptStep::MessageDelta {
             item: "answer".into(),
             text: " prose".into(),
         },
-        TestPromptStep::Barrier { id: prose },
+        step::barrier("prose"),
         TestPromptStep::MessageCompletion {
             item: "answer".into(),
             content: TestMessageContent::Response,
         },
     ];
-    client
-        .script(&session, serde_json::to_value(steps)?, json!("completed"))
+    test.provider().turn(steps).await?;
+    test.client
+        .submit(&test.session, "fence-input", "Show code")
         .await?;
-    client.submit(&session, "fence-input", "Show code").await?;
-    client.wait(&session, "incomplete").await?;
-    let pending = matching(&client, &session, &document, "fn sta").await?;
+    test.client.wait(&test.session, "incomplete").await?;
+    let pending = matching(&test.client, &test.session, &document, "fn sta").await?;
     let partial = pending
         .block
         .iter()
@@ -102,21 +94,21 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
         .context("missing partial fence")?;
     assert!(partial.metadata.visible_decoration.is_empty());
     assert!(!partial.text.rows().any(|row| row.contains("Intro")));
-    client.release(&session, "incomplete").await?;
-    client.wait(&session, "code").await?;
-    let initial = matching(&client, &session, &document, "More").await?;
-    let sync = Box::pin(host.document(
-        Some(session.clone()),
+    test.client.release(&test.session, "incomplete").await?;
+    test.client.wait(&test.session, "code").await?;
+    let initial = matching(&test.client, &test.session, &document, "More").await?;
+    let sync = Box::pin(test.client.service.document(
+        Some(test.session.clone()),
         PresentationRequest::Sync {
             document: document.clone(),
             revision: initial.revision,
         },
-        &client.sink,
+        &test.client.sink,
     ))
     .await?;
     assert_eq!(sync["syntax_pending"], false);
     let before = loop {
-        let snapshot = matching(&client, &session, &document, "fn stable").await?;
+        let snapshot = matching(&test.client, &test.session, &document, "fn stable").await?;
         if snapshot.block.iter().any(|block| {
             block.text.rows().any(|row| row.contains("fn stable"))
                 && !block.metadata.visible_decoration.is_empty()
@@ -132,9 +124,9 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
         .context("missing fence")?;
     assert!(!fence.metadata.visible_decoration.is_empty());
     assert_eq!(partial.id, fence.id);
-    client.release(&session, "code").await?;
-    client.wait(&session, "prose").await?;
-    let after = matching(&client, &session, &document, "More prose").await?;
+    test.client.release(&test.session, "code").await?;
+    test.client.wait(&test.session, "prose").await?;
+    let after = matching(&test.client, &test.session, &document, "More prose").await?;
     let current = after
         .block
         .iter()
@@ -145,13 +137,13 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
         fence.metadata.visible_decoration
     );
     assert_eq!(current.text, fence.text);
-    let sync = Box::pin(host.document(
-        Some(session.clone()),
+    let sync = Box::pin(test.client.service.document(
+        Some(test.session.clone()),
         PresentationRequest::Sync {
             document: document.clone(),
             revision: before.revision,
         },
-        &client.sink,
+        &test.client.sink,
     ))
     .await?;
     assert!(sync["snapshot"].is_null());
@@ -161,12 +153,12 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
         !patch.contains("fn stable") && !patch.contains("@keyword"),
         "{patch}"
     );
-    client.release(&session, "prose").await?;
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.client.release(&test.session, "prose").await?;
+    test.shutdown().await
 }
 
 async fn matching(
-    client: &Client<'_>,
+    client: &Client,
     session: &str,
     document: &DocumentId,
     text: &str,
@@ -218,9 +210,7 @@ async fn a_failed_closing_checkpoint_preserves_the_reply_and_allows_new_input() 
          WHEN NEW.closing_checkpoint_id IS NOT NULL
          BEGIN SELECT RAISE(ABORT, 'test refused closing checkpoint'); END;"
     )?;
-    client
-        .release(&session, first["id"].as_str().unwrap())
-        .await?;
+    client.release(&session, &first).await?;
     assert_eq!(
         settled(&store, &session, 1).await?[0].state(),
         ExchangeState::Complete

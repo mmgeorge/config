@@ -42,10 +42,10 @@ async fn startup_and_resume_keep_the_session_already_opened_by_services() -> Res
 /// should ask for a native copy or wait for the source to finish.
 #[tokio::test]
 async fn forks_before_the_first_completed_turn_start_fresh() -> Result<()> {
-    let fixture = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, store) = client.open_session(&fixture).await?;
+    let mut test = forge_test::Test::new().await?;
+    let client = &mut test.client;
+    let session = &test.session;
+    let store = &test.store;
     let session = session.as_str();
     let hold = client.hold_turn(session).await?;
     let mut source = session.to_owned();
@@ -67,22 +67,20 @@ async fn forks_before_the_first_completed_turn_start_fresh() -> Result<()> {
         .submit(&source, "nested", "Start the forked work")
         .await?;
     assert_eq!(
-        settled(&store, &source, 1).await?[0].state(),
+        settled(store, &source, 1).await?[0].state(),
         ExchangeState::Complete
     );
-    client
-        .mock(session, json!({"operation":"release","id":hold["id"]}))
-        .await?;
-    settled(&store, session, 1).await?;
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    client.release(session, &hold).await?;
+    settled(store, session, 1).await?;
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn undo_releases_automatic_names_and_preserves_chosen_names() -> Result<()> {
-    let fixture = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, store) = client.open_session(&fixture).await?;
+    let mut test = forge_test::Test::new().await?;
+    let client = &mut test.client;
+    let session = &test.session;
+    let store = &test.store;
     let session = session.as_str();
     let name = || -> Result<String> {
         Ok(store
@@ -97,7 +95,7 @@ async fn undo_releases_automatic_names_and_preserves_chosen_names() -> Result<()
         client
             .submit(session, &format!("input-{index}"), prompt)
             .await?;
-        let exchanges = settled(&store, session, index + 1).await?;
+        let exchanges = settled(store, session, index + 1).await?;
         assert_eq!(name()?, prompt);
         if index == 1 {
             client
@@ -109,18 +107,18 @@ async fn undo_releases_automatic_names_and_preserves_chosen_names() -> Result<()
                 .await?;
         }
         let exchange = &exchanges[index].id;
-        undo(&mut client, session, exchange, exchange).await?;
+        undo(client, session, exchange, exchange).await?;
         assert_eq!(name()?, if index == 0 { "" } else { "Chosen name" });
     }
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn stop_requires_an_explicit_resume_and_keeps_queued_text_in_recall_only() -> Result<()> {
-    let fixture = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, store) = client.open_session(&fixture).await?;
+    let mut test = forge_test::Test::new().await?;
+    let client = &mut test.client;
+    let session = &test.session;
+    let store = &test.store;
     let session = session.as_str();
     client.hold_turn(session).await?;
     let queue = client
@@ -201,21 +199,21 @@ async fn stop_requires_an_explicit_resume_and_keeps_queued_text_in_recall_only()
             .iter()
             .any(|prompt| prompt.text == "Keep this queued")
     );
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    test.shutdown().await
 }
 
 #[tokio::test]
 async fn conversation_undo_can_target_the_running_turn_or_its_predecessor() -> Result<()> {
     for target in [0, 1] {
-        let fixture = tempfile::tempdir()?;
-        let host = service();
-        let mut client = Client::new(&host);
-        let (session, store) = client.open_session(&fixture).await?;
+        let mut test = forge_test::Test::new().await?;
+        let client = &mut test.client;
+        let session = &test.session;
+        let store = &test.store;
         let session = session.as_str();
         client
             .submit(session, "first", "A settled exchange")
             .await?;
-        settled(&store, session, 1).await?;
+        settled(store, session, 1).await?;
         client.hold_turn(session).await?;
         client
             .call(Some(session), "session.active.exchange.recovery", json!({}))
@@ -226,7 +224,7 @@ async fn conversation_undo_can_target_the_running_turn_or_its_predecessor() -> R
         assert_eq!(listed[1]["state"], "running", "{listed}");
         let selected = listed[target]["id"].as_str().context("selected exchange")?;
         let running = listed[1]["id"].as_str().context("running exchange")?;
-        undo(&mut client, session, selected, running).await?;
+        undo(client, session, selected, running).await?;
         let exchanges = store.list_exchange(session)?;
         assert_eq!(exchanges[1].state(), ExchangeState::Cancelled);
         assert_eq!(
@@ -236,24 +234,24 @@ async fn conversation_undo_can_target_the_running_turn_or_its_predecessor() -> R
         if target == 1 {
             assert_eq!(exchanges[0].disposition(), HistoryDisposition::Current);
         }
-        host.sessions.shutdown(Duration::from_secs(5)).await?;
+        test.shutdown().await?;
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn continue_without_a_workflow_rejects_the_latest_exchange() -> Result<()> {
-    let fixture = tempfile::tempdir()?;
-    let host = service();
-    let mut client = Client::new(&host);
-    let (session, store) = client.open_session(&fixture).await?;
+    let mut test = forge_test::Test::new().await?;
+    let client = &mut test.client;
+    let session = &test.session;
+    let store = &test.store;
     client
-        .submit(&session, "ordinary", "An ordinary prompt")
+        .submit(session, "ordinary", "An ordinary prompt")
         .await?;
-    settled(&store, &session, 1).await?;
+    settled(store, session, 1).await?;
     let result = client
         .request(
-            Some(&session),
+            Some(session),
             "session.active.question.continue",
             json!({"operation_id":"untargeted"}),
         )
@@ -266,12 +264,12 @@ async fn continue_without_a_workflow_rejects_the_latest_exchange() -> Result<()>
         message.contains("Continue requires a question target or a plan awaiting review"),
         "{message}"
     );
-    assert_eq!(store.list_exchange(&session)?.len(), 1);
-    host.sessions.shutdown(Duration::from_secs(5)).await
+    assert_eq!(store.list_exchange(session)?.len(), 1);
+    test.shutdown().await
 }
 
 pub(super) async fn undo(
-    client: &mut Client<'_>,
+    client: &mut Client,
     session: &str,
     selected: &str,
     latest: &str,

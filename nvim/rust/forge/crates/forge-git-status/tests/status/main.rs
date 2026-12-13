@@ -1206,5 +1206,5 @@ async fn linked_status_diff_controls_publish_matching_bodies_and_protocol_fixtur
         "initial": initial, "child_initial": child_initial, "full": [parent_full, child_full],
         "semantic": semantic, "expanded": expanded, "public": public, "public_full": public_full, "all_full": all_full,
     });
-    forge_protocol_fixtures::assert_matches_recording("status-semantic.json", &fixture);
+    forge_test_support::protocol::assert_matches_recording("status-semantic.json", &fixture);
 }
