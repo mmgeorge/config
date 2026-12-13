@@ -7,6 +7,8 @@ description: Use when writing, migrating, reviewing or diagnosing Forge Rust tes
 
 **Write an integration test by default.** Put it in the owning crate’s `tests/` directory, even when exercising a single public function. First decide whether the test is worth keeping. Delete low-value tests outright. Moving a getter, a forwarding call or a predictable field mapping into `tests/` does not add value. Start with a plausible regression. Drive the smallest real public boundary, mock the external collaborator, wait for a specific milestone and assert the effect visible to the caller. If no meaningful regression comes to mind, skip the test.
 
+For resource selection and permission decisions, start with `forge_harness::Harness::in_memory()`. Inject skills, bundle files, agent profile documents, check definitions or permission rules through the builder and call `build()?`. Put these integration cases in `forge-harness/tests/behavior/`. Check what the selected provider sees or which action a policy permits. Avoid creating directories, configuration files, databases and repository seeds for these cases. Exercise filesystem discovery, path identity and persisted state separately when those are the behavior at risk.
+
 For a service workflow, import `forge_test::prelude::*` and start with `let mut test = Test::new().await?`. Use `test.provider().respond("Done").await?`, then `let prompt = test.submit("Review").await?` and `test.settled(&prompt).await?`. Assert the saved outcome and finish with `test.shutdown().await`. See [working examples](references/recipes.md).
 
 Each call to `test.provider().turn([...]).await?` queues one sequence of `TestPromptStep` actions for the next provider invocation. Use `step::run_check("first")`, `step::barrier("waiting")` and `step::response("Done")` for ordinary actions. Use `respond` for a single reply. Queue behavior before submitting. Keep raw mock command JSON inside `forge-test`. Use `step::tool` with real tool arguments only when no dedicated helper fits. Check names and arbitrary tool arguments are validated at runtime.
@@ -45,6 +47,12 @@ Treat any Rust case under `src/` as a unit test, including a separate test-only 
 A parser, algorithm or data structure with a usable public interface still belongs in `tests/`. Exercise races, cancellation, retries, provider events, permissions and recovery through integration tests with controlled mocks. Use a held interrupt to prove Stop acknowledges before collection. Reserve private concurrency tests for an invariant that remains invisible through those controls.
 
 When reviewing old tests, delete obvious construction checks, simple getters, pass-throughs and duplicates. For a duplicate, identify the surviving case and the same failure it detects. Replace a private workflow test only when it catches a meaningful behavioral failure. Preserve distinct failure paths and platform-specific coverage. Avoid adding a public API solely to move a test.
+
+## Read typed state
+
+Use the service response or `test.store` for saved state. Reuse a typed `SqliteStore` read such as `load_exchange`, `load_plan` or `list_agent_task`. If the application lacks a meaningful entity query, implement it on the owning store with a typed return value and reuse it. Keep SQL, connection handles, column names and serialized row formats out of workflow tests. Never add a production method just to expose a table, a test counter or an internal flag.
+
+Use scoped fault fixtures in `forge_test::storage` for deterministic write failures. Keep deliberate corruption or recovery setup behind a named operation. Only storage-specific tests that verify schema, transactions or actual read boundaries should directly use SQLite. Use the production in-memory history schema when a single connection suffices. A reader on a second connection cannot enforce a no-read assertion on the writer.
 
 ## Control ordering
 

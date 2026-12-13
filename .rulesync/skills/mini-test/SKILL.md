@@ -21,6 +21,10 @@ mini.test is the testing module of mini.nvim, also distributed standalone as `nv
 
 The authoritative sources are `:h mini.test` (`doc/mini-test.txt`) and `TESTING.md` in mini.nvim. When behavior here is in doubt, read `lua/mini/test.lua` of the pinned checkout.
 
+## Keep a case focused
+
+Aim for **10–25 lines per formatted test case**, including setup and assertions. Above 25 lines, review whether the case proves a single behavior and starts close to the state that matters. Keep the action and expected result visible together. Split independent outcomes, remove incidental checks and move repeated setup into helpers named for the operation. A longer case is appropriate when splitting it would hide a causal sequence. Never compress formatting or hide the whole test inside a helper to hit the target. Use fixture hooks for repeated editor setup and drive only the relevant interaction in each case. Keep the visible result and cursor or selection assertion with that action.
+
 ## Project setup
 
 1. Pin the dependency. Clone mini.test (or mini.nvim) into an ignored dependency directory at a release tag or commit, such as `git clone --filter=blob:none --depth=1 --branch v0.18.0 https://github.com/nvim-mini/mini.test deps/mini.test`, from a Makefile target named after that directory so it runs once. Many projects clone `main` unpinned; that lets reporter output and helper behavior change under the suite between runs.

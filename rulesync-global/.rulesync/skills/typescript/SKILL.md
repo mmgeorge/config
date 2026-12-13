@@ -53,6 +53,8 @@ await this.store.write(draft, revision);
 
 ## Testing
 
+Aim for **10–25 lines per formatted test**, including setup and assertions. Above 25 lines, review whether the case proves a single behavior and starts close to the state that matters. Keep the action and expected result visible together. Split independent outcomes, remove incidental checks and move repeated setup into helpers named for the operation. A longer case is appropriate when splitting it would hide a causal sequence. Never compress formatting or hide the whole test inside a helper to hit the target.
+
 - **Integration first:** Favor integration or screenshot tests covering lifecycles, persistence, concurrency, and UI or API boundaries, mocking external services or requests.
 - **Avoid unit tests**, using them **only** for parsers, codecs, and algorithms.
 - **Keep tests simple**: avoid loops that create many tests dynamically. Keep tests readable and scannable.
