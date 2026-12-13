@@ -18,10 +18,17 @@ use std::time::Instant;
 use uuid::Uuid;
 
 /// Identify the conversation or inline discussion that owns the fork.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The fork hands one reservation directly to ForkCreation without a separate allocation."
+)]
 pub(crate) enum ForkTarget {
     Conversation,
     /// Start a read-only fork with a reserved source anchor and opening input.
-    InlineDiscussion { id: Uuid, reservation: crate::storage::thread::Reservation },
+    InlineDiscussion {
+        id: Uuid,
+        reservation: crate::storage::thread::Reservation,
+    },
 }
 
 /// Represents a durable child session plus the provider work that materializes its native fork.
@@ -108,16 +115,26 @@ impl HarnessBroker {
         assigning_exchange: &str,
     ) -> Result<super::AgentPreparation> {
         use crate::agent::{AgentHistory, ProfileHistory};
-        let parent = forge_providers::registry::select(&self.session.provider)?;
-        let selected = self.agent_provider_factory.select_spawn(root, parent.clone(), spawn)?;
+        let parent = self.providers.select(&self.session.provider)?;
+        let selected = self
+            .agent_provider_factory
+            .select_spawn(root, parent.clone(), spawn)?;
         let selection = &selected.selection;
-        let failure = || format!("capture history for {} on {}", selection.profile, selection.provider);
+        let failure = || {
+            format!(
+                "capture history for {} on {}",
+                selection.profile, selection.provider
+            )
+        };
         let history = match selected.history {
             ProfileHistory::Fresh => AgentHistory::Fresh,
-            ProfileHistory::Fork if selection.provider != parent => self.store
+            ProfileHistory::Fork if selection.provider != parent => self
+                .store
                 .managed_spawn_history(&self.session.id, assigning_exchange)
                 .with_context(failure)?
-                .map_or(AgentHistory::Fresh, |record| AgentHistory::Handoff(Box::new(record))),
+                .map_or(AgentHistory::Fresh, |record| {
+                    AgentHistory::Handoff(Box::new(record))
+                }),
             ProfileHistory::Fork if self.capability.native_fork => self
                 .settled_agent_fork_point()
                 .with_context(failure)?
@@ -138,7 +155,10 @@ impl HarnessBroker {
                 let Some(thread) = &self.session.provider_session_id else {
                     return Ok(None);
                 };
-                let Some(exchange) = settled.rev().find(|exchange| exchange.native_checkpoint().is_some()) else {
+                let Some(exchange) = settled
+                    .rev()
+                    .find(|exchange| exchange.native_checkpoint().is_some())
+                else {
                     return Ok(None);
                 };
                 // A later turn without a boundary invalidates earlier pins in this exchange.
@@ -146,7 +166,10 @@ impl HarnessBroker {
                     return Ok(None);
                 };
                 let checkpoints = self.store.fork_checkpoints(
-                    &self.session.id, exchange, &self.session.provider, &self.capability,
+                    &self.session.id,
+                    exchange,
+                    &self.session.provider,
+                    &self.capability,
                 )?;
                 if checkpoints.unavailable(turn).is_some() {
                     return Ok(None);
@@ -155,8 +178,10 @@ impl HarnessBroker {
             }
             NativeBoundary::Empty => {
                 let Some(pin) = self.store.inherited_agent_checkpoint(
-                    &self.session.id, self.capability.conversation_rewind_stops_at_compaction,
-                )? else {
+                    &self.session.id,
+                    self.capability.conversation_rewind_stops_at_compaction,
+                )?
+                else {
                     return Ok(None);
                 };
                 pin
@@ -241,7 +266,8 @@ impl HarnessBroker {
                 },
             ),
             ForkTarget::InlineDiscussion { id, reservation } => (
-                SessionPurpose::InlineDiscussion, id,
+                SessionPurpose::InlineDiscussion,
+                id,
                 ForkCreation::InlineDiscussion {
                     reservation,
                     native_fork,
@@ -252,13 +278,15 @@ impl HarnessBroker {
         let names = store.event_fork_names(&source.workspace)?;
         let mut child = source.clone();
         child.id = target_id.to_string();
-        child.primary_agent_id = HarnessSession::primary_agent_id(&child.id);
+        child.primary_agent_id = forge_thread_identity::primary_agent_id(&child.id);
         child.purpose = purpose;
         child.name = resolve_fork_name(params, &source.name, &names);
         if purpose == SessionPurpose::InlineDiscussion {
             child.access.write_access = crate::session::WriteScope::Off;
             child.access.writable_directory.clear();
-            capability.validate_access(&child.access).context("provider cannot enforce read-only discussion access")?;
+            capability
+                .validate_access(&child.access)
+                .context("provider cannot enforce read-only discussion access")?;
         }
         child.access = capability.resolve_access(child.access);
         child.active_task = None;

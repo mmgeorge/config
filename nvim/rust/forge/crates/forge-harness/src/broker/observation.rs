@@ -23,6 +23,7 @@ impl InputReadiness {
 
 /// Shares durable queries and published transient state without acquiring the execution owner.
 pub(crate) struct BrokerObserver {
+    pub(crate) providers: forge_provider_api::registry::ProviderCatalog,
     pub(super) presentation: Arc<std::sync::Mutex<SessionPresentation>>,
     pub(crate) input: Arc<crate::input::SessionInputQueue>,
     pub(crate) pending: Arc<crate::storage::pending_messages::PendingInbox>,
@@ -275,13 +276,10 @@ impl BrokerObserver {
             return Ok(status);
         };
         let gates = readiness.turn_offer_gates();
-        let task_successor = crate::input::task_successor_pending(
-            task,
-            &input,
-            &self.questions,
-            gates,
-            |turn| self.admission.task_source_complete(turn),
-        )?;
+        let task_successor =
+            crate::input::task_successor_pending(task, &input, &self.questions, gates, |turn| {
+                self.admission.task_source_complete(turn)
+            })?;
         let activity = match task_successor {
             Some(crate::input::TaskSuccessor::Turn) => WorkflowActivity::HandingOff,
             None if crate::input::successor_turn_pending(input, &self.questions, gates)? => {
@@ -300,9 +298,15 @@ impl BrokerObserver {
         &self,
         opened: Option<(&Arc<Provider>, &forge_provider_api::BindingId)>,
     ) {
-        let mut target = self.name_target.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut target = self
+            .name_target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((provider, binding)) = opened {
-            if target.as_ref().is_some_and(|current| current.binding == *binding) {
+            if target
+                .as_ref()
+                .is_some_and(|current| current.binding == *binding)
+            {
                 return;
             }
             *target = Some(ThreadNameTarget {
@@ -1079,10 +1083,16 @@ impl BrokerObserver {
     }
 
     /// Sample the unfinished exchange published by this owner.
-    pub(crate) fn live_thread_exchange(&self) -> Result<Option<(String, crate::exchange::ExchangeState)>> {
-        let presentation = self.presentation.lock()
+    pub(crate) fn live_thread_exchange(
+        &self,
+    ) -> Result<Option<(String, crate::exchange::ExchangeState)>> {
+        let presentation = self
+            .presentation
+            .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
-        Ok(presentation.unfinished_exchange().map(|exchange| (exchange.id.clone(), exchange.state())))
+        Ok(presentation
+            .unfinished_exchange()
+            .map(|exchange| (exchange.id.clone(), exchange.state())))
     }
 
     /// Sample status from this owner without opening a transcript or reading history.
@@ -1099,9 +1109,21 @@ impl BrokerObserver {
     /// Handles session queries and independent metadata writes without a provider turn lock.
     pub(crate) fn query(&self, method: RuntimeMethod, params: Value) -> Result<Option<Value>> {
         if saved::handles(method) {
-            let active = if method == RuntimeMethod::ThreadExchangeList { self.live_thread_exchange()? } else { None };
-            return saved::read(&self.data_root, None, Some(&self.session_id), method, params,
-                active.as_ref().map(|(id, state)| (id.as_str(), *state))).map(Some);
+            let active = if method == RuntimeMethod::ThreadExchangeList {
+                self.live_thread_exchange()?
+            } else {
+                None
+            };
+            return saved::read(
+                self.providers,
+                &self.data_root,
+                None,
+                Some(&self.session_id),
+                method,
+                params,
+                active.as_ref().map(|(id, state)| (id.as_str(), *state)),
+            )
+            .map(Some);
         }
         let result = match method {
             RuntimeMethod::SessionStateGet => serde_json::to_value(self.client_snapshot()?)?,
@@ -1216,8 +1238,13 @@ impl BrokerObserver {
             "invalid plan identity"
         );
         if crate::plan::implementation_report::report_exchange(plan_id).is_some() {
-            let source = self.plan_file.capture_report(&store, &self.session_id, plan_id)?;
-            anyhow::ensure!(source.saved_digest == expected_digest, "execution report changed");
+            let source = self
+                .plan_file
+                .capture_report(&store, &self.session_id, plan_id)?;
+            anyhow::ensure!(
+                source.saved_digest == expected_digest,
+                "execution report changed"
+            );
             return Ok(source);
         }
         let plan = store

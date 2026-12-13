@@ -3,9 +3,9 @@
 //! Seeds a disposable mock Harness session with real captured language fixtures.
 
 use anyhow::{Context, Result};
-use forge_diff::syntax::{DeclarationCalls, DeclarationOverview};
 use forge_harness::plan::{DeclarationDesign, DeclarationFile, FunctionBody, PlanFileStore};
 use forge_harness::storage::SqliteStore;
+use forge_syntax::syntax::{DeclarationCalls, DeclarationOverview};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;

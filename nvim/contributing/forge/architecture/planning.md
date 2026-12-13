@@ -1,6 +1,8 @@
 # Planning and implementation
 
-A plan that a provider can change after review, or that names declarations nobody can find, gives the reviewer nothing to hold the implementation to. Harness therefore owns the plan document, validates its references against captured source, freezes each submitted revision, and compares implemented declarations and configuration with the accepted revision when the agent requests completion.
+`forge-plan` defines the canonical plan document, validates its references against captured declarations, and calculates task order, deviations, and conformance. Harness owns the authoring directory, prepares the effective check configuration and preview, and freezes each submitted revision. Its `PlanWorkspace` implements `DesignSources` to read regular files inside the workspace and check that a patch destination is free before the design accepts it. When the agent requests completion, Harness reads the implementation checkpoint and compares it with the accepted revision.
+
+The exchange retains planning facts such as question responses, annotations, and verification reports. Each event records the exchange ID and the number of source nodes that precede it. Harness inserts the derived rows at that boundary, so displaying an earlier event never changes a later event's position.
 
 This chapter follows a plan from authoring through acceptance and completion. [Plan review](plan-review.md) covers the review interface. [Project checks](project-checks.md) covers the checks the implementer can run. Tree-sitter extraction is in [Languages](languages.md).
 
@@ -10,7 +12,11 @@ This chapter follows a plan from authoring through acceptance and completion. [P
 
 ## Plan documents
 
+For each `PlanEvent`, `forge_plan::PlanState::transition` uses the current state, model revision, and review digest to decide the next state and whether to clear pending questions. Harness applies that decision to the plan record and stamps it with the broker's time. If the event is invalid, the state, questions, and timestamp stay unchanged.
+
 The session task slot identifies the active workflow and its pending entry input. The task mutation gate checks the previous revision during artifact preparation and before committing the update. Harness commits the task slot, plan changes, notices, and any terminal receipt together. The live owner publishes the acknowledged revision.
+
+Harness coordinates the file journal and the database transaction. Within that transaction, `forge-harness-storage::plan` checks revision pointers against the previous plan, records frozen document versions, and saves execution evidence. An execution update appends only the notices after the previous lifecycle sequence. Saved reviews read the discussion and submitted patch from the artifact referenced by the plan notice.
 
 The plan row holds current review state, draft and acceptance pointers, and the document version of each frozen revision. Review opens the immutable file after its version has committed on the plan. The accepted revision continues to authorize implementation during amendment review. Retention preserves the submitted and accepted revisions of retained plans, revisions addressed by retained notices, and files held by artifact journals. Deletion retries from the marker and any remaining files.
 
@@ -61,7 +67,7 @@ Turn settlement fingerprints the editable tree and records the last observed inp
 
 ### File analysis cache
 
-Each broker's `PlanFileStore` owns a disposable `PlanAnalysisCache`. Plan tools, submission workers, and implementation comparison workers share it for the broker lifetime. A worker without a cache computes the same result directly. Nothing in the cache is persisted.
+Each broker's `PlanFileStore` owns the draft and object caches and a disposable declaration cache from `forge-plan`. Plan tools, submission workers, and implementation comparison workers share them for the broker lifetime. The declaration cache implements the syntax source provider and carries the resolution deadline onto parsing workers. A worker without a cache computes the same result directly. Nothing in the cache is persisted.
 
 The parsed input retains the extracted overview and the parsed declaration text retains width-specific formatting. Capture records the proposal bytes with the file stamp after writing. Status and the first submission read can reuse draft bytes when the absolute path and checkpoint `FileStamp` match. A miss reads the file and checks its identity before and after the read. Snapshot publication and acceptance still read current inputs independently.
 

@@ -209,7 +209,11 @@ mod tests {
             "workspace":root,"data_root":root.join("data"),"client_id":"owner-cancel",
             "provider":{"kind":"mock","command":[]},
         }))?;
-        SessionController::new(HarnessBroker::initialize(initialize)?).await
+        SessionController::new(HarnessBroker::initialize(
+            forge_provider_fixtures::catalog(),
+            initialize,
+        )?)
+        .await
     }
 
     /// Create a durable cancellation whose result remains observable across RPC retries.
@@ -269,7 +273,10 @@ mod tests {
                 .restored_stop_drafts("cancel-unclaimed")
                 .map(|message| (message.id.as_str(), message.text.as_str()))
                 .collect::<Vec<_>>(),
-            [("stop-draft:16:cancel-unclaimed:unclaimed", "Write a long story")]
+            [(
+                "stop-draft:16:cancel-unclaimed:unclaimed",
+                "Write a long story"
+            )]
         );
         Ok(())
     }

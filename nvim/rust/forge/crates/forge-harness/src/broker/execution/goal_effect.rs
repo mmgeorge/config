@@ -29,8 +29,8 @@ impl GoalWorkspace {
             Ok(workspace) => Ok(Self::Reserved(workspace)),
             Err(error)
                 if error
-                    .downcast_ref::<crate::repository_access::RepositoryAccessError>()
-                    .is_some_and(crate::repository_access::RepositoryAccessError::is_busy) =>
+                    .downcast_ref::<crate::workspace_lock::RepositoryAccessError>()
+                    .is_some_and(crate::workspace_lock::RepositoryAccessError::is_busy) =>
             {
                 Ok(Self::Unprotected {
                     checkpoint: unprotected.run().await?,
@@ -134,7 +134,8 @@ mod tests {
         turn_count: Arc<AtomicUsize>,
     ) -> Arc<Provider> {
         let descriptor = forge_provider_api::ProviderDescriptor {
-            kind: forge_providers::registry::nonselectable_id()
+            kind: forge_provider_fixtures::catalog()
+                .nonselectable_id()
                 .expect("fixture identity is available"),
             label: "Goal completion fixture".into(),
             capability: Default::default(),
@@ -186,6 +187,7 @@ mod tests {
             },
         );
         Arc::new(Provider::new(
+            forge_provider_fixtures::catalog(),
             native.registration(),
             broker.permission_coordinator.clone(),
             broker.trace.clone(),

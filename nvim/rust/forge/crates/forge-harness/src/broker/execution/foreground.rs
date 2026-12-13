@@ -38,7 +38,7 @@ impl TurnTransaction {
     /// Release a callback observer on failure while retaining its mutation evidence for recovery.
     pub(crate) fn fail_live_host_observer(
         &mut self,
-        trace: &crate::trace::TraceStore,
+        trace: &forge_trace::TraceStore,
         session: &str,
     ) {
         let transaction = match self {
@@ -92,11 +92,15 @@ impl TurnTransaction {
                     turn_id: Some(pending.clone()),
                     finalization_phase: transaction.finalization.as_ref().map(|work| work.phase()),
                     native_open: transaction.native_open,
-                    native_completion_observed: transaction.state.interaction.record().turn.iter().any(
-                        |turn| {
+                    native_completion_observed: transaction
+                        .state
+                        .interaction
+                        .record()
+                        .turn
+                        .iter()
+                        .any(|turn| {
                             turn.provider().scope.turn_id == *pending && turn.completed().is_some()
-                        },
-                    ),
+                        }),
                     native_result_parked: transaction.native_ready_parked
                         || transaction.native_ready_awaits_children,
                     collection_requested: transaction.collection.is_some(),
@@ -314,21 +318,20 @@ impl TurnTransaction {
                     // or continued turn inherits the exchange's earlier output.
                     Ok(Some(_))
                         if matches!(self, Self::Running { .. })
-                            && self
-                                .invocation_scope()
-                                .ok()
-                                .flatten()
-                                .is_none_or(|scope| {
-                                    transaction.state.runtime.as_ref().is_some_and(|runtime| {
-                                        runtime.invocation_output_free(&scope)
-                                    }) && !transaction
+                            && self.invocation_scope().ok().flatten().is_none_or(|scope| {
+                                transaction
+                                    .state
+                                    .runtime
+                                    .as_ref()
+                                    .is_some_and(|runtime| runtime.invocation_output_free(&scope))
+                                    && !transaction
                                         .state
                                         .interaction
                                         .record()
                                         .turn
                                         .iter()
                                         .any(|turn| turn.provider().scope == scope)
-                                }) =>
+                            }) =>
                     {
                         DispatchStage::InFlight
                     }
@@ -352,12 +355,18 @@ impl TurnTransaction {
         let Some(scope) = self.invocation_scope().ok().flatten() else {
             return true;
         };
-        !transaction.state.interaction.record().turn.iter().any(|turn| {
-            turn.provider().scope == scope
-                && turn
-                    .completed()
-                    .is_some_and(|completed| completed.result().checkpoint_id().is_some())
-        })
+        !transaction
+            .state
+            .interaction
+            .record()
+            .turn
+            .iter()
+            .any(|turn| {
+                turn.provider().scope == scope
+                    && turn
+                        .completed()
+                        .is_some_and(|completed| completed.result().checkpoint_id().is_some())
+            })
     }
 
     /// Get the scoped handoff observer once native request preparation has an invocation identity.
@@ -505,7 +514,8 @@ pub(crate) struct ForegroundTransaction {
     pub(crate) question_changes: tokio::sync::watch::Receiver<u64>,
     pub(crate) execution_receiver:
         tokio::sync::mpsc::Receiver<crate::plan::execution::ExecutionControl>,
-    pub(in crate::broker) pending_execution_phase: Option<Box<plan_execution::PendingExecutionPhase>>,
+    pub(in crate::broker) pending_execution_phase:
+        Option<Box<plan_execution::PendingExecutionPhase>>,
     pub(crate) task_authority: Option<crate::tools::TaskAuthority>,
     pub(crate) agent_command_active: bool,
     pub(crate) pending_agent_launch: std::collections::VecDeque<PendingAgentLaunch>,
@@ -557,7 +567,7 @@ impl ForegroundTransaction {
     /// Resolve callback waiters before collecting their native invocation, retaining durable effects.
     pub(crate) fn fail_live_host_observer(
         &mut self,
-        trace: &crate::trace::TraceStore,
+        trace: &forge_trace::TraceStore,
         session: &str,
     ) {
         if let Some(live) = self.live_host.as_mut() {

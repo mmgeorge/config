@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::storage::event_store::session::SessionProjection as _;
 use crate::{settings::SettingScope, storage::test::session as fixture_session};
 
 use super::*;
@@ -140,6 +142,10 @@ fn stale_application_cannot_replace_the_last_confirmed_settings() -> Result<()> 
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "verify ordinary settings attachment modes in isolation"
+)]
 fn ordinary_settings_and_configuration_apis_use_session_row() -> Result<()> {
     use crate::{
         session::SessionStore,
@@ -154,10 +160,8 @@ fn ordinary_settings_and_configuration_apis_use_session_row() -> Result<()> {
     );
     history.save_session(&session)?;
     let mut session = history.acquire_session_lease(&session.id, "editor")?;
-    let mut settings = SettingsStore::with_layer_view(HistoryConnection::open_attaching(
-        root.path(),
-        preferences::attach_writable,
-    )?)?;
+    let mut settings =
+        SettingsStore::with_layer_view(HistoryConnection::open_settings_writer(root.path())?)?;
     let get =
         |settings: &SettingsStore| settings.get(&session.workspace, &session.id, &session.provider);
     let revision = settings.update(

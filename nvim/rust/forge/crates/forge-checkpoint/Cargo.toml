@@ -1,0 +1,27 @@
+[package]
+name = "forge-checkpoint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+dunce = { workspace = true }
+forge-diff = { workspace = true }
+forge-git = { workspace = true }
+forge-syntax = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time"] }
+uuid = { workspace = true, features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+forge-git = { workspace = true, features = ["test-fixtures"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

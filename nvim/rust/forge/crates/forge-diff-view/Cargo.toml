@@ -1,0 +1,22 @@
+[package]
+name = "forge-diff-view"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+forge-buffer = { workspace = true }
+forge-diff = { workspace = true }
+forge-markdown = { workspace = true }
+forge-syntax = { workspace = true }
+memchr = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["macros"] }
+
+[dev-dependencies]
+forge-diff = { workspace = true, features = ["test-fixtures"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

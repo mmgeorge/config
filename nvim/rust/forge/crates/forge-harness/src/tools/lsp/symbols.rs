@@ -1,22 +1,5 @@
-use crate::tools::ControlToolDefinition;
 use crate::tools::error::ToolContext;
-use serde_json::json;
-
-pub(super) const NAME: &str = "lsp_symbols";
-
-/// Describe symbols queries and their accepted inputs.
-pub(super) fn definition() -> ControlToolDefinition {
-    let (mut properties, mut required) = super::schema::base_schema("symbols");
-    required.push("query");
-    let fields = &mut properties;
-    fields.insert("query".into(), json!({"type":"string","minLength":1,"description":"Symbol name query sent to the single selected workspace LSP."}));
-    ControlToolDefinition {
-        name: NAME,
-        description: "Search one manifest-selected language server for symbols. Returns signatures, hierarchy, and reusable \
-                identifier positions, without bodies.",
-        input_schema: json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
-    }
-}
+pub(super) use forge_tools::lsp::SYMBOLS as NAME;
 
 /// Execute lsp_symbols within the current turn authority.
 pub(super) async fn execute(

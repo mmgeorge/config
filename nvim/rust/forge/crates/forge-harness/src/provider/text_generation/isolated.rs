@@ -1055,7 +1055,10 @@ mod tests {
             self.calls.fetch_add(1, Ordering::AcqRel);
             if self.reject {
                 return Err(ProviderError::from_failure(
-                    ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Rejected),
+                    ProviderFailure::new(
+                        ProviderOperation::TurnStart,
+                        ProviderFailureKind::Rejected,
+                    ),
                     Some("validator rejected output".into()),
                 ));
             }
@@ -1174,8 +1177,10 @@ mod tests {
             let release = Arc::new(tokio::sync::Semaphore::new(0));
             let entered_worker = entered.clone();
             let release_worker = release.clone();
-            let descriptor = forge_providers::registry::descriptor(
-                &forge_providers::registry::nonselectable_id().expect("fixture identity"),
+            let descriptor = forge_provider_fixtures::catalog().descriptor(
+                &forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .expect("fixture identity"),
             )?;
             let native = EventFixtureProvider::new(descriptor, move |request, sink, start, _| {
                 let entered = entered_worker.clone();
@@ -1245,8 +1250,10 @@ mod tests {
     /// Deliver consecutive repository drafts while the first native close still owns its session.
     #[tokio::test]
     async fn isolated_generation_delivers_drafts_before_cleanup() -> anyhow::Result<()> {
-        let descriptor = forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().expect("fixture identity"),
+        let descriptor = forge_provider_fixtures::catalog().descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .expect("fixture identity"),
         )?;
         let native = EventFixtureProvider::new(descriptor, |request, sink, start, _| async move {
             finish(&request, &sink, &start, false).await
@@ -1308,8 +1315,10 @@ mod tests {
     /// Hold opened conversations without sending input and collect unused preparations.
     #[tokio::test]
     async fn isolated_generation_prepares_without_sending_input() -> anyhow::Result<()> {
-        let descriptor = forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().expect("fixture identity"),
+        let descriptor = forge_provider_fixtures::catalog().descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .expect("fixture identity"),
         )?;
         let submitted = Arc::new(AtomicUsize::new(0));
         let native = EventFixtureProvider::new(descriptor, {
@@ -1365,17 +1374,24 @@ mod tests {
     /// Report the failed turn before validating any response text.
     #[tokio::test]
     async fn provider_error_message_isolated_failed_turn() -> anyhow::Result<()> {
-        let descriptor = forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().expect("fixture identity"),
+        let descriptor = forge_provider_fixtures::catalog().descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .expect("fixture identity"),
         )?;
         let native = EventFixtureProvider::new(descriptor, |request, _, start, _| async move {
             start.observed(0).await?;
             let outcome = api::turn::TurnOutcome::Failed {
-                error: ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Unknown),
+                error: ProviderFailure::new(
+                    ProviderOperation::TurnStart,
+                    ProviderFailureKind::Unknown,
+                ),
                 retry: api::turn::RetryDecision::NotAllowed,
             };
-            Ok(crate::provider::test_support::native_result(&request, outcome)
-                .with_failure_message(Some("isolated failure".into())))
+            Ok(
+                crate::provider::test_support::native_result(&request, outcome)
+                    .with_failure_message(Some("isolated failure".into())),
+            )
         })
         .with_models(models());
         let jobs = TextGenerationJobs::default();
@@ -1402,8 +1418,10 @@ mod tests {
     /// Preserve the validation cause alongside a separately attributed cleanup failure.
     #[tokio::test]
     async fn provider_error_message_validator_and_cleanup_failure() -> anyhow::Result<()> {
-        let descriptor = forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().expect("fixture identity"),
+        let descriptor = forge_provider_fixtures::catalog().descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .expect("fixture identity"),
         )?;
         let native = EventFixtureProvider::new(descriptor, |request, sink, start, _| async move {
             finish(&request, &sink, &start, false).await
@@ -1416,7 +1434,10 @@ mod tests {
             async move {
                 closed.fetch_add(1, Ordering::AcqRel);
                 Err(ProviderError::from_failure(
-                    ProviderFailure::new(ProviderOperation::ThreadClose, ProviderFailureKind::Runtime),
+                    ProviderFailure::new(
+                        ProviderOperation::ThreadClose,
+                        ProviderFailureKind::Runtime,
+                    ),
                     Some("close failed".into()),
                 ))
             }
@@ -1441,9 +1462,11 @@ mod tests {
         };
         assert_eq!(primary.message(), Some("validator rejected output"));
         assert_eq!(secondary[0].message(), Some("close failed"));
-        assert!(matches!(*primary, ProviderError::Failure { failure: error, .. }
+        assert!(
+            matches!(*primary, ProviderError::Failure { failure: error, .. }
             if error.operation() == ProviderOperation::TurnStart
-                && error.kind() == ProviderFailureKind::Rejected));
+                && error.kind() == ProviderFailureKind::Rejected)
+        );
         assert!(
             matches!(secondary.as_slice(), [ProviderError::Failure { failure: error, .. }]
             if error.operation() == ProviderOperation::ThreadClose
@@ -1459,8 +1482,10 @@ mod tests {
     /// Cancel active generation and collect its session once across repeated shutdown calls.
     #[tokio::test]
     async fn shutdown_cancels_and_collects_temporary_session_once() -> anyhow::Result<()> {
-        let descriptor = forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().expect("fixture identity"),
+        let descriptor = forge_provider_fixtures::catalog().descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .expect("fixture identity"),
         )?;
         let entered = Arc::new(tokio::sync::Notify::new());
         let entered_worker = entered.clone();

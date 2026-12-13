@@ -7,8 +7,64 @@ license.workspace = true
 
 [workspace]
 resolver = "3"
-members = ["crates/forge-provider-api", "crates/forge-shell", "crates/forge-providers", "crates/forge-text", "crates/forge-buffer", "crates/forge-protocol", "crates/forge-method-policy", "crates/forge-recorded-fixtures", "crates/forge-harness", "crates/forge-git", "crates/forge-diff", "crates/forge-github", "crates/forge-review", "crates/forge-status", "vendor/process-wrap"]
+members = [
+  "crates/forge-buffer",
+  "crates/forge-check-adapters",
+  "crates/forge-checkpoint",
+  "crates/forge-checks",
+  "crates/forge-diff",
+  "crates/forge-diff-view",
+  "crates/forge-exchange",
+  "crates/forge-git",
+  "crates/forge-git-status",
+  "crates/forge-github",
+  "crates/forge-github-issues",
+  "crates/forge-github-notifications",
+  "crates/forge-github-review",
+  "crates/forge-harness",
+  "crates/forge-harness-service",
+  "crates/forge-harness-storage",
+  "crates/forge-markdown",
+  "crates/forge-permissions",
+  "crates/forge-plan",
+  "crates/forge-plan-review",
+  "crates/forge-process",
+  "crates/forge-protocol",
+  "crates/forge-protocol-fixtures",
+  "crates/forge-provider-antigravity",
+  "crates/forge-provider-antigravity/definition",
+  "crates/forge-provider-api",
+  "crates/forge-provider-bridge",
+  "crates/forge-provider-claude",
+  "crates/forge-provider-claude/definition",
+  "crates/forge-provider-codex",
+  "crates/forge-provider-codex/definition",
+  "crates/forge-provider-copilot",
+  "crates/forge-provider-copilot/definition",
+  "crates/forge-provider-fixtures",
+  "crates/forge-provider-mock",
+  "crates/forge-provider-runtime",
+  "crates/forge-providers",
+  "crates/forge-rpc-policy",
+  "crates/forge-session-view",
+  "crates/forge-shell",
+  "crates/forge-source-view",
+  "crates/forge-spelling",
+  "crates/forge-stream",
+  "crates/forge-syntax",
+  "crates/forge-thread-identity",
+  "crates/forge-test-support",
+  "crates/forge-tools",
+  "crates/forge-trace",
+  "crates/forge-transcript",
+  "crates/forge-walkthrough",
+  "vendor/process-wrap",
+]
 exclude = ["vendor/gix-path", "vendor/tree-sitter-powershell"]
+
+# Let rust-test select one package and request workspace dependency features.
+[workspace.metadata.forge]
+package-scoped-nextest = true
 
 [workspace.package]
 version = "0.1.0"
@@ -17,20 +73,56 @@ rust-version = "1.95"
 license = "MIT"
 
 [workspace.dependencies]
-forge-provider-api = { path = "crates/forge-provider-api" }
 forge-buffer = { path = "crates/forge-buffer" }
+forge-check-adapters = { path = "crates/forge-check-adapters" }
+forge-checkpoint = { path = "crates/forge-checkpoint" }
+forge-checks = { path = "crates/forge-checks" }
 forge-diff = { path = "crates/forge-diff" }
+forge-diff-view = { path = "crates/forge-diff-view" }
+forge-exchange = { path = "crates/forge-exchange" }
 forge-git = { path = "crates/forge-git" }
+forge-git-status = { path = "crates/forge-git-status" }
 forge-github = { path = "crates/forge-github" }
+forge-github-issues = { path = "crates/forge-github-issues" }
+forge-github-notifications = { path = "crates/forge-github-notifications" }
+forge-github-review = { path = "crates/forge-github-review" }
 forge-harness = { path = "crates/forge-harness" }
+forge-harness-service = { path = "crates/forge-harness-service" }
+forge-harness-storage = { path = "crates/forge-harness-storage" }
+forge-markdown = { path = "crates/forge-markdown" }
+forge-permissions = { path = "crates/forge-permissions" }
+forge-plan = { path = "crates/forge-plan" }
+forge-plan-review = { path = "crates/forge-plan-review" }
+forge-process = { path = "crates/forge-process" }
 forge-protocol = { path = "crates/forge-protocol" }
-forge-method-policy = { path = "crates/forge-method-policy" }
-forge-recorded-fixtures = { path = "crates/forge-recorded-fixtures" }
+forge-protocol-fixtures = { path = "crates/forge-protocol-fixtures" }
+forge-provider-antigravity = { path = "crates/forge-provider-antigravity" }
+forge-provider-antigravity-definition = { path = "crates/forge-provider-antigravity/definition" }
+forge-provider-api = { path = "crates/forge-provider-api" }
+forge-provider-bridge = { path = "crates/forge-provider-bridge" }
+forge-provider-claude = { path = "crates/forge-provider-claude" }
+forge-provider-claude-definition = { path = "crates/forge-provider-claude/definition" }
+forge-provider-codex = { path = "crates/forge-provider-codex" }
+forge-provider-codex-definition = { path = "crates/forge-provider-codex/definition" }
+forge-provider-copilot = { path = "crates/forge-provider-copilot" }
+forge-provider-copilot-definition = { path = "crates/forge-provider-copilot/definition" }
+forge-provider-fixtures = { path = "crates/forge-provider-fixtures" }
+forge-provider-mock = { path = "crates/forge-provider-mock" }
+forge-provider-runtime = { path = "crates/forge-provider-runtime" }
 forge-providers = { path = "crates/forge-providers" }
-forge-review = { path = "crates/forge-review" }
+forge-rpc-policy = { path = "crates/forge-rpc-policy" }
+forge-session-view = { path = "crates/forge-session-view" }
 forge-shell = { path = "crates/forge-shell" }
-forge-status = { path = "crates/forge-status" }
-forge-text = { path = "crates/forge-text" }
+forge-source-view = { path = "crates/forge-source-view" }
+forge-spelling = { path = "crates/forge-spelling" }
+forge-stream = { path = "crates/forge-stream" }
+forge-syntax = { path = "crates/forge-syntax" }
+forge-thread-identity = { path = "crates/forge-thread-identity" }
+forge-test-support = { path = "crates/forge-test-support" }
+forge-tools = { path = "crates/forge-tools" }
+forge-trace = { path = "crates/forge-trace" }
+forge-transcript = { path = "crates/forge-transcript" }
+forge-walkthrough = { path = "crates/forge-walkthrough" }
 
 agent-client-protocol = "=3.3.0"
 anyhow = "1.0"
@@ -117,6 +209,8 @@ process-wrap = { path = "vendor/process-wrap" }
 tree-sitter-powershell = { path = "vendor/tree-sitter-powershell" }
 
 [dependencies]
+forge-harness-service = { workspace = true }
+forge-trace = { workspace = true }
 anyhow = { workspace = true }
 base64 = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
@@ -127,9 +221,16 @@ forge-github = { workspace = true }
 forge-harness = { workspace = true }
 forge-protocol = { workspace = true }
 forge-providers = { workspace = true }
-forge-review = { workspace = true }
-forge-status = { workspace = true }
-forge-text = { workspace = true }
+forge-github-review = { workspace = true }
+forge-github-issues = { workspace = true }
+forge-github-notifications = { workspace = true }
+forge-walkthrough = { workspace = true }
+forge-source-view = { workspace = true }
+forge-syntax = { workspace = true }
+forge-diff-view = { workspace = true }
+forge-markdown = { workspace = true }
+forge-git-status = { workspace = true }
+forge-spelling = { workspace = true }
 merman = { version = "=0.11.0", default-features = false, features = ["diagram-flowchart", "diagram-sequence", "diagram-state", "png", "system-fonts"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -138,7 +239,7 @@ tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "ne
 tracing = { workspace = true }
 
 [dev-dependencies]
-forge-recorded-fixtures = { workspace = true }
+forge-protocol-fixtures = { workspace = true }
 forge-git = { workspace = true, features = ["test-fixtures"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
@@ -156,7 +257,7 @@ debug = 0
 
 # Neovim runs the development host. Optimize its per-heading prediction loop
 # without changing the profile for the host, Harness, or other workspace crates.
-[profile.dev.package.forge-status]
+[profile.dev.package.forge-git-status]
 opt-level = 2
 
 [profile.release]

@@ -82,7 +82,7 @@ impl Fixture {
     /// Create the production bridge and retained runner with explicit native controls.
     fn new() -> Result<Self> {
         let directory = Arc::new(tempfile::tempdir()?);
-        let trace = Arc::new(crate::trace::TraceStore::open(directory.path())?);
+        let trace = Arc::new(crate::trace::open(directory.path())?);
         let store = SubmissionStore::open(directory.path(), trace.clone())?;
         let (calls_tx, calls) = mpsc::unbounded_channel();
         let (steer_tx, steering) = mpsc::unbounded_channel();
@@ -92,8 +92,10 @@ impl Fixture {
         let coverage_for_prompt = coverage_by_scope.clone();
         let dispatch_count = Arc::new(AtomicUsize::new(0));
         let dispatches = dispatch_count.clone();
-        let mut descriptor = forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().context("fixture identity missing")?,
+        let mut descriptor = forge_provider_fixtures::catalog().descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .context("fixture identity missing")?,
         )?;
         descriptor.capability.native_steer = true;
         let native = EventFixtureProvider::new(
@@ -212,7 +214,8 @@ impl Fixture {
         };
         history.admit_provider_scope(
             request,
-            forge_providers::registry::nonselectable_id()
+            forge_provider_fixtures::catalog()
+                .nonselectable_id()
                 .context("fixture provider is unavailable")?
                 .as_str(),
             exchange_id.into(),
@@ -242,7 +245,8 @@ impl Fixture {
             forked: false,
             profile: child.definition.clone(),
             instructions: "Inspect the workspace".into(),
-            provider: forge_providers::registry::nonselectable_id()
+            provider: forge_provider_fixtures::catalog()
+                .nonselectable_id()
                 .context("fixture provider is unavailable")?,
             model: request.model.clone(),
             reasoning_effort: request.effort.clone(),
@@ -340,11 +344,15 @@ fn steering(fixture: &Fixture, owner: &ThreadOwner) -> Result<SteeringInput> {
     Ok(SteeringInput::User {
         text: "continue".into(),
         attachments: vec![],
-        submission: Some(fixture.store.prepare_steering(
-            &catalog,
-            ProviderInput::from_user_text("continue"),
-            forge_providers::registry::nonselectable_id().unwrap(),
-        )?),
+        submission: Some(
+            fixture.store.prepare_steering(
+                &catalog,
+                ProviderInput::from_user_text("continue"),
+                forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .unwrap(),
+            )?,
+        ),
     })
 }
 

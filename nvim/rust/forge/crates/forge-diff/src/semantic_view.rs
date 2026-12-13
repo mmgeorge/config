@@ -3,10 +3,10 @@
 use crate::declaration_change::{DeclarationBoundary, declaration_evidence, match_declarations};
 use crate::display::DisplayRow;
 use crate::raw::{RawDiff, RawHunkId};
-use crate::source::{SourceError, SourcePair};
-use crate::syntax::{DeclarationVisibility, SourceDeclaration, HighlightedSource};
-use crate::view::DiffVisibility;
-use crate::workers::WorkBudget;
+use crate::visibility::DiffVisibility;
+use forge_syntax::source::{SourceError, SourcePair};
+use forge_syntax::syntax::{DeclarationVisibility, HighlightedSource, SourceDeclaration};
+use forge_syntax::workers::WorkBudget;
 use std::collections::BTreeSet;
 use std::ops::Range;
 
@@ -309,7 +309,9 @@ impl SourceComparison {
 
 impl DeclarationInventory {
     fn from_syntax(syntax: Option<&HighlightedSource>) -> Self {
-        let declaration = syntax.map(|source| source.declarations()).unwrap_or_default();
+        let declaration = syntax
+            .map(|source| source.declarations())
+            .unwrap_or_default();
         let (identity, semantic) = declaration_evidence(&declaration, &WorkBudget::new(0, None))
             .expect("unbounded declaration classification cannot be stopped");
         let mut private_scope = Vec::with_capacity(declaration.len());
@@ -505,7 +507,8 @@ fn classify(
     }
 }
 
-pub(crate) fn intersecting_edits<'source>(
+/// Iterate raw edit indices overlapping the byte range on the selected side.
+pub fn intersecting_edits<'source>(
     diff: &'source RawDiff,
     source: &'source Range<usize>,
     old_side: bool,

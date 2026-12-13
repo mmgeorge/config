@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use forge_diff::source::{Representation, SourceIdentity, SourcePair, SourceVersion};
+use forge_syntax::source::{Representation, SourceIdentity, SourcePair, SourceVersion};
 
 use super::{
     ContentRequest, ContentResult, ContentSource, WorktreeConversion, conversion::ConversionSession,

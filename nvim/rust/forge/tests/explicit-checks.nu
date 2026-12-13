@@ -1,6 +1,6 @@
 # Exercise explicit checks against a disposable workspace and the built host.
 use std/assert
-use ../../../../.forge/checks/adapter-integration.nu [host_start host_initialize host_request host_tool host_stopped tool_snapshot]
+use ../../../../.forge/checks/adapter-integration.nu [host_start host_initialize host_request host_tool host_stopped tool_snapshot check_start]
 const repo = path self | path dirname | path dirname | path dirname | path dirname | path dirname
 
 def --env invoke [name: string, arguments: record] {
@@ -48,8 +48,10 @@ def main [] {
     let definitions = open ($repo | path join '.forge' 'checks.json') | get checks
     mkdir ($workspace | path join '.forge')
     let config = $workspace | path join '.forge' 'checks.json'
-    # Keep the repository's actual file formatter mapping. Its configured cwd must exist.
-    mkdir ($workspace | path join nvim rust forge)
+    # The repository's file selector uses nightly rustfmt flags.
+    let crate = $workspace | path join nvim rust forge
+    mkdir $crate
+    cp ($repo | path join nvim rust forge rust-toolchain.toml) $crate
     {checks: $definitions} | to json | save $config
     let listed = invoke_ok check_definition_list {}
     assert equal ($listed.definitions | get name) ($definitions | get name)
@@ -75,9 +77,18 @@ def main [] {
     assert equal $detail.command.operation check
     assert equal $detail.command.exit_code 0
     assert equal $detail.command.outcome {type: exited, code: 0}
-    let crate = $workspace | path join nvim rust forge
     mkdir ($crate | path join src)
-    "[package]\nname='fixture'\nversion='0.1.0'\nedition='2024'\n" | save ($crate | path join Cargo.toml)
+    mkdir ($crate | path join tests) ($crate | path join sibling src)
+    {
+      package: {name: fixture, version: '0.1.0', edition: '2024'}
+      workspace: {members: [sibling], metadata: {forge: {package-scoped-nextest: true}}}
+    } | to toml | save ($crate | path join Cargo.toml)
+    {package: {name: sibling, version: '0.1.0', edition: '2024'}} | to toml | save ($crate | path join sibling Cargo.toml)
+    # A library selection must skip both the integration target and the other package.
+    let integration = $crate | path join tests behavior.rs
+    let sibling = $crate | path join sibling src lib.rs
+    'compile_error!("unexpected integration build");' | save $integration
+    'compile_error!("unexpected sibling build");' | save $sibling
     '#[test] fn exact() {} #[test] fn exact_two() {} #[test] fn neighbor() { panic!("should only run when selected"); }' | save ($crate | path join src lib.rs)
     let lock = do { cd $crate; ^cargo generate-lockfile --offline } | complete
     assert equal $lock.exit_code 0 $lock.stderr
@@ -85,9 +96,13 @@ def main [] {
     assert equal $passed.state passed ($passed | to json --raw)
     let selected = $passed.commands | where selected == true | first
     assert equal ($selected.result.cases | get id | sort) ['fixture exact', 'fixture exact_two']
+    '#[test] fn integration_exact() {}' | save --force $integration
+    '#[test] fn sibling_exact() {}' | save --force $sibling
     let filtered = run_check rust-test run {type: filter, filter: exact}
     assert equal $filtered.state passed ($filtered | to json --raw)
-    assert equal (($filtered.commands | where selected == true | first).result.cases | get id | sort) ['fixture exact', 'fixture exact_two']
+    assert equal (($filtered.commands | where selected == true | first).result.cases | get id | sort) [
+      'fixture exact' 'fixture exact_two' 'fixture::behavior integration_exact' 'sibling sibling_exact'
+    ]
     let absent = run_check rust-test run {type: filter, filter: not_found}
     assert ($absent.state != 'passed')
     let partial = run_check rust-test run {type: case, ids: ['fixture exact', 'fixture missing']}
@@ -98,7 +113,7 @@ def main [] {
     assert equal ($failure.result.cases | get id) ['fixture neighbor']
     assert equal $failure.result.cases.0.status failed
     let wait = {name: wait, command: {type: custom, run: {select: [
-      {type: all, argv: [$nu.current-exe '--no-config-file' '-c' "print 'started'\nsleep 30sec"]}
+      {type: all, argv: [$nu.current-exe '--no-config-file' '-c' "print 'started'\ntouch fixture-ready\njob recv"]}
     ]}}}
     let missing = {name: unavailable, command: {type: custom, run: {select: [
       {type: all, argv: ['forge-explicit-fixture-missing-executable']}
@@ -107,18 +122,15 @@ def main [] {
     let unavailable = run_check unavailable run {type: all}
     let missing_detail = invoke_ok check_detail {run_id: $unavailable.id}
     assert equal $missing_detail.command.outcome.type launch_failed
-    let start = invoke_ok check_run {check: wait, operation: run, select: {type: all}}
+    let run_id = check_start {check: wait, operation: run, select: {type: all}}
     let ready_by = (date now) + 10sec
-    loop {
-      let snapshot = host_request session.active.check.status {run_id: $start.run_id}
-      let check = $snapshot.commands | where selected == true | first
-      if ($check.stdout | path exists) and ((open --raw $check.stdout) | str contains started) { break }
+    while not ($workspace | path join fixture-ready | path exists) {
       if (date now) >= $ready_by { error make {msg: 'Command did not publish its readiness line'} }
       sleep 20ms
     }
-    invoke_ok check_cancel {run_id: $start.run_id} | ignore
-    host_request session.active.check.status {run_id: $start.run_id, wait_for_completion: true} | ignore
-    let cancelled = invoke_ok check_detail {run_id: $start.run_id}
+    invoke_ok check_cancel {run_id: $run_id} | ignore
+    host_request session.active.check.status {run_id: $run_id, wait_for_completion: true} | ignore
+    let cancelled = invoke_ok check_detail {run_id: $run_id}
     assert equal $cancelled.command.outcome.type cancelled
     assert ($cancelled.text | str contains started)
     host_request session.active.configure {tool_timeout: {amount: 3, unit: s}} | ignore

@@ -43,13 +43,13 @@ impl Host {
             .request(
                 1,
                 "host.initialize",
-                json!({"protocol_version": forge_protocol::WIRE_VERSION,
+                json!({"protocol_version": forge::WIRE_VERSION,
                     "recovery_directory":recovery_directory}),
             )
             .await;
         assert_eq!(
             response["result"]["protocol_version"],
-            forge_protocol::WIRE_VERSION,
+            forge::WIRE_VERSION,
             "{response}"
         );
         host
@@ -311,9 +311,16 @@ async fn reopening_a_large_thought_loads_all_tool_calls_when_expanded() {
             if expand { expected.as_slice() } else { &[] }
         );
     }
-    let sync = host.request_for(session, 12, "session.active.document", json!({
-        "operation":"sync", "document":"large-thought", "revision":snapshot.revision
-    })).await;
+    let sync = host
+        .request_for(
+            session,
+            12,
+            "session.active.document",
+            json!({
+                "operation":"sync", "document":"large-thought", "revision":snapshot.revision
+            }),
+        )
+        .await;
     assert_eq!(sync["result"]["patch"], json!([]));
     host.stop().await;
 }

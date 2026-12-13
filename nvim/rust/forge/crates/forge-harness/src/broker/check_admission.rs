@@ -628,10 +628,13 @@ mod tests {
                 }}}]}),
             )?,
         )?;
-        let mut broker = HarnessBroker::initialize(serde_json::from_value(json!({
-            "workspace":workspace.path(),"data_root":data.path(),"client_id":"disabled-checks",
-            "provider":{"kind":"mock","command":[]}
-        }))?)?;
+        let mut broker = HarnessBroker::initialize(
+            forge_provider_fixtures::catalog(),
+            serde_json::from_value(json!({
+                "workspace":workspace.path(),"data_root":data.path(),"client_id":"disabled-checks",
+                "provider":{"kind":"mock","command":[]}
+            }))?,
+        )?;
         let mut exchange =
             super::super::test::completed_interaction("read-only", &broker.session.id, Vec::new());
         {

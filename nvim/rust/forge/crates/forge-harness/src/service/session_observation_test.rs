@@ -1,5 +1,6 @@
 use super::*;
 use crate::provider::ScopeOwner;
+use crate::provider::test_support::ready_binding;
 use crate::provider::{Compaction, CompactionResult, CompactionState, EventScope, ThreadOwner};
 use forge_provider_api::provider::Provider as _;
 
@@ -14,7 +15,9 @@ struct ForegroundObservationLoss {
 
 fn observation_descriptor() -> forge_provider_api::ProviderDescriptor {
     forge_provider_api::ProviderDescriptor {
-        kind: forge_providers::registry::nonselectable_id().expect("mock fixture identity"),
+        kind: forge_provider_fixtures::catalog()
+            .nonselectable_id()
+            .expect("mock fixture identity"),
         label: "session observation fixture".into(),
         capability: Default::default(),
     }
@@ -170,10 +173,13 @@ async fn accepted_observation_loss_publishes_failed_timeline_and_collects_input_
 
     let fixture = tempfile::tempdir()?;
     std::fs::write(fixture.path().join(".forge.json"), r#"{"checks":{}}"#)?;
-    let mut broker = HarnessBroker::initialize(serde_json::from_value(json!({
-        "workspace":fixture.path(), "data_root":fixture.path().join("data"),
-        "client_id":"accepted-observation-loss", "provider":{"kind":"mock","command":[]},
-    }))?)?;
+    let mut broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        serde_json::from_value(json!({
+            "workspace":fixture.path(), "data_root":fixture.path().join("data"),
+            "client_id":"accepted-observation-loss", "provider":{"kind":"mock","command":[]},
+        }))?,
+    )?;
     let session_id = broker.snapshot()?.session.id.clone();
     let foreground = Arc::new(ForegroundObservationLoss::default());
     let owner = ThreadOwner::root(&session_id);
@@ -189,7 +195,7 @@ async fn accepted_observation_loss_publishes_failed_timeline_and_collects_input_
     let controller = SessionController::new(broker).await?;
     let execution_registry = controller.broker.lock().await.execution_registry();
     let engine = execution_registry.owner(owner.clone()).await?;
-    controller.trace.configure(crate::trace::LogLevel::Trace)?;
+    controller.trace.configure(forge_trace::LogLevel::Trace)?;
     let (sink, mut output) = forge_protocol::outbound::channel();
     let delivered = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let observed = delivered.clone();
@@ -394,10 +400,13 @@ async fn accepted_observation_loss_publishes_failed_timeline_and_collects_input_
 #[tokio::test]
 async fn session_observation_intake_does_not_block_on_foreground_broker() -> Result<()> {
     let fixture = tempfile::tempdir()?;
-    let mut broker = HarnessBroker::initialize(serde_json::from_value(json!({
-        "workspace":fixture.path(), "data_root":fixture.path().join("data"),
-        "client_id":"observation-fixture", "provider":{"kind":"mock","command":[]},
-    }))?)?;
+    let mut broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        serde_json::from_value(json!({
+            "workspace":fixture.path(), "data_root":fixture.path().join("data"),
+            "client_id":"observation-fixture", "provider":{"kind":"mock","command":[]},
+        }))?,
+    )?;
     let session_id = broker.snapshot()?.session.id.clone();
     let owner = ThreadOwner::root(&session_id);
     let scope = EventScope::SessionOperation {
@@ -582,10 +591,13 @@ async fn stop_from_idle_keeps_the_background_terminal_binding() -> Result<()> {
 
     let fixture = tempfile::tempdir()?;
     crate::checks::configure_fixture(fixture.path());
-    let mut broker = HarnessBroker::initialize(serde_json::from_value(json!({
-        "workspace":fixture.path(), "data_root":fixture.path().join("data"),
-        "client_id":"stop-terminal", "provider":{"kind":"mock","command":[]},
-    }))?)?;
+    let mut broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        serde_json::from_value(json!({
+            "workspace":fixture.path(), "data_root":fixture.path().join("data"),
+            "client_id":"stop-terminal", "provider":{"kind":"mock","command":[]},
+        }))?,
+    )?;
     let session = broker.snapshot()?.session.id;
     let owner = ThreadOwner::root(&session);
     let native = observation_provider(None);
@@ -605,9 +617,7 @@ async fn stop_from_idle_keeps_the_background_terminal_binding() -> Result<()> {
     });
     controller.attach_session_events(&sink).await?;
     open_root_binding_through_first_prompt(&controller, &native, &owner, &sink).await?;
-    let old_binding = provider
-        .ready_binding(&owner)
-        .context("root binding was not opened")?;
+    let old_binding = ready_binding(&provider, &owner).context("root binding was not opened")?;
     let native_events = native.event_sink(&owner).await?;
     native_events
         .send_wait(forge_provider_api::AdapterActivity::Thread {
@@ -652,7 +662,10 @@ async fn stop_from_idle_keeps_the_background_terminal_binding() -> Result<()> {
         result.outcome,
         CommandOutcome::Cancelled(CancellationOutcome::NoWork)
     ));
-    assert_eq!(provider.ready_binding(&owner).as_ref(), Some(&old_binding));
+    assert_eq!(
+        ready_binding(&provider, &owner).as_ref(),
+        Some(&old_binding)
+    );
     let barrier = "Idle Stop kept the observation stream open";
     native_events
         .send_wait(session_test_diagnostic(barrier))
@@ -693,10 +706,13 @@ async fn shutdown_drains_background_terminal_evidence_before_releasing_lease() -
     let fixture = tempfile::tempdir()?;
     crate::checks::configure_fixture(fixture.path());
     let data_root = fixture.path().join("data");
-    let mut broker = HarnessBroker::initialize(serde_json::from_value(json!({
-        "workspace":fixture.path(), "data_root":data_root,
-        "client_id":"shutdown-observation-fixture", "provider":{"kind":"mock","command":[]},
-    }))?)?;
+    let mut broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        serde_json::from_value(json!({
+            "workspace":fixture.path(), "data_root":data_root,
+            "client_id":"shutdown-observation-fixture", "provider":{"kind":"mock","command":[]},
+        }))?,
+    )?;
     let session_id = broker.snapshot()?.session.id.clone();
     let recorded = Arc::new(std::sync::Mutex::new(None));
     let capture = recorded.clone();
@@ -902,10 +918,13 @@ impl BackgroundTerminalFixture {
 
         let workspace = tempfile::tempdir()?;
         crate::checks::configure_fixture(workspace.path());
-        let mut broker = HarnessBroker::initialize(serde_json::from_value(json!({
-            "workspace": workspace.path(), "data_root": workspace.path().join("data"),
-            "client_id": "background-retention", "provider": {"kind":"mock","command":[]},
-        }))?)?;
+        let mut broker = HarnessBroker::initialize(
+            forge_provider_fixtures::catalog(),
+            serde_json::from_value(json!({
+                "workspace": workspace.path(), "data_root": workspace.path().join("data"),
+                "client_id": "background-retention", "provider": {"kind":"mock","command":[]},
+            }))?,
+        )?;
         let first = Arc::new(AtomicBool::new(true));
         let finish_first_turn = Arc::new(Notify::new());
         let release = finish_first_turn.clone();

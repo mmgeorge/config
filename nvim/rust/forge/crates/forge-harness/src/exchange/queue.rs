@@ -52,7 +52,7 @@ impl CommandQueue {
     pub(super) fn lose_observation(
         &mut self,
         command: &mut QueuedCommand,
-        trace: &crate::trace::TraceStore,
+        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) {
@@ -86,7 +86,7 @@ impl CommandQueue {
     /// Fence admission and terminate pending observers when committed output cannot be retained.
     pub(super) fn retention_failed(
         &mut self,
-        trace: &crate::trace::TraceStore,
+        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) {
@@ -170,7 +170,7 @@ impl CommandQueue {
         &mut self,
         admission: CommandAdmission,
         active: Option<&mut QueuedCommand>,
-        trace: &crate::trace::TraceStore,
+        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) {
@@ -298,7 +298,7 @@ impl CommandQueue {
     pub(super) fn start(
         &mut self,
         selected_stop: Option<&CommandId>,
-        trace: &crate::trace::TraceStore,
+        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) -> Option<QueuedCommand> {
@@ -346,7 +346,7 @@ impl CommandQueue {
         &mut self,
         command: QueuedCommand,
         outcome: Result<super::command::CommandOutcome, super::command::CommandFailure>,
-        trace: &crate::trace::TraceStore,
+        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) {
@@ -377,7 +377,7 @@ impl CommandQueue {
         &mut self,
         mut command: QueuedCommand,
         record: CommandRecord,
-        trace: &crate::trace::TraceStore,
+        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) {
@@ -398,7 +398,7 @@ impl CommandQueue {
     fn publish_completion(
         &self,
         record: &CommandRecord,
-        trace: &crate::trace::TraceStore,
+        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) {
@@ -418,7 +418,7 @@ impl CommandQueue {
         &mut self,
         command: QueuedCommand,
         error: CommandJournalError,
-        trace: &crate::trace::TraceStore,
+        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) {
@@ -442,7 +442,7 @@ impl CommandQueue {
     }
 
     /// Preserve durable queued intent and release waiters while the host shuts down.
-    pub(super) fn close(&mut self, trace: &crate::trace::TraceStore, session: &str, step: u64) {
+    pub(super) fn close(&mut self, trace: &forge_trace::TraceStore, session: &str, step: u64) {
         if matches!(
             *self.availability.borrow(),
             QueueAvailability::StorageUnavailable
@@ -520,7 +520,7 @@ impl CommandQueue {
     fn fail_pending(
         &mut self,
         error: ExecuteCommandError,
-        trace: &crate::trace::TraceStore,
+        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) {
@@ -549,7 +549,7 @@ impl QueuedCommand {
     fn lose_observation(
         &mut self,
         journal: &mut CommandJournal,
-        trace: &crate::trace::TraceStore,
+        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) -> Result<(), CommandJournalError> {
@@ -580,7 +580,7 @@ impl QueuedCommand {
         self,
         journal: &mut CommandJournal,
         record: CommandRecord,
-        trace: &crate::trace::TraceStore,
+        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) -> Result<(), CommandJournalError> {
@@ -618,7 +618,7 @@ impl QueuedCommand {
     fn fail_observers(
         self,
         error: ExecuteCommandError,
-        trace: &crate::trace::TraceStore,
+        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) {
@@ -647,7 +647,7 @@ struct CommandResponseLog<'scope> {
     /// Immutable identity received from the caller.
     id: &'scope CommandId,
     /// Session trace retaining structured completion/response observations.
-    trace: &'scope crate::trace::TraceStore,
+    trace: &'scope forge_trace::TraceStore,
     /// Session containing the command's identity and FIFO sequence.
     session: &'scope str,
     /// Owner update step consuming or resolving this observer.
@@ -719,8 +719,8 @@ mod tests {
 
         let root = tempfile::tempdir()?;
         super::super::core_log::persist_test_session(root.path(), "session")?;
-        let trace = crate::trace::TraceStore::open(root.path())?;
-        trace.configure(crate::trace::LogLevel::None)?;
+        let trace = crate::trace::open(root.path())?;
+        trace.configure(forge_trace::LogLevel::None)?;
         let mut queue = CommandQueue::open(root.path(), "session")?;
         let (reply, response) = oneshot::channel();
         let stop = request("stop");

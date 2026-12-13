@@ -1,14 +1,11 @@
 //! Harness approval presentation and policy-choice records.
 //!
 //! Native adapters translate permission requests into semantic targets and receive only the
-//! normalized `PermissionResponse`. Titles, offered rule choices, command focus ranges, syntax
-//! highlights, deadlines, and resolution provenance are Harness presentation and policy state,
-//! so they live here rather than in the provider API.
+//! normalized `PermissionResponse`. Titles, offered rule choices, and resolution provenance
+//! belong to host policy. The exchange retains the command ranges and deadlines shown to users.
 use crate::permissions::directory::DirectoryGrant;
 use crate::session::{InputDeadline, ResolutionSource};
-use forge_shell::shell::{CommandHighlight, CommandShell};
 use serde::{Deserialize, Serialize};
-use std::ops::Range;
 
 /// Record the host decision selected for one approval item.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -71,18 +68,7 @@ pub struct ApprovalItem {
     pub choice_list: Vec<ApprovalChoice>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-/// Preserves command context and source coordinates for formatting and scoped approval markers.
-pub struct ApprovalCommand {
-    /// Retains the complete script payload with shell launchers removed for presentation.
-    pub source: String,
-    /// Selects the language of the retained source.
-    pub shell: CommandShell,
-    /// Locates only executable occurrences covered by this item's choices.
-    pub focus_range_list: Vec<Range<usize>>,
-    /// Colors the original source independently of its approval markers.
-    pub highlight_list: Vec<CommandHighlight>,
-}
+pub use forge_exchange::approval::ApprovalCommand;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 /// An explicit choice for one item in a pending approval request.

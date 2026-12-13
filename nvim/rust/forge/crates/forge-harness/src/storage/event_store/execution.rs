@@ -146,15 +146,9 @@ pub(in crate::storage) fn commit_terminal(
     );
 
     // Commit the owned terminal facts before the caller publishes this transition.
-    connection.execute(
-        "UPDATE turn SET estimated_model_active_ms = ?2, native_model_active_ms = ?3 WHERE id = ?1",
-        rusqlite::params![
-            super::admission::row_id(owner.turn_id)?,
-            terminal.estimated_model_active_ms,
-            terminal.native_model_active_ms,
-        ],
-    )?;
-    owner.retain_terminal_notice(connection, completed_at_ms, &finish)?;
+
+    forge_harness_storage::turn::metadata::record_model_activity(connection, owner, terminal)?;
+    super::turn::retain_terminal_notice(owner, connection, completed_at_ms, &finish)?;
     usage::commit_completion(connection, owner, terminal)?;
     for edit in turn.streaming_messages() {
         MessageOwner {
@@ -169,6 +163,7 @@ pub(in crate::storage) fn commit_terminal(
             "terminal tool changed its turn owner"
         );
         ToolOwner {
+            display: super::tool::DISPLAY,
             turn: owner,
             item_id: edit.call.item_id.as_str(),
         }
@@ -181,6 +176,7 @@ pub(in crate::storage) fn commit_terminal(
         compaction::settle_running(
             connection,
             compaction::Scope {
+                capture: compaction::capture,
                 session_id: owner.session_id,
                 exchange_id: Some(owner.exchange_id),
                 turn_id: Some(owner.turn_id),
@@ -190,17 +186,8 @@ pub(in crate::storage) fn commit_terminal(
             edit.completed_at_ms,
         )?;
     }
-    let changed = connection.execute(
-        "UPDATE exchange SET observed_elapsed_ms = max(observed_elapsed_ms, ?3)
-         WHERE session_id = ?1 AND id = ?2",
-        rusqlite::params![
-            owner.session_id,
-            super::admission::row_id(owner.exchange_id)?,
-            i64::try_from(terminal.elapsed_ms)?,
-        ],
-    )?;
-    ensure!(changed == 1, "native completion lost its owning exchange");
-    super::admission::row_id(owner.turn_id)
+
+    forge_harness_storage::turn::metadata::close_elapsed(connection, owner, terminal)
 }
 
 impl SqliteStore {
@@ -324,6 +311,7 @@ fn commit_retained_terminal(
             "late terminal tool changed its turn owner"
         );
         ToolOwner {
+            display: super::tool::DISPLAY,
             turn: owner,
             item_id: edit.call.item_id.as_str(),
         }

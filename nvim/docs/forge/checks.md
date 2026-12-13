@@ -172,6 +172,20 @@ case-sensitive literal substrings of fully qualified Rust test names. Its filter
 does not match source paths or interpret the string as a regex. Missing exact
 IDs or a filter matching no eligible cases fail before tests start.
 
+By default, Cargo builds workspace tests for every selection. To build just
+the owning package for a package or exact case selection, add the following
+to the workspace root `Cargo.toml`. A selection containing only library
+cases also skips integration targets. Name filters and IDs spanning multiple
+packages still build the workspace. The builtin requests workspace features
+for focused runs. This requires Cargo’s `unstable.feature-unification` setting
+on nightly. On toolchains that ignore the resolver setting, enable package
+selection only if the package and workspace have equivalent test features.
+
+```toml
+[workspace.metadata.forge]
+package-scoped-nextest = true
+```
+
 ```json
 {"check":"rust-test","operation":"run","select":{"type":"case","ids":["forge-harness checks::owner::tests::queued_fix_preserves_start_order"]}}
 ```

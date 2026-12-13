@@ -10,11 +10,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use forge_diff::{
-    edit::{EditDirection, EditSelection},
-    raw::{RawDiff, RawHunkId, compute_hunks, patch_body},
-    source::SourcePair,
-};
+use forge_diff::edit::{EditDirection, EditSelection};
+use forge_diff::raw::{RawDiff, RawHunkId, compute_hunks, patch_body};
+use forge_syntax::source::SourcePair;
 use tokio::sync::oneshot;
 
 use crate::{

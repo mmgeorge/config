@@ -6,7 +6,7 @@ Optional output fields are null unless a `skip_serializing_if` attribute omits t
 
 ## StatusSnapshot
 
-Source: [nvim/rust/forge/crates/forge-status/src/protocol.rs](../../../rust/forge/crates/forge-status/src/protocol.rs).
+Source: [nvim/rust/forge/crates/forge-git-status/src/protocol.rs](../../../rust/forge/crates/forge-git-status/src/protocol.rs).
 
 ```rust
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -15,7 +15,7 @@ pub struct StatusSnapshot {
     pub document: DocumentId,
     pub revision: DocumentRevision,
     pub view: StatusView,
-    pub diff_view: forge_diff::view::DiffViewOptions,
+    pub diff_view: forge_diff_view::view::DiffViewOptions,
     pub head: StatusHead,
     pub context: Option<StatusContext>,
     pub section: Vec<StatusSectionRecord>,
@@ -26,7 +26,7 @@ pub struct StatusSnapshot {
 
 ## StatusView
 
-Source: [nvim/rust/forge/crates/forge-status/src/protocol.rs](../../../rust/forge/crates/forge-status/src/protocol.rs).
+Source: [nvim/rust/forge/crates/forge-git-status/src/protocol.rs](../../../rust/forge/crates/forge-git-status/src/protocol.rs).
 
 ```rust
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -46,7 +46,7 @@ pub enum StatusView {
 
 ## StatusHead
 
-Source: [nvim/rust/forge/crates/forge-status/src/protocol.rs](../../../rust/forge/crates/forge-status/src/protocol.rs).
+Source: [nvim/rust/forge/crates/forge-git-status/src/protocol.rs](../../../rust/forge/crates/forge-git-status/src/protocol.rs).
 
 ```rust
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -59,7 +59,7 @@ pub struct StatusHead {
 
 ## StatusSectionRecord
 
-Source: [nvim/rust/forge/crates/forge-status/src/protocol.rs](../../../rust/forge/crates/forge-status/src/protocol.rs).
+Source: [nvim/rust/forge/crates/forge-git-status/src/protocol.rs](../../../rust/forge/crates/forge-git-status/src/protocol.rs).
 
 ```rust
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -71,7 +71,7 @@ pub struct StatusSectionRecord {
 
 ## StatusFile
 
-Source: [nvim/rust/forge/crates/forge-status/src/protocol.rs](../../../rust/forge/crates/forge-status/src/protocol.rs).
+Source: [nvim/rust/forge/crates/forge-git-status/src/protocol.rs](../../../rust/forge/crates/forge-git-status/src/protocol.rs).
 
 ```rust
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -91,7 +91,7 @@ pub struct StatusFile {
 
 ## StatusStatistics
 
-Source: [nvim/rust/forge/crates/forge-status/src/protocol.rs](../../../rust/forge/crates/forge-status/src/protocol.rs).
+Source: [nvim/rust/forge/crates/forge-git-status/src/protocol.rs](../../../rust/forge/crates/forge-git-status/src/protocol.rs).
 
 ```rust
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -104,7 +104,7 @@ pub enum StatusStatistics {
 
 ## StatusDelta
 
-Source: [nvim/rust/forge/crates/forge-status/src/protocol.rs](../../../rust/forge/crates/forge-status/src/protocol.rs).
+Source: [nvim/rust/forge/crates/forge-git-status/src/protocol.rs](../../../rust/forge/crates/forge-git-status/src/protocol.rs).
 
 `section_edit` splices use zero-based file offsets within the named section at
 `base`. Each splice removes `removed` members at `start` and inserts `file` in
@@ -123,7 +123,7 @@ cached counts, bodies or demand results to the new handle.
 /// Contiguous inventory change. Body revisions advance independently of this revision.
 pub struct StatusDelta {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub diff_view: Option<forge_diff::view::DiffViewOptions>,
+    pub diff_view: Option<forge_diff_view::view::DiffViewOptions>,
     pub document: DocumentId,
     pub base: DocumentRevision,
     pub next: DocumentRevision,
@@ -144,7 +144,7 @@ pub struct StatusDelta {
 
 ## StatusInput
 
-Source: [nvim/rust/forge/crates/forge-status/src/protocol.rs](../../../rust/forge/crates/forge-status/src/protocol.rs).
+Source: [nvim/rust/forge/crates/forge-git-status/src/protocol.rs](../../../rust/forge/crates/forge-git-status/src/protocol.rs).
 
 A caller subscribed to `status.update` can set `accepted_via_event: true` on
 the `input` request. For a published prediction the reply contains
@@ -168,7 +168,7 @@ pub struct StatusInput {
 
 ## StatusLocation
 
-Source: [nvim/rust/forge/crates/forge-status/src/protocol.rs](../../../rust/forge/crates/forge-status/src/protocol.rs).
+Source: [nvim/rust/forge/crates/forge-git-status/src/protocol.rs](../../../rust/forge/crates/forge-git-status/src/protocol.rs).
 
 ```rust
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -200,7 +200,7 @@ pub enum StatusLocation {
 
 ## StatusSelection
 
-Source: [nvim/rust/forge/crates/forge-status/src/protocol.rs](../../../rust/forge/crates/forge-status/src/protocol.rs).
+Source: [nvim/rust/forge/crates/forge-git-status/src/protocol.rs](../../../rust/forge/crates/forge-git-status/src/protocol.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize)]
@@ -212,13 +212,13 @@ pub struct StatusSelection {
 
 ## SourceOpen
 
-Source: [nvim/rust/forge/crates/forge-status/src/source_document.rs](../../../rust/forge/crates/forge-status/src/source_document.rs).
+Source: [nvim/rust/forge/crates/forge-source-view/src/source_document.rs](../../../rust/forge/crates/forge-source-view/src/source_document.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
 pub struct SourceOpen {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub diff_view: Option<forge_diff::view::DiffViewOptions>,
+    pub diff_view: Option<forge_diff_view::view::DiffViewOptions>,
     pub snapshot: BufferSnapshot,
     pub state: BodyState,
     pub more: bool,
@@ -232,13 +232,13 @@ pub struct SourceOpen {
 
 ## SourceDelivery
 
-Source: [nvim/rust/forge/crates/forge-status/src/source_document.rs](../../../rust/forge/crates/forge-status/src/source_document.rs).
+Source: [nvim/rust/forge/crates/forge-source-view/src/source_document.rs](../../../rust/forge/crates/forge-source-view/src/source_document.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
 pub struct SourceDelivery {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub diff_view: Option<forge_diff::view::DiffViewOptions>,
+    pub diff_view: Option<forge_diff_view::view::DiffViewOptions>,
     pub patch: Option<BufferPatch>,
     pub state: BodyState,
     pub more: bool,
@@ -249,7 +249,7 @@ pub struct SourceDelivery {
 
 Source recovery returns its snapshot, committed controls, and continuation state
 from the same document revision. Non-diff source documents omit `diff_view`.
-Source: [source_document.rs](../../../rust/forge/crates/forge-status/src/source_document.rs).
+Source: [source_document.rs](../../../rust/forge/crates/forge-source-view/src/source_document.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
@@ -257,14 +257,14 @@ pub struct SourceSnapshot {
     #[serde(flatten)]
     pub snapshot: BufferSnapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub diff_view: Option<forge_diff::view::DiffViewOptions>,
+    pub diff_view: Option<forge_diff_view::view::DiffViewOptions>,
     pub more: bool,
 }
 ```
 
 ## BodyState
 
-Source: [nvim/rust/forge/crates/forge-status/src/service.rs](../../../rust/forge/crates/forge-status/src/service.rs).
+Source: [nvim/rust/forge/crates/forge-buffer/src/delivery.rs](../../../rust/forge/crates/forge-buffer/src/delivery.rs).
 
 ```rust
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -281,7 +281,7 @@ pub enum BodyState {
 
 ## BodyDelivery
 
-Source: [nvim/rust/forge/crates/forge-status/src/service.rs](../../../rust/forge/crates/forge-status/src/service.rs).
+Source: [nvim/rust/forge/crates/forge-git-status/src/service.rs](../../../rust/forge/crates/forge-git-status/src/service.rs).
 
 ```rust
 #[derive(Clone, Debug, Serialize)]
@@ -300,7 +300,7 @@ pub struct BodyDelivery {
 
 ## StatusOpenTarget
 
-Source: [nvim/rust/forge/crates/forge-status/src/service.rs](../../../rust/forge/crates/forge-status/src/service.rs).
+Source: [nvim/rust/forge/crates/forge-git-status/src/service.rs](../../../rust/forge/crates/forge-git-status/src/service.rs).
 
 ```rust
 #[derive(Debug, Serialize)]
@@ -321,7 +321,7 @@ pub struct StatusOpenTarget {
 
 ## NavigationDelivery
 
-Source: [nvim/rust/forge/crates/forge-status/src/service.rs](../../../rust/forge/crates/forge-status/src/service.rs).
+Source: [nvim/rust/forge/crates/forge-git-status/src/service.rs](../../../rust/forge/crates/forge-git-status/src/service.rs).
 
 ```rust
 #[derive(Serialize)]
@@ -334,7 +334,7 @@ pub struct NavigationDelivery {
 
 ## NavigationEffect
 
-Source: [nvim/rust/forge/crates/forge-status/src/service.rs](../../../rust/forge/crates/forge-status/src/service.rs).
+Source: [nvim/rust/forge/crates/forge-git-status/src/service.rs](../../../rust/forge/crates/forge-git-status/src/service.rs).
 
 ```rust
 #[derive(Serialize)]
@@ -351,7 +351,7 @@ pub struct NavigationEffect {
 
 ## ContextAction
 
-Source: [nvim/rust/forge/crates/forge-status/src/context.rs](../../../rust/forge/crates/forge-status/src/context.rs).
+Source: [nvim/rust/forge/crates/forge-git-status/src/context.rs](../../../rust/forge/crates/forge-git-status/src/context.rs).
 
 ```rust
 #[derive(Clone, Debug, Serialize)]
@@ -478,7 +478,7 @@ Source: [nvim/rust/forge/src/router/walkthrough_routes.rs](../../../rust/forge/s
 #[derive(Serialize)]
 struct WalkthroughSource {
     #[serde(flatten)]
-    source: forge_status::source_document::SourceOpen,
+    source: forge_source_view::source_document::SourceOpen,
     annotation: forge_buffer::patch::BufferSnapshot,
     source_row: usize,
     stale: bool,

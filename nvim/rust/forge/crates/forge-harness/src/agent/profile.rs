@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use forge_providers::registry;
+use forge_provider_api::registry::ProviderCatalog;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -171,6 +171,7 @@ enum ProfileMode {
 
 /// Discover Rulesync Markdown definitions and overlay per-source settings.
 pub struct AgentProfileStore {
+    providers: ProviderCatalog,
     data_root: PathBuf,
     workspace: PathBuf,
     root_provider: ProviderId,
@@ -198,8 +199,14 @@ struct ModeUpdate {
 
 impl AgentProfileStore {
     /// Bind catalog discovery to a workspace and its current root provider.
-    pub fn new(data_root: PathBuf, workspace: PathBuf, root_provider: ProviderId) -> Self {
+    pub fn new(
+        providers: ProviderCatalog,
+        data_root: PathBuf,
+        workspace: PathBuf,
+        root_provider: ProviderId,
+    ) -> Self {
         Self {
+            providers,
             data_root,
             workspace,
             root_provider,
@@ -210,7 +217,10 @@ impl AgentProfileStore {
         match mode {
             ProfileMode::Global => format!("subagent:{id}:{field}"),
             ProfileMode::Provider => {
-                format!("subagent-provider:{}:{id}:{field}", self.root_provider.as_str())
+                format!(
+                    "subagent-provider:{}:{id}:{field}",
+                    self.root_provider.as_str()
+                )
             }
         }
     }
@@ -288,7 +298,8 @@ impl AgentProfileStore {
                     history_overridden: false,
                     provider_choices: std::iter::once(INHERIT.into())
                         .chain(
-                            registry::descriptors()
+                            self.providers
+                                .descriptors()
                                 .into_iter()
                                 .filter(|registration| registration.selectable)
                                 .map(|registration| registration.id.to_string()),
@@ -363,13 +374,15 @@ impl AgentProfileStore {
             scope == Scope::User
         )));
         let mut provider_choices = vec![DEFAULT.into(), INHERIT.into()];
-        let mut default_provider = matches_target(&metadata, &self.root_provider)?
+        let mut default_provider = matches_target(self.providers, &metadata, &self.root_provider)?
             .then(|| self.root_provider.to_string());
-        for registration in registry::descriptors() {
+        for registration in self.providers.descriptors() {
             if !registration.selectable {
                 continue;
             }
-            if default_provider.is_none() && matches_target(&metadata, &registration.id)? {
+            if default_provider.is_none()
+                && matches_target(self.providers, &metadata, &registration.id)?
+            {
                 default_provider = Some(registration.id.to_string());
             }
             provider_choices.push(registration.id.to_string());
@@ -408,26 +421,23 @@ impl AgentProfileStore {
         mode: ProfileMode,
         mut source: Source,
     ) -> Result<Source> {
-        if let Some(provider) = preferences::host_get_on::<String>(
-            settings,
-            &self.key(mode, &source.id, "provider"),
-        )?
-        .filter(|provider| source.provider_choices.contains(provider))
+        if let Some(provider) =
+            preferences::host_get_on::<String>(settings, &self.key(mode, &source.id, "provider"))?
+                .filter(|provider| source.provider_choices.contains(provider))
         {
             source.provider = provider;
         }
         source.effective_provider = match source.provider.as_str() {
             INHERIT => self.root_provider.clone(),
             DEFAULT => match &source.default_provider {
-                Some(provider) => registry::select(provider)?,
+                Some(provider) => self.providers.select(provider)?,
                 None => self.root_provider.clone(),
             },
-            provider => registry::select(provider)?,
+            provider => self.providers.select(provider)?,
         };
-        if let Some(history) = preferences::host_get_on(
-            settings,
-            &self.key(mode, &source.id, "history"),
-        )? {
+        if let Some(history) =
+            preferences::host_get_on(settings, &self.key(mode, &source.id, "history"))?
+        {
             source.history = history;
             source.history_overridden = true;
         }
@@ -436,11 +446,9 @@ impl AgentProfileStore {
         } else {
             None
         };
-        source.enabled = !preferences::host_get_on::<bool>(
-            settings,
-            &self.key(mode, &source.id, "disabled"),
-        )?
-        .unwrap_or(false);
+        source.enabled =
+            !preferences::host_get_on::<bool>(settings, &self.key(mode, &source.id, "disabled"))?
+                .unwrap_or(false);
         Ok(source)
     }
 
@@ -497,7 +505,11 @@ impl AgentProfileStore {
 
     /// Recheck the current authority without changing the captured model or history.
     pub(super) fn enabled_access(&self, name: &str) -> Result<AgentProfileAccess> {
-        Ok(self.enabled_definition(Some(name))?.metadata.forge.write_access)
+        Ok(self
+            .enabled_definition(Some(name))?
+            .metadata
+            .forge
+            .write_access)
     }
 
     /// Resolve the selected definition and its provider defaults for a new child.
@@ -510,7 +522,9 @@ impl AgentProfileStore {
             _ if inherit_model => ModelSettings::default(),
             Some(settings) => settings,
             None => {
-                let target = registry::resolve(&provider)?
+                let target = self
+                    .providers
+                    .resolve(&provider)?
                     .capability
                     .integration
                     .resource_target;
@@ -566,7 +580,8 @@ impl AgentProfileStore {
         if params.get("history").is_some() || params.get("reset_history").is_some() {
             // Count supplied keys before serde turns an explicit null into None.
             ensure!(
-                params.get("mode").is_some() && params.as_object().is_some_and(|fields| fields.len() == 3),
+                params.get("mode").is_some()
+                    && params.as_object().is_some_and(|fields| fields.len() == 3),
                 "save one history setting with the current subagent profile scope"
             );
         }
@@ -590,7 +605,14 @@ impl AgentProfileStore {
             .into_iter()
             .find(|source| source.id == id)
             .context("subagent definition is no longer available")?;
-        match (enabled, provider, model_provider, model_override, history, reset_history) {
+        match (
+            enabled,
+            provider,
+            model_provider,
+            model_override,
+            history,
+            reset_history,
+        ) {
             (None, None, None, None, Some(history), None) => {
                 preferences::host_set(&self.data_root, &self.key(mode, &id, "history"), &history)?;
             }
@@ -623,7 +645,7 @@ impl AgentProfileStore {
                     "model overrides require a specific provider, not {}",
                     source.provider
                 );
-                let provider = registry::select(&provider)?;
+                let provider = self.providers.select(&provider)?;
                 ensure!(
                     provider.as_str() == source.provider,
                     "the agent provider changed before the model was saved"
@@ -662,8 +684,13 @@ fn is_specific(provider: &str) -> bool {
     provider != INHERIT && provider != DEFAULT
 }
 
-fn matches_target(metadata: &Metadata, provider: &ProviderId) -> Result<bool> {
-    let target = registry::resolve(provider)?
+fn matches_target(
+    providers: ProviderCatalog,
+    metadata: &Metadata,
+    provider: &ProviderId,
+) -> Result<bool> {
+    let target = providers
+        .resolve(provider)?
         .capability
         .integration
         .resource_target;
@@ -708,7 +735,6 @@ fn default_profile(definitions: &[Definition]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::SettingsStore;
     use serde_json::json;
 
     #[test]
@@ -717,17 +743,39 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let directory = workspace.path().join(".rulesync/subagents");
         fs::create_dir_all(&directory)?;
-        fs::write(directory.join("audit.md"), "---\nname: audit\nforge:\n  history: fresh\n---\nReview.")?;
-        fs::write(directory.join("bad.md"), "---\nname: bad\nforge:\n  history: invalid\n---\nReview.")?;
+        fs::write(
+            directory.join("audit.md"),
+            "---\nname: audit\nforge:\n  history: fresh\n---\nReview.",
+        )?;
+        fs::write(
+            directory.join("bad.md"),
+            "---\nname: bad\nforge:\n  history: invalid\n---\nReview.",
+        )?;
         let open = |provider| -> Result<_> {
-            Ok(AgentProfileStore::new(data.path().into(), workspace.path().into(), registry::select(provider)?))
+            Ok(AgentProfileStore::new(
+                forge_provider_fixtures::catalog(),
+                data.path().into(),
+                workspace.path().into(),
+                forge_provider_fixtures::catalog().select(provider)?,
+            ))
         };
         let store = open("codex")?;
         let snapshot = store.snapshot()?;
         assert!(snapshot.error.is_some());
-        let id = &snapshot.sources.iter().find(|row| row.name == "audit").unwrap().id;
-        assert_eq!(store.resolve(Some("worker"))?.1.history, ProfileHistory::Fork);
-        assert_eq!(store.resolve(Some("audit"))?.1.history, ProfileHistory::Fresh);
+        let id = &snapshot
+            .sources
+            .iter()
+            .find(|row| row.name == "audit")
+            .unwrap()
+            .id;
+        assert_eq!(
+            store.resolve(Some("worker"))?.1.history,
+            ProfileHistory::Fork
+        );
+        assert_eq!(
+            store.resolve(Some("audit"))?.1.history,
+            ProfileHistory::Fresh
+        );
         assert!(store.save(json!({"id":id,"history":"fork"})).is_err());
         store.save(json!({"id":id,"mode":"global","history":"fork"}))?;
         store.save(json!({"id":id,"provider":"copilot"}))?;
@@ -735,18 +783,46 @@ mod tests {
         assert_eq!(profile.history, ProfileHistory::Fork);
         assert_eq!(profile.provider.as_str(), "copilot");
         store.save(json!({"set_mode":"provider"}))?;
-        assert_eq!(store.resolve(Some("audit"))?.1.history, ProfileHistory::Fresh);
+        assert_eq!(
+            store.resolve(Some("audit"))?.1.history,
+            ProfileHistory::Fresh
+        );
         assert!(store.save(json!({"id":id,"history":"fresh"})).is_err());
-        assert!(store.save(json!({"id":id,"mode":"provider","history":"invalid"})).is_err());
-        assert!(store.save(json!({"id":id,"mode":"provider","history":"fork","enabled":false})).is_err());
-        assert!(store.save(json!({"id":id,"mode":"provider","history":"fork","model_override":null})).is_err());
-        assert!(store.save(json!({"id":id,"mode":"provider","history":null,"reset_history":true})).is_err());
+        assert!(
+            store
+                .save(json!({"id":id,"mode":"provider","history":"invalid"}))
+                .is_err()
+        );
+        assert!(
+            store
+                .save(json!({"id":id,"mode":"provider","history":"fork","enabled":false}))
+                .is_err()
+        );
+        assert!(
+            store
+                .save(json!({"id":id,"mode":"provider","history":"fork","model_override":null}))
+                .is_err()
+        );
+        assert!(
+            store
+                .save(json!({"id":id,"mode":"provider","history":null,"reset_history":true}))
+                .is_err()
+        );
         store.save(json!({"id":id,"mode":"provider","history":"fork"}))?;
-        assert_eq!(open("claude")?.resolve(Some("audit"))?.1.history, ProfileHistory::Fresh);
+        assert_eq!(
+            open("claude")?.resolve(Some("audit"))?.1.history,
+            ProfileHistory::Fresh
+        );
         store.save(json!({"id":id,"mode":"provider","reset_history":true}))?;
-        assert_eq!(store.resolve(Some("audit"))?.1.history, ProfileHistory::Fresh);
+        assert_eq!(
+            store.resolve(Some("audit"))?.1.history,
+            ProfileHistory::Fresh
+        );
         store.save(json!({"set_mode":"global"}))?;
-        assert_eq!(store.resolve(Some("audit"))?.1.history, ProfileHistory::Fork);
+        assert_eq!(
+            store.resolve(Some("audit"))?.1.history,
+            ProfileHistory::Fork
+        );
         Ok(())
     }
 
@@ -756,9 +832,10 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let store = |provider| -> Result<_> {
             Ok(AgentProfileStore::new(
+                forge_provider_fixtures::catalog(),
                 data.path().into(),
                 workspace.path().into(),
-                registry::select(provider)?,
+                forge_provider_fixtures::catalog().select(provider)?,
             ))
         };
         let worker = "builtin:worker";
@@ -771,10 +848,15 @@ mod tests {
 
         codex.save(json!({"set_mode":"provider"}))?;
         assert_eq!(claude.snapshot()?.mode, ProfileMode::Provider);
-        assert_eq!(claude.resolve(Some("worker"))?.1.provider.as_str(), "claude");
+        assert_eq!(
+            claude.resolve(Some("worker"))?.1.provider.as_str(),
+            "claude"
+        );
         codex.save(json!({"id":worker,"mode":"provider","provider":"copilot"}))?;
-        codex.save(json!({"id":worker,"mode":"provider","model_provider":"copilot",
-            "model_override":{"model":"codex-choice"}}))?;
+        codex.save(
+            json!({"id":worker,"mode":"provider","model_provider":"copilot",
+            "model_override":{"model":"codex-choice"}}),
+        )?;
         let selection = store("codex")?.resolve(Some("worker"))?.1;
         assert_eq!(selection.provider.as_str(), "copilot");
         assert_eq!(selection.model, "codex-choice");
@@ -786,7 +868,11 @@ mod tests {
         assert_eq!(codex.snapshot()?.mode, ProfileMode::Global);
         assert_eq!(codex.resolve(Some("worker"))?.1.model, "shared");
         assert_eq!(claude.resolve(Some("worker"))?.1.model, "shared");
-        assert!(codex.save(json!({"id":worker,"mode":"provider","enabled":false})).is_err());
+        assert!(
+            codex
+                .save(json!({"id":worker,"mode":"provider","enabled":false}))
+                .is_err()
+        );
         Ok(())
     }
 
@@ -800,9 +886,10 @@ mod tests {
         let markdown = "---\nname: code-writer\ntargets: [codexcli]\ncodexcli:\n  model: codex-default\n---\nWrite code.\n";
         fs::write(&path, markdown)?;
         let store = AgentProfileStore::new(
+            forge_provider_fixtures::catalog(),
             data.path().into(),
             workspace.path().into(),
-            registry::select("copilot")?,
+            forge_provider_fixtures::catalog().select("copilot")?,
         );
         let snapshot = store.snapshot()?;
         let source = &snapshot.sources[0];
@@ -840,9 +927,10 @@ mod tests {
             "---\nname: helper\ncopilotcli:\n  model: file-model\n---\nHelp.\n",
         )?;
         let store = AgentProfileStore::new(
+            forge_provider_fixtures::catalog(),
             data.path().into(),
             workspace.path().into(),
-            registry::select("copilot")?,
+            forge_provider_fixtures::catalog().select("copilot")?,
         );
         let id = store.snapshot()?.sources[0].id.clone();
         let save_model = || {
@@ -880,7 +968,12 @@ mod tests {
         let data = tempfile::tempdir()?;
         let config = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
-        SettingsStore::open(data.path())?.configure_catalog(config.path())?;
+        // Seed only the global catalog. Profile resolution never opens session history.
+        let root = dunce::canonicalize(config.path())?;
+        preferences::open(data.path())?.execute(
+            "INSERT INTO setting_catalog (id, root) VALUES (1, ?1)",
+            [root.to_string_lossy().as_ref()],
+        )?;
         let user_dir = config.path().join("rulesync-global/.rulesync/subagents");
         let workspace_dir = workspace.path().join(".rulesync/subagents");
         fs::create_dir_all(&user_dir)?;
@@ -892,9 +985,13 @@ mod tests {
             workspace_dir.join("explore.md"),
             "---\nname: explore\n---\nWorkspace prompt\n",
         )?;
-        let copilot = registry::select("copilot")?;
-        let store =
-            AgentProfileStore::new(data.path().into(), workspace.path().into(), copilot.clone());
+        let copilot = forge_provider_fixtures::catalog().select("copilot")?;
+        let store = AgentProfileStore::new(
+            forge_provider_fixtures::catalog(),
+            data.path().into(),
+            workspace.path().into(),
+            copilot.clone(),
+        );
         let snapshot = store.snapshot()?;
         assert_eq!(snapshot.sources.len(), 4);
         assert_eq!(
@@ -914,7 +1011,12 @@ mod tests {
         store.save(json!({"id":user,"model_provider":"copilot","model_override":{
             "model":"chosen-model","effort":"high","context_window":"long_context","service_tier":"fast"
         }}))?;
-        let reopened = AgentProfileStore::new(data.path().into(), workspace.path().into(), copilot);
+        let reopened = AgentProfileStore::new(
+            forge_provider_fixtures::catalog(),
+            data.path().into(),
+            workspace.path().into(),
+            copilot,
+        );
         let profile = reopened.resolve(None)?.1;
         assert_eq!(profile.model, "chosen-model");
         assert_eq!(profile.reasoning_effort, "high");
@@ -955,9 +1057,10 @@ mod tests {
             "---\nname: worker\n---\nReplace the worker prompt.\n",
         )?;
         let profiles = AgentProfileStore::new(
+            forge_provider_fixtures::catalog(),
             data.path().into(),
             workspace.path().into(),
-            registry::select("codex")?,
+            forge_provider_fixtures::catalog().select("codex")?,
         );
         let snapshot = profiles.snapshot()?;
         assert!(snapshot.document.default_profile.is_none());
@@ -990,7 +1093,10 @@ mod tests {
         assert!(profiles.resolve(Some("plan-implementor")).is_err());
         let (name, profile) = profiles.resolve(Some("worker"))?;
         assert_eq!(name, "worker");
-        assert_eq!(profile.provider, registry::select("codex")?);
+        assert_eq!(
+            profile.provider,
+            forge_provider_fixtures::catalog().select("codex")?
+        );
         assert!(profile.inherit_model);
         assert_eq!(profile.write_access, AgentProfileAccess::Inherit);
         assert_eq!(profile.builtin, None);

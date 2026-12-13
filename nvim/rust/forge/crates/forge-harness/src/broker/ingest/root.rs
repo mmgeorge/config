@@ -14,7 +14,13 @@ impl HarnessBroker {
             return Ok(routed);
         }
         let previous_source_count = interaction.source_node_count();
-        let change = self.ingest_root(interaction, &observation, receipt, pending_message_ids, runtime.access_label)?;
+        let change = self.ingest_root(
+            interaction,
+            &observation,
+            receipt,
+            pending_message_ids,
+            runtime.access_label,
+        )?;
         if matches!(change, ExchangeChange::Terminal(_)) {
             self.record_automatic_compaction_source(interaction);
             if interaction.source_node_count() != previous_source_count {
@@ -25,7 +31,9 @@ impl HarnessBroker {
         }
         let notification = SessionUpdate::from_observation(&observation);
         if matches!(change, ExchangeChange::Unchanged) {
-            return Ok(notification.map_or(AppliedProviderEvent::None, AppliedProviderEvent::Update));
+            return Ok(
+                notification.map_or(AppliedProviderEvent::None, AppliedProviderEvent::Update)
+            );
         }
         if let HarnessEvent::Native { scope, event, .. } = &observation
             && let ProviderEvent::Item { item_id, event, .. } = event.as_ref()
@@ -36,7 +44,8 @@ impl HarnessBroker {
             self.record_discussion_model_usage(&interaction.id, usage);
         }
         if matches!(change, ExchangeChange::Started { .. }) {
-            self.context_growth.start_exchange_turn(interaction);
+            self.context_growth
+                .start_exchange_turn(&interaction.id, &interaction.turn);
         }
         let runtime_update = if let HarnessEvent::Native { scope, event, .. } = &observation
             && let ProviderEvent::Turn {
@@ -73,7 +82,9 @@ impl HarnessBroker {
         }
         let content = publication::publish_change(self, interaction, change, notification)?;
         Ok(match runtime_update {
-            Some(update) => AppliedProviderEvent::Effects(vec![AppliedProviderEvent::Update(update), content]),
+            Some(update) => {
+                AppliedProviderEvent::Effects(vec![AppliedProviderEvent::Update(update), content])
+            }
             None => content,
         })
     }
@@ -87,32 +98,40 @@ impl HarnessBroker {
         access_label: Option<&str>,
     ) -> Result<ExchangeChange> {
         let pending_checks = match observation {
-            HarnessEvent::Native { event, .. } => self.check_runner.pending_response_checks(interaction, event)?,
+            HarnessEvent::Native { event, .. } => self
+                .check_runner
+                .pending_response_checks(interaction, event)?,
             HarnessEvent::Host { .. } => Vec::new(),
         };
         let submission = if matches!(observation, HarnessEvent::Native { event, .. }
             if matches!(event.as_ref(), ProviderEvent::Turn { event: TurnEvent::Started(_), .. }))
         {
-            receipt.map(|id| self.submission_store.submission(id.as_str())).transpose()?
+            receipt
+                .map(|id| self.submission_store.submission(id.as_str()))
+                .transpose()?
         } else {
             None
         };
         let Some(invocation) = observation.scope().invocation() else {
             return Ok(ExchangeChange::Unchanged);
         };
-        ingest(interaction.edit(invocation)?, IngestionContext {
-            terminal_policy: self.terminal_policy(observation),
-            writer: &self.history_writer,
-            store: &mut self.store,
-            start: TurnStartInputs::Root {
-                submission: submission.as_deref(),
-                pending: &self.pending,
+        ingest(
+            interaction.edit(invocation)?,
+            IngestionContext {
+                terminal_policy: self.terminal_policy(observation),
+                writer: &self.history_writer,
+                store: &mut self.store,
+                start: TurnStartInputs::Root {
+                    submission: submission.as_deref(),
+                    pending: &self.pending,
+                },
+                pending_message_ids,
+                access_label,
+                pending_checks,
+                observed_at_ms: self.clock.now_ms(),
+                activity_at: std::time::Instant::now(),
             },
-            pending_message_ids,
-            access_label: access_label,
-            pending_checks,
-            observed_at_ms: self.clock.now_ms(),
-            activity_at: std::time::Instant::now(),
-        }, observation)
+            observation,
+        )
     }
 }

@@ -6,13 +6,13 @@ The test machine ran Windows 11 Pro build 26300 on an AMD Ryzen 9 9900X, with Ne
 
 ## Accuracy
 
-The historical `en-US-bigram-3` model passed all 18 development occurrences. The separate 32-occurrence held-out set corrected 15 of 16 errors and preserved all 16 correct controls, while `You may loose the connection` stayed a missed correction. These small samples did not establish general grammatical accuracy. The [evaluation record](../../rust/forge/crates/forge-text/evaluation/README.md) preserves that harness and its outputs.
+The historical `en-US-bigram-3` model passed all 18 development occurrences. The separate 32-occurrence held-out set corrected 15 of 16 errors and preserved all 16 correct controls, while `You may loose the connection` stayed a missed correction. These small samples did not establish general grammatical accuracy. The [evaluation record](../../rust/forge/crates/forge-spelling/evaluation/README.md) preserves that harness and its outputs.
 
 The current `en-US-bigram-4` model preserves recognized English and configured vocabulary words. Production model and host fixtures exercise `two`, `too`, and `off`, full sentences and typing prefixes, and the explicit contraction and capitalization rules. Contextual substitutions such as `form` to `from`, `then` to `than`, and `loose` to `lose` are no longer automatic corrections.
 
 ## Latency
 
-The [measurement file](../../rust/forge/crates/forge-text/evaluation/windows-latency.json) records 120 completed words at 20 words per second in a fresh editor. All 120 corrections applied and redrew, and cold initialization took 1,782 ms while typing stayed usable. A paced benchmark fixture produced these numbers; it typed on a real-time cadence, so the suite no longer runs it, and `text::sustained_input` checks the same input without timing it.
+The [measurement file](../../rust/forge/crates/forge-spelling/evaluation/windows-latency.json) records 120 completed words at 20 words per second in a fresh editor. All 120 corrections applied and redrew, and cold initialization took 1,782 ms while typing stayed usable. A paced benchmark fixture produced these numbers; it typed on a real-time cadence, so the suite no longer runs it, and `text::sustained_input` checks the same input without timing it.
 
 | Measurement | p95 (ms) | p99 (ms) |
 | --- | ---: | ---: |
@@ -39,7 +39,7 @@ nu .forge/checks/lua-tests.nu nvim/lua/forge/tests/unit/text/context.test.lua
 | `text::sustained_input` | 120 consecutive corrections, and contexts up to 10,000 preceding words |
 | `text::harper_scopes` | Harper diagnostics, fixes, coordinates, and a document past its 120 KB default cutoff |
 
-Rust tests run with `cargo nextest run --cargo-profile dev --locked -p forge-text --lib -E 'test(=<exact-test-name>)'`. Harper changes need no native rebuild.
+Rust tests run with `cargo nextest run --cargo-profile dev --locked -p forge-spelling --lib -E 'test(=<exact-test-name>)'`. Harper changes need no native rebuild.
 
 ## Known limits
 

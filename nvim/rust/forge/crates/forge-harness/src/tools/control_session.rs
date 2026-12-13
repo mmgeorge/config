@@ -32,7 +32,7 @@ impl BindingControl {
     /// request for one of them with its full definition.
     pub(crate) fn new(definitions: Vec<ControlToolDefinition>, compact: bool) -> Self {
         Self {
-            compact: compact.then(|| super::compact::compact_definitions(&definitions)),
+            compact: compact.then(|| forge_tools::compact::compact_definitions(&definitions)),
             definitions,
             active: StdMutex::new(None),
         }
@@ -74,10 +74,10 @@ impl ControlEndpoint for BindingControl {
                 .definitions
                 .iter()
                 .find(|definition| definition.name == call.name)
-            && super::compact::requests_contract(definition, &call.arguments)
+            && forge_tools::compact::requests_contract(definition, &call.arguments)
         {
             return Ok(ControlReply {
-                message: super::compact::contract(definition),
+                message: forge_tools::compact::contract(definition),
                 outcome: ToolOutcome::Succeeded,
             });
         }

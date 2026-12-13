@@ -233,10 +233,13 @@ impl Provider for StartupProvider {
 
 impl StartupProvider {
     fn descriptor(&self) -> forge_provider_api::ProviderDescriptor {
-        forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().expect("registry fixture identity"),
-        )
-        .expect("registry fixture descriptor")
+        forge_provider_fixtures::catalog()
+            .descriptor(
+                &forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .expect("registry fixture identity"),
+            )
+            .expect("registry fixture descriptor")
     }
 
     fn new(fail: bool, permits: usize) -> Self {
@@ -276,12 +279,13 @@ async fn install_startup_provider(
     controller: &Arc<SessionController>,
     provider: &Arc<StartupProvider>,
 ) -> Result<ProviderTestSession> {
-    let provider_fixture =
-        ProviderTestSession::from_registered(forge_providers::registry::RegisteredProvider::new(
+    let provider_fixture = ProviderTestSession::from_registered(
+        forge_provider_api::registry::RegisteredProvider::new(
             provider.descriptor(),
             provider.clone(),
             None,
-        ))?;
+        ),
+    )?;
     *controller.provider.write().unwrap() = provider_fixture.provider_handle();
     controller
         .broker
@@ -341,7 +345,10 @@ async fn startup_diagnostic_reports_duplicate_mcp_sources() -> Result<()> {
     let root = fixture.path();
     let data = root.join("data");
     let workspace = root.join("workspace");
-    let global = root.join("rulesync-global").join(".rulesync").join("mcp.json");
+    let global = root
+        .join("rulesync-global")
+        .join(".rulesync")
+        .join("mcp.json");
     let local = workspace.join(".rulesync").join("mcp.json");
     for (path, command) in [(&global, "global-command"), (&local, "local-command")] {
         std::fs::create_dir_all(path.parent().unwrap())?;
@@ -353,8 +360,8 @@ async fn startup_diagnostic_reports_duplicate_mcp_sources() -> Result<()> {
         )?;
     }
     let diff = forge_diff::engine::DiffEngine::new(forge_diff::cache::CacheLimits::default(), 1);
-    let syntax = forge_diff::syntax::SourceAnalysis::new(diff.analysis_pool());
-    let service = HarnessService::new(Arc::new(RepositoryStore::default()), diff, syntax);
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(diff.analysis_pool());
+    let service = SessionFixture::new(Arc::new(RepositoryStore::default()), diff, syntax);
     let response = service
         .open_session(
             1,
@@ -377,11 +384,12 @@ async fn startup_diagnostic_reports_duplicate_mcp_sources() -> Result<()> {
         crate::permissions::store::PermissionStore::load(root.join("permissions.json"), root)?,
     ));
     let provider = Arc::new(crate::provider::Provider::new(
-        forge_providers::registry::RegisteredProvider::new(descriptor, native.clone(), None),
+        forge_provider_fixtures::catalog(),
+        forge_provider_api::registry::RegisteredProvider::new(descriptor, native.clone(), None),
         Arc::new(crate::provider::approval::PermissionCoordinator::new(
             permission_store,
         )),
-        Arc::new(crate::trace::TraceStore::open(&data)?),
+        Arc::new(crate::trace::open(&data)?),
         data,
     ));
     *controller.provider.write().unwrap() = provider.clone();
@@ -413,7 +421,10 @@ async fn service_shutdown_collects_the_exact_provisional_provider_open() -> Resu
         "workspace":fixture.path(), "data_root":data_root,
         "client_id":"shutdown-open-fixture", "provider":{"kind":"mock","command":[]},
     });
-    let broker = HarnessBroker::initialize(serde_json::from_value(parameters.clone())?)?;
+    let broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        serde_json::from_value(parameters.clone())?,
+    )?;
     let session = broker.snapshot()?.session.id;
     drop(broker);
     {
@@ -424,8 +435,8 @@ async fn service_shutdown_collects_the_exact_provisional_provider_open() -> Resu
         retain_resume_checkpoint(&data_root, &session, "retained-native-checkpoint")?;
     }
     let diff = forge_diff::engine::DiffEngine::new(forge_diff::cache::CacheLimits::default(), 1);
-    let syntax = forge_diff::syntax::SourceAnalysis::new(diff.analysis_pool());
-    let service = HarnessService::new(Arc::new(RepositoryStore::default()), diff, syntax);
+    let syntax = forge_syntax::syntax::SourceAnalysis::new(diff.analysis_pool());
+    let service = SessionFixture::new(Arc::new(RepositoryStore::default()), diff, syntax);
     parameters["session_id"] = json!(&session);
     let opened = service
         .open_session(1, serde_json::from_value(parameters)?)
@@ -481,7 +492,10 @@ async fn provider_startup_retains_saved_history_case(
             "workspace":fixture.path(), "data_root":fixture.path().join("data"),
             "client_id":"resume-fixture", "provider":{"kind":"mock","command":[]},
         });
-        let broker = HarnessBroker::initialize(serde_json::from_value(parameters.clone())?)?;
+        let broker = HarnessBroker::initialize(
+            forge_provider_fixtures::catalog(),
+            serde_json::from_value(parameters.clone())?,
+        )?;
         let session_id = broker.snapshot()?.session.id;
         drop(broker);
         let data_root = fixture.path().join("data");
@@ -519,7 +533,10 @@ async fn provider_startup_retains_saved_history_case(
             None
         };
         drop(store);
-        let broker = HarnessBroker::initialize(serde_json::from_value(parameters)?)?;
+        let broker = HarnessBroker::initialize(
+            forge_provider_fixtures::catalog(),
+            serde_json::from_value(parameters)?,
+        )?;
         let controller = SessionController::new(broker).await?;
         let provider = Arc::new(StartupProvider::new(false, 2));
         let _provider_fixture = install_startup_provider(&controller, &provider).await?;
@@ -561,10 +578,13 @@ async fn provider_startup_opens_without_a_prompt_and_first_input_reuses_binding(
     let fixture = tempfile::tempdir()?;
     let data_root = Arc::new(tempfile::tempdir()?);
     crate::checks::configure_fixture(fixture.path());
-    let descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().expect("mock fixture identity"),
-    )
-    .expect("mock fixture descriptor");
+    let descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .expect("mock fixture identity"),
+        )
+        .expect("mock fixture descriptor");
     let native = crate::provider::test_support::EventFixtureProvider::new(
         descriptor,
         |request, _, start, _| async move {
@@ -594,7 +614,10 @@ async fn provider_startup_opens_without_a_prompt_and_first_input_reuses_binding(
         "workspace":fixture.path(), "data_root":data_root.path(),
         "client_id":"interactive-open-fixture", "provider":{"kind":"mock","command":[]},
     });
-    let mut broker = HarnessBroker::initialize(serde_json::from_value(parameters)?)?;
+    let mut broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        serde_json::from_value(parameters)?,
+    )?;
     broker.set_provider_for_test(provider_fixture.provider_handle());
     let id = broker.snapshot()?.session.id;
     let preview = broker

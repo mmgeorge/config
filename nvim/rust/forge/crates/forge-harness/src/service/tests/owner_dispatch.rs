@@ -58,10 +58,13 @@ impl HeldDispatch {
         let (dispatched, dispatches) = mpsc::unbounded_channel();
         let (release, release_receiver) = oneshot::channel::<HeldSendEnd>();
         let release_receiver = Arc::new(std::sync::Mutex::new(Some(release_receiver)));
-        let descriptor = forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().unwrap(),
-        )
-        .unwrap();
+        let descriptor = forge_provider_fixtures::catalog()
+            .descriptor(
+                &forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .unwrap(),
+            )
+            .unwrap();
         let native = crate::provider::test_support::EventFixtureProvider::new(
             descriptor,
             move |request, sink, start, cancelled| {
@@ -160,7 +163,10 @@ impl HeldDispatch {
                 native.with_sending(move |_, interrupted| hold_send(Some(interrupted)));
             }
         }
-        let mut broker = HarnessBroker::initialize(initialize(&root, "mock"))?;
+        let mut broker = HarnessBroker::initialize(
+            forge_provider_fixtures::catalog(),
+            initialize(&root, "mock"),
+        )?;
         let provider = crate::provider::test_support::host_fixture_provider(
             &broker.data_root,
             broker.permission_coordinator(),
@@ -176,7 +182,7 @@ impl HeldDispatch {
         });
         controller
             .trace
-            .configure_default(crate::trace::LogLevel::Trace)?;
+            .configure_default(forge_trace::LogLevel::Trace)?;
         controller.start_provider(&sink).await;
         controller.attach_input(&sink).await?;
         let mut fixture = Self {

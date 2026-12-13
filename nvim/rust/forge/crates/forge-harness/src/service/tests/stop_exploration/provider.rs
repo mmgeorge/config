@@ -195,8 +195,10 @@ impl ScriptedProvider {
 
     /// Build the native provider whose hooks this script drives.
     pub(super) fn native(self: &Arc<Self>) -> Result<Arc<EventFixtureProvider>> {
-        let descriptor = forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().expect("registry has a test provider"),
+        let descriptor = forge_provider_fixtures::catalog().descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .expect("registry has a test provider"),
         )?;
         let script = self.clone();
         let native =

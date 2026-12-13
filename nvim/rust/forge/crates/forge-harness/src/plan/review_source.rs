@@ -1,250 +1,43 @@
-use super::review_cache::PlanReviewRevision;
-use super::{PlanDocument, PlanFileStore, PlanSection, RenderedPlan, digest};
-use crate::buffer::MarkdownCodeSource;
+use super::{PlanDocument, PlanFileStore, PlanReviewRevision, RenderedPlan, digest};
 use anyhow::{Context, Result};
-use forge_buffer::identity::BlockId;
-use forge_buffer::markdown::MarkdownRenderer;
-use forge_buffer::width::WidthProfile;
-use forge_diff::syntax::{SourceAnalysis, HighlightedSource};
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use forge_diff_view::presentation::file_review::ReviewProgress;
+use forge_plan_review::review_annotation::AnnotationSession;
+pub use forge_plan_review::review_source::*;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-#[derive(Clone)]
-/// Native declarations and isolated Algorithm rows for one immutable file side.
-pub(crate) struct ReviewSyntax {
-    /// Native-language analysis of the declaration-only source.
-    pub declaration: forge_diff::syntax::HighlightedSource,
-    /// Algorithm analysis with rows aligned to the displayed declaration source.
-    pub algorithm: Option<forge_diff::syntax::HighlightedSource>,
-}
+struct SavedReview;
 
-/// Retains syntax analysis for the lifetime of an open review revision.
-#[derive(Default)]
-pub(crate) struct ReviewSyntaxCache {
-    pub legacy: Option<HighlightedSource>,
-    pub declaration: HashMap<(String, String), ReviewSyntax>,
-    /// A failed analysis keeps the plain code styling for each occurrence of the fragment.
-    pub narrative: HashMap<MarkdownCodeSource, Option<HighlightedSource>>,
-}
-
-impl ReviewSyntaxCache {
-    /// Analyze the fenced code of one authored narrative region.
-    async fn analyze_fences(
-        &mut self,
-        text: &str,
-        engine: &Arc<SourceAnalysis>,
-        deadline: Instant,
-        check: impl Fn() -> Result<()>,
-    ) -> Result<()> {
-        if !text.contains("```") && !text.contains("~~~") {
-            return Ok(());
-        }
-        check()?;
-        let text = text.lines().collect::<Vec<_>>().join("\n");
-        let Ok(rendered) = MarkdownRenderer::render_transcript(
-            BlockId("plan:narrative".into()),
-            &text,
-            &WidthProfile::default(),
-        ) else {
-            return Ok(());
-        };
-        for code in &rendered.code {
-            if let Some(fragment) = MarkdownCodeSource::capture(code)
-                && let Entry::Vacant(entry) = self.narrative.entry(fragment)
-            {
-                check()?;
-                let analysis = entry.key().analyze(engine, deadline).await;
-                check()?;
-                entry.insert(analysis.ok());
-            }
-        }
-        Ok(())
-    }
-}
-
-pub(crate) enum PlanReviewSource {
-    Working(EditableReviewSource),
-    Historical(ReviewSourceData),
-    Report(ReviewSourceData),
-}
-
-pub(crate) struct ReviewSourceData {
-    pub analysis: std::sync::Arc<super::analysis::PlanAnalysisCache>,
-    pub files: Option<super::review_files::ReviewFiles>,
-    pub execution_review: Option<String>,
-    pub trace: Option<ReviewTrace>,
-    pub resolver: std::sync::Arc<
-        tokio::sync::OnceCell<
-            std::sync::Mutex<(
-                crate::declaration::DeclarationResolver,
-                crate::declaration::DeclarationResolver,
-            )>,
-        >,
-    >,
-    pub filter: forge_diff::syntax::DeclarationFilter,
-    /// File heading identities marked viewed for this exact review revision.
-    pub viewed_files: forge_diff::presentation::file_review::ReviewProgress,
-    /// Keeps selected reference context visible without changing the public filter.
-    pub revealed: std::collections::HashSet<(String, String, u32)>,
-    pub collapse: std::collections::HashMap<forge_buffer::identity::FoldId, bool>,
-    pub path: std::path::PathBuf,
-    pub workspace: std::path::PathBuf,
-    pub(crate) revision: PlanReviewRevision,
-    pub syntax: ReviewSyntaxCache,
-}
-
-impl std::ops::Deref for ReviewSourceData {
-    type Target = PlanReviewRevision;
-
-    fn deref(&self) -> &Self::Target {
-        &self.revision
-    }
-}
-
-impl ReviewSourceData {
-    /// Analyze the authored Markdown before publishing a review or refreshing its source.
-    pub(crate) async fn analyze_narrative(
-        &mut self,
-        engine: &Arc<SourceAnalysis>,
-        check: impl Fn() -> Result<()> + Send + Sync,
-    ) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        if let Some(design) = &self.revision.document.design {
-            for section in design.document.sections() {
-                if !matches!(section.section, PlanSection::Flows | PlanSection::Tests) {
-                    self.syntax
-                        .analyze_fences(&section.text, engine, deadline, &check)
-                        .await?;
-                }
-            }
-        } else {
-            self.syntax
-                .analyze_fences(&self.revision.document.overview, engine, deadline, &check)
-                .await?;
-        }
-        Ok(())
-    }
-}
-
-/// Owns a working review source whose access mode cannot change during analysis.
-pub(crate) struct EditableReviewSource(ReviewSourceData);
-
-impl TryFrom<PlanReviewSource> for EditableReviewSource {
-    type Error = anyhow::Error;
-
-    fn try_from(source: PlanReviewSource) -> Result<Self> {
-        match source {
-            PlanReviewSource::Working(source) => Ok(source),
-            PlanReviewSource::Report(_) => anyhow::bail!("execution reports are immutable"),
-            PlanReviewSource::Historical(_) => {
-                anyhow::bail!("historical plan revisions are read-only")
-            }
-        }
-    }
-}
-
-impl std::ops::Deref for EditableReviewSource {
-    type Target = ReviewSourceData;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for EditableReviewSource {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-impl EditableReviewSource {
-    pub(super) fn into_source(self) -> PlanReviewSource {
-        PlanReviewSource::Working(self)
-    }
-}
-
-impl PlanReviewSource {
-    /// Locate review metadata shared by the working and archived copies of a revision.
-    pub(super) fn plan_directory(&self) -> Result<&Path> {
-        let parent = self
-            .path
-            .parent()
-            .context("physical plan parent is missing")?;
-        if self.is_historical() {
-            return parent.parent().context("plan revision parent is missing");
-        }
-        Ok(parent)
-    }
-
-    /// Locate hunk progress without opening or replacing the revision's whole-file markers.
-    pub(super) fn viewed_path(&self) -> Result<std::path::PathBuf> {
-        Ok(self
-            .plan_directory()?
-            .join(format!("review-viewed-v2-{}.json", self.saved_digest)))
-    }
-
-    /// Read the revision's viewed file headings, including changes from other open tabs.
-    pub(super) fn read_viewed_files(
+impl ReviewStorage for SavedReview {
+    fn definition_paths(
         &self,
-    ) -> Result<forge_diff::presentation::file_review::ReviewProgress> {
-        let path = self.viewed_path()?;
-        let Some(bytes) = super::read_optional_review_file(&path)? else {
+        target: &Path,
+        workspace: &Path,
+    ) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+        let absolute = dunce::canonicalize(target).context("definition file is unavailable")?;
+        anyhow::ensure!(absolute.is_file(), "definition target is not a file");
+        Ok((absolute, dunce::canonicalize(workspace)?))
+    }
+    fn workspace_source(&self, workspace: &Path, path: &str) -> Result<Option<String>> {
+        super::workspace_source(workspace, path)
+    }
+    fn annotations(
+        &self,
+        source: std::path::PathBuf,
+        digest: String,
+    ) -> Result<Box<dyn AnnotationSession>> {
+        Ok(Box::new(
+            super::review_annotation::ReviewAnnotationStore::open(source, digest)?,
+        ))
+    }
+    fn progress(&self, path: &Path) -> Result<ReviewProgress> {
+        let Some(bytes) = super::read_optional_review_file(path)? else {
             return Ok(Default::default());
         };
         serde_json::from_slice(&bytes)
             .with_context(|| format!("decode viewed plan files {}", path.display()))
     }
-
-    pub(crate) fn into_data(self) -> ReviewSourceData {
-        match self {
-            Self::Working(source) => source.0,
-            Self::Historical(source) | Self::Report(source) => source,
-        }
-    }
-
-    pub(crate) fn is_historical(&self) -> bool {
-        matches!(self, Self::Historical(_))
-    }
-}
-
-impl std::ops::Deref for PlanReviewSource {
-    type Target = ReviewSourceData;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Working(source) => &source.0,
-            Self::Historical(source) | Self::Report(source) => source,
-        }
-    }
-}
-
-impl std::ops::DerefMut for PlanReviewSource {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Self::Working(source) => &mut source.0,
-            Self::Historical(source) | Self::Report(source) => source,
-        }
-    }
-}
-
-pub(crate) struct ReviewTrace {
-    pub store: std::sync::Arc<crate::trace::TraceStore>,
-    pub session_id: String,
-}
-
-impl ReviewTrace {
-    pub fn record(&self, event: &str, elapsed: std::time::Duration, count: usize) {
-        self.store.record(
-            &self.session_id,
-            event,
-            serde_json::json!({
-                "elapsed_ms": elapsed.as_secs_f64() * 1000.0,
-                "count": count,
-            }),
-        );
+    fn save_progress(&self, path: &Path, progress: &ReviewProgress) -> Result<()> {
+        super::write_json_atomically(path, progress)
     }
 }
 
@@ -256,26 +49,34 @@ impl PlanFileStore {
         session: &str,
         id: &str,
     ) -> Result<PlanReviewSource> {
-        let exchange = super::implementation_report::report_exchange(id)
-            .context("missing report exchange")?;
+        let exchange =
+            super::implementation_report::report_exchange(id).context("missing report exchange")?;
         let report = store.execution_report(session, exchange)?;
         let document = report.review_document(id)?;
-        let rendered = self.analysis.clone().run(|| super::design_review::render(&document))?;
+        let rendered = self
+            .analysis
+            .clone()
+            .run(|| super::design_review::render(&document))?;
         let bytes = super::codec::to_vec(&document)?;
         let checksum = digest(&bytes);
-        let directory = self.state_root.join("execution-reviews").join(session).join(&checksum);
+        let directory = self
+            .state_root
+            .join("execution-reviews")
+            .join(session)
+            .join(&checksum);
         std::fs::create_dir_all(&directory)?;
         let path = directory.join("working.md");
         // Annotation saves verify the source digest against this read-only projection.
         super::write_bytes_atomically(&path.with_extension("json"), &bytes)?;
         super::write_text_atomically(&path, &rendered.markdown)?;
         Ok(PlanReviewSource::Report(ReviewSourceData {
-            analysis: self.analysis.clone(),
+            storage: std::sync::Arc::new(SavedReview),
+            analysis: self.analysis.declarations.clone(),
             files: None,
             trace: None,
             execution_review: None,
             resolver: Default::default(),
-            filter: forge_diff::syntax::DeclarationFilter::ALL,
+            filter: forge_syntax::syntax::DeclarationFilter::ALL,
             viewed_files: Default::default(),
             collapse: Default::default(),
             revealed: Default::default(),
@@ -311,7 +112,8 @@ impl PlanFileStore {
             )?)?,
         };
         Ok(PlanReviewSource::Historical(ReviewSourceData {
-            analysis: self.analysis.clone(),
+            storage: std::sync::Arc::new(SavedReview),
+            analysis: self.analysis.declarations.clone(),
             files: None,
             trace: None,
             execution_review: None,
@@ -374,7 +176,8 @@ impl PlanFileStore {
         };
         Ok(PlanReviewSource::Working(EditableReviewSource(
             ReviewSourceData {
-                analysis: self.analysis.clone(),
+                storage: std::sync::Arc::new(SavedReview),
+                analysis: self.analysis.declarations.clone(),
                 files: None,
                 trace: None,
                 execution_review: None,
@@ -414,7 +217,7 @@ mod tests {
         files.write_working_document("session", "plan", &document)?;
         let (_, _, digest) = files.submit_document_revision("session", "plan", 1, 1)?;
         let first = files.capture_review_source("session", "plan", Some(1), &digest)?;
-        let viewed = forge_diff::presentation::file_review::ReviewProgress::from_files(
+        let viewed = forge_diff_view::presentation::file_review::ReviewProgress::from_files(
             [String::from("plan:design:file:first")].into(),
         );
         super::super::write_json_atomically(&first.viewed_path()?, &viewed)?;

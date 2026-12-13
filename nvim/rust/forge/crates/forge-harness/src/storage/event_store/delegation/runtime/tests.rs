@@ -1,3 +1,4 @@
+use crate::storage::event_store::exchange::ExchangeFixture as _;
 use std::sync::Arc;
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -51,7 +52,13 @@ fn nested_assignment_restores_under_its_coordinating_fork() -> Result<()> {
         source: AgentSource::Model,
         instruction: "Inspect the changes",
     })
-    .admit(&transaction, 2, 1, None, None)?
+    .admit::<crate::task::Task, crate::storage::event_store::session::SessionSettings>(
+        &transaction,
+        2,
+        1,
+        None,
+        None,
+    )?
     else {
         anyhow::bail!("fresh nested assignment was replayed");
     };
@@ -143,7 +150,13 @@ fn captured_agent_headers_do_not_read_session_events() -> Result<()> {
         source: AgentSource::User,
         instruction: "Review the previous result.",
     })
-    .admit(&transaction, 2, 2, None, Some(&serde_json::to_string(&followup)?))?
+    .admit::<crate::task::Task, crate::storage::event_store::session::SessionSettings>(
+        &transaction,
+        2,
+        2,
+        None,
+        Some(&serde_json::to_string(&followup)?),
+    )?
     else {
         anyhow::bail!("new follow-up replayed an existing assignment");
     };
@@ -166,7 +179,8 @@ fn captured_agent_headers_do_not_read_session_events() -> Result<()> {
             } => Authorization::Deny,
             _ => Authorization::Allow,
         }))?;
-    let headers = managed_agent_headers(&reopened.connection, &root.id)?;
+    let headers =
+        runtime::managed_agent_headers(&reopened.connection, &root.id, read_managed_agent_header)?;
     assert_eq!(headers.len(), 2);
     let restored = headers
         .iter()
@@ -227,16 +241,27 @@ fn managed_history_survives_rejection_until_start_or_completion() -> Result<()> 
     };
     let task = store.admit_manual_agent_task(&agent, &task, &parent, Some(&record))?;
     parent.id.clone_from(&task.parent_exchange_id);
-    assert!(store.managed_assignment_selection(&agent.id, &task.id)?.is_none());
+    assert!(
+        store
+            .managed_assignment_selection(&agent.id, &task.id)?
+            .is_none()
+    );
     store.admit_agent_task(&agent, &task, &parent)?;
     store.connection.execute(
         "INSERT INTO turn (exchange_id, provider, state, requested_at_ms, finished_at_ms)
-         VALUES (?1, 'mock', 3, 2, 3)", [&task.id],
+         VALUES (?1, 'mock', 3, 2, 3)",
+        [&task.id],
     )?;
     drop(store);
     let store = SqliteStore::open(directory.path())?;
-    assert_eq!(store.pending_managed_handoff(&agent.id)?, Some(record.handoff));
-    store.connection.execute("UPDATE turn SET started_at_ms = 2 WHERE exchange_id = ?1", [&task.id])?;
+    assert_eq!(
+        store.pending_managed_handoff(&agent.id)?,
+        Some(record.handoff)
+    );
+    store.connection.execute(
+        "UPDATE turn SET started_at_ms = 2 WHERE exchange_id = ?1",
+        [&task.id],
+    )?;
     assert!(store.pending_managed_handoff(&agent.id)?.is_none());
     store.connection.execute(
         "UPDATE turn SET started_at_ms = NULL, native_completed_at_ms = 3,
@@ -244,9 +269,12 @@ fn managed_history_survives_rejection_until_start_or_completion() -> Result<()> 
         [&task.id],
     )?;
     assert!(store.pending_managed_handoff(&agent.id)?.is_none());
-    store.connection.execute("DELETE FROM turn WHERE exchange_id = ?1", [&task.id])?;
+    store
+        .connection
+        .execute("DELETE FROM turn WHERE exchange_id = ?1", [&task.id])?;
     store.connection.execute(
-        "UPDATE exchange SET assignment_selection_json = 'invalid' WHERE id = ?1", [&task.id],
+        "UPDATE exchange SET assignment_selection_json = 'invalid' WHERE id = ?1",
+        [&task.id],
     )?;
     assert!(store.pending_managed_handoff(&agent.id).is_err());
     Ok(())
@@ -288,14 +316,8 @@ fn managed_admission_replays_under_the_same_independent_session() -> Result<()> 
     assert_eq!(exchange.prompt, task.message);
 
     let text = Arc::new("Additional context".to_owned());
-    let (message, inserted) = store.append_agent_message(
-        &root.id,
-        &agent.id,
-        "send".into(),
-        text.clone(),
-        None,
-        2,
-    )?;
+    let (message, inserted) =
+        store.append_agent_message(&root.id, &agent.id, "send".into(), text.clone(), None, 2)?;
     assert!(inserted);
     store.start_managed_task(&agent, &task.id)?;
     let mut running = other
@@ -304,20 +326,14 @@ fn managed_admission_replays_under_the_same_independent_session() -> Result<()> 
     assert_eq!(running.state(), ExchangeState::Running);
     assert_eq!(
         running.agent_id,
-        crate::session::HarnessSession::primary_agent_id(&agent.id)
+        forge_thread_identity::primary_agent_id(&agent.id)
     );
     assert_eq!(
         other.list_agent_task(&root.id)?[0].parent_exchange_id,
         parent.id
     );
-    let (replay, inserted) = store.append_agent_message(
-        &root.id,
-        &agent.id,
-        "send".into(),
-        text,
-        None,
-        3,
-    )?;
+    let (replay, inserted) =
+        store.append_agent_message(&root.id, &agent.id, "send".into(), text, None, 3)?;
     assert!(!inserted);
     assert_eq!(replay.delivery, MessageDelivery::Queued);
     assert!(replay.task_id.is_none());
@@ -353,7 +369,10 @@ fn managed_admission_replays_under_the_same_independent_session() -> Result<()> 
     assert_eq!(first.delivery, MessageDelivery::Queued);
     assert!(first.task_id.is_none());
     assert_eq!(agents[0].inbox[1].id, "next");
-    assert_eq!(agents[0].inbox[1].task_id.as_deref(), Some(task.id.as_str()));
+    assert_eq!(
+        agents[0].inbox[1].task_id.as_deref(),
+        Some(task.id.as_str())
+    );
     Ok(())
 }
 
@@ -472,13 +491,16 @@ fn record_display_file_paths(store: &mut SqliteStore, child: &Exchange) -> Resul
     let mut child = child.clone();
     let address = crate::provider::test_support::address(&scope);
     let observation_scope = scope.clone().into();
-    let started = crate::exchange::fixture::start(&mut child, &observation_scope,
-            &ProviderEvent::Turn {
-                thread_id: address.thread_id.clone(),
-                turn_id: address.turn_id.clone(),
-                event: TurnEvent::Started(TurnStarted::new(2)),
-            })?
-        .context("expected accepted child turn start")?;
+    let started = crate::exchange::fixture::start(
+        &mut child,
+        &observation_scope,
+        &ProviderEvent::Turn {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            event: TurnEvent::Started(TurnStarted::new(2)),
+        },
+    )?
+    .context("expected accepted child turn start")?;
     assert!(store.save_native_turn_start(&child, &started, &[])?);
     for (id, effect, outcome) in [
         (
@@ -524,20 +546,20 @@ fn record_display_file_paths(store: &mut SqliteStore, child: &Exchange) -> Resul
             None,
             crate::exchange::fixture::lifecycle(opened).as_ref()
         )?);
-        let settled = crate::exchange::fixture::lifecycle(child
-            .observe_provider_evidence(
-                &observation_scope,
-                &event(ItemEvent::Completed(ItemCompletion::FileChange(
-                    ToolCompletion {
-                        outcome,
-                        descriptor: None,
-                        output: None,
-                        changes: ProviderChangeSet::from(effect),
-                    },
-                ))),
-                4,
-                Vec::new(),
-            )?).context("expected accepted file-change result")?;
+        let settled = crate::exchange::fixture::lifecycle(child.observe_provider_evidence(
+            &observation_scope,
+            &event(ItemEvent::Completed(ItemCompletion::FileChange(
+                ToolCompletion {
+                    outcome,
+                    descriptor: None,
+                    output: None,
+                    changes: ProviderChangeSet::from(effect),
+                },
+            ))),
+            4,
+            Vec::new(),
+        )?)
+        .context("expected accepted file-change result")?;
         store.save_tool_lifecycle(&child, &settled)?;
     }
     let completed = crate::provider::test_support::completed_turn(
@@ -743,7 +765,8 @@ fn managed_agent(root: &crate::session::HarnessSession, source: AgentSource) -> 
         forked: false,
         profile: "worker".into(),
         instructions: "Inspect the workspace.".into(),
-        provider: forge_providers::registry::nonselectable_id()
+        provider: forge_provider_fixtures::catalog()
+            .nonselectable_id()
             .context("fixture provider is available")?,
         model: "mock".into(),
         reasoning_effort: "low".into(),

@@ -2,11 +2,9 @@ use forge_git::test_support as support;
 
 use std::sync::Arc;
 
-use forge_diff::{
-    engine::{DiffEngine, DiffRequest},
-    workers::WorkPriority,
-};
+use forge_diff::engine::{DiffEngine, DiffRequest};
 use forge_git::{snapshot::LineStats, store::RepositoryStore};
+use forge_syntax::workers::WorkPriority;
 use support::{
     commit_index, init_repository, move_tracked, set_config, set_identity, stage, stage_all,
 };

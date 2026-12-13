@@ -7,18 +7,17 @@ use forge_buffer::identity::BlockId;
 use forge_buffer::width::WidthProfile;
 use rusqlite::Connection;
 
-use crate::buffer::{
-    identity::DisplayId,
-    projection::{ProjectedEntry, TranscriptAction, compaction_heading_label, retained_row_action},
-    transcript::TranscriptRenderer,
-};
+use crate::buffer::projection::{ProjectedEntry, TranscriptAction, retained_row_action};
 use crate::storage::event_store::activity::{
     Activity, ActivityRow, Compaction, ToolCall, ToolOutcome,
 };
 use crate::turn::ToolState;
+use forge_transcript::{
+    compaction::compaction_heading_label, identity::DisplayId, transcript::TranscriptRenderer,
+};
 
-use super::TextRead;
 use super::super::{Body, DocumentTextRole, retain_indexed_summary, retained_text};
+use super::TextRead;
 
 pub(super) fn render(
     connection: &Connection,
@@ -148,7 +147,7 @@ pub(crate) fn render_resident_compaction(
             .provider_explanation
             .as_ref()
             .map(forge_provider_api::SanitizedMessage::as_str),
-        crate::buffer::projection::compaction_context_tokens(compaction),
+        forge_transcript::compaction::compaction_context_tokens(compaction),
         compaction.started_at_ms.zip(compaction.completed_at_ms),
         false,
     );

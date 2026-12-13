@@ -6,6 +6,17 @@ Staging the wrong hunk, or discarding an edit the user made a moment ago, loses 
 
 ## Status documents
 
+`forge-git-status` owns section selection, diff demand, refresh and mutation
+admission. The host opens standalone source and saved diff documents through
+`forge-source-view`. Each service tracks its own document admissions, revisions
+and pending deliveries. Closing a standalone document leaves Status open.
+
+Both services read repository versions through `forge_git::content::acquire_source`,
+use `forge-diff-view` for projections and report `forge_buffer::delivery::BodyState`.
+A missing side supplies empty canonical bytes. An unavailable source carries a
+diagnostic, while a failed read propagates the underlying error. A highlighting
+failure still allows the service to deliver source text.
+
 `StatusDocument` publishes `StatusSnapshot` values holding a document revision, view kind, repository context, ordered sections, and semantic file records. A file record carries a numeric handle, source generation, section, change kind, display path, rename origin, and statistics state, but no rendered rows or diff bodies. `forge.status_render` shows paths relative to the editor cwd captured at open, and owns every header row.
 
 `forge.views.commands.open` gives the primary Status view its own tab and focuses

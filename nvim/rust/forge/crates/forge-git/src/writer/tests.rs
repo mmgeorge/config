@@ -432,7 +432,7 @@ async fn whole_file_stage_accepts_large_sources_and_changes_after_preparation() 
 }
 
 fn scoped_patch_target(old: &str, new: &str, replacement: &str, reverse: bool) -> PatchTarget {
-    use forge_diff::source::{Representation, SourceVersion};
+    use forge_syntax::source::{Representation, SourceVersion};
     let source = |text: &str| {
         SourceVersion::new(text.as_bytes().to_vec(), Representation::GitCanonical).unwrap()
     };

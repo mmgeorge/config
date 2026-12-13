@@ -2,6 +2,8 @@
 
 mod batch;
 mod delivery;
+#[cfg(test)]
+use crate::exchange::ExchangeObservation as _;
 pub(crate) use delivery::{ReplyContext, ReplyDisposition};
 mod journal;
 pub(crate) use batch::QuestionBatch;
@@ -14,81 +16,13 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
-/// Explain why a question lost its task authority.
-pub(crate) const TASK_QUESTION_RETIRED_REASON: &str =
-    "The owning task was cancelled, cleared, or replaced";
+pub(crate) use forge_exchange::question::TASK_QUESTION_RETIRED_REASON;
 
-/// Identify one question without confusing it with an exchange or task.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(try_from = "String", into = "String")]
-pub(crate) struct QuestionId(String);
-
-impl TryFrom<String> for QuestionId {
-    type Error = anyhow::Error;
-
-    fn try_from(value: String) -> Result<Self> {
-        ensure!(!value.trim().is_empty(), "question identity is empty");
-        Ok(Self(value))
-    }
-}
-
-impl From<QuestionId> for String {
-    fn from(value: QuestionId) -> Self {
-        value.0
-    }
-}
-
-impl QuestionId {
-    /// Get the transport representation of this identity.
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Get the group and ordinal encoded by a question creation operation.
-    pub(crate) fn operation_group(&self) -> Option<(&str, usize)> {
-        let (group, ordinal) = self.0.rsplit_once(':')?;
-        if group.len() == 64 && group.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Some((group, ordinal.parse().ok()?));
-        }
-        None
-    }
-
-    /// Derive a question identity from its host-owned operation and position.
-    fn for_operation(operation_id: &str, index: usize) -> Self {
-        Self(format!(
-            "{}:{index}",
-            crate::plan::digest(operation_id.as_bytes())
-        ))
-    }
-}
-
-/// Specify whether unresolved input blocks execution.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum QuestionRequirement {
-    #[default]
-    Optional,
-    Required,
-}
-
-/// Select whether an answer resumes a waiting tool or enters the input journal.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum QuestionDelivery {
-    #[default]
-    Message,
-    ToolResult,
-}
-
-/// Describe a choice independently of its user-visible label.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct QuestionOption {
-    pub(crate) id: String,
-    pub(crate) label: String,
-    pub(crate) description: String,
-    #[serde(default)]
-    pub(crate) recommended: bool,
-}
+pub(crate) use forge_exchange::question::{
+    QuestionAnswer, QuestionContent, QuestionDelivery, QuestionId, QuestionMessage,
+    QuestionMessageKind, QuestionOption, QuestionRecord, QuestionRequirement, QuestionResolution,
+    QuestionSnapshot, answer_text,
+};
 
 /// Describe model input before Harness assigns canonical identities.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -99,144 +33,6 @@ pub(crate) struct QuestionDraft {
     pub(crate) requirement: QuestionRequirement,
     #[serde(default)]
     pub(crate) options: Vec<crate::plan::PlanQuestionOption>,
-}
-
-/// Preserve one immutable version of a question's wording and choices.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct QuestionContent {
-    pub(crate) revision: u64,
-    pub(crate) header: String,
-    pub(crate) question: String,
-    pub(crate) options: Vec<QuestionOption>,
-}
-
-/// Preserve an explicit user answer without treating a recommendation as consent.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum QuestionAnswer {
-    Selected {
-        option_id: String,
-        feedback: Option<String>,
-    },
-    Other {
-        text: String,
-    },
-}
-
-/// Record why a question no longer needs an answer.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum QuestionResolution {
-    Pending,
-    Answered {
-        answer: QuestionAnswer,
-        message_id: String,
-    },
-    Dismissed,
-    Withdrawn {
-        reason: String,
-    },
-    Retired {
-        reason: String,
-    },
-}
-
-/// Distinguish clarification from decisions and later corrections.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum QuestionMessageKind {
-    Clarification,
-    Reply,
-    Answer,
-    Correction,
-}
-
-/// Preserve an attributed discussion item and its delivery identity.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct QuestionMessage {
-    pub(crate) id: String,
-    pub(crate) kind: QuestionMessageKind,
-    pub(crate) text: String,
-    pub(crate) reply_to: Option<String>,
-}
-
-/// Retain a question across exchanges while keeping its original task attribution.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct QuestionRecord {
-    pub(crate) id: QuestionId,
-    pub(crate) exchange_id: String,
-    pub(crate) task_id: Option<String>,
-    pub(crate) phase: Option<crate::task::TaskPhase>,
-    pub(crate) requirement: QuestionRequirement,
-    /// Answer destination chosen when the question was created.
-    #[serde(default)]
-    pub(crate) delivery: QuestionDelivery,
-    pub(crate) content: QuestionContent,
-    pub(crate) previous: Vec<QuestionContent>,
-    pub(crate) resolution: QuestionResolution,
-    pub(crate) discussion: Vec<QuestionMessage>,
-}
-
-impl QuestionRecord {
-    /// Check whether this question still needs a decision.
-    pub(crate) fn pending(&self) -> bool {
-        matches!(self.resolution, QuestionResolution::Pending)
-    }
-}
-
-/// Publish the authoritative question list independently of transient execution state.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub(crate) struct QuestionSnapshot {
-    pub(crate) revision: u64,
-    pub(crate) questions: Vec<QuestionRecord>,
-}
-
-impl QuestionSnapshot {
-    /// Capture open question identities and current wording for the next provider message.
-    pub(crate) fn prompt_questions(&self) -> forge_provider_api::forge::PendingQuestions {
-        use forge_provider_api::forge::{PendingQuestion, PendingQuestions, QuestionOption};
-        PendingQuestions {
-            questions: self
-                .questions
-                .iter()
-                .filter(|question| question.pending())
-                .map(|question| PendingQuestion {
-                    id: question.id.as_str().to_owned(),
-                    revision: Some(question.content.revision),
-                    header: question.content.header.clone(),
-                    question: question.content.question.clone(),
-                    options: question
-                        .content
-                        .options
-                        .iter()
-                        .map(|option| QuestionOption {
-                            label: option.label.clone(),
-                            description: option.description.clone(),
-                            recommended: option.recommended,
-                        })
-                        .collect(),
-                    allow_freeform: true,
-                    answer: None,
-                })
-                .collect(),
-        }
-    }
-
-    /// Preserve the turn's required-input stop even after a fast answer resolves the gate.
-    pub(crate) fn required_in_exchange(&self, exchange_id: &str) -> bool {
-        self.questions.iter().any(|question| {
-            question.exchange_id == exchange_id
-                && question.requirement == QuestionRequirement::Required
-                && question.delivery == QuestionDelivery::Message
-        })
-    }
-
-    /// Check the required-input gate without interpreting optional questions as waits.
-    pub(crate) fn required_pending(&self) -> bool {
-        self.questions.iter().any(|question| {
-            question.pending() && question.requirement == QuestionRequirement::Required
-        })
-    }
 }
 
 /// Address one revision and make duplicate mutations safely repeatable.
@@ -283,6 +79,7 @@ impl QuestionCommand {
                 |row| row.get(0),
             )?;
             *text = crate::skill::expand_text_prompt(
+                controller.providers,
                 &controller.data_root,
                 &controller.workspace.to_string_lossy(),
                 &controller.session_id,
@@ -698,6 +495,7 @@ pub(crate) enum QuestionCreationReplayError {
 
 /// Serialize question changes in their own transaction, without an execution lock.
 pub(crate) struct QuestionController {
+    providers: forge_provider_api::registry::ProviderCatalog,
     /// The state root's history writer; every question statement runs on its connection.
     writer: crate::storage::writer::HistoryWriter,
     /// Each guard registers once per ID; repeated IDs represent independently owned waits.
@@ -714,11 +512,12 @@ impl QuestionController {
     /// Create a controller using the session database's durable SQLite policy.
     #[cfg(test)]
     pub(crate) fn open(root: &Path, session_id: &str) -> Result<Self> {
-        Self::open_for_workspace(root, session_id, root)
+        Self::open_for_workspace(forge_provider_fixtures::catalog(), root, session_id, root)
     }
 
     /// Create a controller bound to the question owner's workspace.
     pub(crate) fn open_for_workspace(
+        providers: forge_provider_api::registry::ProviderCatalog,
         root: &Path,
         session_id: &str,
         workspace: &Path,
@@ -760,6 +559,7 @@ impl QuestionController {
             }
         };
         Ok(Self {
+            providers,
             writer,
             waiting: Mutex::new(Vec::new()),
             runtime: Mutex::new(runtime),
@@ -1618,17 +1418,28 @@ impl QuestionController {
         }
         let mut state = self.load_state(&transaction)?;
         let outbox_start = state.outbox.len();
-        let positions: HashMap<_, _> = state.snapshot.questions.iter().enumerate()
+        let positions: HashMap<_, _> = state
+            .snapshot
+            .questions
+            .iter()
+            .enumerate()
             .map(|(position, question)| (question.id.clone(), position))
             .collect();
-        let mut required = state.snapshot.questions.iter()
-            .filter(|question| question.requirement == QuestionRequirement::Required && question.pending())
+        let mut required = state
+            .snapshot
+            .questions
+            .iter()
+            .filter(|question| {
+                question.requirement == QuestionRequirement::Required && question.pending()
+            })
             .count();
         for command in commands {
-            let &position = positions.get(&command.question_id)
+            let &position = positions
+                .get(&command.question_id)
                 .context("question does not belong to this session")?;
             let question = &state.snapshot.questions[position];
-            let pending = question.requirement == QuestionRequirement::Required && question.pending();
+            let pending =
+                question.requirement == QuestionRequirement::Required && question.pending();
             let others = required - usize::from(pending);
             self.apply_to_state(&transaction, &mut state, command, position, others != 0)?;
             if pending && !state.snapshot.questions[position].pending() {
@@ -1807,7 +1618,11 @@ impl QuestionController {
             });
             // A stopped chat has no remaining owner. A paused task still owns its answer.
             if cancelled && question.task_id.is_none()
-                || !task_attribution_is_current(connection, &self.session_id, question.task_id.as_deref())?
+                || !task_attribution_is_current(
+                    connection,
+                    &self.session_id,
+                    question.task_id.as_deref(),
+                )?
             {
                 return Ok(());
             }
@@ -1958,7 +1773,7 @@ fn creation_matches(ids: &[QuestionId], operation_id: &str, expected_count: usiz
         && ids
             .iter()
             .enumerate()
-            .all(|(index, id)| id.0 == format!("{digest}:{index}"))
+            .all(|(index, id)| id.as_str() == format!("{digest}:{index}"))
 }
 
 #[cfg(test)]
@@ -2331,34 +2146,6 @@ fn content(draft: QuestionDraft, revision: u64) -> Result<QuestionContent> {
     })
 }
 
-/// Format the exact authored answer for delivery and historical display.
-pub(crate) fn answer_text(content: &QuestionContent, answer: &QuestionAnswer) -> Result<String> {
-    match answer {
-        QuestionAnswer::Selected {
-            option_id,
-            feedback,
-        } => {
-            let option = content
-                .options
-                .iter()
-                .find(|option| &option.id == option_id)
-                .context("selected choice does not belong to this question revision")?;
-            Ok(format!(
-                "{}{}",
-                option.label,
-                feedback
-                    .as_ref()
-                    .map(|text| format!("\n{text}"))
-                    .unwrap_or_default()
-            ))
-        }
-        QuestionAnswer::Other { text } => {
-            ensure!(!text.trim().is_empty(), "answer is empty");
-            Ok(text.clone())
-        }
-    }
-}
-
 /// Retire pending questions in the transaction replacing their task.
 pub(crate) fn retire_event_task(
     connection: &Connection,
@@ -2386,9 +2173,11 @@ pub(crate) fn input_content(
         }
         TurnKind::QuestionResponse { response } => std::slice::from_ref(response),
         TurnKind::QuestionBatch { responses } => responses.as_slice(),
-        TurnKind::StatusDiff { action: forge_provider_api::forge::StatusDiffAction::RequestChanges, context, .. }
-            if context.source.is_some() =>
-        {
+        TurnKind::StatusDiff {
+            action: forge_provider_api::forge::StatusDiffAction::RequestChanges,
+            context,
+            ..
+        } if context.source.is_some() => {
             return Ok(UserInputContent::StatusChange {
                 text: text.to_owned(),
                 context: Box::new(context.clone()),

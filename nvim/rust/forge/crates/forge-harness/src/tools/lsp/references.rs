@@ -1,24 +1,5 @@
-use crate::tools::ControlToolDefinition;
 use crate::tools::error::ToolContext;
-use serde_json::json;
-
-pub(super) const NAME: &str = "lsp_references";
-
-/// Describe references queries and their accepted inputs.
-pub(super) fn definition() -> ControlToolDefinition {
-    let (mut properties, required) = super::schema::base_schema("references");
-    let fields = &mut properties;
-    fields.insert(
-        "include_declaration".into(),
-        json!({"type":"boolean","default":false}),
-    );
-    ControlToolDefinition {
-        name: NAME,
-        description: "Find semantic uses, grouped by file and enclosing signature, with one source line before and \
-                after each occurrence. Matching rows use >.",
-        input_schema: json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
-    }
-}
+pub(super) use forge_tools::lsp::REFERENCES as NAME;
 
 /// Execute lsp_references within the current turn authority.
 pub(super) async fn execute(

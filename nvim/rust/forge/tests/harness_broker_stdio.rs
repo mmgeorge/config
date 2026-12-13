@@ -45,11 +45,11 @@ impl BrokerProcess {
             consumed_frames: 0,
             next_query_id: 10_000,
         };
-        broker.request(json!({"id": 0, "method": "host.initialize", "params": {"protocol_version": forge_protocol::WIRE_VERSION}}));
+        broker.request(json!({"id": 0, "method": "host.initialize", "params": {"protocol_version": forge::WIRE_VERSION}}));
         let handshake = broker.read_response(0);
         assert_eq!(
             handshake.last().unwrap()["result"]["protocol_version"],
-            forge_protocol::WIRE_VERSION
+            forge::WIRE_VERSION
         );
         broker
     }
@@ -131,48 +131,6 @@ impl BrokerProcess {
         assert!(response.get("error").is_none(), "{response}");
         response["result"].clone()
     }
-
-    fn wait_for_exchanges(
-        &mut self,
-        turn_request_id: Option<u64>,
-        session_id: Option<&str>,
-        ready: impl Fn(&Value) -> bool,
-    ) -> Value {
-        loop {
-            let query_id = self.next_query_id;
-            self.next_query_id += 1;
-            self.request(
-                json!({"id":query_id,"session_id":session_id,"method":"session.exchange.list","params":{}}),
-            );
-            let messages = self.read_response(query_id);
-            let response = messages.last().unwrap();
-            assert!(response.get("error").is_none(), "{response}");
-            let snapshot = &response["result"];
-            if let Some(turn_request_id) = turn_request_id {
-                // Prompt submission answers once the owner accepts the input, so the turn's
-                // liveness comes from the exchange record rather than from that response.
-                if let Some(accepted) = self.pending_response.get(&turn_request_id) {
-                    assert!(accepted.get("error").is_none(), "{accepted}");
-                }
-                assert!(
-                    exchanges_unsettled(snapshot),
-                    "turn settled before the expected live state: {snapshot}"
-                );
-            }
-            if ready(snapshot) {
-                return snapshot.clone();
-            }
-        }
-    }
-}
-
-/// Report whether every listed exchange is still queued or running its provider turn.
-fn exchanges_unsettled(snapshot: &Value) -> bool {
-    snapshot.as_array().is_some_and(|exchanges| {
-        exchanges
-            .iter()
-            .all(|exchange| matches!(exchange["state"].as_str(), Some("queued" | "running")))
-    })
 }
 
 impl Drop for BrokerProcess {
@@ -492,14 +450,26 @@ fn leased_session_reads_committed_history_and_resumes_after_release() {
     assert_eq!(error["data"], json!({"session_id": owner_session_id}));
 
     blocked.request(initialize(4, "blocked", true, None));
-    assert!(blocked.read_response(4).last().unwrap().get("result").is_some());
-    let resume = |id| json!({
-        "id": id, "session_id": owner_session_id, "method": "session.resume",
-        "params": {"session_id": owner_session_id}
-    });
+    assert!(
+        blocked
+            .read_response(4)
+            .last()
+            .unwrap()
+            .get("result")
+            .is_some()
+    );
+    let resume = |id| {
+        json!({
+            "id": id, "session_id": owner_session_id, "method": "session.resume",
+            "params": {"session_id": owner_session_id}
+        })
+    };
     blocked.request(resume(5));
     let repeated = blocked.read_response(5).pop().unwrap();
-    assert_eq!(repeated["error"]["code"], "session_lease_conflict", "{repeated}");
+    assert_eq!(
+        repeated["error"]["code"], "session_lease_conflict",
+        "{repeated}"
+    );
     assert_eq!(repeated["error"]["data"]["session_id"], owner_session_id);
 
     let verify_unowned = |broker: &mut BrokerProcess, first_id: u64| {
@@ -536,7 +506,10 @@ fn leased_session_reads_committed_history_and_resumes_after_release() {
     }));
     let saved = blocked.read_response(9).pop().unwrap();
     assert!(saved.get("result").is_some(), "{saved}");
-    assert!(saved.to_string().contains("Inspect the saved opening"), "{saved}");
+    assert!(
+        saved.to_string().contains("Inspect the saved opening"),
+        "{saved}"
+    );
     owner.wait_for_held_prompt(&owner_session_id, &hold);
 
     owner.request(json!({ "id": 10, "method": "host.shutdown", "params": {} }));
@@ -544,7 +517,10 @@ fn leased_session_reads_committed_history_and_resumes_after_release() {
     verify_unowned(&mut blocked, 11);
     blocked.request(resume(14));
     let resumed = blocked.read_response(14).pop().unwrap();
-    assert_eq!(resumed["result"]["session"]["id"], owner_session_id, "{resumed}");
+    assert_eq!(
+        resumed["result"]["session"]["id"], owner_session_id,
+        "{resumed}"
+    );
 
     blocked.request(initialize(15, "blocked", false, Some("")));
     let replacement = blocked.read_response(15).pop().unwrap();

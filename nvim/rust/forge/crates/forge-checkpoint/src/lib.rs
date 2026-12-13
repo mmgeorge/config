@@ -1,0 +1,39 @@
+//! Capture and restore worktree content in a leased, immutable object store.
+
+mod capture;
+mod directory;
+mod failure;
+mod file_kind;
+mod manifest;
+mod objects;
+mod restore;
+
+pub use capture::{
+    GitCheckpoint, checkpoint_diff, checkpoint_diff_for_paths, visit_cached_objects,
+};
+pub use directory::capture_directory;
+pub use failure::CheckpointFailure;
+pub use manifest::{CheckpointFile, CheckpointRecord};
+pub use objects::{
+    FileStamp, ObjectLease, ObjectStore, handle_stamp, object_path, read_immutable_file,
+    source_stamp, verify_immutable_file,
+};
+pub use restore::{
+    RestoreJournal, RestorePath, RestorePreview, RestoreProgress, RestoreState, RunningRestoreClaim,
+};
+
+/// Keep manifest, cache and restoration keys in the same format as object identities.
+pub fn digest(content: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(content))
+}
+/// Compare existing workspace directories by their filesystem identity path.
+pub fn same_workspace(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}

@@ -117,7 +117,7 @@ pub(crate) enum EntryDetail {
     Exchange {
         state: crate::exchange::ExchangeState,
         finished: bool,
-        activity: crate::broker::review_question::CommentAnswerActivity,
+        activity: forge_exchange::discussion::CommentAnswerActivity,
     },
     Status {
         status: Box<crate::session::state_machine::SessionPhase>,
@@ -133,7 +133,7 @@ impl From<&TimelineEntry> for EntryPublication {
             TimelineEntry::Exchange { exchange, .. } => EntryDetail::Exchange {
                 state: exchange.state(),
                 finished: exchange.is_finished(),
-                activity: crate::broker::review_question::CommentAnswerActivity::from_exchange(
+                activity: forge_exchange::discussion::CommentAnswerActivity::from_exchange(
                     exchange,
                 ),
             },
@@ -299,8 +299,7 @@ impl TimelineStream {
             return Ok(None);
         };
         if exchange.session_id != self.session_id
-            || exchange.agent_id
-                != crate::session::HarnessSession::primary_agent_id(&self.session_id)
+            || exchange.agent_id != forge_thread_identity::primary_agent_id(&self.session_id)
             || exchange.state() != ExchangeState::Running
             || exchange.disposition() != HistoryDisposition::Current
             || !matches!(
@@ -1288,9 +1287,11 @@ impl TimelineStream {
         &mut self,
         change: &crate::exchange::metrics::context::ContextChange,
     ) -> Result<Option<TimelinePatch>> {
-        self.update_measurement(change.address.scope.exchange_id.as_str(), change.turn_count, |exchange| {
-            exchange.project_context(change)
-        })
+        self.update_measurement(
+            change.address.scope.exchange_id.as_str(),
+            change.turn_count,
+            |exchange| exchange.project_context(change),
+        )
     }
 
     fn update_measurement(
@@ -1322,7 +1323,11 @@ impl TimelineStream {
             "timeline revision exhausted"
         );
         let heading = |exchange: &crate::exchange::Exchange| {
-            (exchange.usage(), exchange.model_throughput_measurement(), exchange.context_endpoints())
+            (
+                exchange.usage(),
+                exchange.model_throughput_measurement(),
+                exchange.context_endpoints(),
+            )
         };
         let previous = heading(exchange);
         if !apply(exchange) {
@@ -1915,16 +1920,6 @@ impl TimelineStream {
     }
 
     /// Apply one committed compaction row and its status phase to the retained timeline.
-    pub(crate) fn update_exchange_compaction(
-        &mut self,
-        source: &crate::exchange::Exchange,
-        position: usize,
-        status: &crate::session::state_machine::SessionPhase,
-        status_thoughts: bool,
-    ) -> Result<Option<TimelinePatch>> {
-        self.update_exchange_compaction_with_context(source, position, status, status_thoughts, None)
-    }
-
     pub(crate) fn update_exchange_compaction_with_context(
         &mut self,
         source: &crate::exchange::Exchange,
@@ -3358,8 +3353,7 @@ impl TimelineStream {
         ensure!(
             exchange.is_finished()
                 && exchange.session_id == self.session_id
-                && exchange.agent_id
-                    == crate::session::HarnessSession::primary_agent_id(&self.session_id),
+                && exchange.agent_id == forge_thread_identity::primary_agent_id(&self.session_id),
             "indexed settlement requires a completed root exchange"
         );
         let position = self.entry_position(&exchange.id);
@@ -4012,6 +4006,7 @@ fn entry_update_value(entry: &TimelineEntry) -> Result<Value> {
 #[cfg(test)]
 mod test {
     use super::{EntryDetail, TimelineOperation, TimelineStream};
+    use crate::exchange::ExchangeObservation as _;
     use crate::timeline::TimelineEntry;
     use anyhow::Context;
     use std::collections::HashMap;
@@ -4325,10 +4320,13 @@ mod test {
         );
         let observed = source.observe_provider_evidence(&scope, &event, 50, Vec::new())?;
         stream
-            .update_message(&source, &match observed {
+            .update_message(
+                &source,
+                &match observed {
                     crate::exchange::ExchangeChange::Message(message) => message.update,
                     _ => panic!("expected accepted message"),
-                })?
+                },
+            )?
             .unwrap();
         assert_eq!(
             stream.recent_response_exchanges(None),
@@ -6002,10 +6000,11 @@ mod test {
         let crate::provider::events::HarnessEvent::Native { scope, event, .. } = completion else {
             unreachable!("completion is native evidence");
         };
-        let crate::exchange::ExchangeChange::Terminal(terminal) = exchange
-            .observe_provider_evidence(&scope, &event, 52, Vec::new())? else {
-                anyhow::bail!("expected native terminal receipt")
-            };
+        let crate::exchange::ExchangeChange::Terminal(terminal) =
+            exchange.observe_provider_evidence(&scope, &event, 52, Vec::new())?
+        else {
+            anyhow::bail!("expected native terminal receipt")
+        };
         let original_revision = stream.revision;
 
         let patch = stream
@@ -6233,23 +6232,21 @@ mod test {
             },
         ])?;
         let item_id = ItemId::new("active")?;
-        let update = |source: &mut Exchange, event| {
-            match source
-                .observe_provider_evidence(
-                    &address.scope.clone().into(),
-                    &ProviderEvent::Item {
-                        thread_id: address.thread_id.clone(),
-                        turn_id: address.turn_id.clone(),
-                        item_id: item_id.clone(),
-                        event: ItemEvent::Tool { event },
-                    },
-                    50,
-                    Vec::new(),
-                )?
-            {
-                crate::exchange::ExchangeChange::Tool(crate::exchange::ToolEdit::Metadata(edit)) => Ok(edit),
-                _ => anyhow::bail!("expected accepted tool metadata"),
+        let update = |source: &mut Exchange, event| match source.observe_provider_evidence(
+            &address.scope.clone().into(),
+            &ProviderEvent::Item {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                item_id: item_id.clone(),
+                event: ItemEvent::Tool { event },
+            },
+            50,
+            Vec::new(),
+        )? {
+            crate::exchange::ExchangeChange::Tool(crate::exchange::ToolEdit::Metadata(edit)) => {
+                Ok(edit)
             }
+            _ => anyhow::bail!("expected accepted tool metadata"),
         };
         let title = update(&mut source, ToolItemEvent::TitleChanged("after".into()))?;
         let patch = stream
@@ -6259,11 +6256,7 @@ mod test {
             patch.operation.first(),
             Some(TimelineOperation::ToolLifecycle { index: 0, .. })
         ));
-        assert!(
-            stream
-                .update_tool_metadata(&source, &title)?
-                .is_none()
-        );
+        assert!(stream.update_tool_metadata(&source, &title)?.is_none());
         let input = update(
             &mut source,
             ToolItemEvent::Input(ToolInputUpdate::Text(TextUpdate::Append("λ".into()))),
@@ -6350,7 +6343,8 @@ mod test {
                 source.observe_provider_evidence(&scope, &native, 50 + index as i64, Vec::new())?;
             let patch = if let crate::exchange::ExchangeChange::Tool(
                 crate::exchange::ToolEdit::Append(output),
-            ) = observed {
+            ) = observed
+            {
                 let stale = crate::exchange::ToolOutputAppend {
                     call: output.call.clone(),
                     turn_id: output.turn_id.clone(),
@@ -6360,11 +6354,7 @@ mod test {
                 let patch = stream.append_tool_output(&source, output)?;
                 if index == 2 {
                     let revision = stream.revision;
-                    assert!(
-                        stream
-                            .append_tool_output(&source, stale)?
-                            .is_none()
-                    );
+                    assert!(stream.append_tool_output(&source, stale)?.is_none());
                     assert_eq!(stream.revision, revision);
                 }
                 patch
@@ -6372,7 +6362,9 @@ mod test {
                 stream.update_tool_lifecycle(
                     &source,
                     &match observed {
-                        crate::exchange::ExchangeChange::Tool(crate::exchange::ToolEdit::Lifecycle(edit)) => edit,
+                        crate::exchange::ExchangeChange::Tool(
+                            crate::exchange::ToolEdit::Lifecycle(edit),
+                        ) => edit,
                         _ => panic!("expected tool lifecycle"),
                     },
                 )?
@@ -6451,10 +6443,13 @@ mod test {
             };
             let observation = live.observe_provider_evidence(&scope, &event, 1, Vec::new())?;
             let patch = stream
-                .update_message(&live, &match observation {
-                    crate::exchange::ExchangeChange::Message(message) => message.update,
-                    _ => panic!("expected accepted message"),
-                })?
+                .update_message(
+                    &live,
+                    &match observation {
+                        crate::exchange::ExchangeChange::Message(message) => message.update,
+                        _ => panic!("expected accepted message"),
+                    },
+                )?
                 .expect("message projects in place");
             let projected = stream.projected_exchange(0, &live.id).expect("exchange");
             assert_eq!(

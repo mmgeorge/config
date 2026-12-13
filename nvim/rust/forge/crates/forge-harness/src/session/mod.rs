@@ -7,19 +7,14 @@ mod shell;
 mod timeout;
 pub use forge_provider_api::access::{AccessPolicy, DirectoryScope, WriteScope};
 pub use shell::CheckShell;
+pub(crate) use shell::ShellCommand;
 pub(crate) use timeout::InputSchedule;
 pub use timeout::{InputDeadline, InputTimeout, InputTimeoutError, ResolutionSource, TimeoutUnit};
 pub mod continuation;
 pub mod state_machine;
 use std::collections::BTreeMap;
 
-/// Captures the provider-owned boundary used to materialize one fork.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ProviderForkPoint {
-    #[serde(alias = "backend_session_id")]
-    pub provider_session_id: Option<String>,
-    pub checkpoint_id: Option<String>,
-}
+pub use forge_harness_storage::session::row::ProviderForkPoint;
 
 /// Tracks whether one Harness session can accept provider-bound work.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -51,6 +46,17 @@ pub enum ProviderForkState {
 
 use std::fmt;
 
+/// Refuse work addressed to a missing or closing local session owner.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SessionOwnerUnavailable {
+    /// The local registry has no owner for the session.
+    #[error("Harness session is not owned by this host. Resume it before using it.")]
+    Absent,
+    /// The local owner is collecting its existing work.
+    #[error("Harness session is closing")]
+    Closing,
+}
+
 /// Represents an active session lease held by another Neovim client.
 #[derive(Clone, Debug)]
 pub struct SessionLeaseConflict {
@@ -77,6 +83,10 @@ pub enum SessionPurpose {
 }
 
 /// Distinguish the creation intent of a history-inheriting session.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Fork creation passes one reservation directly into the transaction without a separate allocation."
+)]
 pub(crate) enum ForkCreation {
     /// Fork at the source's last completed turn. `stops_at_compaction` refuses a turn the
     /// provider's later compaction made unreachable.
@@ -266,11 +276,6 @@ impl HarnessSession {
         }
     }
 
-    /// Derive the persistent primary-agent identity from a session identity.
-    pub fn primary_agent_id(session_id: &str) -> String {
-        format!("{session_id}:agent:primary")
-    }
-
     /// Claims an unowned session or confirms its existing owner without clock-based expiry.
     pub fn acquire_lease(&mut self, client_id: &str) -> Result<()> {
         let owned_elsewhere = self
@@ -305,30 +310,7 @@ pub trait SessionStore {
 
 pub use forge_provider_api::approval::ApprovalMode;
 
-/// Latest observed read of a source visible to the inspected conversation.
-#[derive(Clone, Debug, Serialize)]
-pub(crate) struct ContextRead {
-    /// Type of source read.
-    pub(crate) kind: ContextReadKind,
-    /// Display name recorded by the original read.
-    pub(crate) label: String,
-    /// Full source path recorded by the original read.
-    pub(crate) path: String,
-    /// Exchange ordinal in the originating transcript.
-    pub(crate) exchange_ordinal: u64,
-    /// Native turn identity, or the local turn identity when no native identity was retained.
-    pub(crate) turn_id: String,
-}
-
-/// Distinguish skill bodies from instruction sources in the retained transcript.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ContextReadKind {
-    /// An instruction file the provider reported reading.
-    Instruction,
-    /// A selected skill body Forge observed being read.
-    Skill,
-}
+pub(crate) use forge_harness_storage::exchange::read::ContextRead;
 
 /// Retain the session's latest context window with Harness's derived remaining capacity.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

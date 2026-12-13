@@ -60,7 +60,8 @@ pub(super) fn reserve(
         &request,
         &spawn,
         super::PreparedAgentSpawn::fresh(selection(
-            forge_providers::registry::nonselectable_id()
+            forge_provider_fixtures::catalog()
+                .nonselectable_id()
                 .expect("registry supplies a nonselectable fixture identity"),
         )),
         parent_exchange_id,
@@ -103,7 +104,9 @@ fn check_launch_hold_fences_reserved_children_until_collection() {
             &initial_request,
             &spawn,
             super::PreparedAgentSpawn::fresh(selection(
-                forge_providers::registry::nonselectable_id().unwrap(),
+                forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .unwrap(),
             )),
             "parent",
             1,
@@ -125,7 +128,9 @@ fn check_launch_hold_fences_reserved_children_until_collection() {
                 &next_request,
                 &next_spawn,
                 super::PreparedAgentSpawn::fresh(selection(
-                    forge_providers::registry::nonselectable_id().unwrap()
+                    forge_provider_fixtures::catalog()
+                        .nonselectable_id()
+                        .unwrap()
                 )),
                 "parent",
                 2,
@@ -245,7 +250,8 @@ fn admitted_model_child(coordinator: &AgentCoordinator) -> super::AgentWork {
                 &request,
                 &spawn,
                 super::PreparedAgentSpawn::fresh(selection(
-                    forge_providers::registry::nonselectable_id()
+                    forge_provider_fixtures::catalog()
+                        .nonselectable_id()
                         .expect("registry supplies a nonselectable fixture identity"),
                 )),
                 "parent",

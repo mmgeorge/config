@@ -1,6 +1,6 @@
 # Exercise tree collection through the real Harness owner after the root exits.
 use std/assert
-use adapter-integration.nu [host_start host_request host_stopped host_tool tool_snapshot]
+use adapter-integration.nu [host_start host_initialize host_request host_stopped host_tool tool_snapshot]
 const repository = path self | path dirname | path dirname | path dirname
 
 def main [--probe: path] {
@@ -13,7 +13,7 @@ def main [--probe: path] {
   let ready = $scratch | path join 'ready.json'
   let release = $scratch | path join 'release'
   let process_probe = $probe | default ($repository | path join 'nvim/rust/forge/target/debug/examples' (if $nu.os-info.name == 'windows' { 'process_collection.exe' } else { 'process_collection' }))
-  assert ($process_probe | path exists) 'Build forge-shell --example process_collection before running this fixture'
+  assert ($process_probe | path exists) 'Build forge-process --example process_collection before running this fixture'
   for ending in ['released' 'cancelled'] {
     let direct_ready = $scratch | path join $"direct-($ending).json"
     let direct_release = $scratch | path join $"direct-($ending).release"
@@ -100,7 +100,7 @@ def main [--probe: path] {
   host_start $executable $scratch
   print $"Process collection evidence: ($scratch)"
   try {
-    host_request 'host.initialize' {protocol_version: 41} | ignore
+    host_initialize
     let initialized = host_request 'session.initialize' {workspace: $workspace, data_root: ($scratch | path join 'data'), client_id: 'process-collection', provider: {kind: 'mock', command: ['mock']}}
     $env.FORGE_ADAPTER_HOST.session = $initialized.session.id
     host_request 'session.active.permission.set' {change: {kind: 'enable_yolo'}} | ignore

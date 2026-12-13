@@ -34,21 +34,6 @@ pub(crate) fn prefer_literal_paths(paths: &[RepositoryPath]) -> bool {
             <= MAX_LITERAL_ARGUMENT_BYTES
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn read_strategy_accounts_for_both_count_and_argument_bytes() {
-        let short = RepositoryPath::new(b"file".to_vec()).unwrap();
-        assert!(prefer_literal_paths(&vec![short.clone(); 100]));
-        assert!(!prefer_literal_paths(&vec![short; 101]));
-        let long = RepositoryPath::new(vec![b'x'; 127]).unwrap();
-        assert!(prefer_literal_paths(&vec![long.clone(); 64]));
-        assert!(!prefer_literal_paths(&vec![long; 65]));
-    }
-}
-
 impl StatusReader {
     /// Enumerate uncoalesced changes across the worktree so each rename endpoint keeps its own path.
     pub(crate) fn worktree_paths(
@@ -511,5 +496,20 @@ fn ignored(path: Vec<u8>) -> PathRecord {
         staged_stats: LineStats::Unknown,
         unstaged_stats: LineStats::Unknown,
         content: ContentClassification::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_strategy_accounts_for_both_count_and_argument_bytes() {
+        let short = RepositoryPath::new(b"file".to_vec()).unwrap();
+        assert!(prefer_literal_paths(&vec![short.clone(); 100]));
+        assert!(!prefer_literal_paths(&vec![short; 101]));
+        let long = RepositoryPath::new(vec![b'x'; 127]).unwrap();
+        assert!(prefer_literal_paths(&vec![long.clone(); 64]));
+        assert!(!prefer_literal_paths(&vec![long; 65]));
     }
 }

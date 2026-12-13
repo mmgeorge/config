@@ -30,18 +30,32 @@ async fn thread_rename_tracks_the_committed_root_name() -> Result<()> {
     let owner = crate::provider::ThreadOwner::root(&broker.session.id);
     let mut events = broker.provider.session_events(owner.clone()).await?;
     broker.change_automatic_session_name("First prompt", 1)?;
-    broker.provider.thread_open(broker.interactive_open_request()?.unwrap()).await?;
+    broker
+        .provider
+        .thread_open(broker.interactive_open_request()?.unwrap())
+        .await?;
     broker.observe_session_event(events.try_recv()?.event)?;
-    let binding = broker.provider.ready_binding(&owner).unwrap();
-    assert_eq!(fixture.take_names(), vec![(binding.clone(), "First prompt".into())]);
+    let binding = crate::provider::test_support::ready_binding(&broker.provider, &owner).unwrap();
+    assert_eq!(
+        fixture.take_names(),
+        vec![(binding.clone(), "First prompt".into())]
+    );
     broker.change_automatic_session_name("", 2)?;
     broker.observer.rename_session(json!({
         "session_id": broker.session.id, "name": "Manual",
     }))?;
-    assert!(broker.observer.rename_session(json!({
-        "session_id": broker.session.id, "name": "Generated", "expected_name": "",
-    })).is_err());
-    assert_eq!(fixture.take_names(), vec![(binding.clone(), String::new()), (binding, "Manual".into())]);
+    assert!(
+        broker
+            .observer
+            .rename_session(json!({
+                "session_id": broker.session.id, "name": "Generated", "expected_name": "",
+            }))
+            .is_err()
+    );
+    assert_eq!(
+        fixture.take_names(),
+        vec![(binding.clone(), String::new()), (binding, "Manual".into())]
+    );
     Ok(())
 }
 
@@ -457,9 +471,14 @@ async fn usage_exchange(
     let address = crate::storage::test::allocate_fixture_turn(&broker.store, &exchange, now_ms)?;
     let scope = address.scope.clone();
     let started = forge_provider_api::turn::TurnStarted::new(now_ms);
-    exchange.edit(&scope)?.apply_start(&address, &started, None, |record, start| {
-        Ok((broker.store.save_native_turn_start(record, start, &[])?, false))
-    })?;
+    exchange
+        .edit(&scope)?
+        .apply_start(&address, &started, None, |record, start| {
+            Ok((
+                broker.store.save_native_turn_start(record, start, &[])?,
+                false,
+            ))
+        })?;
     let event_scope = address.scope.clone().into();
     for report in report_list {
         exchange.observe_provider_evidence(

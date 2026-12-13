@@ -1,4 +1,5 @@
 use super::*;
+use crate::plan::WorkspaceDesign;
 
 impl HarnessBroker {
     /// Preserves unfinished setup decisions across ordinary follow-ups without extending them to another task.

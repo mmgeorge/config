@@ -1,5 +1,6 @@
 //! Own queued input preparation, captured steering, native work, and receipt settlement in the driver.
 
+use crate::input::InputPurposeExt as _;
 use std::sync::Arc;
 
 use forge_protocol::{message::SessionEvent, outbound::MessageSender};
@@ -715,16 +716,21 @@ impl InputDeliveryRun {
                     .map_err(OperationFailure::Domain)?;
                 if matches!(self.destination, InputDestination::Steering { .. })
                     && matches!(self.message.purpose, crate::input::InputPurpose::User)
-                    && matches!(request.input.turn().kind(),
+                    && matches!(
+                        request.input.turn().kind(),
                         forge_provider_api::forge::TurnKind::UserMessage { .. }
-                        | forge_provider_api::forge::TurnKind::PlanDiscussion { .. })
+                            | forge_provider_api::forge::TurnKind::PlanDiscussion { .. }
+                    )
                     && request.input.authored_prompt_id().is_none()
                 {
                     return Err(OperationFailure::Domain(anyhow::anyhow!(
                         "user steering requires its original authored prompt before dispatch"
                     )));
                 }
-                let policy = self.message.purpose.submission_policy(self.input.id.clone());
+                let policy = self
+                    .message
+                    .purpose
+                    .submission_policy(self.input.id.clone());
                 let journal = services.submissions.clone();
                 let task = tokio::spawn(async move {
                     journal.prepare_input_request(&request, provider, policy)

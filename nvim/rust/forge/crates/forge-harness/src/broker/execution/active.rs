@@ -1,17 +1,19 @@
 //! Exclusive ownership of the foreground record through settlement.
 
+use crate::broker::{
+    AppliedProviderEvent, AppliedQuestionEffect, CommittedExecutionControl,
+    CommittedPlanSubmission, ExchangeRuntime, ExecutionControlEvidence, ExecutionControlReport,
+    ExecutionControlStage, FinalCheckpointCommit, FinalCheckpointResult, ForegroundAction,
+    ForegroundAdmission, ForegroundFinalization, HarnessBroker, PlanQuestionResult,
+    PlanSubmissionResult, StagedHostCompletion,
+};
 use crate::exchange::{
     CheckpointSettlement, Exchange, ExchangeCollection, ExchangeNode, ExchangeOutcome, RunningTurn,
-    StopSettlement,
-};
-use crate::broker::{
-    AppliedProviderEvent, AppliedQuestionEffect, CommittedExecutionControl, CommittedPlanSubmission,
-    ExchangeRuntime, ExecutionControlEvidence, ExecutionControlReport, ExecutionControlStage,
-    FinalCheckpointCommit, FinalCheckpointResult, ForegroundAction, ForegroundAdmission,
-    ForegroundFinalization, HarnessBroker, PlanQuestionResult, PlanSubmissionResult, StagedHostCompletion,
 };
 use crate::plan::PlanRecord;
-use crate::provider::{HarnessEvent, PromptMode, ProviderRequest, session_execution::InputPresentation};
+use crate::provider::{
+    HarnessEvent, PromptMode, ProviderRequest, session_execution::InputPresentation,
+};
 use crate::timeline::stream::TimelinePatch;
 use anyhow::Result;
 use forge_protocol::message::SessionEvent;
@@ -79,16 +81,24 @@ impl ActiveExchange {
         awaited: &std::collections::BTreeSet<String>,
         now_ms: i64,
     ) -> Result<bool> {
-        self.record.commit_question_waits(awaited, now_ms, |_, _, _, _| Ok(()))
+        self.record
+            .commit_question_waits(awaited, now_ms, |_, _, _, _| Ok(()))
     }
 
-    pub(crate) fn record_tool_timeout(&mut self, timeout: crate::provider::tool_timeout::ToolTimeoutRecord) {
+    pub(crate) fn record_tool_timeout(
+        &mut self,
+        timeout: crate::provider::tool_timeout::ToolTimeoutRecord,
+    ) {
         if !self.record.tool_timeout.contains(&timeout) {
             self.record.tool_timeout.push(timeout);
         }
     }
 
-    pub(crate) fn retract(&mut self, store: &mut crate::storage::SqliteStore, now_ms: i64) -> Result<()> {
+    pub(crate) fn retract(
+        &mut self,
+        store: &mut crate::storage::SqliteStore,
+        now_ms: i64,
+    ) -> Result<()> {
         store.retract_resident_exchange(&mut self.record, now_ms, &[])
     }
 
@@ -146,14 +156,6 @@ impl ActiveExchange {
         self.record.commit_finish(outcome, now_ms, commit)
     }
 
-    pub(crate) fn commit_stop<T>(
-        &mut self,
-        now_ms: i64,
-        commit: impl FnOnce(&Exchange, StopSettlement<'_>) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
-        self.record.commit_stop(now_ms, commit)
-    }
-
     pub(crate) fn begin_finalization(
         &mut self,
         outcome: ExchangeOutcome,
@@ -170,10 +172,7 @@ impl ActiveExchange {
         self.record.settle_running_turns(outcome, now_ms)
     }
 
-    pub(crate) fn append_content_node(
-        &mut self,
-        node: ExchangeNode,
-    ) {
+    pub(crate) fn append_content_node(&mut self, node: ExchangeNode) {
         self.record.append_content_node(node)
     }
 
@@ -202,7 +201,14 @@ impl ActiveExchange {
         receipt: Option<&forge_provider_api::SubmissionId>,
         pending_message_ids: &[String],
     ) -> Result<AppliedProviderEvent> {
-        broker.apply_provider_event(runtime, &mut self.record, observation, _events, receipt, pending_message_ids)
+        broker.apply_provider_event(
+            runtime,
+            &mut self.record,
+            observation,
+            _events,
+            receipt,
+            pending_message_ids,
+        )
     }
 
     pub(crate) fn apply_input_acceptance(
@@ -288,7 +294,13 @@ impl ActiveExchange {
         outcome: crate::exchange::ExchangeOutcome,
         delivered_question_replies: &[forge_provider_api::QuestionReply],
     ) -> Result<ForegroundAction> {
-        finalization.effects_delivered(broker, runtime, &mut self.record, outcome, delivered_question_replies)
+        finalization.effects_delivered(
+            broker,
+            runtime,
+            &mut self.record,
+            outcome,
+            delivered_question_replies,
+        )
     }
 
     pub(crate) fn initial_checkpoint_completed(

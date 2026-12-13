@@ -8,10 +8,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 use super::{
-    InputAction, InputDelivery, InputDeliveryGuard, InputDraft, InputIntent, InputMessage,
-    InputOperation, InputPurpose, InputRejection, InputRoute, InputSnapshot, InputUpdate,
-    STOP_DRAFT_RESTORED, SteeringSelection, StopDisposition, journal, mutation::QueueMutation,
-    stop_draft_prefix, task_input_retirable,
+    InputAction, InputDelivery, InputDeliveryGuard, InputDeliveryPolicy, InputDraft, InputIntent,
+    InputMessage, InputOperation, InputPurpose, InputPurposeExt, InputRejection, InputRoute,
+    InputSnapshot, InputUpdate, STOP_DRAFT_RESTORED, SteeringSelection, StopDisposition, journal,
+    mutation::QueueMutation, stop_draft_prefix, task_input_retirable,
 };
 
 /// Carry the claimed message and the editor delta committed at the same revision.
@@ -48,7 +48,11 @@ impl SessionInputQueue {
         let journal = journal::InputJournal::open(root, session_id)?;
         let snapshot = journal.restore_snapshot()?;
         let state = InputState {
-            submitted: snapshot.messages.iter().map(|message| message.id.clone()).collect(),
+            submitted: snapshot
+                .messages
+                .iter()
+                .map(|message| message.id.clone())
+                .collect(),
             snapshot,
             operation: HashMap::new(),
         };

@@ -1,5 +1,6 @@
 use super::*;
 use crate::storage::ExchangeCloseIntent;
+use persisted::open::Observation;
 
 /// Project the newest open exchange from its committed display facts.
 pub(in crate::storage::event_store::projection) fn unfinished_preview(
@@ -24,59 +25,33 @@ pub(super) fn unfinished_exchange(
     exchange_id: Option<i64>,
     recorded: bool,
 ) -> Result<Option<SavedExchange>> {
-    let sql = format!(
-        "SELECT owner.id, owner.state,
-                owner.opening_text_end_byte, owner.observed_elapsed_ms, owner.opening_access_label,
-                owner.close_intent_json, coalesce(owner.close_cause = 'stopped', 0)
-         FROM exchange AS owner {VISIBLE_OPENINGS}
-         AND owner.closed_at_ms IS NULL AND owner.state IN (?2, ?3, ?4)
-         AND (?5 IS NULL OR owner.id = ?5)
-         ORDER BY owner.opened_at_ms DESC, owner.id DESC LIMIT 1"
-    );
-    let mut statement = connection.prepare_cached(&sql)?;
-    let mut rows = statement.query(params![
-        session_id,
-        StateCode(ExchangeState::Queued),
-        StateCode(ExchangeState::Running),
-        StateCode(ExchangeState::Finalizing),
-        exchange_id,
-    ])?;
-    let Some(row) = rows.next()? else {
+    let Some(row) =
+        persisted::open::unfinished_exchange(connection, session_id, exchange_id, recorded)?
+    else {
         return Ok(None);
     };
-    let exchange_id = row.get(0)?;
-    let StateCode(state) = row.get::<_, StateCode<ExchangeState>>(1)?;
-    let (projected_state, elapsed_ms) = if recorded {
-        (state, row.get(3)?)
-    } else {
-        let intent: Option<String> = row.get(5)?;
-        let intent = intent.as_deref().map(serde_json::from_str).transpose()?;
-        let outcome = ExchangeCloseIntent::detached_outcome(intent, row.get(6)?);
-        let elapsed_ms =
-            super::super::super::recovery::detached_elapsed_ms(connection, exchange_id)?;
-        (outcome.state(), Some(elapsed_ms))
+    let exchange_id = row.exchange_id;
+    let state = row.state;
+    let (projected_state, elapsed_ms) = match row.observation {
+        Observation::Recorded { elapsed_ms } => (state, elapsed_ms),
+        Observation::Detached {
+            close_intent: intent,
+            stopped,
+        } => {
+            let intent = intent.as_deref().map(serde_json::from_str).transpose()?;
+            let outcome = ExchangeCloseIntent::detached_outcome(intent, stopped);
+            let elapsed_ms =
+                super::super::super::recovery::detached_elapsed_ms(connection, exchange_id)?;
+            (outcome.state(), Some(elapsed_ms))
+        }
     };
-    let response = last_saved_response(connection, exchange_id)?;
-    let tools = connection.query_row(
-        "SELECT coalesce(sum(outcome = 0), 0), coalesce(sum(outcome = 2), 0), count(*)
-         FROM tool_call WHERE exchange_id = ?1",
-        [exchange_id],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        },
-    )?;
+    let response = persisted::open::last_saved_response(connection, exchange_id)?;
+    let tools = persisted::open::tool_counts(connection, exchange_id)?;
     let summary = OpenExchangeSummary {
         exchange_id,
         state,
-        opening_text_end_byte: row
-            .get::<_, Option<i64>>(2)?
-            .map(u64::try_from)
-            .transpose()?,
-        opening_access_label: row.get(4)?,
+        opening_text_end_byte: row.opening_text_end_byte,
+        opening_access_label: row.opening_access_label,
         thinking_has_detail: super::super::super::exchange_summary::has_thought_detail(
             connection,
             exchange_id,
@@ -108,22 +83,4 @@ pub(super) fn unfinished_exchange(
         summary.state = projected_state;
     }
     Ok(Some(exchange))
-}
-
-fn last_saved_response(connection: &Connection, exchange_id: i64) -> Result<Option<SavedResponse>> {
-    Ok(connection
-        .query_row(
-            "SELECT stream_id, text_end_byte, display_at_ms FROM exchange_text
-         WHERE exchange_id = ?1 AND kind = 1 AND state = 1 AND text_end_byte > 0
-         ORDER BY display_at_ms DESC, id DESC LIMIT 1",
-            [exchange_id],
-            |row| {
-                Ok(SavedResponse {
-                    stream_id: row.get(0)?,
-                    text_end_byte: row.get(1)?,
-                    at_ms: row.get(2)?,
-                })
-            },
-        )
-        .optional()?)
 }

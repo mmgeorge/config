@@ -52,7 +52,8 @@ pub(super) fn checkpoint_fixture(
         }
     }
     let descriptor = crate::provider::ProviderDescriptor {
-        kind: forge_providers::registry::nonselectable_id()
+        kind: forge_provider_fixtures::catalog()
+            .nonselectable_id()
             .expect("registry supplies a nonselectable fixture identity"),
         label: "Normalized checkpoint fixture".into(),
         capability: crate::provider::test_support::fixture_capability(),
@@ -240,6 +241,51 @@ fn copy_directory_tree(source: &Path, destination: &Path) {
     }
 }
 
+/// Submit through the session owner and wait for its exchange, including deliverables, to settle.
+pub(super) async fn settle_fixture_prompt(broker: HarnessBroker, text: &str) -> Result<()> {
+    use crate::input::{
+        InputAction, InputDraft, InputIntent, InputMessage, InputOperation, InputPurpose,
+    };
+
+    let session_id = broker.observer().session_id().to_owned();
+    let data_root = broker.data_root().to_owned();
+    let (sink, mut output) = forge_protocol::outbound::channel();
+    let owner = crate::service::tests::InputOwner::start(broker, &sink).await?;
+    let drain =
+        tokio::spawn(
+            async move { while output.recv().await.is_ok_and(|message| message.is_some()) {} },
+        );
+    owner.submit(InputOperation {
+        id: "fixture-submit".into(),
+        control_revision: 0,
+        after_control: None,
+        action: InputAction::Submit {
+            message: Box::new(InputMessage::queued(InputDraft {
+                id: "fixture-prompt".into(),
+                purpose: InputPurpose::User,
+                text: text.into(),
+                attachments: Vec::new(),
+                config: None,
+                intent: InputIntent::Auto,
+            })),
+        },
+    })?;
+    let history = crate::storage::SqliteStore::read_only(&data_root)?;
+    loop {
+        if history
+            .list_exchange(&session_id)?
+            .first()
+            .is_some_and(|exchange| exchange.is_finished())
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let result = owner.finish().await;
+    drain.abort();
+    result
+}
+
 /// Create a persisted broker with normalized planning and question behavior.
 pub(in crate::broker) fn planning_question_broker(
     repository: &Path,
@@ -256,6 +302,7 @@ pub(in crate::broker) fn planning_question_broker(
         ).unwrap();
     }
     let mut broker = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
         InitializeRequest {
             background: false,
             provider_launch_by_provider: Default::default(),
@@ -265,7 +312,8 @@ pub(in crate::broker) fn planning_question_broker(
             workspace: repository.to_string_lossy().into_owned(),
             client_id: "planning-question-client".into(),
             provider: ProviderLaunch {
-                kind: forge_providers::registry::nonselectable_id()
+                kind: forge_provider_fixtures::catalog()
+                    .nonselectable_id()
                     .expect("registry supplies a nonselectable fixture identity"),
                 command: vec!["mock".into()],
             },
@@ -322,14 +370,17 @@ pub(crate) async fn save_host_interrupted_exchange(
         exchange.check_owner = Some(check_owner);
         let address =
             crate::storage::test::allocate_fixture_turn(&broker.store, &exchange, 50).unwrap();
-        let start = crate::exchange::fixture::start(&mut exchange, &address.scope.clone().into(),
-                &ProviderEvent::Turn {
-                    thread_id: address.thread_id,
-                    turn_id: address.turn_id,
-                    event: TurnEvent::Started(TurnStarted::new(60)),
-                })
-            .unwrap()
-            .unwrap();
+        let start = crate::exchange::fixture::start(
+            &mut exchange,
+            &address.scope.clone().into(),
+            &ProviderEvent::Turn {
+                thread_id: address.thread_id,
+                turn_id: address.turn_id,
+                event: TurnEvent::Started(TurnStarted::new(60)),
+            },
+        )
+        .unwrap()
+        .unwrap();
         assert!(
             broker
                 .store
@@ -367,7 +418,8 @@ pub(super) fn admit_child_fixture(
         forked: false,
         profile: "worker".into(),
         instructions: String::new(),
-        provider: forge_providers::registry::nonselectable_id()
+        provider: forge_provider_fixtures::catalog()
+            .nonselectable_id()
             .expect("registry supplies a nonselectable fixture identity"),
         model: "mock".into(),
         reasoning_effort: "low".into(),
@@ -501,9 +553,7 @@ impl HarnessBroker {
             .iter_mut()
             .filter(|message| message.delivery == crate::agent::MessageDelivery::Queued)
         {
-            input
-                .messages
-                .push(message.provider_message());
+            input.messages.push(message.provider_message());
             message.delivery = crate::agent::MessageDelivery::Attached;
             message.attached_task_id = Some(task.id.clone());
             attached.push(crate::agent::AgentMessage::pending_id(

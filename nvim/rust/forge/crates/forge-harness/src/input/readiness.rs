@@ -2,7 +2,8 @@
 
 use crate::{
     input::{
-        InputDelivery, InputIntent, InputMessage, InputPurpose, InputSnapshot, SteeringSelection,
+        InputDelivery, InputIntent, InputMessage, InputPurpose, InputPurposeExt, InputSnapshot,
+        SteeringSelection,
     },
     question::QuestionController,
 };
@@ -101,7 +102,9 @@ pub(crate) fn questions_block_task_work(
         .snapshot()
         .map_err(InputOfferError::Queue)?
         .required_pending()
-        || questions.replies_block_work().map_err(InputOfferError::Queue)?
+        || questions
+            .replies_block_work()
+            .map_err(InputOfferError::Queue)?
         || input.messages.iter().any(|message| {
             matches!(
                 message.purpose,
@@ -318,48 +321,79 @@ mod tests {
     /// A reservation after selection invalidates the observed revision even after release.
     #[test]
     fn queued_edit_racing_a_claim_requires_fresh_selection() -> anyhow::Result<()> {
-        use crate::input::{InputAction, InputDraft, InputOperation, InputRoute, SessionInputQueue};
+        use crate::input::{
+            InputAction, InputDraft, InputOperation, InputRoute, SessionInputQueue,
+        };
         let (root, _store, _tasks) = crate::task::SessionTaskController::test_goal();
         let questions = QuestionController::open(root.path(), "session")?;
         let queue = SessionInputQueue::default();
-        let apply = |id: &str, action| queue.apply(InputOperation {
-            id: id.into(),
-            control_revision: 0,
-            after_control: None,
-            action,
-        });
-        apply("submit", InputAction::Submit {
-            message: Box::new(InputMessage::queued(InputDraft {
-                id: "draft".into(),
-                text: "draft".into(),
-                attachments: Vec::new(),
-                config: None,
-                purpose: InputPurpose::User,
-                intent: InputIntent::Queue,
-            })),
-        })?;
-        let select = || select_pending_input(queue.snapshot().map_err(InputOfferError::Queue)?, &questions, InputQueuePolicy::Ordered);
+        let apply = |id: &str, action| {
+            queue.apply(InputOperation {
+                id: id.into(),
+                control_revision: 0,
+                after_control: None,
+                action,
+            })
+        };
+        apply(
+            "submit",
+            InputAction::Submit {
+                message: Box::new(InputMessage::queued(InputDraft {
+                    id: "draft".into(),
+                    text: "draft".into(),
+                    attachments: Vec::new(),
+                    config: None,
+                    purpose: InputPurpose::User,
+                    intent: InputIntent::Queue,
+                })),
+            },
+        )?;
+        let select = || {
+            select_pending_input(
+                queue.snapshot().map_err(InputOfferError::Queue)?,
+                &questions,
+                InputQueuePolicy::Ordered,
+            )
+        };
         let PendingInput::Ready(selected) = select()? else {
             anyhow::bail!("queued draft not selected")
         };
-        let reserve = apply("reserve", InputAction::Reserve {
-            id: selected.id.clone(),
-            revision: selected.revision,
-            reservation: "editor".into(),
-        })?;
+        let reserve = apply(
+            "reserve",
+            InputAction::Reserve {
+                id: selected.id.clone(),
+                revision: selected.revision,
+                reservation: "editor".into(),
+            },
+        )?;
         assert!(reserve.error.is_none());
-        assert!(queue.claim(&selected.id, selected.revision, InputRoute::Turn)?.is_none());
+        assert!(
+            queue
+                .claim(&selected.id, selected.revision, InputRoute::Turn)?
+                .is_none()
+        );
         assert!(matches!(select()?, PendingInput::Waiting));
-        let release = apply("release", InputAction::Release {
-            reservation: "editor".into(),
-            id: Some(selected.id.clone()),
-        })?;
+        let release = apply(
+            "release",
+            InputAction::Release {
+                reservation: "editor".into(),
+                id: Some(selected.id.clone()),
+            },
+        )?;
         assert!(release.error.is_none());
-        assert!(queue.claim(&selected.id, selected.revision, InputRoute::Turn)?.is_none());
+        assert!(
+            queue
+                .claim(&selected.id, selected.revision, InputRoute::Turn)?
+                .is_none()
+        );
         let PendingInput::Ready(current) = select()? else {
             anyhow::bail!("released draft not selected")
         };
-        assert!(queue.claim(&current.id, current.revision, InputRoute::Turn)?.is_some());
+        assert!(
+            queue
+                .claim(&current.id, current.revision, InputRoute::Turn)?
+                .is_some()
+        );
         Ok(())
     }
 

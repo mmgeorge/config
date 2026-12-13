@@ -219,7 +219,7 @@ struct FixtureDriver {
     >,
 }
 #[async_trait::async_trait]
-impl forge_providers::testing::NativeTurnDriver for FixtureDriver {
+impl forge_provider_runtime::turn_runner::NativeTurnDriver for FixtureDriver {
     /// Apply exact journal admission before the fixture's actual native observations.
     async fn run(&self, start: NativeTurnStart) -> Result<TurnResult, ProviderError> {
         let request = self.request.clone();
@@ -374,8 +374,8 @@ impl EventFixtureProvider {
     }
 
     /// Create the cohesive production registration while preserving fixture capability overrides.
-    pub fn registration(self: &Arc<Self>) -> forge_providers::registry::RegisteredProvider {
-        forge_providers::registry::RegisteredProvider::new(
+    pub fn registration(self: &Arc<Self>) -> forge_provider_api::registry::RegisteredProvider {
+        forge_provider_api::registry::RegisteredProvider::new(
             self.descriptor.clone(),
             self.clone(),
             None,
@@ -1067,7 +1067,7 @@ impl EventFixtureProvider {
             context: context.clone(),
             accepted: std::sync::Mutex::new(Some(accepted)),
         });
-        let runner = Arc::new(forge_providers::testing::RetainedTurn::spawn(
+        let runner = Arc::new(forge_provider_runtime::turn_runner::RetainedTurn::spawn(
             driver,
             session
                 .sink
@@ -1408,7 +1408,10 @@ impl EventFixtureProvider {
 #[async_trait::async_trait]
 impl Provider for EventFixtureProvider {
     fn thread_rename(&self, binding: &BindingId, name: &str) {
-        self.names.lock().unwrap().push((binding.clone(), name.to_owned()));
+        self.names
+            .lock()
+            .unwrap()
+            .push((binding.clone(), name.to_owned()));
     }
 
     async fn thread_open(

@@ -36,7 +36,9 @@ impl SteeringInput {
     /// Returns the user's or task entry's text; a child result has no text of its own.
     pub fn text(&self) -> &str {
         match self {
-            Self::User { text, .. } | Self::TaskNotice { text, .. } | Self::TaskEntry { text, .. } => text,
+            Self::User { text, .. }
+            | Self::TaskNotice { text, .. }
+            | Self::TaskEntry { text, .. } => text,
             Self::AgentResult(_) => "",
             Self::AgentMessage(message) => &message.text,
         }
@@ -58,14 +60,19 @@ impl SteeringInput {
     pub(crate) fn attachments(&self) -> &[crate::attachment::InputAttachment] {
         match self {
             Self::User { attachments, .. } => attachments,
-            Self::TaskEntry { .. } | Self::TaskNotice { .. } | Self::AgentResult(_) | Self::AgentMessage(_) => &[],
+            Self::TaskEntry { .. }
+            | Self::TaskNotice { .. }
+            | Self::AgentResult(_)
+            | Self::AgentMessage(_) => &[],
         }
     }
 
     pub(crate) fn submission(&self) -> Option<Arc<super::submission::Submission>> {
         match self {
             Self::User { submission, .. } => submission.clone(),
-            Self::TaskEntry { submission, .. } | Self::TaskNotice { submission, .. } => Some(submission.clone()),
+            Self::TaskEntry { submission, .. } | Self::TaskNotice { submission, .. } => {
+                Some(submission.clone())
+            }
             Self::AgentResult(_) | Self::AgentMessage(_) => None,
         }
     }
@@ -228,11 +235,11 @@ impl SteeringLane {
     }
 
     /// Admit a control to one captured receiver without consulting the lane's later generation.
-    async fn submit_to(
-        sender: SteeringSender,
-        input: SteeringInput,
-    ) -> Result<()> {
-        let admission = sender.ordinary.acquire_owned().await
+    async fn submit_to(sender: SteeringSender, input: SteeringInput) -> Result<()> {
+        let admission = sender
+            .ordinary
+            .acquire_owned()
+            .await
             .context("active turn control admission is closed")?;
         let (completion, response) = oneshot::channel();
         let submission = input.submission();
@@ -386,7 +393,8 @@ impl SteerCommand {
             return Ok((result?, Some(self)));
         }
         let accepted = self
-            .input.submission()
+            .input
+            .submission()
             .map(|submission| submission.record())
             .transpose()?
             .is_some_and(|record| {
@@ -427,16 +435,19 @@ impl SteerCommand {
                 // A refusal ends only the notice. Observation and persistence failures
                 // still reach foreground recovery, even for an optional notification.
                 if matches!(self.input, SteeringInput::TaskNotice { .. })
-                    && (not_consumed || matches!(
-                        error.downcast_ref::<ProviderError>(),
-                        Some(ProviderError::Failure { failure, .. })
-                            if failure.kind() == forge_provider_api::ProviderFailureKind::Rejected
-                    ))
+                    && (not_consumed
+                        || matches!(
+                            error.downcast_ref::<ProviderError>(),
+                            Some(ProviderError::Failure { failure, .. })
+                                if failure.kind() == forge_provider_api::ProviderFailureKind::Rejected
+                        ))
                 {
                     self.complete(Err(error)).await;
                     return Ok(None);
                 }
-                let prepared = self.input.submission()
+                let prepared = self
+                    .input
+                    .submission()
                     .map(|submission| submission.record())
                     .transpose()?
                     .is_some_and(|record| {
@@ -473,12 +484,16 @@ impl SteerCommand {
             }
         }
         if result.is_ok()
-            && !matches!(self.input, SteeringInput::AgentResult(_) | SteeringInput::TaskNotice { .. })
+            && !matches!(
+                self.input,
+                SteeringInput::AgentResult(_) | SteeringInput::TaskNotice { .. }
+            )
             && let Some(event_sink) = self.event_sink.take()
         {
             let publication = async {
                 let receipt = self
-                    .input.submission()
+                    .input
+                    .submission()
                     .context("successful steering requires its journal receipt")?;
                 let record = receipt.record()?;
                 let (scope, delivery) = record
@@ -537,7 +552,8 @@ impl Drop for SteerCommand {
 
         if let Some(completion) = self.completion.take() {
             let delivery = self
-                .input.submission()
+                .input
+                .submission()
                 .and_then(|submission| submission.record().ok())
                 .map(|record| record.delivery);
             let error = match delivery {
@@ -601,7 +617,7 @@ mod test {
     #[tokio::test]
     async fn uncertain_steering_is_never_returned_to_the_fallback_queue() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
-        let trace = std::sync::Arc::new(crate::trace::TraceStore::open(directory.path())?);
+        let trace = std::sync::Arc::new(crate::trace::open(directory.path())?);
         let store = crate::provider::submission::SubmissionStore::open(directory.path(), trace)?;
         let catalog = crate::provider::ProviderCatalogRequest {
             execution_owner: None,
@@ -614,7 +630,7 @@ mod test {
         let submission = store.prepare_steering(
             &catalog,
             crate::provider::ProviderInput::from_user_text("once"),
-            forge_providers::registry::default_id(),
+            forge_provider_fixtures::catalog().default_id(),
         )?;
         let lane = SteeringLane::default();
         let mut active = lane.activate(None)?;
@@ -642,7 +658,9 @@ mod test {
         };
         let acknowledgement_error = sending.await.unwrap_err();
         for error in [settlement_error, acknowledgement_error] {
-            let error = error.downcast_ref::<crate::provider::ProviderError>().unwrap();
+            let error = error
+                .downcast_ref::<crate::provider::ProviderError>()
+                .unwrap();
             assert!(matches!(
                 error,
                 crate::provider::ProviderError::Failure { failure: actual, .. } if *actual == failure

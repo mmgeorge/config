@@ -47,7 +47,7 @@ Other slashes and technical-token markers remain protected. The transaction
 changes only that delimiter after validating its anchors and cursor, and retains
 the original slash for Backspace rejection alongside any later spelling edit.
 
-The authoritative request and result types are [contract.rs](../../../rust/forge/crates/forge-text/src/contract.rs). The [model manifest](../../../rust/forge/crates/forge-text/assets/manifest.json) records the packaged assets, preservation policy, and scoring parameters. Historical development and held-out results are in the [evaluation record](../../../rust/forge/crates/forge-text/evaluation/README.md).
+The authoritative request and result types are [contract.rs](../../../rust/forge/crates/forge-spelling/src/contract.rs). The [model manifest](../../../rust/forge/crates/forge-spelling/assets/manifest.json) records the packaged assets, preservation policy, and scoring parameters. Historical development and held-out results are in the [evaluation record](../../../rust/forge/crates/forge-spelling/evaluation/README.md).
 
 ## Captured exchanges
 

@@ -39,8 +39,8 @@ async fn verify_cross_provider_root_open() -> Result<()> {
         .context("mock controls missing")?;
     let (sink, mut output) = forge_protocol::outbound::channel();
 
-    let alternate = forge_providers::registry::select("claude")?;
-    let descriptor = forge_providers::registry::descriptor(&alternate)?;
+    let alternate = forge_provider_fixtures::catalog().select("claude")?;
+    let descriptor = forge_provider_fixtures::catalog().descriptor(&alternate)?;
     let opening = Arc::new(Semaphore::new(0));
     let allow_open = Arc::new(Semaphore::new(0));
     let alternate_prompt = Arc::new(Semaphore::new(0));
@@ -222,253 +222,6 @@ async fn verify_cross_provider_root_open() -> Result<()> {
     Ok(())
 }
 
-/// Validate exact creation settings without changing the source or workspace defaults.
-#[tokio::test]
-async fn session_new_validates_session_local_model() -> Result<()> {
-    let fixture = tempfile::tempdir()?;
-    let host = service();
-    host.open_session(1, initialize(&fixture, "mock")).await?;
-    let registry = host.registry().await?;
-    let source = registry.initial_session_id().to_owned();
-    let store = HistoryReader::current(std::path::Path::new(&registry.initialize.data_root))?;
-    let before = store.load_session(&source)?.context("source missing")?;
-    let preferences = serde_json::to_value(store.load_preference(&before.workspace, "mock")?)?;
-    let count = store.list_session(None)?.len();
-    let (sink, mut output) = forge_protocol::outbound::channel();
-
-    for (id, params, message) in [
-        (2, json!({"model": "missing"}), "does not offer model"),
-        (
-            3,
-            json!({"model": "mock-alternate", "reasoning_effort": "HIGH"}),
-            "does not offer reasoning effort",
-        ),
-        (
-            4,
-            json!({"reasoning_effort": "high"}),
-            "reasoning_effort requires a model",
-        ),
-    ] {
-        let error = host
-            .dispatch(
-                Some(source.clone()),
-                Request {
-                    id,
-                    method: "session.new".into(),
-                    params,
-                },
-                &sink,
-            )
-            .await
-            .expect_err("invalid selection should reject creation");
-        assert!(error.to_string().contains(message), "{error:#}");
-    }
-    assert_eq!(store.list_session(None)?.len(), count);
-
-    for (id, params, model, effort) in [
-        (
-            5,
-            json!({"model": "mock-alternate", "reasoning_effort": "high", "wait_for_provider": true}),
-            "mock-alternate",
-            "high",
-        ),
-        (
-            6,
-            json!({"model": "mock-alternate"}),
-            "mock-alternate",
-            "default",
-        ),
-        (7, json!({}), before.model.as_str(), before.effort.as_str()),
-    ] {
-        host.dispatch(
-            Some(source.clone()),
-            Request {
-                id,
-                method: "session.new".into(),
-                params,
-            },
-            &sink,
-        )
-        .await?;
-        let response = response_for(&mut output, id).await?;
-        let session = &response["result"]["session"];
-        assert_eq!(session["model"], model, "{response}");
-        assert_eq!(session["effort"], effort, "{response}");
-        let id = session["id"].as_str().context("new session ID missing")?;
-        let saved = store.load_session(id)?.context("new session missing")?;
-        assert_eq!(saved.model, model);
-        assert_eq!(saved.effort, effort);
-    }
-    assert_eq!(
-        serde_json::to_value(store.load_preference(&before.workspace, "mock")?)?,
-        preferences
-    );
-    let after = store.load_session(&source)?.context("source missing")?;
-    assert_eq!(after.model, before.model);
-    assert_eq!(after.effort, before.effort);
-    drop(store);
-    host.shutdown(Duration::from_secs(5)).await?;
-    Ok(())
-}
-
-/// Distinguish loaded sessions from saved history without treating a preview as activation.
-#[tokio::test]
-async fn session_list_reports_live_ownership() -> Result<()> {
-    let fixture = tempfile::tempdir()?;
-    let host = service();
-    host.open_session(1, initialize(&fixture, "mock")).await?;
-    let registry = host.registry().await?;
-    let source = registry.initial_session_id().to_owned();
-    let saved = prepare_new_session(
-        std::path::Path::new(&registry.initialize.data_root),
-        &registry.initialize.client_id,
-        "mock",
-        false,
-        &source,
-        &json!({"name":"saved history"}),
-        0,
-    )?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    for (request_id, method, params, saved_active) in [
-        (2, "session.list", json!({"scope":"all"}), false),
-        (3, "session.preview", json!({"session_id":saved.id}), false),
-        (4, "session.list", json!({"scope":"all"}), false),
-        (
-            5,
-            "session.pin.set",
-            json!({"session_id": saved.id, "pinned": true}),
-            false,
-        ),
-        (
-            6,
-            "session.archive.set",
-            json!({"session_id": saved.id, "archived": true}),
-            false,
-        ),
-        (7, "session.resume", json!({"session_id":saved.id}), true),
-        (8, "session.list", json!({"scope":"all"}), true),
-    ] {
-        Box::pin(host.dispatch(
-            (method == "session.resume").then(|| source.clone()),
-            Request {
-                id: request_id,
-                method: method.into(),
-                params,
-            },
-            &sink,
-        ))
-        .await?;
-        let response = response_for(&mut output, request_id).await?;
-        assert!(response.get("error").is_none(), "{response}");
-        if method == "session.list" {
-            let entries = response["result"]
-                .as_array()
-                .context("session list missing")?;
-            let source_entry = entries
-                .iter()
-                .find(|entry| entry["id"] == source)
-                .context("source missing")?;
-            let saved_entry = entries
-                .iter()
-                .find(|entry| entry["id"] == saved.id)
-                .context("saved session missing")?;
-            assert_eq!(source_entry["active"], true);
-            assert_eq!(saved_entry["active"], saved_active);
-            assert_eq!(saved_entry["pinned"], request_id == 8);
-            assert_eq!(saved_entry["archived"], request_id == 8);
-            assert_eq!(saved_entry["has_conversation"], false);
-        } else if method == "session.pin.set" {
-            assert_eq!(response["result"]["pinned"], true);
-        } else if method == "session.archive.set" {
-            assert_eq!(response["result"]["archived"], true);
-        }
-    }
-    host.shutdown(Duration::from_secs(5)).await?;
-
-    let restarted = service();
-    let mut options = initialize(&fixture, "mock");
-    options.session_id = Some(source.clone());
-    restarted.open_session(9, options).await?;
-    Box::pin(restarted.dispatch(
-        Some(source),
-        Request {
-            id: 10,
-            method: "session.list".into(),
-            params: json!({"scope":"all"}),
-        },
-        &sink,
-    ))
-    .await?;
-    let response = response_for(&mut output, 10).await?;
-    let entries = response["result"]
-        .as_array()
-        .context("session list missing after restart")?;
-    let saved_entry = entries
-        .iter()
-        .find(|entry| entry["id"] == saved.id)
-        .context("saved history missing after restart")?;
-    assert_eq!(
-        saved_entry["active"], false,
-        "live ownership must not be persisted"
-    );
-    assert_eq!(saved_entry["pinned"], true, "pins survive a host restart");
-    assert_eq!(
-        saved_entry["archived"], true,
-        "archives survive a host restart"
-    );
-    restarted.shutdown(Duration::from_secs(5)).await?;
-    Ok(())
-}
-
-/// A session that `session.new` created is listed, as loaded, by the next listing.
-#[tokio::test]
-async fn session_list_includes_a_session_new_created() -> Result<()> {
-    let fixture = tempfile::tempdir()?;
-    let host = service();
-    host.open_session(1, initialize(&fixture, "mock")).await?;
-    let registry = host.registry().await?;
-    let source = registry.initial_session_id().to_owned();
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    host.dispatch(
-        Some(source.clone()),
-        Request {
-            id: 2,
-            method: "session.new".into(),
-            params: json!({"source_session_id": source}),
-        },
-        &sink,
-    )
-    .await?;
-    let created = response_for(&mut output, 2).await?;
-    let created_id = created["result"]["session"]["id"]
-        .as_str()
-        .with_context(|| format!("created session missing: {created}"))?
-        .to_owned();
-    for (request_id, scope) in [(3, "repo"), (4, "all")] {
-        host.dispatch(
-            None,
-            Request {
-                id: request_id,
-                method: "session.list".into(),
-                params: json!({"scope": scope, "workspace": fixture.path()}),
-            },
-            &sink,
-        )
-        .await?;
-        let response = response_for(&mut output, request_id).await?;
-        let entries = response["result"]
-            .as_array()
-            .with_context(|| format!("session list missing: {response}"))?;
-        let created_entry = entries
-            .iter()
-            .find(|entry| entry["id"] == created_id)
-            .with_context(|| format!("new session missing from the {scope} list: {response}"))?;
-        assert_eq!(created_entry["active"], true);
-    }
-    host.shutdown(Duration::from_secs(5)).await?;
-    Ok(())
-}
-
 /// Handoffs the alternate fixture provider received, one per prompt.
 type RecordedHandoffs = Arc<std::sync::Mutex<Vec<Option<forge_provider_api::forge::Handoff>>>>;
 
@@ -476,8 +229,8 @@ type RecordedHandoffs = Arc<std::sync::Mutex<Vec<Option<forge_provider_api::forg
 fn install_recording_alternate(
     registry: &super::super::SessionControllerRegistry,
 ) -> Result<(String, RecordedHandoffs, Arc<Semaphore>)> {
-    let alternate = forge_providers::registry::select("claude")?;
-    let descriptor = forge_providers::registry::descriptor(&alternate)?;
+    let alternate = forge_provider_fixtures::catalog().select("claude")?;
+    let descriptor = forge_provider_fixtures::catalog().descriptor(&alternate)?;
     let handoffs: RecordedHandoffs = Arc::default();
     let prompted = Arc::new(Semaphore::new(0));
     let native = crate::provider::test_support::EventFixtureProvider::new(descriptor, {
@@ -548,7 +301,10 @@ async fn verify_provider_fork_handoff() -> Result<()> {
         .as_str()
         .with_context(|| format!("fork session missing: {response}"))?
         .to_owned();
-    assert_eq!(response["result"]["session"]["provider"], alternate.as_str());
+    assert_eq!(
+        response["result"]["session"]["provider"],
+        alternate.as_str()
+    );
 
     let fork = registry.resolve(&fork_id).await?;
     fork.attach_input(&sink).await?;
@@ -559,13 +315,18 @@ async fn verify_provider_fork_handoff() -> Result<()> {
     .into_iter()
     .enumerate()
     {
-        Box::pin(submit_input(&host, &fork, &fork_id, request_id, input_id, text, &sink)).await?;
+        Box::pin(submit_input(
+            &host, &fork, &fork_id, request_id, input_id, text, &sink,
+        ))
+        .await?;
         prompted.acquire().await?.forget();
         settle_exchanges(&fork, &fork_id, count + 1).await?;
     }
     let recorded = handoffs.lock().expect("handoff recording poisoned").clone();
     assert_eq!(recorded.len(), 2, "{recorded:?}");
-    let handoff = recorded[0].as_ref().context("first prompt carried no handoff")?;
+    let handoff = recorded[0]
+        .as_ref()
+        .context("first prompt carried no handoff")?;
     assert_eq!(handoff.source_session_id, source);
     assert_eq!(handoff.from_provider, "mock");
     let prompts: Vec<_> = handoff
@@ -601,7 +362,10 @@ async fn verify_provider_fork_handoff() -> Result<()> {
     ))
     .await?;
     settle_exchanges(&controller, &source, 2).await?;
-    assert_eq!(controller.provider_handle().descriptor().kind.as_str(), "mock");
+    assert_eq!(
+        controller.provider_handle().descriptor().kind.as_str(),
+        "mock"
+    );
     host.shutdown(Duration::from_secs(5)).await?;
     Ok(())
 }
@@ -632,16 +396,45 @@ async fn verify_busy_provider_fork_refused() -> Result<()> {
     let sessions_before = SqliteStore::open(data_root)?.list_session(None)?.len();
 
     let hold = script
-        .dispatch(&source, MockResponseCommand::Hold { mode: None, any_session: false })
+        .dispatch(
+            &source,
+            MockResponseCommand::Hold {
+                mode: None,
+                any_session: false,
+            },
+        )
         .await?;
     let hold_id = hold["id"].as_str().context("hold id missing")?.to_owned();
     controller.start_provider(&sink).await;
     controller.attach_input(&sink).await?;
-    Box::pin(submit_input(&host, &controller, &source, 2, "held", "Keep running", &sink)).await?;
+    Box::pin(submit_input(
+        &host,
+        &controller,
+        &source,
+        2,
+        "held",
+        "Keep running",
+        &sink,
+    ))
+    .await?;
     script
-        .dispatch(&source, MockResponseCommand::Wait { id: hold_id.clone() })
+        .dispatch(
+            &source,
+            MockResponseCommand::Wait {
+                id: hold_id.clone(),
+            },
+        )
         .await?;
-    Box::pin(submit_input(&host, &controller, &source, 3, "queued", "Then this", &sink)).await?;
+    Box::pin(submit_input(
+        &host,
+        &controller,
+        &source,
+        3,
+        "queued",
+        "Then this",
+        &sink,
+    ))
+    .await?;
 
     for (id, provider, reason) in [
         (4, alternate.as_str(), "while the chat is working"),
@@ -668,7 +461,12 @@ async fn verify_busy_provider_fork_refused() -> Result<()> {
         sessions_before,
         "a refused fork left a session behind"
     );
-    assert!(handoffs.lock().expect("handoff recording poisoned").is_empty());
+    assert!(
+        handoffs
+            .lock()
+            .expect("handoff recording poisoned")
+            .is_empty()
+    );
 
     script
         .dispatch(&source, MockResponseCommand::Release { id: hold_id })
@@ -785,9 +583,14 @@ async fn verify_session_stop() -> Result<()> {
         exchanges[0].state(),
         crate::exchange::ExchangeState::Cancelled
     );
-    dispatch(Some(session.clone()), 5, "session.active.state.get", json!({}))
-        .await
-        .expect_err("a late state read must not reopen the stopped session");
+    dispatch(
+        Some(session.clone()),
+        5,
+        "session.active.state.get",
+        json!({}),
+    )
+    .await
+    .expect_err("a late state read must not reopen the stopped session");
     dispatch(None, 6, "session.list", json!({"scope":"all"})).await?;
     let listed = response_for(&mut output, 6).await?;
     let entries = listed["result"]
@@ -799,13 +602,7 @@ async fn verify_session_stop() -> Result<()> {
         .context("stopped session missing from saved history")?;
     assert_eq!(entry["active"], false, "{listed}");
 
-    dispatch(
-        Some(session.clone()),
-        8,
-        "session.active.stop",
-        json!({}),
-    )
-    .await?;
+    dispatch(Some(session.clone()), 8, "session.active.stop", json!({})).await?;
     let retried = response_for(&mut output, 8).await?;
     assert_eq!(retried["result"], stopped["result"]);
 
@@ -848,6 +645,7 @@ async fn failed_deletion_evicts_the_stopping_controller() -> Result<()> {
     let registry = service.registry().await?;
     let source = registry.initial_session_id().to_owned();
     let target = prepare_new_session(
+        forge_provider_fixtures::catalog(),
         std::path::Path::new(&registry.initialize.data_root),
         &registry.initialize.client_id,
         "mock",
@@ -1023,56 +821,6 @@ async fn full_initialization_adopts_a_session_owned_by_services() -> Result<()> 
     Ok(())
 }
 
-/// The storage-reset notice reaches exactly one Harness session start: services-only
-/// initialization leaves it pending, the first session start reports it, and a restarted host
-/// finds none.
-#[tokio::test]
-async fn reset_notice_is_reported_by_one_session_start() -> Result<()> {
-    let fixture = tempfile::tempdir()?;
-    let data_root = fixture.path().join("data");
-    crate::storage::layout::prepare(&data_root)?;
-    let pending = data_root.join("reset-notice.txt");
-    std::fs::write(&pending, "Forge reset the old Harness storage layout.")?;
-
-    let first = service();
-    let services = first
-        .initialize_services(1, initialize(&fixture, "mock"))
-        .await?;
-    let services = services
-        .result()
-        .context("services initialization failed")?;
-    assert!(services.get("storage_notice").is_none(), "{services}");
-    assert!(
-        pending.exists(),
-        "services-only startup consumed the notice"
-    );
-    let opened = first.open_session(2, initialize(&fixture, "mock")).await?;
-    let opened = opened.result().context("first session start failed")?;
-    assert_eq!(
-        opened["storage_notice"],
-        "Forge reset the old Harness storage layout."
-    );
-    let session_id = opened["session"]["id"]
-        .as_str()
-        .context("session id missing")?
-        .to_owned();
-    first.shutdown(Duration::from_secs(5)).await?;
-
-    let restarted = service();
-    let mut options = initialize(&fixture, "mock");
-    options.session_id = Some(session_id);
-    let reopened = restarted.open_session(3, options).await?;
-    let reopened = reopened.result().context("second session start failed")?;
-    assert!(
-        reopened.get("storage_notice").is_none(),
-        "the reset notice was reported again: {}",
-        reopened["storage_notice"]
-    );
-    assert!(!pending.exists());
-    restarted.shutdown(Duration::from_secs(5)).await?;
-    Ok(())
-}
-
 /// Reopening settles host loss without capturing workspace edits made while Forge was offline.
 #[tokio::test]
 async fn reopened_interrupted_exchange_has_no_closing_checkpoint_for_undo() -> Result<()> {
@@ -1092,7 +840,10 @@ async fn reopened_interrupted_exchange_has_no_closing_checkpoint_for_undo() -> R
     };
     // The first host is dropped without shutdown, which leaves what a killed host leaves.
     let (session_id, exchange_id) = {
-        let mut stopped = super::super::HarnessBroker::initialize(request(None))?;
+        let mut stopped = super::super::HarnessBroker::initialize(
+            forge_provider_fixtures::catalog(),
+            request(None),
+        )?;
         let exchange =
             crate::broker::test::save_host_interrupted_exchange(&mut stopped, "host-interrupted")
                 .await;

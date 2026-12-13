@@ -9,8 +9,8 @@ use std::{
 use crate::cache::AnalysisHandle;
 use crate::intraline::{FallbackReason, IntralinePolicy, IntralineResult, compare_replacement};
 use crate::raw::{RawDiff, RawHunkId};
-use crate::source::{SourceCoordinate, SourceSide};
-use crate::syntax::{HunkContext, HighlightedSource, SyntaxRange};
+use forge_syntax::source::{SourceCoordinate, SourceSide};
+use forge_syntax::syntax::{HighlightedSource, HunkContext, SyntaxRange};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DisplayHunk {

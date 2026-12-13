@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::TransactionBehavior;
 
 use crate::task::{Task, TaskRevision, WorkflowSnapshot};
 
@@ -46,54 +46,9 @@ pub(crate) struct ForegroundClose<'exchange> {
     checkpoint: Option<ForegroundCloseCheckpoint<'exchange>>,
 }
 
-impl ForegroundClose<'_> {
-    fn already_retained(&self, connection: &rusqlite::Connection) -> Result<bool> {
-        use super::event_store::{admission::row_id, state_code::StateCode};
-        let retained = connection
-            .query_row(
-                "SELECT state, closed_at_ms, closing_checkpoint_id FROM exchange
-             WHERE id = ?1 AND session_id = ?2",
-                params![row_id(&self.exchange.id)?, self.exchange.session_id],
-                |row| {
-                    Ok((
-                        row.get::<_, StateCode<crate::exchange::ExchangeState>>(0)?,
-                        row.get::<_, Option<i64>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        Ok(
-            retained.is_some_and(|(StateCode(state), closed_at, checkpoint)| {
-                state == self.exchange.state()
-                    && closed_at == self.exchange.completed_at_ms()
-                    && checkpoint == self.exchange.checkpoint_after
-            }),
-        )
-    }
-}
+pub(crate) use forge_harness_storage::plan::{PlanAmendmentHistory, PlanSubmissionHistory};
 
-/// Indexed source content committed with its submitted revision and lifecycle.
-pub(crate) struct PlanSubmissionHistory<'exchange> {
-    pub(crate) turn_id: &'exchange str,
-    pub(crate) lifecycle: &'exchange crate::plan::PlanLifecycleRecord,
-    pub(crate) nodes: &'exchange crate::exchange::PlanSubmissionNodes,
-}
-
-/// Indexed amendment artifact and review event committed with its execution state.
-pub(crate) struct PlanAmendmentHistory<'exchange> {
-    pub(crate) turn_id: &'exchange str,
-    pub(crate) artifact: &'exchange crate::exchange::ArtifactChange,
-    pub(crate) execution_id: String,
-    pub(crate) lifecycle: crate::plan::execution::PlanExecutionLifecycleRecord,
-}
-
-/// Implementation report placed at the tail of the settled invocation.
-pub(crate) struct ImplementationReportHistory<'exchange> {
-    pub exchange: &'exchange crate::exchange::Exchange,
-    pub turn_id: &'exchange str,
-    pub node: &'exchange crate::exchange::ExchangeNode,
-}
+pub(crate) use forge_harness_storage::exchange::report::ImplementationReportHistory;
 
 pub(crate) struct PlanArtifactGuard {
     pub id: String,
@@ -175,28 +130,11 @@ impl SqliteStore {
         session_id: &str,
         turn: &crate::task::TaskTurnId,
     ) -> Result<bool> {
-        self.connection
-            .query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM exchange AS work
-                    WHERE work.session_id = ?1 AND work.id = ?2 AND work.state = ?4
-                      AND work.retracted_at_ms IS NULL AND work.history_disposition = 0
-                      AND ?3 = (
-                        SELECT count(*) FROM turn
-                        WHERE turn.exchange_id = work.id AND turn.started_at_ms IS NOT NULL
-                      )
-                )",
-                params![
-                    session_id,
-                    i64::try_from(turn.exchange_ordinal)?,
-                    i64::try_from(turn.turn_ordinal)?,
-                    super::event_store::state_code::StateCode(
-                        crate::exchange::ExchangeState::Complete
-                    )
-                ],
-                |row| row.get(0),
-            )
-            .context("read indexed task continuation source boundary")
+        forge_harness_storage::task::continuation_source_complete(
+            &self.connection,
+            session_id,
+            turn,
+        )
     }
 
     pub(crate) fn load_active_task(&self, session_id: &str) -> Result<Option<Task>> {
@@ -408,7 +346,9 @@ impl SqliteStore {
                 )
             {
                 // A lost response may repeat the exact close. Drop any staged writes.
-                if close.already_retained(&transaction).unwrap_or(false) {
+                if forge_harness_storage::task::close_retained(&transaction, close.exchange)
+                    .unwrap_or(false)
+                {
                     return Ok(None);
                 }
                 return Err(error);
@@ -559,7 +499,11 @@ impl SqliteStore {
                     }
                     _ => None,
                 });
-                Self::plan_execution_write(&transaction, record, predecessor)?;
+                forge_harness_storage::plan::execution_record::commit(
+                    &transaction,
+                    record,
+                    predecessor,
+                )?;
             }
             if let Some(amendment) = &effects.plan_amendment {
                 let record = effects

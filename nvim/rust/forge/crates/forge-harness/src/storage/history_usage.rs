@@ -1,94 +1,13 @@
 use anyhow::{Result, ensure};
-use serde::Serialize;
 
-use crate::exchange::{ThreadUsageBaseline, UsageMutation};
 use crate::provider::ScopeOwner;
+#[cfg(test)]
+use forge_exchange::UsageMutation;
 use forge_provider_api::{TurnAddress, TurnUsageReport};
 
 use super::SqliteStore;
 
-/// A known token subtotal and whether it omits any measurements.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct TokenAmount {
-    sum: u128,
-    known: bool,
-    partial: bool,
-}
-
-impl TokenAmount {
-    pub(crate) fn add(&mut self, (sum, partial): (Option<u128>, bool)) {
-        self.sum += sum.unwrap_or_default();
-        self.known |= sum.is_some();
-        self.partial |= partial;
-    }
-
-    pub(crate) fn reported(self) -> ReportedTokenAmount {
-        ReportedTokenAmount {
-            count: (self.known || !self.partial).then(|| self.sum.to_string()),
-            partial: self.partial,
-        }
-    }
-}
-
-/// Token expenditure grouped by original execution owner.
-#[derive(Default)]
-pub(crate) struct SessionTokenSpend {
-    total: [TokenAmount; 2],
-    main: [TokenAmount; 2],
-    subagents: [TokenAmount; 2],
-}
-
-/// Displayable token amounts in input and output order, using decimal strings for exact counts.
-#[derive(Serialize)]
-pub(crate) struct SessionTokenReport {
-    total: [ReportedTokenAmount; 2],
-    main: [ReportedTokenAmount; 2],
-    subagents: [ReportedTokenAmount; 2],
-}
-
-#[derive(Serialize)]
-pub(crate) struct ReportedTokenAmount {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    count: Option<String>,
-    partial: bool,
-}
-
-impl SessionTokenSpend {
-    /// Add the canonical input and output measurements for one native turn.
-    pub(super) fn add(&mut self, child: bool, spend: [(Option<u128>, bool); 2]) {
-        let owner = if child {
-            &mut self.subagents
-        } else {
-            &mut self.main
-        };
-        for (index, amount) in spend.into_iter().enumerate() {
-            owner[index].add(amount);
-            self.total[index].add(amount);
-        }
-    }
-
-    /// Format the measured subtotals for transport without losing integer precision.
-    pub(crate) fn report(self) -> SessionTokenReport {
-        SessionTokenReport {
-            total: self.total.map(TokenAmount::reported),
-            main: self.main.map(TokenAmount::reported),
-            subagents: self.subagents.map(TokenAmount::reported),
-        }
-    }
-}
-
-pub(crate) enum SettledUsage {
-    Unresolved,
-    Duplicate,
-    Committed {
-        exchange_id: String,
-        turn_count: usize,
-        elapsed_ms: u64,
-        mutation: Box<UsageMutation>,
-        following: Vec<ThreadUsageBaseline>,
-    },
-}
-
+pub(crate) use forge_harness_storage::usage::{ReportedTokenAmount, SettledUsage, TokenAmount};
 impl SqliteStore {
     /// Update the accounting of a settled turn without opening its source or item records.
     pub(crate) fn save_settled_usage(
@@ -165,7 +84,7 @@ mod tests {
         ] {
             let mut exchange = super::super::test::running_exchange(exchange_id);
             exchange.session_id = owner.into();
-            exchange.agent_id = format!("{owner}:agent:primary");
+            exchange.agent_id = forge_thread_identity::primary_agent_id(owner);
             exchange.ordinal = ordinal;
             store.save_allocated_exchange_opening(&mut exchange, None, None)?;
             let address = crate::storage::test::next_indexed_turn_address(&store, &exchange)?;
@@ -203,7 +122,7 @@ mod tests {
         assert_eq!(result["total"][0]["count"], "84000");
         assert_eq!(result["total"][1]["count"], "12400");
         assert_eq!(result["subagents"][1]["partial"], true);
-        forge_recorded_fixtures::assert_matches_recording("session-token-spend.json", &result);
+        forge_protocol_fixtures::assert_matches_recording("session-token-spend.json", &result);
         Ok(())
     }
 
@@ -214,13 +133,16 @@ mod tests {
         at: i64,
     ) -> Result<()> {
         super::super::test::seed_event_turn_request(store, &address.scope, at)?;
-        let start = crate::exchange::fixture::start(exchange, &address.scope.clone().into(),
-                &ProviderEvent::Turn {
-                    thread_id: address.thread_id.clone(),
-                    turn_id: address.turn_id.clone(),
-                    event: TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(at)),
-                })?
-            .context("missing usage owner start")?;
+        let start = crate::exchange::fixture::start(
+            exchange,
+            &address.scope.clone().into(),
+            &ProviderEvent::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                event: TurnEvent::Started(forge_provider_api::turn::TurnStarted::new(at)),
+            },
+        )?
+        .context("missing usage owner start")?;
         assert!(store.save_native_turn_start(exchange, &start, &[])?);
         Ok(())
     }

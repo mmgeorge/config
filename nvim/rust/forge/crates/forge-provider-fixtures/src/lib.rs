@@ -1,0 +1,22 @@
+//! Test catalog for running Harness workflows without linking any native adapter.
+
+use forge_provider_api::{registration::ProviderDefinition, registry::ProviderCatalog};
+use forge_provider_mock::REGISTRATION;
+use std::sync::LazyLock;
+
+/// Keep real provider metadata while dispatching every launch to the scripted backend.
+/// The catalog integration test in forge-providers checks parity with the executable.
+pub fn catalog() -> ProviderCatalog {
+    static CATALOG: LazyLock<ProviderCatalog> = LazyLock::new(|| {
+        const ENTRIES: &[ProviderDefinition] = &[
+            forge_provider_codex_definition::definition(REGISTRATION.create),
+            forge_provider_copilot_definition::definition(REGISTRATION.create),
+            forge_provider_claude_definition::definition(REGISTRATION.create),
+            forge_provider_antigravity_definition::definition(REGISTRATION.create),
+            REGISTRATION,
+        ];
+        ProviderCatalog::new(ENTRIES)
+            .expect("fixture definitions must have distinct names and aliases")
+    });
+    *CATALOG
+}

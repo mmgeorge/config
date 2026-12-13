@@ -5,9 +5,9 @@ use anyhow::{Result, ensure};
 use forge_diff::engine::DiffEngine;
 use forge_git::store::RepositoryStore;
 use forge_github::{remote::GithubClient, service::GithubService};
+use forge_github_review::service::ReviewService;
 use forge_harness::markdown_math::MarkdownMath;
-use forge_harness::service::HarnessService;
-use forge_review::service::ReviewService;
+use forge_harness_service::HarnessService;
 
 pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 
@@ -23,13 +23,13 @@ pub struct ForgeRuntime {
     pub(crate) previews: markdown_preview::PreviewStore,
     pub(crate) writes: repository_write::RepositoryWriteGateway,
     pub(crate) generation: commit_message::GenerationService,
-    pub(crate) text: forge_text::TextCorrectionService,
-    pub(crate) syntax: Arc<forge_diff::syntax::SourceAnalysis>,
-    pub(crate) status: forge_status::StatusService,
-    pub(crate) sources: forge_status::source_document::SourceDocumentService,
-    pub(crate) walkthrough: forge_review::walkthrough::WalkthroughService,
-    pub(crate) notifications: forge_review::notification::NotificationDocumentService,
-    pub(crate) issues: forge_review::issue_service::IssueDocumentService,
+    pub(crate) text: forge_spelling::TextCorrectionService,
+    pub(crate) syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
+    pub(crate) status: forge_git_status::StatusService,
+    pub(crate) sources: forge_source_view::source_document::SourceDocumentService,
+    pub(crate) walkthrough: forge_walkthrough::walkthrough::WalkthroughService,
+    pub(crate) notifications: forge_github_notifications::notification::NotificationDocumentService,
+    pub(crate) issues: forge_github_issues::issue_service::IssueDocumentService,
     pub repositories: Arc<RepositoryStore>,
     pub diff: Arc<DiffEngine>,
     pub harness: HarnessService,
@@ -45,13 +45,13 @@ impl ForgeRuntime {
         let writes = repository_write::RepositoryWriteGateway::new(Arc::clone(&repositories))?;
         let diff = DiffEngine::with_cache(Arc::clone(&repositories.analysis), 4);
         let syntax = diff.source_analysis();
-        let status = forge_status::StatusService::new(
+        let status = forge_git_status::StatusService::new(
             Arc::clone(&repositories),
             Arc::clone(&diff),
             Arc::clone(&syntax),
             Arc::clone(&writes.writer),
         );
-        let sources = forge_status::source_document::SourceDocumentService::new(
+        let sources = forge_source_view::source_document::SourceDocumentService::new(
             Arc::clone(&repositories),
             Arc::clone(&diff),
             Arc::clone(&syntax),
@@ -63,6 +63,7 @@ impl ForgeRuntime {
         )?;
         let markdown_math = Arc::new(MarkdownMath::default());
         let harness = HarnessService::new(
+            forge_providers::catalog(),
             Arc::clone(&repositories),
             Arc::clone(&diff),
             Arc::clone(&syntax),
@@ -76,12 +77,14 @@ impl ForgeRuntime {
             Arc::clone(&syntax),
         );
         let walkthrough =
-            forge_review::walkthrough::WalkthroughService::new(Arc::clone(&repositories));
+            forge_walkthrough::walkthrough::WalkthroughService::new(Arc::clone(&repositories));
         let notifications =
-            forge_review::notification::NotificationDocumentService::new(github.clone());
-        let issues = forge_review::issue_service::IssueDocumentService::new(
+            forge_github_notifications::notification::NotificationDocumentService::new(
+                github.clone(),
+            );
+        let issues = forge_github_issues::issue_service::IssueDocumentService::new(
             github.clone(),
-            forge_review::edit::EditBudget::default(),
+            forge_buffer::edit::EditBudget::default(),
             diff.analysis_pool(),
         );
         let github_remote = Arc::new(GithubClient::new("gh".into())?);
@@ -90,7 +93,7 @@ impl ForgeRuntime {
             previews: Default::default(),
             writes,
             generation,
-            text: forge_text::TextCorrectionService::new(),
+            text: forge_spelling::TextCorrectionService::new(),
             syntax,
             status,
             sources,
@@ -137,44 +140,46 @@ impl ForgeRuntime {
         let deadline = tokio::time::Instant::now() + SHUTDOWN_DEADLINE;
         self.review.close();
         self.github.close();
-        let (harness, receipts) = tokio::join!(self.harness.shutdown(SHUTDOWN_DEADLINE), async {
-            let Some(path) = exit_log else { return Ok(()) };
-            let mut reported = Ok(());
-            for (id, ticket) in tickets {
-                use std::io::Write;
-                let result = ticket.finish().await;
-                let success = result.as_ref().is_ok_and(|outcome| {
-                    outcome.settlement_diagnostic.is_none()
-                        && (outcome.settled.is_some() || outcome.affected.is_empty())
-                        && outcome
+        let (harness, receipts) = tokio::join!(
+            self.harness.sessions.shutdown(SHUTDOWN_DEADLINE),
+            async {
+                let Some(path) = exit_log else { return Ok(()) };
+                let mut reported = Ok(());
+                for (id, ticket) in tickets {
+                    use std::io::Write;
+                    let result = ticket.finish().await;
+                    let success = result.as_ref().is_ok_and(|outcome| {
+                        outcome.settlement_diagnostic.is_none()
+                            && (outcome.settled.is_some() || outcome.affected.is_empty())
+                            && outcome.target.iter().all(|t| {
+                                t.completion == forge_git::writer::TargetCompletion::Completed
+                            })
+                    });
+                    let exit_code = result.as_ref().ok().and_then(|outcome| {
+                        outcome
                             .target
                             .iter()
-                            .all(|t| t.completion == forge_git::writer::TargetCompletion::Completed)
-                });
-                let exit_code = result.as_ref().ok().and_then(|outcome| {
-                    outcome
-                        .target
-                        .iter()
-                        .find_map(|t| t.exit_code.filter(|code| *code != 0))
-                });
-                let line = serde_json::json!({"event":"status.detached.settled","host_pid":std::process::id(),
+                            .find_map(|t| t.exit_code.filter(|code| *code != 0))
+                    });
+                    let line = serde_json::json!({"event":"status.detached.settled","host_pid":std::process::id(),
                     "operation":id.value(),"success":success,"exit_code":exit_code});
-                // A failed receipt must not skip the remaining accepted writes.
-                let written = std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(path)
-                    .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()));
-                if let Err(error) = written {
-                    reported = Err(anyhow::anyhow!("record detached Status result: {error}"));
-                } else if !success && reported.is_ok() {
-                    reported = Err(anyhow::anyhow!(
-                        "detached Status operation {} did not complete successfully",
-                        id.value()
-                    ));
+                    // A failed receipt must not skip the remaining accepted writes.
+                    let written = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(path)
+                        .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()));
+                    if let Err(error) = written {
+                        reported = Err(anyhow::anyhow!("record detached Status result: {error}"));
+                    } else if !success && reported.is_ok() {
+                        reported = Err(anyhow::anyhow!(
+                            "detached Status operation {} did not complete successfully",
+                            id.value()
+                        ));
+                    }
                 }
+                reported
             }
-            reported
-        });
+        );
         let remaining = if exit_log.is_some() {
             SHUTDOWN_DEADLINE
         } else {

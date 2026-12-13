@@ -50,3 +50,14 @@ impl From<MutationError> for crate::tools::error::ToolError {
 }
 
 pub(super) type Result<T> = std::result::Result<T, MutationError>;
+
+impl From<forge_tools::lsp::rename::RenameError> for MutationError {
+    fn from(error: forge_tools::lsp::rename::RenameError) -> Self {
+        use forge_tools::lsp::rename::RenameError;
+        match error {
+            RenameError::Argument(message) => Self::Argument(message),
+            RenameError::Json(error) => Self::Json(error),
+            RenameError::Target(error) => Self::Service(error),
+        }
+    }
+}

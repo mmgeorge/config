@@ -3,10 +3,13 @@
 
 mod host;
 mod plan_flow_image;
+mod protocol_version;
 mod router;
 mod runtime;
 mod runtime_lag;
 mod shutdown;
+
+pub use protocol_version::WIRE_VERSION;
 
 use anyhow::Result;
 use clap::Subcommand;
@@ -62,7 +65,7 @@ pub fn run(command: Command, diagnostic_skip_line_stats: bool) -> Result<()> {
         };
         return plan_flow_image::write(std::io::stdin().lock(), std::io::stdout().lock(), grid);
     }
-    forge_harness::trace::install()?;
+    forge_trace::install()?;
     shutdown::run(async {
         match command {
             Command::RenderPlanFlow { .. } => unreachable!("rendering does not start a Forge host"),

@@ -1,0 +1,31 @@
+[package]
+name = "forge-check-adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+dunce = { workspace = true }
+forge-checks = { workspace = true }
+forge-process = { workspace = true }
+nextest-metadata = { workspace = true }
+regex = { workspace = true }
+schemars = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true }
+syn = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+toml = { workspace = true }
+tracing = { workspace = true }
+tree-sitter = { workspace = true }
+tree-sitter-rust = { workspace = true }
+uuid = { workspace = true, features = ["serde", "v4"] }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+futures-util = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

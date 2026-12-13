@@ -15,7 +15,7 @@ use crate::question::{
     LocalQuestionWait, OwnedQuestionWait, QuestionId, QuestionWaitEnd, QuestionWaitError,
     QuestionWaitPolicy, QuestionWaitReport,
 };
-use crate::trace::TraceStore;
+use forge_trace::TraceStore;
 
 /// Production limit on concurrently registered waits for one session owner.
 const MAX_WAITS: usize = 1024;

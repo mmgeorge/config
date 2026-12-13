@@ -1,5 +1,5 @@
 use forge_diff::raw::{PatchError, RawDiff, compute_hunks, patch_body};
-use forge_diff::source::{Representation, SourcePair, SourceVersion};
+use forge_syntax::source::{Representation, SourcePair, SourceVersion};
 
 fn pair(old: &[u8], new: &[u8], representation: Representation) -> SourcePair {
     SourcePair {
@@ -92,4 +92,17 @@ fn patch_body_rejects_foreign_hunks_and_noncanonical_sources() {
     }
     let repeated = compute_hunks(pair(b"old", b"new", Representation::GitCanonical));
     assert_eq!(first.hunks(), repeated.hunks());
+}
+
+#[test]
+fn identical_bytes_across_representations_have_no_hunks() {
+    let raw = SourceVersion::new(b"same\n".to_vec(), Representation::Raw).unwrap();
+    for representation in [Representation::GitCanonical, Representation::DisplayOnly] {
+        let converted = SourceVersion::new(b"same\n".to_vec(), representation).unwrap();
+        let comparison = compute_hunks(SourcePair {
+            old: raw.clone(),
+            new: converted,
+        });
+        assert!(comparison.hunks().is_empty());
+    }
 }

@@ -4,22 +4,28 @@
 //! Bounded reads retain each complete JSONL request before decoding.
 
 pub mod checks;
+pub mod codec;
 pub mod contract;
 pub mod credit;
 pub mod frame;
 pub mod input;
 pub mod message;
-pub use forge_method_policy as method_policy;
+pub use forge_rpc_policy as method_policy;
 pub mod outbound;
 pub mod snapshot;
+pub mod timeout;
 pub mod transfer;
 
-/// Wire version 75 adds the host-scoped `markdown.source_style` request, which returns
-/// rendered-mode marks for editor-owned Markdown source.
-/// Wire version 76 adds the optional `suggestion` context and result to
-/// `markdown.preview` and the `suggestion` transcript action.
-/// Wire version 77 adds scoped suggestion continuations and release to Markdown previews.
-pub const WIRE_VERSION: u32 = 77;
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+/// Identifies whether a response came from the user or an elapsed deadline.
+pub enum ResolutionSource {
+    #[default]
+    /// Records an explicitly confirmed response.
+    User,
+    /// Records an automatically selected or rejected response.
+    Timeout,
+}
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ACTIVE_REQUESTS: usize = 256;

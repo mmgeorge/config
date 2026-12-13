@@ -141,7 +141,7 @@ impl<'source> UnifiedPatch<'source> {
     }
 
     /// Separate line-ending conversions from textual edits without changing the saved patch.
-    pub fn display(mut self) -> Result<Self, crate::source::SourceError> {
+    pub fn display(mut self) -> Result<Self, forge_syntax::source::SourceError> {
         for file in &mut self.file {
             let mut display = Vec::new();
             for hunk in std::mem::take(&mut file.hunk) {
@@ -204,7 +204,7 @@ impl PatchFile<'_> {
 
     /// Verify complete source coverage without reconstructing a file from sparse patch fragments.
     /// Both hunk bytes and all unchanged gaps must match. Memory use is constant in source length.
-    pub fn matches_source(&self, source: &crate::source::SourcePair) -> bool {
+    pub fn matches_source(&self, source: &forge_syntax::source::SourcePair) -> bool {
         if self.binary
             || (self.old_path.is_none() && !source.old.bytes().is_empty())
             || (self.new_path.is_none() && !source.new.bytes().is_empty())
@@ -276,7 +276,7 @@ pub struct PatchHunk<'source> {
 
 impl<'source> PatchHunk<'source> {
     /// Read one previously indexed hunk from a patch slice starting at its header.
-    pub(crate) fn parse_at_header(source: &'source str) -> Result<Self, PatchParseError> {
+    pub fn parse_at_header(source: &'source str) -> Result<Self, PatchParseError> {
         let mut lines = source.split_terminator('\n').peekable();
         let header = lines
             .next()
@@ -379,7 +379,7 @@ impl PatchRow<'_> {
 
 fn display_hunk(
     hunk: PatchHunk<'_>,
-) -> Result<(Vec<PatchHunk<'_>>, usize), crate::source::SourceError> {
+) -> Result<(Vec<PatchHunk<'_>>, usize), forge_syntax::source::SourceError> {
     if !hunk
         .row
         .iter()
@@ -407,12 +407,12 @@ fn display_hunk(
                 text.push('\n');
             }
         }
-        crate::source::SourceVersion::new(
+        forge_syntax::source::SourceVersion::new(
             text.into_bytes(),
-            crate::source::Representation::DisplayOnly,
+            forge_syntax::source::Representation::DisplayOnly,
         )
     };
-    let diff = crate::raw::compute_hunks(crate::source::SourcePair {
+    let diff = crate::raw::compute_hunks(forge_syntax::source::SourcePair {
         old: source(&old)?,
         new: source(&new)?,
     });
@@ -616,7 +616,7 @@ fn decode_path(text: &str) -> Result<String, PatchParseError> {
 #[cfg(test)]
 mod source_coverage_tests {
     use super::*;
-    use crate::source::{Representation, SourcePair, SourceVersion};
+    use forge_syntax::source::{Representation, SourcePair, SourceVersion};
 
     fn source(old: &str, new: &str) -> SourcePair {
         SourcePair {

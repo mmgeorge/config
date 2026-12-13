@@ -64,19 +64,15 @@ pub(in crate::checks) async fn execute_with_before(
     request: &Invocation,
 ) -> Result<ExecutionResult, AdapterError> {
     let processes = context.adapter.processes;
-    for (index, step) in backend.definition().before.iter().enumerate() {
-        let (program, args) = step.argv.split_first().expect("validated setup argv");
+    for (index, (argv, directory)) in backend.definition().before().enumerate() {
+        let (program, args) = argv.split_first().expect("validated setup argv");
         let label = format!(
             "before step {}: {}",
             index + 1,
             crate::checks::invocation::display(program, args)
         );
-        let directory = super::confined(
-            context.adapter.workspace,
-            step.directory.as_deref().unwrap_or("."),
-            false,
-        )
-        .map_err(|error| AdapterError::Selection(format!("{label}: {error:#}")))?;
+        let directory = super::confined(context.adapter.workspace, directory, false)
+            .map_err(|error| AdapterError::Selection(format!("{label}: {error:#}")))?;
         processes.log_append(&format!("{label}\n"));
         context.setup.send_replace(Some(label.clone()));
         let result = match processes
@@ -109,7 +105,7 @@ pub(in crate::checks) async fn execute_with_before(
             test_report: None,
         });
     }
-    if !backend.definition().before.is_empty() {
+    if backend.definition().before().len() != 0 {
         context.setup.send_replace(None);
     }
     backend.execute(context, request).await
@@ -174,7 +170,7 @@ impl CheckAdapter for BuiltinAdapter<'_> {
     ) -> Result<ExecutionResult, AdapterError> {
         let selection = match (&self.1, &request.select) {
             (BuiltinRunner::Vitest(_), Selector::Case(super::CaseAddress::Ids { ids })) => {
-                VitestAdapter::cases(ids)?
+                forge_checks::adapter::vitest_cases(ids)?
             }
             (BuiltinRunner::Nextest(_), Selector::Filter { .. })
             | (BuiltinRunner::Vitest(_), _) => Default::default(),
@@ -213,7 +209,12 @@ impl CheckAdapter for BuiltinAdapter<'_> {
                             }
                         };
                         adapter
-                            .run_selected(&context.adapter, file.as_deref(), &selection, &mut events)
+                            .run_selected(
+                                &context.adapter,
+                                file.as_deref(),
+                                &selection,
+                                &mut events,
+                            )
                             .await
                     }
                 }

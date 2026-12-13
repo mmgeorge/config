@@ -4,11 +4,20 @@ Delegated work must not outlive its parent's authority or replay after a crash, 
 
 ## Child ownership
 
+`forge-thread-identity` derives the primary agent ID and maps each provider
+thread to its Harness session and agent. The provider bridge uses that owner
+to route live events. Exchange records and saved history resolve the same
+identity without opening a binding or consulting a runtime map.
+
 `AgentCoordinator` owns child conversations per root session, including unique `/root/<name>` paths, durable `AgentTask` records, inboxes, follow-up queues, and cancellation. A child admission can reserve an execution slot immediately when capacity permits. The writer allocates the child exchange ID and commits the agent, its assigning exchange link, and the operational assignment in one transaction. The coordinator publishes the allocated exchange only after the transaction commits. Each child runs one assignment at a time in the shared workspace.
 
 Both `agent_spawn` and `session.active.agent.start` capture the profile's History and resolved provider before asynchronous preparation. The active scope's source override wins over `forge.history`, which defaults to Fork. Fresh shares only the permitted workspace. A matching provider can copy an immutable checkpoint through the last finished exchange, including a pinned ancestor checkpoint in an inherited conversation. Missing capability or checkpoint gives a fresh start. A failed copy rejects admission. Only a successful native copy sets `subagent.forked` and supplies a provider thread ID at admission.
 
 A different provider receives a fitted text handoff of finished history. Harness freezes the source session and exchange boundary and the record together. `exchange.assignment_selection_json` holds that record for assignment one only. A null first value covers existing children, Fresh and native copies. Later manual assignments use that column for model selection. Replay resolves the original operation before profile lookup. Profile edits never replace a pending record.
+
+Harness chooses the history mode and fits the handoff to its recipient. On the same read snapshot, `forge-harness-storage` follows the pinned fork lineage and reads the visible exchanges, turns, and messages from their owning rows. Its delegation writer checks the original operation ID before creating a child exchange. The pending handoff lookup keeps the frozen record available across a rejected submission until a native turn starts or completes successfully.
+
+`forge-exchange` defines the saved child selection and built-in identity. Harness resolves built-in names against the active catalog. Storage writes the captured selection with the child session and commits each managed send with its pending input. Harness publishes the queue change after the transaction commits.
 
 At launch Harness reads the first record until a child turn has started or completed successfully at the provider. A rejected submission leaves the record pending across reopen. A follow-up then carries it with the new assignment. Once accepted, retries and follow-ups continue the child's own thread. The child keeps its own authority throughout.
 

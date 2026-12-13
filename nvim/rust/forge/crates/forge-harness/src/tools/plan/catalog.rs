@@ -1,26 +1,3 @@
-use crate::tools::ControlToolDefinition;
-
-/// List the plan tools in presentation order.
-pub(in crate::tools) fn definitions() -> Vec<ControlToolDefinition> {
-    vec![
-        super::submit::definition(),
-        super::complete::definition(),
-        super::status::definition(),
-        super::capture::definition(),
-    ]
-}
-
-/// Identify a tool owned by the plan family.
-pub(in crate::tools) fn is_tool(name: &str) -> bool {
-    [
-        super::submit::NAME,
-        super::complete::NAME,
-        super::status::NAME,
-        super::capture::NAME,
-    ]
-    .contains(&name)
-}
-
 /// Dispatch an accepted plan call to its owning tool.
 pub(in crate::tools) async fn execute(
     runtime: &mut crate::tools::runtime::ControlToolRuntime,

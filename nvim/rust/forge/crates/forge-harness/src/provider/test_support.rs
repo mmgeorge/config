@@ -1,6 +1,7 @@
 use crate::provider::ScopeOwner;
 mod collect;
 mod fixture;
+pub(crate) use super::bridge::tests::ready_binding;
 pub(crate) use collect::ProviderTestSession;
 pub(crate) use fixture::{EventFixtureProvider, call_tool};
 
@@ -15,10 +16,11 @@ use super::{
 pub(crate) fn host_fixture_provider(
     root: &Path,
     permissions: Arc<super::approval::PermissionCoordinator>,
-    trace: Arc<crate::trace::TraceStore>,
+    trace: Arc<forge_trace::TraceStore>,
     native: Arc<EventFixtureProvider>,
 ) -> Arc<super::Provider> {
     Arc::new(super::Provider::new(
+        forge_provider_fixtures::catalog(),
         native.registration(),
         permissions,
         trace,
@@ -45,15 +47,19 @@ pub(crate) fn input_text(input: &forge_provider_api::forge::TurnInput) -> String
 
 /// Use registry-advertised capabilities for normalized lifecycle fixtures.
 pub(crate) fn fixture_capability() -> super::ProviderCapability {
-    let id = forge_providers::registry::nonselectable_id().expect("registry has a test provider");
-    forge_providers::registry::resolve(&id)
+    let id = forge_provider_fixtures::catalog()
+        .nonselectable_id()
+        .expect("registry has a test provider");
+    forge_provider_fixtures::catalog()
+        .resolve(&id)
         .expect("test provider is registered")
         .capability
 }
 
 /// Use the registry's launch defaults in tests that exercise host selection without native traffic.
 pub(crate) fn default_launch() -> super::ProviderLaunch {
-    let registration = forge_providers::registry::resolve(&forge_providers::registry::default_id())
+    let registration = forge_provider_fixtures::catalog()
+        .resolve(&forge_provider_fixtures::catalog().default_id())
         .expect("registry default is registered");
     super::ProviderLaunch {
         kind: registration.id,
@@ -208,7 +214,7 @@ pub(crate) async fn retry_prompt(
     provider: &ProviderTestSession,
     request: super::ProviderRequest,
     sink: Option<HarnessEventSink>,
-    trace: &crate::trace::TraceStore,
+    trace: &forge_trace::TraceStore,
     store: &Arc<super::submission::SubmissionStore>,
 ) -> anyhow::Result<super::ProviderCompletion> {
     Ok(provider
@@ -217,74 +223,7 @@ pub(crate) async fn retry_prompt(
         .completion)
 }
 
-/// Collect a real retained turn for synchronous reducer fixtures without terminal publication access.
-pub(crate) fn completed_turn(
-    scope: InvocationScope,
-    result: forge_provider_api::TurnResult,
-) -> Result<forge_provider_api::CompletedTurn, super::ProviderError> {
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(io_failure)?;
-        runtime.block_on(async move {
-            let binding = forge_provider_api::BindingId::new(uuid::Uuid::new_v4().to_string())
-                .expect("generated fixture binding is nonempty");
-            let (sink, mut stream) = forge_provider_api::events::channel(binding, scope.clone());
-            let address = TurnAddress {
-                thread_id: scope.owner().thread_id(),
-                turn_id: scope.turn_id().map_err(|_| {
-                    super::ProviderError::Observation(
-                        forge_provider_api::ObservationFailure::OwnershipConflict,
-                    )
-                })?,
-                scope,
-            };
-            let runner = forge_providers::testing::RetainedTurn::spawn(
-                Arc::new(CompletedFixtureDriver { result }),
-                sink,
-                address,
-            )?;
-            let join = runner.join();
-            tokio::pin!(join);
-            loop {
-                tokio::select! {
-                    completed = &mut join => return completed,
-                    event = stream.recv() => { event?; }
-                }
-            }
-        })
-    })
-    .join()
-    .map_err(|_| {
-        super::ProviderError::Observation(
-            forge_provider_api::ObservationFailure::LifecycleUnavailable,
-        )
-    })?
-}
-
-struct CompletedFixtureDriver {
-    result: forge_provider_api::TurnResult,
-}
-#[async_trait::async_trait]
-impl forge_providers::testing::NativeTurnDriver for CompletedFixtureDriver {
-    /// Establish a real native start and return the fixture's one terminal result.
-    async fn run(
-        &self,
-        start: forge_provider_api::NativeTurnStart,
-    ) -> Result<forge_provider_api::TurnResult, super::ProviderError> {
-        start.observed(self.result.completed_at_ms()).await?;
-        Ok(self.result.clone())
-    }
-    /// Preserve the fixture's already established native outcome on interruption.
-    async fn interrupt(&self) -> Result<(), super::ProviderError> {
-        Ok(())
-    }
-    /// Certify this fixture owns no remaining native resources.
-    async fn collect(&self) -> Result<(), super::ProviderError> {
-        Ok(())
-    }
-}
+pub(crate) use forge_provider_runtime::test_fixtures::completed_turn;
 
 /// Account for this fixture's exact accepted request in its native result.
 pub(crate) fn native_result(
@@ -331,9 +270,7 @@ pub(crate) fn activity(
             event,
         } => {
             let event = match event {
-                TurnEvent::Error { error, message } => {
-                    TurnMetadataEvent::Error { error, message }
-                }
+                TurnEvent::Error { error, message } => TurnMetadataEvent::Error { error, message },
                 TurnEvent::ModelResolved(model) => TurnMetadataEvent::ModelResolved(model),
                 TurnEvent::Usage(usage) => TurnMetadataEvent::Usage(usage),
                 TurnEvent::InstructionRead(read) => TurnMetadataEvent::InstructionRead(read),

@@ -7,24 +7,9 @@ use crate::exchange::{Exchange, ExchangeNode};
 
 use crate::turn::{Turn, TurnItem};
 
-pub(crate) enum ReadEvidence<'event> {
-    Instruction(&'event forge_provider_api::InstructionRead),
-    Skills(&'event [crate::skill::SkillRead]),
-}
+use forge_exchange::ReadEvidence;
 
-pub(crate) enum RetainedRead {
-    Unresolved,
-    Unchanged,
-    Committed(CommittedReadRows),
-}
-
-/// Holds the exact durable append for the historical timeline owner.
-pub(crate) struct CommittedReadRows {
-    pub(crate) exchange_id: String,
-    pub(crate) turn_id: String,
-    pub(crate) turn_settled: bool,
-    pub(crate) rows: Vec<ExchangeNode>,
-}
+pub(crate) use forge_harness_storage::exchange::read::{CommittedReadRows, RetainedRead};
 
 struct TurnItemIdentity<'item> {
     native: &'item str,
@@ -59,7 +44,7 @@ impl super::SqliteStore {
         if let Some(failure) = self.history_write_failure(session_id) {
             return Err(failure.into());
         }
-        { self.save_event_retained_read_rows(session_id, address, evidence, settled_only, now_ms) }
+        self.save_event_retained_read_rows(session_id, address, evidence, settled_only, now_ms)
     }
 
     /// Retain accepted context reads under their original turn and observation time.
@@ -86,7 +71,7 @@ impl super::SqliteStore {
         }) {
             return Ok(false);
         }
-        { self.save_event_read_rows(exchange, address, observed_at_ms, rows) }
+        self.save_event_read_rows(exchange, address, observed_at_ms, rows)
     }
 
     /// Commit a new native item, its source link, and its stream under the admitted turn.
@@ -242,7 +227,10 @@ mod tests {
                     event: ToolItemEvent::Output(TextUpdate::Append("initial ".into())),
                 },
             )?;
-            assert!(matches!(initial, crate::exchange::ExchangeChange::Tool(crate::exchange::ToolEdit::Append(_))));
+            assert!(matches!(
+                initial,
+                crate::exchange::ExchangeChange::Tool(crate::exchange::ToolEdit::Append(_))
+            ));
             store.connection().execute_batch(
                 "CREATE TRIGGER refuse_tool_owner BEFORE INSERT ON tool_call
                  BEGIN SELECT RAISE(ABORT,'tool admission unavailable'); END;",
@@ -270,11 +258,7 @@ mod tests {
         store
             .connection()
             .execute_batch("DROP TRIGGER refuse_tool_owner")?;
-        assert!(store.save_addressed_item_admission(
-            &exchange,
-            None,
-            tool_open.as_ref()
-        )?);
+        assert!(store.save_addressed_item_admission(&exchange, None, tool_open.as_ref())?);
 
         let response_open = apply(
             &mut exchange,
@@ -293,7 +277,9 @@ mod tests {
                 event: MessageItemEvent::Delta(" λ".into()),
             },
         )?;
-        let Some(crate::exchange::MessageUpdate::Appended(_)) = crate::exchange::fixture::message(append) else {
+        let Some(crate::exchange::MessageUpdate::Appended(_)) =
+            crate::exchange::fixture::message(append)
+        else {
             anyhow::bail!("expected an accepted append");
         };
         let output = apply(
@@ -303,7 +289,10 @@ mod tests {
                 event: ToolItemEvent::Output(TextUpdate::Append("bytes".into())),
             },
         )?;
-        assert!(matches!(output, crate::exchange::ExchangeChange::Tool(crate::exchange::ToolEdit::Append(_))));
+        assert!(matches!(
+            output,
+            crate::exchange::ExchangeChange::Tool(crate::exchange::ToolEdit::Append(_))
+        ));
         assert!(store.history_write_failure("session").is_none());
 
         let completed = apply(
@@ -316,7 +305,11 @@ mod tests {
                 },
             )),
         )?;
-        assert!(store.save_addressed_message_lifecycle(&exchange, crate::exchange::fixture::message(completed).as_ref())?);
+        assert!(crate::storage::test::save_addressed_message_lifecycle(
+            &mut store,
+            &exchange,
+            crate::exchange::fixture::message(completed).as_ref()
+        )?);
 
         let addressed = store
             .load_exchange_metadata(&exchange.id)?

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::raw::RawDiff;
-use crate::source::SourceIdentity;
-use crate::syntax::SyntaxLanguage;
+use forge_syntax::source::SourceIdentity;
+use forge_syntax::syntax::SyntaxLanguage;
 
 /// Distinguish the requested line matcher from each grammar's declaration matcher.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

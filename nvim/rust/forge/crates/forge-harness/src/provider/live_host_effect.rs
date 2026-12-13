@@ -91,10 +91,12 @@ mod tests {
                 InvocationScope::new(crate::provider::ThreadOwner::root("session"), "exchange");
             let call = ToolCallId::new("committed-rename")?;
             let change = crate::tools::lsp::HostFileChange {
-                reservation: Some(crate::checks::MutationReservation::acquire(
-                    &(directory.path()).join("harness-state"),
-                    directory.path(),
-                )?),
+                reservation: Some(std::sync::Arc::new(
+                    crate::checks::MutationReservation::acquire(
+                        &(directory.path()).join("harness-state"),
+                        directory.path(),
+                    )?,
+                )),
                 scope: scope.clone(),
                 call_id: call.clone(),
                 native_item_id: None,

@@ -12,6 +12,12 @@ This chapter covers the session lifecycle, from process ownership through input 
 | Provider transports and capabilities | [Providers](providers.md) |
 | Plans, review, and checks | [Planning](planning.md), [Plan review](plan-review.md), and [Project checks](project-checks.md) |
 
+## Diagnostic ownership
+
+Harness opens a trace through `forge_harness::trace::open`. For a new writer it reads the saved level, acquires a state lease and supplies the leased directory and preference writer to `forge-trace`. The trace writer shares one queue per canonical data root, keeps the lease through its final drain and never opens the history database. See [Protocol trace](../debugging.md#protocol-trace) for level selection, redaction and log paths.
+
+The host passes its provider catalog to `HarnessService` at construction. The session runtime shares those definitions with brokers, child agents, saved reads, settings validation and generation. Session records keep the selected provider ID. They never persist a catalog or adapter handle. Harness tests use `forge-provider-fixtures` to pair those same declarations with the scripted provider. Only the native adapters and their integration tests need the native constructors.
+
 ## Terms
 
 A **session** is one durable conversation with its settings and history. An **exchange** covers one admitted request from admission to resolution. A **turn** is one host-admitted provider response cycle inside an exchange, identified before native acknowledgement, so an exchange can contain several turns. A **task** is the durable owner of a Plan, Implement, or Goal workflow in the session's `active_task` slot. Its `TaskId` survives Plan becoming Implement, while `TaskRevision` changes whenever control admission changes.
@@ -60,6 +66,24 @@ A foreground that fails for any reason releases its host settlement fence once n
 Uncommitted receipts recovered after an owner restart cannot stand in for collected native evidence. Recovery rejects their advancement and pauses only their original still-active task for explicit recovery. A committed receipt remains committed. Task recovery uses the admitted turn and its saved workflow evidence. A missing provider acknowledgement does not authorize another send. Opening a database checks its version and all required tables before session startup; an incomplete matching-version schema is rejected without repair. Owner startup failures retain their cause in unavailable activity and reject new prompts, and the UI displays that cause while preserving the draft. Leased cleanup skips and reports live owners and leaves persistent settings outside the cleanup scope.
 
 ## Process and session ownership
+
+`forge-harness-service` translates editor requests into operations on one
+`forge_harness::service::SessionRuntime`. The host normalizes question batches
+and task commands before choosing an execution lane. It carries the prepared
+question and the exact session handle through admission. The service routes
+document, saved-history and provider requests and assembles initialization,
+lease-conflict and command responses. A preview or transcript read takes a
+`SessionHistory` guard through response publication without opening a session
+owner. The repository read queue encodes previews, and a blocking worker
+encodes transcript snapshots and details.
+
+Harness retains the controller map, per-session broker locks, worker tasks and
+provider fork gates. A document operation keeps its selected controller and
+admission guard while it reads or changes the view. For a child or rollback
+command, Harness commits the operation before handing the result to the
+service. `PendingCommandReply` retains admission until the service publishes
+the response on the control lane, so shutdown cannot close the owner between
+commit and publication.
 
 When `:ForgeHarnessNew` receives a prompt file, Neovim reads it before asking the
 host for a session. The first message waits for that session's transcript and
@@ -548,7 +572,26 @@ timeout endpoint saves this policy without interrupting the current provider tur
 
 ## Durable storage
 
+`forge-harness-storage` owns versioned state directories, leases, SQLite admission and validation, preferences, and the pending message queue. Harness supplies the session records for each handle through `SessionHistory`. The storage writer publishes pending changes to the queue only after commit. During cleanup Harness checks and removes the workspace journals under the storage lease.
+
+The same crate writes exchange openings, authored prompts, turn lifecycles, usage totals, messages, notices, and checkpoint references. It reads discussion threads against the live ownership decision supplied by Harness. When a replacement owner recovers detached work, Harness chooses the child-first settlement order and holds the session leases. Storage interrupts the remaining rows and prepares their summaries in that transaction. The retention graph follows surviving forks, prompts, task checkpoints, and artifacts before pruning unreachable rows.
+
+Harness caches current exchange facts against the connection’s change counters. Storage reads those facts and the pending interaction in one snapshot. It records terminal requests with their original intent and verifies the result inside the transaction that writes the task transition. Harness publishes the resulting notice after commit.
+
+For session names and recaps, storage reads the visible exchanges in order and limits each selected response to the byte range in its summary. Harness labels those excerpts for the receiving prompt. For Background sessions, storage reads the session metadata and Harness selects the model and compaction settings for the catalog.
+
+During deletion, storage prunes unreachable rows and schedules an idle object sweep. Harness supplies the workflow’s checkpoint and report references, visits captured plan files, and removes submitted revisions under the session owner’s lock. Storage holds the idle version lease through both marking and deletion and yields to waiting state admission.
+
+Harness supplies the display text and measurements saved alongside tool and compaction records. The storage modules `tool` and `compaction` call those functions on the exact observation they commit, including any merged native evidence. A saved view can read those facts directly from the owning rows.
+
 History lives in `state/v116/state.sqlite3` at SQLite schema revision 118. The writer commits each exchange and turn under its durable ID and saves display facts with their owning entity records. It commits the collapsed summary with the exchange outcome at close. [Saved timeline hydration](timeline.md#saved-timeline-hydration)
+
+Harness opens one read snapshot for each saved exchange request.
+`forge_harness_storage::exchange::hydrate` reconstructs the exchange from
+its opening, turns, source rows and terminal evidence in that snapshot.
+Metadata requests skip message bodies. `exchange::read` records instruction
+and skill reads against their original turns. Context inspection selects the
+latest read for each source kind and path from the session's visible exchanges.
 
 The resident session and exchange supply the previous state, addresses, and stream offsets for normal streaming, live projection, turn settlement, Stop, and ordinary close. The writer commits prepared keyed changes before the owner publishes them. Cold attach and detached settlement read owning rows. Saved display readers address local rows and their content ranges directly. A historical action that changes execution or history validates its authority through the owning workflow.
 
@@ -693,7 +736,7 @@ lifecycle writes retain the observed timing needed to settle a detached owner.
 
 Startup validates `layout.json` before opening providers or storage owners. A positively recognized retired layout stops startup with an error requiring `:ForgeHistoryClear`. Under the layout gate, the command checks old leases, database owners, and repository process evidence before moving or deleting files. It keeps a compatible `settings.db` and permission rules at their existing paths. It moves incompatible settings databases and their SQLite sidecars, old provider selection, logging files, and legacy JSON subagent profiles to `retired-settings/` for manual recovery. Archive conflicts stop cleanup before any setting file moves. The interrupted-reset record lives outside the root and persists until cleanup publishes the canonical layout. Missing markers alone do not authorize deletion. Root aliases remain invalid, and cleanup removes generated junctions without entering their targets.
 
-The reset leaves `reset-notice.txt` at the root because the editor that ran the command has stopped its host and discards the command's standard error on success. `storage::layout::take_reset_notice` removes the notice under the layout gate, and `HarnessService::initialize` returns its text as `storage_notice` after registering the next Harness session. Services-only initialization leaves the notice pending. A host that stops between reading and removing the file leaves it for the next start, and a failed take is logged without failing startup.
+The reset leaves `reset-notice.txt` at the root because the editor that ran the command has stopped its host and discards the command's standard error on success. `storage::layout::take_reset_notice` removes the notice under the layout gate, and `SessionRuntime::initialize` returns its text as `storage_notice` after registering the next Harness session. Services-only initialization leaves the notice pending. A host that stops between reading and removing the file leaves it for the next start, and a failed take is logged without failing startup.
 
 `storage::state` owns ordinary version cleanup. State users retain `locks/vN.lock` through their final dependent operation; cleanup also checks retired `state-locks/vN.lock` files. `:ForgeHistoryClear` collects its editor's host and attempts every version, preserving an entire version whenever ownership or repository process collection remains unresolved. It preserves canonical settings and shared repository lock files, reports individual failures, and can remove stale versions while another version remains live. Filesystem deletion failures can leave a partial version and remain visible.
 
@@ -781,7 +824,7 @@ checkpoint and paused clock without refreshing native history.
 
 `broker/execution/active.rs` owns the foreground exchange through settlement.
 Callers can inspect the record, perform a named operation or transfer ownership
-to the waiting slot. `exchange/active.rs` checks the invocation and thread
+to the waiting slot. `forge-exchange/src/active.rs` checks the invocation and thread
 before lending the running turn to context accounting.
 
 Root and child owners route native facts through `broker/ingest/`.
@@ -824,7 +867,7 @@ after its turn settles. Durable tool records hold identity, lifecycle and
 outcome, final arguments, and structured changes. Message completion saves
 the full body.
 
-`HistoryWriter` (`storage/writer.rs`) owns one write thread per state root. It
+`HistoryWriter` (`forge-harness-storage/src/writer.rs`) owns one write thread per state root. It
 runs queued commands in separate savepoints inside one transaction and commits
 the batch with one disk sync. Owners wait for a commit before publishing the
 durable transition. A confirmed rollback leaves that scope available for
@@ -833,7 +876,7 @@ session until recovery and keeps serving other scopes. WAL readers keep their
 own snapshots.
 
 
-History owners can borrow the writer's store through `HistoryWriter::lease`. The writer hands the store to the calling thread in queue order and waits until the lease returns. The question controller takes a lease per operation. `HistoryWriter::lease_for` serves one-off writes. A lease stays on its thread and cannot cross an `await`. A thread holds at most one, so session deletion keeps its own connection when it runs another owner inside its transaction. `HistoryWriter::commit` joins the next batch and returns after that batch commits. `CommandJournal::append_core` sends diagnostic records to tracing. `HistoryReader::current` (`storage/reader.rs`) lends a standing read-only handle from the root's pool, which closes with the last writer handle. Other direct opens include the broker's session-long store, Background preparation, session deletion, and history clearing.
+History owners can borrow the writer's store through `HistoryWriter::lease`. The writer hands the store to the calling thread in queue order and waits until the lease returns. The question controller takes a lease per operation. `HistoryWriter::lease_for` serves one-off writes. A lease stays on its thread and cannot cross an `await`. A thread holds at most one, so session deletion keeps its own connection when it runs another owner inside its transaction. `HistoryWriter::commit` joins the next batch and returns after that batch commits. `CommandJournal::append_core` sends diagnostic records to tracing. `HistoryReader::current` (`forge-harness-storage/src/reader.rs`) lends a standing read-only handle from the root's pool, which closes with the last writer handle. Other direct opens include the broker's session-long store, Background preparation, session deletion, and history clearing.
 
 The reducer step runs off the runtime workers. `ForegroundRuntime::apply_update`, `finish_foreground`, and the reconnect capture take the broker with `lock_owned` and run inside `spawn_blocking`, so the step's remaining synchronous commits and its projection work never hold a worker that the transport and other sessions queue behind. `off_worker` gives the same protection to a lease or an awaited commit taken on a multi-thread runtime worker.
 
@@ -1056,7 +1099,9 @@ queue removals in place. If the history transaction fails, it restores the
 removed queue entries at their prior positions and removes only the staged
 exchange rows and their index entries.
 
-`ExchangeNode` preserves the order of turn content, delegations, clarifications, steering, plan resolution, and artifact changes. The shared session execution engine owns each admitted invocation and retains native submission and collection independently of foreground result waiters. The shared native runner retains terminal evidence and completes provider collection before the authoritative `Turn.Completed` event. Harness then applies its host commit ticket. An RPC acceptance, a message completion, or an interruption acknowledgement cannot replace that event. A native command can have a longer lifetime than the foreground invocation that started it.
+In `forge-exchange`, `SourceSequence` orders the `ExchangeNode` records for turn content, delegations, clarifications, steering, plan resolution, and artifact changes. Timeline events carry their original session or exchange owner. An exchange anchor counts stored nodes and excludes projected events and questions.
+
+The shared session execution engine owns each admitted invocation and retains native submission and collection independently of foreground result waiters. The shared native runner retains terminal evidence and completes provider collection before the authoritative `Turn.Completed` event. Harness then applies its host commit ticket. An RPC acceptance, a message completion, or an interruption acknowledgement cannot replace that event. A native command can have a longer lifetime than the foreground invocation that started it.
 
 The turn row commits a digest of the collected receipt alongside its native completion time. An evicted receipt can be verified by turn ID without loading the original transcript, and changed usage or input coverage fails verification. The first late native receipt updates the owning exchange's saved collapsed measurements in the same transaction as its accounting and boundary.
 
@@ -1428,6 +1473,14 @@ callback uses its admitted invocation and the resident exchange to find its
 native tool. Saved timeline readers use the question, option, and discussion
 rows and their pinned text ranges. The asking tool identity places the question
 next to its original call.
+
+`forge-exchange::question` defines the question records. The
+[question store](../../../rust/forge/crates/forge-harness-storage/src/question.rs)
+reads and writes the records, interaction gates, saved display facts, and
+plan answer receipts. Harness validates the active task and invocation,
+prepares answer prompts, and applies the plan decision inside the same
+transaction. Harness also formats saved discussion labels for the transcript
+and historical picker.
 
 A question mutation updates its owning rows, any pending provider inputs, and
 the session's question revision in one transaction. The operation receipt stores

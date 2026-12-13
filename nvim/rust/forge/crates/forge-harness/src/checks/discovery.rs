@@ -8,70 +8,47 @@ use super::{
     },
 };
 use anyhow::{Context, Result, ensure};
+use forge_exchange::checks::planned::inputs::validate_context;
 use tokio::sync::watch;
 
-/// Freeze the configuration and task settings used to admit one discovery operation.
-#[derive(
-    Clone, Debug, serde::Deserialize, Eq, schemars::JsonSchema, PartialEq, serde::Serialize,
-)]
-pub(crate) struct DiscoveryInputs {
-    snapshot: ConfigSnapshot,
-    task_id: Option<String>,
-    overrides: super::CheckOverrides,
+pub(super) use forge_checks::DiscoveryInputs;
+/// Capture task enablement independently of trigger matching and reviewer exclusions.
+pub(crate) fn capture(runner: &CheckSupervisor, task_id: Option<&str>) -> Result<DiscoveryInputs> {
+    Ok(DiscoveryInputs {
+        snapshot: super::load_effective(&runner.workspace, &runner.data_root)?,
+        task_id: task_id.map(str::to_owned),
+        overrides: runner.overrides(task_id)?,
+    })
 }
 
-impl DiscoveryInputs {
-    /// Capture task enablement independently of trigger matching and reviewer exclusions.
-    pub(crate) fn capture(runner: &CheckSupervisor, task_id: Option<&str>) -> Result<Self> {
-        Ok(Self {
-            snapshot: ConfigSnapshot::load_effective(&runner.workspace, &runner.data_root)?,
-            task_id: task_id.map(str::to_owned),
-            overrides: runner.overrides(task_id)?,
-        })
-    }
+/// Require a prepared run to match the task settings captured during preparation.
+pub(super) fn for_run(
+    runner: &CheckSupervisor,
+    run: &super::PreparedCheckRun,
+) -> Result<DiscoveryInputs> {
+    let inputs = capture(runner, run.context.task_id.as_deref())?;
+    validate_context(&inputs, &run.context)?;
+    Ok(inputs)
+}
 
-    /// Get the configuration frozen for this operation.
-    pub(super) fn snapshot(&self) -> &ConfigSnapshot {
-        &self.snapshot
-    }
+/// Reject changed definitions, helpers, or task settings without resampling workspace ignores.
+pub(super) fn validate(inputs: &DiscoveryInputs, runner: &CheckSupervisor) -> Result<()> {
+    ensure!(
+        inputs.snapshot.digest == ConfigSnapshot::load(&runner.workspace)?.digest
+            && inputs.overrides == runner.overrides(inputs.task_id.as_deref())?,
+        "check configuration, helpers, or task settings changed during discovery; discover again"
+    );
+    Ok(())
+}
 
-    /// Require a prepared run to match the task settings captured during preparation.
-    pub(super) fn for_run(runner: &CheckSupervisor, run: &super::PreparedCheckRun) -> Result<Self> {
-        let inputs = Self::capture(runner, run.context.task_id.as_deref())?;
-        inputs.validate_context(&run.context)?;
-        Ok(inputs)
-    }
-
-    /// Require a retained run to describe this configuration and task-preference namespace.
-    pub(super) fn validate_context(&self, context: &super::model::CheckRunContext) -> Result<()> {
-        ensure!(
-            self.snapshot
-                .matches_preferences(&context.snapshot, &self.overrides)
-                && self.overrides == context.task_overrides
-                && self.task_id == context.task_id,
-            "check configuration, helpers, or task settings changed since preparation"
-        );
-        Ok(())
-    }
-
-    /// Reject changed definitions, helpers, or task settings without resampling workspace ignores.
-    pub(super) fn validate(&self, runner: &CheckSupervisor) -> Result<()> {
-        ensure!(
-            self.snapshot.digest == ConfigSnapshot::load(&runner.workspace)?.digest
-                && self.overrides == runner.overrides(self.task_id.as_deref())?,
-            "check configuration, helpers, or task settings changed during discovery; discover again"
-        );
-        Ok(())
-    }
-
-    /// Get whether the captured task enables this configured definition.
-    fn enabled(&self, definition: &super::CheckDefinition) -> bool {
-        self.overrides
-            .enabled
-            .get(&definition.id)
-            .copied()
-            .unwrap_or(definition.enabled)
-    }
+/// Get whether the captured task enables this configured definition.
+fn enabled(inputs: &DiscoveryInputs, definition: &super::CheckDefinition) -> bool {
+    inputs
+        .overrides
+        .enabled
+        .get(&definition.id)
+        .copied()
+        .unwrap_or(definition.enabled)
 }
 
 /// Collect discovery under one deadline and preserve process collection on cancellation.
@@ -81,7 +58,7 @@ pub(super) async fn discover(
     request: CheckDiscoverRequest,
     deadline: tokio::time::Instant,
     mut cancelled: watch::Receiver<bool>,
-    process_owner: Option<std::sync::Arc<dyn forge_shell::process::ProcessOwner>>,
+    process_owner: Option<std::sync::Arc<dyn forge_process::process::ProcessOwner>>,
 ) -> Result<Discovery> {
     let (stop, stopped) = watch::channel(false);
     let scratch = tempfile::tempdir_in(&runner.root)?;
@@ -106,7 +83,7 @@ pub(super) async fn discover(
             let _ = operation.await;
             anyhow::bail!("test discovery exceeded its tool timeout");
         }
-        () = processes.watchdog.expired() => {
+        () = processes.watchdog().expired() => {
             stop.send_replace(true);
             let _ = operation.await;
             Err(super::adapter::AdapterError::InactivityTimeout.into())
@@ -123,7 +100,7 @@ async fn collect(
     processes: &AdapterProcesses,
     scratch: &std::path::Path,
 ) -> Result<Discovery> {
-    inputs.validate(runner)?;
+    validate(inputs, runner)?;
     let definition = inputs
         .snapshot
         .config
@@ -131,18 +108,20 @@ async fn collect(
         .iter()
         .find(|definition| definition.id == request.check)
         .context("unknown discovery check")?;
-    ensure!(inputs.enabled(definition), "discovery check is disabled");
+    ensure!(enabled(inputs, definition), "discovery check is disabled");
     ensure!(
         definition.category == CheckCategory::Test,
         "discovery requires a test category"
     );
     let adapter = match &definition.runner {
-        CheckRunner::Adapter(options) => match options.build(CheckCategory::Test)? {
-            CategoryAdapter::Test(adapter) => adapter,
-            CategoryAdapter::Diagnostics(_) | CategoryAdapter::Format(_) => {
-                anyhow::bail!("discovery requires a test adapter")
+        CheckRunner::Adapter(options) => {
+            match forge_check_adapters::build(options, CheckCategory::Test)? {
+                CategoryAdapter::Test(adapter) => adapter,
+                CategoryAdapter::Diagnostics(_) | CategoryAdapter::Format(_) => {
+                    anyhow::bail!("discovery requires a test adapter")
+                }
             }
-        },
+        }
         CheckRunner::Command(_) => {
             anyhow::bail!("discovery requires a test adapter, not a plain command")
         }
@@ -171,7 +150,7 @@ async fn collect(
             },
         )
         .await?;
-    inputs.validate(runner)?;
+    validate(inputs, runner)?;
     Ok(result)
 }
 
@@ -211,17 +190,17 @@ mod tests {
         };
         context.snapshot.config.definitions[0].auto = true;
         context.snapshot.config.definitions[1].scope = crate::checks::CheckScope::Paths;
-        inputs.validate_context(&context)?;
+        validate_context(&inputs, &context)?;
 
         context.snapshot.config.definitions.reverse();
-        assert!(inputs.validate_context(&context).is_err());
+        assert!(validate_context(&inputs, &context).is_err());
         context.snapshot.config.definitions.reverse();
 
         context.snapshot.config.definitions[1].enabled = false;
-        assert!(inputs.validate_context(&context).is_err());
+        assert!(validate_context(&inputs, &context).is_err());
         context.snapshot.config.definitions[1].enabled = true;
         context.snapshot.helper_digest.clear();
-        assert!(inputs.validate_context(&context).is_err());
+        assert!(validate_context(&inputs, &context).is_err());
         Ok(())
     }
 }

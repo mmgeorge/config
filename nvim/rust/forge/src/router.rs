@@ -2,6 +2,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use forge_buffer::edit::RegionEdit;
 use forge_buffer::identity::DocumentId;
 use forge_git::{completion::RevisionCandidates, repository::RepositoryState};
 use forge_github::{
@@ -13,11 +14,10 @@ use forge_github::{
     service::IssueOperation,
     sync::{SyncProgress, SyncRequest},
 };
+use forge_github_review::review::ReviewCommentCommand;
 use forge_harness::protocol::RuntimeMethod;
 use forge_protocol::message::{DocumentEvent, Message, RequestEvent, Response};
 use forge_protocol::outbound::MessageSender;
-use forge_review::edit::RegionEdit;
-use forge_review::review::ReviewCommentCommand;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -130,7 +130,7 @@ struct ReviewRenderParams {
 struct ReviewSectionParams {
     document: DocumentId,
     directory: PathBuf,
-    section: forge_review::service::ReviewSectionKind,
+    section: forge_github_review::service::ReviewSectionKind,
     cursor: Option<String>,
 }
 
@@ -200,7 +200,7 @@ struct ReviewLifecycleResolveParams {
 struct ReviewSetViewedParams {
     document: DocumentId,
     #[serde(flatten)]
-    selection: forge_review::service::ReviewSelection,
+    selection: forge_github_review::service::ReviewSelection,
     viewed: bool,
 }
 
@@ -232,9 +232,9 @@ struct ReviewWalkthroughRevealParams {
 #[serde(deny_unknown_fields)]
 struct ReviewBatchSubmitParams {
     document: DocumentId,
-    verdict: forge_review::review::ReviewVerdict,
+    verdict: forge_github_review::review::ReviewVerdict,
     /// Draft revision the editor last observed.
-    revision: forge_review::review::ReviewDraftRevision,
+    revision: forge_github_review::review::ReviewDraftRevision,
     /// Latest summary text from the editor, saved or not.
     summary: String,
 }
@@ -245,9 +245,9 @@ struct ReviewBatchSubmitParams {
 struct ReviewDraftApplyParams {
     document: DocumentId,
     /// Draft revision the editor last observed.
-    revision: forge_review::review::ReviewDraftRevision,
+    revision: forge_github_review::review::ReviewDraftRevision,
     /// One summary save, comment upsert, or comment deletion.
-    draft: forge_review::review::ReviewDraftOperation,
+    draft: forge_github_review::review::ReviewDraftOperation,
 }
 
 #[derive(Deserialize)]
@@ -261,7 +261,7 @@ struct ReviewBatchRecoverParams {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StatusNavigationParams {
-    input: forge_status::StatusInput,
+    input: forge_git_status::StatusInput,
     forward: bool,
 }
 
@@ -292,7 +292,7 @@ enum StatusRequest {
     },
     LineCounts {
         document: DocumentId,
-        files: Vec<forge_status::protocol::CountTarget>,
+        files: Vec<forge_git_status::protocol::CountTarget>,
     },
     Local {
         document: DocumentId,
@@ -304,7 +304,7 @@ enum StatusRequest {
         reference: String,
         worktree: bool,
         path: Option<String>,
-        diff_view: Option<forge_diff::view::DiffViewOptions>,
+        diff_view: Option<forge_diff_view::view::DiffViewOptions>,
     },
     BodySnapshot {
         document: DocumentId,
@@ -329,34 +329,34 @@ enum StatusRequest {
         document: DocumentId,
         target: forge_git::stash::StashTarget,
         side: forge_git::stash::StashSide,
-        diff_view: forge_diff::view::DiffViewOptions,
+        diff_view: forge_diff_view::view::DiffViewOptions,
     },
     StashWrite {
         document: DocumentId,
-        action: forge_status::stash::StashAction,
+        action: forge_git_status::stash::StashAction,
     },
     Demand {
-        input: forge_status::StatusInput,
+        input: forge_git_status::StatusInput,
     },
     DiffView {
-        input: forge_status::StatusInput,
+        input: forge_git_status::StatusInput,
         #[serde(default)]
         related: Vec<DocumentId>,
     },
     SourceSection {
-        input: forge_status::StatusInput,
+        input: forge_git_status::StatusInput,
     },
     OpenTarget {
-        input: forge_status::StatusInput,
+        input: forge_git_status::StatusInput,
     },
     RevealLine {
-        input: forge_status::StatusInput,
+        input: forge_git_status::StatusInput,
         filename: PathBuf,
         line: usize,
     },
     Input {
-        input: forge_status::StatusInput,
-        selection: Option<forge_status::StatusSelection>,
+        input: forge_git_status::StatusInput,
+        selection: Option<forge_git_status::StatusSelection>,
         #[serde(default)]
         accepted_via_event: bool,
     },
@@ -397,10 +397,10 @@ enum SourceRequest {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum StatusContextRequest {
     Action {
-        input: forge_status::StatusInput,
+        input: forge_git_status::StatusInput,
     },
     Issues {
-        input: forge_status::StatusInput,
+        input: forge_git_status::StatusInput,
         text: String,
     },
     CommitMessage {
@@ -468,7 +468,7 @@ pub(crate) enum RoutedMethod {
     GithubReviewDocumentClose,
     GithubReviewDocumentComment,
     HostShutdown,
-    Runtime(RuntimeMethod),
+    Runtime,
 }
 
 fn decode_method(method: &str) -> Result<RoutedMethod> {
@@ -575,7 +575,7 @@ fn decode_method(method: &str) -> Result<RoutedMethod> {
         "github.review.document.comment" => Ok(RoutedMethod::GithubReviewDocumentComment),
         "host.shutdown" => Ok(RoutedMethod::HostShutdown),
         "host.initialize" => anyhow::bail!("Forge host is already initialized"),
-        method => RuntimeMethod::decode(method).map(RoutedMethod::Runtime),
+        method => RuntimeMethod::decode(method).map(|_| RoutedMethod::Runtime),
     }
 }
 
@@ -612,7 +612,7 @@ impl HostRouter {
     ) -> Result<RoutedMethod> {
         envelope.validate_context()?;
         let mut method = decode_method(&envelope.request.method)?;
-        if matches!(method, RoutedMethod::Runtime(_)) {
+        if matches!(method, RoutedMethod::Runtime) {
             envelope.harness_question = self
                 .host
                 .harness
@@ -620,7 +620,7 @@ impl HostRouter {
                 .await?;
             method = decode_method(&envelope.request.method)?;
         }
-        if matches!(method, RoutedMethod::Runtime(_)) {
+        if matches!(method, RoutedMethod::Runtime) {
             envelope.harness_owner = self
                 .host
                 .harness
@@ -671,7 +671,8 @@ impl HostRouter {
                 use crate::runtime::markdown_preview::{self, Operation};
                 match serde_json::from_value(request.params)? {
                     Operation::Render(params) => {
-                        let result = markdown_preview::render(&self.host, sink, request.id, params).await?;
+                        let result =
+                            markdown_preview::render(&self.host, sink, request.id, params).await?;
                         send_completed_result(sink, request.id, result).await?;
                     }
                     Operation::Release(params) => {
@@ -687,13 +688,13 @@ impl HostRouter {
                 send_completed_result(sink, request.id, result).await?;
             }
             RoutedMethod::TextInitialize => {
-                let params: forge_text::contract::InitializeRequest =
+                let params: forge_spelling::contract::InitializeRequest =
                     serde_json::from_value(request.params)?;
                 let result = self.host.text.initialize(params).await?;
                 send_completed_result(sink, request.id, result).await?;
             }
             RoutedMethod::TextCorrect => {
-                let params: forge_text::contract::CorrectRequest =
+                let params: forge_spelling::contract::CorrectRequest =
                     serde_json::from_value(request.params)?;
                 let result = self.host.text.correct(params).await?;
                 send_completed_result(sink, request.id, result).await?;
@@ -825,6 +826,7 @@ impl HostRouter {
                 let result = self
                     .host
                     .harness
+                    .sessions
                     .background
                     .timeline(request.params)
                     .await?;
@@ -977,7 +979,7 @@ impl HostRouter {
                         let discard = (input.action == "discard")
                             .then(|| (input.document.clone(), input.revision));
                         match self.host.status.act(input, selection).await? {
-                            forge_status::StatusAction::Accepted(accepted, _) => {
+                            forge_git_status::StatusAction::Accepted(accepted, _) => {
                                 let serialization_started = std::time::Instant::now();
                                 let mut result = if accepted_via_event
                                     && accepted.update.phase == "accepted"
@@ -992,7 +994,7 @@ impl HostRouter {
                                     json!(serialization_started.elapsed().as_micros());
                                 result
                             }
-                            forge_status::StatusAction::Write(ticket) => {
+                            forge_git_status::StatusAction::Write(ticket) => {
                                 let outcome = ticket.finish().await?;
                                 let mut value =
                                     crate::runtime::repository_write::outcome_value(&outcome);
@@ -1018,7 +1020,7 @@ impl HostRouter {
                                 }
                                 value
                             }
-                            forge_status::StatusAction::Projection(patch) => {
+                            forge_git_status::StatusAction::Projection(patch) => {
                                 json!({"success":true,"patch":patch})
                             }
                         }
@@ -1052,11 +1054,7 @@ impl HostRouter {
                 let result = self
                     .host
                     .review
-                    .comment(
-                        &params.document,
-                        params.capture,
-                        params.command,
-                    )
+                    .comment(&params.document, params.capture, params.command)
                     .await?;
                 send_completed_result(sink, request.id, result).await?;
             }
@@ -1433,9 +1431,7 @@ impl HostRouter {
                     .map(|value| value.as_bool().context("services_only must be a boolean"))
                     .transpose()?
                     .unwrap_or(false);
-                let reopening = params
-                    .get("session_id")
-                    .is_some_and(Value::is_string);
+                let reopening = params.get("session_id").is_some_and(Value::is_string);
                 let initialize = serde_json::from_value(params)?;
                 let response = if services_only {
                     self.host
@@ -1459,6 +1455,7 @@ impl HostRouter {
                     && let Err(error) = self
                         .host
                         .harness
+                        .sessions
                         .start_provider_session(&session_id, sink)
                         .await
                 {
@@ -1520,7 +1517,7 @@ impl HostRouter {
             RoutedMethod::HostShutdown => {
                 anyhow::bail!("shutdown must route through the Forge connection host")
             }
-            RoutedMethod::Runtime(_) => {
+            RoutedMethod::Runtime => {
                 self.host
                     .harness
                     .dispatch_admitted(
@@ -1561,7 +1558,7 @@ impl HostRouter {
         let initialize: HostInitialize =
             serde_json::from_value(params.clone()).context("decode Forge host handshake")?;
         ensure!(
-            initialize.protocol_version == forge_protocol::WIRE_VERSION,
+            initialize.protocol_version == crate::WIRE_VERSION,
             "Forge wire version mismatch"
         );
         if let Some(path) = initialize.git_config_cache_path {
@@ -1605,7 +1602,7 @@ impl HostRouter {
 
 async fn forward_status_updates(
     sink: MessageSender,
-    mut updates: tokio::sync::broadcast::Receiver<Arc<forge_status::StatusUpdate>>,
+    mut updates: tokio::sync::broadcast::Receiver<Arc<forge_git_status::StatusUpdate>>,
     mut stopped: tokio::sync::oneshot::Receiver<()>,
     delivery_timing: bool,
 ) -> Result<()> {
@@ -1657,7 +1654,7 @@ async fn forward_status_updates(
 
 async fn send_status_update(
     sink: &MessageSender,
-    update: &forge_status::StatusUpdate,
+    update: &forge_git_status::StatusUpdate,
     delivery_timing: bool,
 ) -> Result<()> {
     use forge_protocol::outbound::InlineDelivery;

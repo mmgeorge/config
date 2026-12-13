@@ -3,8 +3,9 @@
 //! Each case reaches a submitted plan through the mock planner, then exercises one review
 //! decision, revision outcome, or cleanup boundary that the editor relies on.
 
-use super::super::{HarnessService, SessionController};
+use super::super::{SessionController, SessionFixture};
 use super::bootstrap::{initialize, service};
+use crate::plan::WorkspaceDesign;
 use crate::session::SessionStore;
 use crate::storage::SqliteStore;
 use anyhow::{Context, Result};
@@ -16,7 +17,7 @@ use std::time::Duration;
 /// Owns one mock session whose responses the cases read by request identity.
 struct ReviewFixture {
     root: tempfile::TempDir,
-    service: HarnessService,
+    service: SessionFixture,
     controller: Arc<SessionController>,
     session_id: String,
     sink: forge_protocol::outbound::MessageSender,
@@ -42,10 +43,19 @@ impl ReviewFixture {
         let files = crate::plan::PlanFileStore::new(&self.controller.data_root, self.root.path())?;
         let plan = files.read_submitted_document(&self.session_id, plan_id, 1)?;
         let path = "src/change.rs";
-        let accepted = plan.design.as_ref().unwrap().parsed()?.proposed.get(path).unwrap();
-        let actual = forge_diff::syntax::DeclarationOverview::extract(
-            path, "pub fn requested_change() {}\nfn private_helper() {}\n",
-        ).unwrap();
+        let accepted = plan
+            .design
+            .as_ref()
+            .unwrap()
+            .parsed()?
+            .proposed
+            .get(path)
+            .unwrap();
+        let actual = forge_syntax::syntax::DeclarationOverview::extract(
+            path,
+            "pub fn requested_change() {}\nfn private_helper() {}\n",
+        )
+        .unwrap();
         let id = crate::plan::digest(&serde_json::to_vec(&(revision, path, accepted, actual))?);
         Ok(json!({"explanations":[{"ids":[&id[..16]],"reason":"Factor out the private helper."}]}))
     }
@@ -56,37 +66,66 @@ impl ReviewFixture {
         use forge_buffer::identity::{DocumentId, ViewId};
         use forge_buffer::patch::BufferSnapshot;
         let plan_id = format!("execution-report-{exchange_id}");
-        self.dispatch(81, "session.plan.get", json!({"plan_id":plan_id})).await?;
+        self.dispatch(81, "session.plan.get", json!({"plan_id":plan_id}))
+            .await?;
         let response = self.response(81).await?;
-        let digest = response["result"]["review_digest"].as_str()
+        let digest = response["result"]["review_digest"]
+            .as_str()
             .with_context(|| format!("missing report digest {response}"))?;
         let file = format!("plan:design:file:{}", crate::plan::digest(b"src/change.rs"));
         for (name, action) in [("report", "viewed"), ("report-reopened", "unviewed")] {
-            let opened = self.service.document(
-                Some(self.session_id.clone()),
-                PresentationRequest::PlanOpen {
-                    document: DocumentId(name.into()),
-                    view: ViewId("report".into()),
-                    plan_id: plan_id.clone(),
-                    digest: digest.into(),
-                    revision: None,
-                    width: Default::default(),
-                    expanded_files: [file.clone()].into(),
-                    focused_annotation: None,
-                    saved_source_digest: None,
-                },
-                &self.sink,
-            ).await?;
+            let opened = self
+                .service
+                .document(
+                    Some(self.session_id.clone()),
+                    PresentationRequest::PlanOpen {
+                        document: DocumentId(name.into()),
+                        view: ViewId("report".into()),
+                        plan_id: plan_id.clone(),
+                        digest: digest.into(),
+                        revision: None,
+                        width: Default::default(),
+                        expanded_files: [file.clone()].into(),
+                        focused_annotation: None,
+                        saved_source_digest: None,
+                    },
+                    &self.sink,
+                )
+                .await?;
             let snapshot: BufferSnapshot = serde_json::from_value(opened["snapshot"].clone())?;
-            let rows = snapshot.block.iter().flat_map(|block| block.text.rows())
-                .collect::<Vec<_>>().join("\n");
-            assert!(rows.contains("Plan deviations") && rows.contains("private_helper"), "{rows}");
+            let rows = snapshot
+                .block
+                .iter()
+                .flat_map(|block| block.text.rows())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                rows.contains("Plan deviations") && rows.contains("private_helper"),
+                "{rows}"
+            );
             assert!(!rows.contains("later_edit"));
             assert!(!rows.contains("requested_change"), "{rows}");
-            assert!(opened["source_edit"].to_string().contains("Factor out the private helper."));
-            assert!(snapshot.block.iter().any(|block| block.id.0 == "plan:walkthrough:1"));
-            let index = snapshot.block.iter().position(|block| block.id.0 == file).unwrap();
-            let viewed = snapshot.block.iter().position(|block| block.id.0 == "plan:section:changes:viewed").unwrap();
+            assert!(
+                opened["source_edit"]
+                    .to_string()
+                    .contains("Factor out the private helper.")
+            );
+            assert!(
+                snapshot
+                    .block
+                    .iter()
+                    .any(|block| block.id.0 == "plan:walkthrough:1")
+            );
+            let index = snapshot
+                .block
+                .iter()
+                .position(|block| block.id.0 == file)
+                .unwrap();
+            let viewed = snapshot
+                .block
+                .iter()
+                .position(|block| block.id.0 == "plan:section:changes:viewed")
+                .unwrap();
             assert_eq!(index > viewed, action == "unviewed");
             if action == "viewed" {
                 let feedback = PresentationRequest::PlanSaveAnnotations {
@@ -97,9 +136,14 @@ impl ReviewFixture {
                         "source":{"start_line":1, "end_line":1, "body":"Explain the cache."}
                     }]))?,
                 };
-                self.service.document(Some(self.session_id.clone()), feedback, &self.sink).await?;
+                self.service
+                    .document(Some(self.session_id.clone()), feedback, &self.sink)
+                    .await?;
             } else {
-                assert_eq!(opened["annotation"][0]["source"]["body"], "Explain the cache.");
+                assert_eq!(
+                    opened["annotation"][0]["source"]["body"],
+                    "Explain the cache."
+                );
             }
             let heading = &snapshot.block[index];
             let target = &heading.metadata.target[0];
@@ -108,18 +152,33 @@ impl ReviewFixture {
                 "sequence":1, "action":"walkthrough_next", "block":heading.id,
                 "position":target.range.start, "target":target.id
             }))?;
-            let jumped = self.service.document(Some(self.session_id.clone()), PresentationRequest::PlanAction {
-                input: walk, selected_blocks: None,
-            }, &self.sink).await?;
+            let jumped = self
+                .service
+                .document(
+                    Some(self.session_id.clone()),
+                    PresentationRequest::PlanAction {
+                        input: walk,
+                        selected_blocks: None,
+                    },
+                    &self.sink,
+                )
+                .await?;
             assert_eq!(jumped["jump"]["block"], "plan:walkthrough:1");
             let input = serde_json::from_value(json!({
                 "document":name, "view":"report", "revision":snapshot.revision,
                 "sequence":2, "action":action, "block":heading.id,
                 "position":target.range.start, "target":target.id
             }))?;
-            self.service.document(Some(self.session_id.clone()), PresentationRequest::PlanAction {
-                input, selected_blocks: None,
-            }, &self.sink).await?;
+            self.service
+                .document(
+                    Some(self.session_id.clone()),
+                    PresentationRequest::PlanAction {
+                        input,
+                        selected_blocks: None,
+                    },
+                    &self.sink,
+                )
+                .await?;
         }
         Ok(())
     }
@@ -1049,7 +1108,7 @@ async fn automatic_acceptance_keeps_deny() -> Result<()> {
     fixture
         .controller
         .trace
-        .configure_default(crate::trace::LogLevel::Trace)?;
+        .configure_default(forge_trace::LogLevel::Trace)?;
     let original = fixture.plan_in_review().await?;
     let directory =
         crate::plan::PlanFileStore::new(&fixture.controller.data_root, fixture.root.path())?
@@ -2402,7 +2461,7 @@ async fn acceptance_during_an_unsettled_revision_turn_runs_after_it_settles() ->
     fixture
         .controller
         .trace
-        .configure_default(crate::trace::LogLevel::Trace)?;
+        .configure_default(forge_trace::LogLevel::Trace)?;
     let plan = fixture.plan_in_review().await?;
     let directory =
         crate::plan::PlanFileStore::new(&fixture.controller.data_root, fixture.root.path())?
@@ -2735,7 +2794,7 @@ async fn compaction_during_a_revision_runs_it_again_with_the_review() -> Result<
     fixture
         .controller
         .trace
-        .configure_default(crate::trace::LogLevel::Trace)?;
+        .configure_default(forge_trace::LogLevel::Trace)?;
     let plan = fixture.plan_in_review().await?;
     let control = fixture
         .controller
@@ -3103,13 +3162,23 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
         )
         .await?;
     fixture.accept_implementation(20).await?;
-    control.dispatch(&fixture.session_id, MockResponseCommand::Wait {
-        id: "write-report".into(),
-    }).await?;
+    control
+        .dispatch(
+            &fixture.session_id,
+            MockResponseCommand::Wait {
+                id: "write-report".into(),
+            },
+        )
+        .await?;
     fixture.write_report("Initial report")?;
-    control.dispatch(&fixture.session_id, MockResponseCommand::Release {
-        id: "write-report".into(),
-    }).await?;
+    control
+        .dispatch(
+            &fixture.session_id,
+            MockResponseCommand::Release {
+                id: "write-report".into(),
+            },
+        )
+        .await?;
     tokio::time::timeout(
         Duration::from_secs(2),
         control.dispatch(
@@ -3243,9 +3312,14 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
     assert_eq!(after[0].state, crate::plan::PlanExecutionState::Complete);
     assert_eq!(after[0].revision, revision);
     assert!(after[0].implementation_report.is_some());
-    let report = fixture.store()?.execution_report(&fixture.session_id, &exchange.id)?;
+    let report = fixture
+        .store()?
+        .execution_report(&fixture.session_id, &exchange.id)?;
     let review = report.review.context("no execution review")?;
-    assert_eq!(review.markdown, "## Summary\n\nImplemented the requested change.");
+    assert_eq!(
+        review.markdown,
+        "## Summary\n\nImplemented the requested change."
+    );
     assert_eq!(review.deviations.len(), 1);
     assert_eq!(review.deviations[0].path, "src/change.rs");
     std::fs::write(&source, "pub fn later_edit() {}\n")?;
@@ -3368,8 +3442,14 @@ async fn amendment_write_survives_settings_refresh_under_deny() -> Result<()> {
         })
         .await?;
     assert_eq!(std::fs::read_to_string(amendment)?, declaration);
-    assert_eq!(std::fs::read_to_string(source)?, "pub fn apply_change() {}\n");
-    let submitted = fixture.store()?.load_plan(&plan.id)?.context("missing plan")?;
+    assert_eq!(
+        std::fs::read_to_string(source)?,
+        "pub fn apply_change() {}\n"
+    );
+    let submitted = fixture
+        .store()?
+        .load_plan(&plan.id)?
+        .context("missing plan")?;
     assert_eq!(submitted.model_revision, 2);
     fixture.finish().await
 }
@@ -3925,7 +4005,7 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
     files.write_working_document(&fixture.session_id, "review", &plan)?;
     let (_, _, digest) = files.submit_document_revision(&fixture.session_id, "review", 1, 1)?;
 
-    for filter in forge_diff::syntax::DeclarationFilter::modes() {
+    for filter in forge_syntax::syntax::DeclarationFilter::modes() {
         let public_only = filter.public_only;
         let mut source =
             files.capture_review_source(&fixture.session_id, "review", Some(1), &digest)?;
@@ -4566,7 +4646,7 @@ async fn behavior_bodies_open_in_full_and_fold_at_their_signatures() -> Result<(
         .iter()
         .find(|block| block.text.row(0) == Some("pub fn app() -> App;"))
         .context("missing baseline comment anchor")?;
-    forge_recorded_fixtures::assert_matches_recording(
+    forge_protocol_fixtures::assert_matches_recording(
         "plan-review-behavior-signature.json",
         &json!({
             "baseline": baseline.metadata.conceal,

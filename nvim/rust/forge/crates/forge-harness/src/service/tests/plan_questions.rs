@@ -4,7 +4,7 @@
 //! that the question holds the planning loop, survives a host restart, or, once the loop has
 //! stopped at its limit, that a typed answer still reaches the model.
 
-use super::super::{HarnessService, SessionController};
+use super::super::{SessionController, SessionFixture};
 use super::bootstrap::{initialize, service};
 use crate::provider::mock_response::MockResponseCommand;
 use crate::storage::SqliteStore;
@@ -22,7 +22,7 @@ const BOUND: Duration = Duration::from_secs(8);
 
 /// Own one mock session and the output reader that keeps its publications flowing.
 struct PlanSession {
-    service: HarnessService,
+    service: SessionFixture,
     controller: Arc<SessionController>,
     session_id: String,
     sink: forge_protocol::outbound::MessageSender,
@@ -427,7 +427,11 @@ async fn planning_question_lost_at_a_restart_says_how_to_continue() -> Result<()
         })
         .await?;
     reopened
-        .dispatch(4, "session.active.goal.resume", json!({"operation_id":"resume-4"}))
+        .dispatch(
+            4,
+            "session.active.goal.resume",
+            json!({"operation_id":"resume-4"}),
+        )
         .await?;
     reopened.plan_in_review().await?;
     reopened.close().await
@@ -447,7 +451,11 @@ async fn plan_cancel_while_a_question_waits_reports_no_lost_question() -> Result
     session.start_plan(2).await?;
     session.question_waits().await?;
     session
-        .dispatch(3, "session.active.goal.clear", json!({"operation_id":"clear-3"}))
+        .dispatch(
+            3,
+            "session.active.goal.clear",
+            json!({"operation_id":"clear-3"}),
+        )
         .await?;
     session
         .until("the cleared plan", |session| {

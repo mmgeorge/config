@@ -8,7 +8,5 @@ mod list;
 mod run;
 mod status;
 
-pub(in crate::tools) use catalog::{definitions, execute, is_tool, record};
-
-/// Name of the check-editing tool, which also names its toolset.
-pub(in crate::tools) const DEFINITION_EDIT: &str = definition_edit::NAME;
+pub(in crate::tools) use catalog::{execute, record};
+pub(crate) use forge_tools::checks::is_tool;

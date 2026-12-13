@@ -1,7 +1,7 @@
 //! Task changes that arrive while a turn runs: steering the running turn, and the collection
 //! path that pause, resume, and clear keep.
 
-use super::super::{HarnessService, SessionController};
+use super::super::{SessionController, SessionFixture};
 use super::bootstrap::{initialize, service};
 use crate::provider::mock_response::MockResponseCommand;
 use crate::storage::SqliteStore;
@@ -13,7 +13,7 @@ use std::time::Duration;
 
 /// Own one mock-provider service session and the frames it sends to the editor.
 struct Fixture {
-    service: HarnessService,
+    service: SessionFixture,
     controller: Arc<SessionController>,
     session: String,
     sink: forge_protocol::outbound::MessageSender,
@@ -97,7 +97,12 @@ impl Fixture {
 
     async fn submit(&self, id: u64, text: &str) -> Result<()> {
         let input = format!("input-{id}");
-        let revision = self.controller.coordinator.submissions.snapshot()?.control_revision;
+        let revision = self
+            .controller
+            .coordinator
+            .submissions
+            .snapshot()?
+            .control_revision;
         self.dispatch(
             id,
             "session.active.input.apply",
@@ -168,7 +173,10 @@ async fn start_task_during_a_turn(
     params: serde_json::Value,
 ) -> Result<(Fixture, crate::exchange::Exchange, String, String)> {
     let fixture = Fixture::start().await?;
-    fixture.controller.trace.configure_default(crate::trace::LogLevel::Trace)?;
+    fixture
+        .controller
+        .trace
+        .configure_default(forge_trace::LogLevel::Trace)?;
     let chat = fixture.hold().await?;
     fixture.submit(2, "Inspect startup").await?;
     fixture.wait_hold(&chat).await?;
@@ -209,7 +217,10 @@ async fn finish_turn_and_reach_successor(
     let next = history
         .latest_exchange(&fixture.session)?
         .context("the successor has no exchange")?;
-    assert_ne!(next.id, running.id, "the task entry ran inside the chat exchange");
+    assert_ne!(
+        next.id, running.id,
+        "the task entry ran inside the chat exchange"
+    );
     assert!(
         matches!(
             next.opening,
@@ -227,8 +238,13 @@ async fn stopped_goal_with_answer() -> Result<Fixture> {
 
     let fixture = Fixture::start().await?;
     let first = fixture.hold().await?;
-    fixture.dispatch(2, "session.active.goal.set",
-        json!({"operation_id":"start","objective":"Choose a storage format"})).await?;
+    fixture
+        .dispatch(
+            2,
+            "session.active.goal.set",
+            json!({"operation_id":"start","objective":"Choose a storage format"}),
+        )
+        .await?;
     fixture.wait_hold(&first).await?;
     let running = fixture.running_exchange().await?;
     let questions = &fixture.controller.questions;
@@ -243,16 +259,27 @@ async fn stopped_goal_with_answer() -> Result<Fixture> {
             options: Vec::new(),
         }],
     )?;
-    fixture.dispatch(3, "session.active.turn.cancel", json!({})).await?;
+    fixture
+        .dispatch(3, "session.active.turn.cancel", json!({}))
+        .await?;
     let stopped = fixture.response(3).await?;
     assert!(stopped.get("error").is_none(), "{stopped}");
-    fixture.dispatch(4, "session.active.question.answer_batch", json!({
-        "operation_id":"storage-answer",
-        "answers":[{"question_id":ids[0],"revision":1,"action":{
-            "kind":"answer","answer":{"kind":"other","text":"Use format Delta"}}}]
-    })).await?;
+    fixture
+        .dispatch(
+            4,
+            "session.active.question.answer_batch",
+            json!({
+                "operation_id":"storage-answer",
+                "answers":[{"question_id":ids[0],"revision":1,"action":{
+                    "kind":"answer","answer":{"kind":"other","text":"Use format Delta"}}}]
+            }),
+        )
+        .await?;
     let answer = fixture.response(4).await?;
-    assert_eq!(answer["result"]["questions"][0]["resolution"]["kind"], "answered", "{answer}");
+    assert_eq!(
+        answer["result"]["questions"][0]["resolution"]["kind"], "answered",
+        "{answer}"
+    );
     assert_eq!(questions.outbox()?.len(), 1, "lost the answer after Stop");
     assert_eq!(fixture.task()?.status(), crate::task::TaskStatus::Paused);
     Ok(fixture)
@@ -263,22 +290,32 @@ async fn stopped_goal_with_answer() -> Result<Fixture> {
 async fn stopped_goal_answer_accompanies_resume() -> Result<()> {
     let fixture = stopped_goal_with_answer().await?;
     let questions = &fixture.controller.questions;
-    let reopened = crate::question::QuestionController::open(
-        &fixture.controller.data_root,
-        &fixture.session,
-    )?;
+    let reopened =
+        crate::question::QuestionController::open(&fixture.controller.data_root, &fixture.session)?;
     assert_eq!(reopened.outbox()?.len(), 1);
     assert!(!reopened.replies_block_work()?);
     drop(reopened);
     let resumed = fixture.hold().await?;
-    fixture.dispatch(5, "session.active.goal.resume", json!({"operation_id":"resume"})).await?;
+    fixture
+        .dispatch(
+            5,
+            "session.active.goal.resume",
+            json!({"operation_id":"resume"}),
+        )
+        .await?;
     let response = fixture.response(5).await?;
     assert!(response.get("error").is_none(), "{response}");
-    let held = fixture.control(MockResponseCommand::Wait { id: resumed.clone() }).await?;
+    let held = fixture
+        .control(MockResponseCommand::Wait {
+            id: resumed.clone(),
+        })
+        .await?;
     let prompt = held["prompt"].as_str().context("missing resume prompt")?;
     assert_eq!(prompt.matches("Use format Delta").count(), 1, "{prompt}");
     assert!(questions.outbox()?.is_empty());
-    fixture.control(MockResponseCommand::Cancel { id: resumed }).await?;
+    fixture
+        .control(MockResponseCommand::Cancel { id: resumed })
+        .await?;
     fixture.finish().await
 }
 
@@ -295,10 +332,17 @@ async fn stopped_goal_answer_stays_with_its_task() -> Result<()> {
     .await
     .context("unrelated chat never reached the provider")??;
     let prompt = held["prompt"].as_str().context("missing chat prompt")?;
-    assert!(prompt.contains("Inspect startup") && !prompt.contains("Use format Delta"), "{prompt}");
+    assert!(
+        prompt.contains("Inspect startup") && !prompt.contains("Use format Delta"),
+        "{prompt}"
+    );
     assert_eq!(fixture.controller.questions.outbox()?.len(), 1);
     fixture
-        .dispatch(7, "session.active.goal.clear", json!({"operation_id":"clear-7"}))
+        .dispatch(
+            7,
+            "session.active.goal.clear",
+            json!({"operation_id":"clear-7"}),
+        )
         .await?;
     let cleared = fixture.response(7).await?;
     assert!(cleared.get("error").is_none(), "{cleared}");

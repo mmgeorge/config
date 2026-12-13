@@ -12,6 +12,24 @@ Forge provides Git review, GitHub review, generated documents, and an AI Harness
 | Tree-sitter integration | Parsing, syntax captures, declaration projection, structural indexes, token mapping | Full program typechecking |
 | Existing project LSP | Definition lookup against real workspace source and available dependencies | Generated plan stubs, plan submission validation, or dependency installation |
 
+## Rust workspace
+
+Use the [workspace manifest](../../../rust/forge/Cargo.toml) for package dependencies. The root `forge` package builds the executable. Its 50 first-party libraries live under [crates](../../../rust/forge/crates/). The remaining workspace member is the vendored `process-wrap`.
+
+| Area | Packages and responsibilities |
+| --- | --- |
+| Transport | `forge-protocol` owns messages, serialization and generated editor contracts. `forge-rpc-policy` supplies method policy to both the generator and runtime. Only the host embeds the [wire version](../../../forge/protocol-version.txt). |
+| Session lifetime | `forge-harness-service` normalizes and routes host requests. `forge-harness` owns the broker, session controllers, queues, admission and publication. `forge-harness-storage` owns database access, schema validation, leases and stored projections. |
+| Domain changes | `forge-exchange` validates record mutations. `forge-plan` owns plan data and validation. `forge-plan-review` prepares review documents. `forge-checkpoint` captures and restores workspace state. |
+| Session display | `forge-transcript` renders saved and live entries. `forge-session-view` applies revisions and patches to open documents. `forge-trace` records diagnostics. |
+| Checks and tools | `forge-checks` validates definitions and selection. `forge-check-adapters` executes checks. `forge-stream` accounts for streamed output. `forge-tools` defines tool schemas and parses invocations. Harness authorizes and executes tools. |
+| Providers | `forge-provider-api` defines common contracts. `forge-provider-runtime` shares adapter mechanisms. `forge-providers` supplies the executable with a catalog of registered adapters. `forge-thread-identity` maps native thread addresses to session and agent ownership. `forge-provider-bridge` tracks binding, delivery and execution for the adapter Harness selects. |
+| Native adapters | `forge-provider-antigravity`, `forge-provider-claude`, `forge-provider-codex`, `forge-provider-copilot` and `forge-provider-mock` each own their definition and implementation. Each native adapter owns a nested `definition/` package for its metadata and launch policy. The mock remains unavailable for interactive selection. |
+| Commands | `forge-permissions` evaluates rules. `forge-shell` analyzes and resolves commands. `forge-process` owns process launch, containment and collection. |
+| Analysis and documents | `forge-syntax` analyzes source. `forge-diff` computes differences. `forge-buffer` defines document operations. `forge-diff-view` renders differences. `forge-source-view` owns standalone source and saved diff documents. `forge-markdown` renders Markdown and `forge-spelling` supplies spelling services. |
+| Repository and review | `forge-git` performs repository operations. `forge-git-status` owns status documents and staging. `forge-github` handles remote requests. `forge-github-review`, `forge-github-issues` and `forge-github-notifications` own their respective workflows. `forge-walkthrough` handles local walkthroughs. |
+| Test support | `forge-protocol-fixtures` compares host output with recorded payloads. `forge-test-support` shares diagnostic capture. `forge-provider-fixtures` pairs native declarations with the scripted provider for Harness tests. All three stay outside the executable’s normal dependency graph. |
+
 ## Request and publication lifecycle
 
 1. Lua captures an explicit action with its document, view, revision, and target identity.

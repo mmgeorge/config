@@ -27,7 +27,7 @@ impl SqliteStore {
         if let Some(failure) = self.history_write_failure(&exchange.session_id) {
             return Err(failure.into());
         }
-        { self.save_event_turn_metadata(exchange, edit) }
+        self.save_event_turn_metadata(exchange, edit)
     }
 
     /// Resolve late model and diagnostic evidence without hydrating source, message, or tool rows.
@@ -41,7 +41,7 @@ impl SqliteStore {
         if let Some(failure) = self.history_write_failure(session_id) {
             return Err(failure.into());
         }
-        { self.save_event_settled_turn_metadata(session_id, address, event, now_ms) }
+        self.save_event_settled_turn_metadata(session_id, address, event, now_ms)
     }
 
     /// Confirm the latest root turn by durable identity without loading its exchange.
@@ -110,23 +110,26 @@ mod tests {
             turn_id: address.turn_id.clone(),
             event,
         };
-        let start = crate::exchange::fixture::start(&mut exchange, &scope,
-                &evidence(TurnEvent::Started(
-                    forge_provider_api::turn::TurnStarted::new(10),
-                )))?
-            .context("admitted native start")?;
+        let start = crate::exchange::fixture::start(
+            &mut exchange,
+            &scope,
+            &evidence(TurnEvent::Started(
+                forge_provider_api::turn::TurnStarted::new(10),
+            )),
+        )?
+        .context("admitted native start")?;
         assert!(store.save_native_turn_start(&exchange, &start, &[])?);
         let model = ResolvedModel {
             model_id: ModelId::new("model-a")?,
             observed_at_ms: 15,
         };
-        let crate::exchange::ExchangeChange::Metadata(edit) = exchange
-            .observe_provider_evidence(
-                &scope,
-                &evidence(TurnEvent::ModelResolved(model.clone())),
-                15,
-                Vec::new(),
-            )? else {
+        let crate::exchange::ExchangeChange::Metadata(edit) = exchange.observe_provider_evidence(
+            &scope,
+            &evidence(TurnEvent::ModelResolved(model.clone())),
+            15,
+            Vec::new(),
+        )?
+        else {
             anyhow::bail!("accepted model");
         };
         store
@@ -175,7 +178,10 @@ mod tests {
         )?;
         let error =
             ProviderFailure::new(ProviderOperation::TurnStart, ProviderFailureKind::Rejected);
-        let diagnostic = TurnEvent::Error { error, message: None };
+        let diagnostic = TurnEvent::Error {
+            error,
+            message: None,
+        };
         let failed = store
             .save_settled_turn_metadata(&exchange.session_id, &address, &diagnostic, 21)
             .unwrap_err();

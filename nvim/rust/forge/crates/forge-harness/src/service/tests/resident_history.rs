@@ -1,6 +1,6 @@
 //! Exercise live history transactions through the native owner and MockProvider.
 
-use super::super::{HarnessService, InitializeRequest, SessionController};
+use super::super::{InitializeRequest, SessionController, SessionFixture};
 use super::bootstrap::{initialize, service};
 use super::owner_transition::submit_input;
 use crate::buffer::session::PresentationRequest;
@@ -19,8 +19,8 @@ use forge_buffer::{
 };
 use forge_protocol::outbound::{self, MessageSender};
 use forge_provider_api::{
-    InspectableArguments, ItemId,
-    ProviderFailureKind, ToolDescriptor, ToolOutcome, TurnUsageReport, UsageReportId,
+    InspectableArguments, ItemId, ProviderFailureKind, ToolDescriptor, ToolOutcome,
+    TurnUsageReport, UsageReportId,
     testing::{
         TestHoldId, TestMessageContent, TestPromptScript, TestPromptStep, TestPromptTerminal,
         TestToolEvent,
@@ -91,7 +91,10 @@ async fn provider_error_message_survives_exchange_close() -> Result<()> {
     assert!(!saved.contains(message), "{saved}");
     let submissions = fixture.control.submitted_inputs(&fixture.session);
     assert_eq!(submissions.len(), 2);
-    for (submission, expected) in submissions.iter().zip(["First question", "Second question"]) {
+    for (submission, expected) in submissions
+        .iter()
+        .zip(["First question", "Second question"])
+    {
         assert_eq!(
             submission.turn.user_input(),
             Some(&forge_provider_api::PromptInput::Text(expected.into()))
@@ -118,14 +121,18 @@ async fn context_growth_is_collected_while_hidden() -> Result<()> {
 }
 
 async fn context_growth_scenario(visible: bool) -> Result<()> {
-    use crate::buffer::projection::HeadingDisplay;
     use crate::settings::{PortableSettings, SettingScope, SettingTarget, SettingsStore};
+    use forge_transcript::heading::HeadingDisplay;
     let root = tempfile::tempdir()?;
     let workspace = crate::broker::test::git_repository();
     let mut request = initialize(&root, "mock");
     request.workspace = workspace.path().to_string_lossy().into_owned();
     SettingsStore::open(std::path::Path::new(&request.data_root))?.patch(
-        SettingTarget { scope: SettingScope::Global, workspace: &request.workspace, session: "" },
+        SettingTarget {
+            scope: SettingScope::Global,
+            workspace: &request.workspace,
+            session: "",
+        },
         &PortableSettings {
             show_context_growth: Some(visible),
             show_token_usage: Some(false),
@@ -138,51 +145,81 @@ async fn context_growth_scenario(visible: bool) -> Result<()> {
     for (input, used) in [("baseline", 42_100), ("growth", 58_700)] {
         let hold = TestHoldId::new(input)?;
         let estimate = TestHoldId::new(format!("{input}-estimated"))?;
-        fixture.script(vec![
-            TestPromptStep::Message {
-                content: TestMessageContent::Commentary,
-                text: format!("Working on {input}"),
-            },
-            TestPromptStep::ContextUsage {
-                report: forge_provider_api::context::ContextUsage::reported(used, 100_000)
-                    .context("valid window")?,
-            },
-            TestPromptStep::Barrier { id: hold.clone() },
-            TestPromptStep::ContextUsage {
-                report: forge_provider_api::context::ContextUsage {
-                    estimated: true,
-                    ..forge_provider_api::context::ContextUsage::reported(used + 101, 100_000)
-                        .context("valid estimate")?
+        fixture
+            .script(vec![
+                TestPromptStep::Message {
+                    content: TestMessageContent::Commentary,
+                    text: format!("Working on {input}"),
                 },
-            },
-            TestPromptStep::Barrier { id: estimate.clone() },
-            TestPromptStep::Message {
-                content: TestMessageContent::Response,
-                text: format!("Finished {input}"),
-            },
-        ]).await?;
+                TestPromptStep::ContextUsage {
+                    report: forge_provider_api::context::ContextUsage::reported(used, 100_000)
+                        .context("valid window")?,
+                },
+                TestPromptStep::Barrier { id: hold.clone() },
+                TestPromptStep::ContextUsage {
+                    report: forge_provider_api::context::ContextUsage {
+                        estimated: true,
+                        ..forge_provider_api::context::ContextUsage::reported(used + 101, 100_000)
+                            .context("valid estimate")?
+                    },
+                },
+                TestPromptStep::Barrier {
+                    id: estimate.clone(),
+                },
+                TestPromptStep::Message {
+                    content: TestMessageContent::Response,
+                    text: format!("Finished {input}"),
+                },
+            ])
+            .await?;
         fixture.submit(input, input).await?;
         fixture.wait(&hold).await?;
-        while fixture.controller.observer.context_usage()?.map(|value| value.used) != Some(used) {
+        while fixture
+            .controller
+            .observer
+            .context_usage()?
+            .map(|value| value.used)
+            != Some(used)
+        {
             tokio::task::yield_now().await;
         }
         let exchange: i64 = database.query_row(
-            "SELECT max(id) FROM exchange WHERE session_id = ?1", [&fixture.session], |row| row.get(0),
+            "SELECT max(id) FROM exchange WHERE session_id = ?1",
+            [&fixture.session],
+            |row| row.get(0),
         )?;
         let snapshot = fixture.snapshot().await?;
         let label = "ctx 42.1k → 58.7k";
         let expected = visible && input == "growth";
-        assert_eq!(contains(&snapshot, label), expected, "live heading during {input}");
+        assert_eq!(
+            contains(&snapshot, label),
+            expected,
+            "live heading during {input}"
+        );
         if input == "growth" && !visible {
-            fixture.controller.presentation.lock().unwrap().set_heading_display(display)?;
+            fixture
+                .controller
+                .presentation
+                .lock()
+                .unwrap()
+                .set_heading_display(display)?;
             assert!(contains(&fixture.snapshot().await?, label));
         }
         fixture.release(&hold).await?;
         fixture.wait(&estimate).await?;
-        while fixture.controller.observer.context_usage()?.map(|value| value.used) != Some(used + 101) {
+        while fixture
+            .controller
+            .observer
+            .context_usage()?
+            .map(|value| value.used)
+            != Some(used + 101)
+        {
             tokio::task::yield_now().await;
         }
-        assert_eq!(contains(&fixture.snapshot().await?, label), input == "growth");
+        assert_eq!(
+            contains(&fixture.snapshot().await?, label),
+            input == "growth"
+        );
         fixture.release(&estimate).await?;
         wait_for_close(&database, exchange).await?;
         if input == "growth" {
@@ -196,7 +233,11 @@ async fn context_growth_scenario(visible: bool) -> Result<()> {
                 [exchange], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             assert_eq!(turn, endpoints);
-            assert!(fixture.saved_exchange_with_display(exchange, display)?.contains(label));
+            assert!(
+                fixture
+                    .saved_exchange_with_display(exchange, display)?
+                    .contains(label)
+            );
         }
     }
     fixture.finish().await
@@ -213,30 +254,43 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
     let incomplete = TestHoldId::new("incomplete")?;
     let code = TestHoldId::new("code")?;
     let prose = TestHoldId::new("prose")?;
-    fixture.script(vec![
-        TestPromptStep::UnclassifiedMessageStart {
-            item: "answer".into(),
-            text: "Intro\n\n```rust\nfn sta".into(),
-        },
-        TestPromptStep::Barrier { id: incomplete.clone() },
-        TestPromptStep::MessageDelta { item: "answer".into(), text: "ble() {}".into() },
-        TestPromptStep::MessageDelta {
-            item: "answer".into(),
-            text: "\n```\n\nMore".into(),
-        },
-        TestPromptStep::Barrier { id: code.clone() },
-        TestPromptStep::MessageDelta { item: "answer".into(), text: " prose".into() },
-        TestPromptStep::Barrier { id: prose.clone() },
-        TestPromptStep::MessageCompletion {
-            item: "answer".into(),
-            content: TestMessageContent::Response,
-        },
-    ]).await?;
+    fixture
+        .script(vec![
+            TestPromptStep::UnclassifiedMessageStart {
+                item: "answer".into(),
+                text: "Intro\n\n```rust\nfn sta".into(),
+            },
+            TestPromptStep::Barrier {
+                id: incomplete.clone(),
+            },
+            TestPromptStep::MessageDelta {
+                item: "answer".into(),
+                text: "ble() {}".into(),
+            },
+            TestPromptStep::MessageDelta {
+                item: "answer".into(),
+                text: "\n```\n\nMore".into(),
+            },
+            TestPromptStep::Barrier { id: code.clone() },
+            TestPromptStep::MessageDelta {
+                item: "answer".into(),
+                text: " prose".into(),
+            },
+            TestPromptStep::Barrier { id: prose.clone() },
+            TestPromptStep::MessageCompletion {
+                item: "answer".into(),
+                content: TestMessageContent::Response,
+            },
+        ])
+        .await?;
     fixture.submit("fence-input", "Show code").await?;
     fixture.wait(&incomplete).await?;
     fixture.wait_for_text("fn sta").await?;
     let pending = fixture.snapshot().await?;
-    let partial = pending.block.iter().find(|block| block.text.rows().any(|row| row.contains("fn sta")))
+    let partial = pending
+        .block
+        .iter()
+        .find(|block| block.text.rows().any(|row| row.contains("fn sta")))
         .context("missing partial fence")?;
     assert!(partial.metadata.visible_decoration.is_empty());
     assert!(!partial.text.rows().any(|row| row.contains("Intro")));
@@ -251,7 +305,8 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
             revision: initial.revision,
         },
         &fixture.sink,
-    )).await?;
+    ))
+    .await?;
     assert_eq!(sync["syntax_pending"], false);
     let before = loop {
         let snapshot = fixture.snapshot().await?;
@@ -263,7 +318,10 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
         }
         tokio::task::yield_now().await;
     };
-    let fence = before.block.iter().find(|block| block.text.rows().any(|row| row.contains("fn stable")))
+    let fence = before
+        .block
+        .iter()
+        .find(|block| block.text.rows().any(|row| row.contains("fn stable")))
         .context("missing fence")?;
     assert!(!fence.metadata.visible_decoration.is_empty());
     assert_eq!(partial.id, fence.id);
@@ -271,8 +329,15 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
     fixture.wait(&prose).await?;
     fixture.wait_for_text("More prose").await?;
     let after = fixture.snapshot().await?;
-    let current = after.block.iter().find(|block| block.id == fence.id).context("lost fence")?;
-    assert_eq!(current.metadata.visible_decoration, fence.metadata.visible_decoration);
+    let current = after
+        .block
+        .iter()
+        .find(|block| block.id == fence.id)
+        .context("lost fence")?;
+    assert_eq!(
+        current.metadata.visible_decoration,
+        fence.metadata.visible_decoration
+    );
     assert_eq!(current.text, fence.text);
     let sync = Box::pin(fixture.service.document(
         Some(fixture.session.clone()),
@@ -281,11 +346,15 @@ async fn streaming_prose_preserves_completed_fence() -> Result<()> {
             revision: before.revision,
         },
         &fixture.sink,
-    )).await?;
+    ))
+    .await?;
     assert!(sync["snapshot"].is_null());
     let patch = sync["patch"].to_string();
     assert!(patch.contains("prose"), "{patch}");
-    assert!(!patch.contains("fn stable") && !patch.contains("@keyword"), "{patch}");
+    assert!(
+        !patch.contains("fn stable") && !patch.contains("@keyword"),
+        "{patch}"
+    );
     fixture.release(&prose).await?;
     fixture.finish().await
 }
@@ -815,16 +884,21 @@ async fn late_cancelled_goal_preserves_transcript_order() -> Result<()> {
     presentation.initialize(Vec::new())?;
     let document = DocumentId("late-summary".into());
     let opened = presentation.open_with_history(
-        &history, document.clone(), ViewId("late-summary".into()), WidthProfile::default(),
+        &history,
+        document.clone(),
+        ViewId("late-summary".into()),
+        WidthProfile::default(),
     )?;
     let hold = TestHoldId::new("goal-in-progress")?;
-    fixture.script(vec![
-        TestPromptStep::UnclassifiedMessageStart {
-            item: "progress".into(),
-            text: "Goal in progress".into(),
-        },
-        TestPromptStep::Barrier { id: hold.clone() },
-    ]).await?;
+    fixture
+        .script(vec![
+            TestPromptStep::UnclassifiedMessageStart {
+                item: "progress".into(),
+                text: "Goal in progress".into(),
+            },
+            TestPromptStep::Barrier { id: hold.clone() },
+        ])
+        .await?;
     Box::pin(fixture.service.dispatch(
         Some(fixture.session.clone()),
         forge_protocol::message::Request {
@@ -833,42 +907,64 @@ async fn late_cancelled_goal_preserves_transcript_order() -> Result<()> {
             params: json!({"operation_id":"ordered-goal","objective":"First goal"}),
         },
         &fixture.sink,
-    )).await?;
+    ))
+    .await?;
     fixture.wait(&hold).await?;
     fixture.wait_for_text("Goal in progress").await?;
     let first = fixture.wait_for_started_exchange(&database).await?;
-    fixture.controller.exchange_owner.execute_identified(
-        CommandRequest {
-            id: CommandId::new("stop-goal")?,
-            command: Command::CancelExchange(CancelExchangeRequest {
-                input: CancelledInputPolicy::Retain,
-                ..CancelExchangeRequest::default()
-            }),
-            input_control: InputControl::AtExecution,
-        },
-        fixture.sink.clone(),
-    ).await?;
+    fixture
+        .controller
+        .exchange_owner
+        .execute_identified(
+            CommandRequest {
+                id: CommandId::new("stop-goal")?,
+                command: Command::CancelExchange(CancelExchangeRequest {
+                    input: CancelledInputPolicy::Retain,
+                    ..CancelExchangeRequest::default()
+                }),
+                input_control: InputControl::AtExecution,
+            },
+            fixture.sink.clone(),
+        )
+        .await?;
     wait_for_close(&database, first).await?;
     let next = TestHoldId::new("later-chat")?;
-    fixture.script(vec![TestPromptStep::Barrier { id: next.clone() }]).await?;
+    fixture
+        .script(vec![TestPromptStep::Barrier { id: next.clone() }])
+        .await?;
     fixture.submit("later", "Later chat").await?;
     fixture.wait(&next).await?;
-    let later = history.latest_exchange(&fixture.session)?.context("later chat")?;
+    let later = history
+        .latest_exchange(&fixture.session)?
+        .context("later chat")?;
     assert_ne!(later.id, first.to_string());
     presentation.update_live(Some(later), SessionPhase::Idle, false)?;
     presentation.refresh_indexed_exchange(&history, &first.to_string())?;
     presentation.sync(&document, opened.transcript.revision)?;
     let snapshot = presentation.snapshot(&document)?;
-    let rows = snapshot.block.iter().flat_map(|block| block.text.rows()).collect::<Vec<_>>();
-    let goal = rows.iter().position(|row| row.contains("First goal")).context("goal row")?;
-    let chat = rows.iter().position(|row| row.contains("Later chat")).context("chat row")?;
-    assert!(goal < chat, "late summary moved the goal after the chat: {rows:?}");
+    let rows = snapshot
+        .block
+        .iter()
+        .flat_map(|block| block.text.rows())
+        .collect::<Vec<_>>();
+    let goal = rows
+        .iter()
+        .position(|row| row.contains("First goal"))
+        .context("goal row")?;
+    let chat = rows
+        .iter()
+        .position(|row| row.contains("Later chat"))
+        .context("chat row")?;
+    assert!(
+        goal < chat,
+        "late summary moved the goal after the chat: {rows:?}"
+    );
     fixture.release(&next).await?;
     fixture.finish().await
 }
 
 struct LiveHistoryFixture {
-    service: HarnessService,
+    service: SessionFixture,
     controller: Arc<SessionController>,
     session: String,
     control: MockResponseControl,
@@ -986,12 +1082,15 @@ impl LiveHistoryFixture {
     fn saved_exchange_with_display(
         &self,
         exchange: i64,
-        display: crate::buffer::projection::HeadingDisplay,
+        display: forge_transcript::heading::HeadingDisplay,
     ) -> Result<String> {
         let store = crate::storage::SqliteStore::read_only(&self.controller.data_root)?;
         crate::storage::test::fixture_connection(&store).authorizer(Some(
             |context: AuthContext<'_>| match context.action {
-                AuthAction::Read { table_name: "session_event", .. } => Authorization::Deny,
+                AuthAction::Read {
+                    table_name: "session_event",
+                    ..
+                } => Authorization::Deny,
                 _ => Authorization::Allow,
             },
         ))?;
@@ -1027,7 +1126,8 @@ impl LiveHistoryFixture {
     }
 
     async fn script(&self, steps: Vec<TestPromptStep>) -> Result<()> {
-        self.script_terminal(steps, TestPromptTerminal::Completed).await
+        self.script_terminal(steps, TestPromptTerminal::Completed)
+            .await
     }
 
     /// Queue a prompt with an explicit terminal outcome.

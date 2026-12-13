@@ -1,8 +1,16 @@
 use anyhow::{Context, Result};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior};
 
 use super::SqliteStore;
 use crate::plan::PlanElicitation;
+
+/// Prepare an authored reply against the destination captured by the transaction.
+pub(crate) type PreparePlanAnswer<'a> = dyn Fn(
+        &mut crate::plan::PlanQuestionAnswerRequest,
+        &str,
+        &str,
+    ) -> Result<(), crate::plan::PlanQuestionAnswerError>
+    + 'a;
 
 /// Carry the exchange identities affected by task question retirement.
 #[derive(Default)]
@@ -12,6 +20,16 @@ pub(in crate::storage) struct RetiredTaskQuestions {
 }
 
 impl SqliteStore {
+    /// Read the latest active local interaction decision set.
+    pub(in crate::storage) fn event_latest_interaction_elicitation(
+        &self,
+        session: &str,
+    ) -> Result<Option<(String, PlanElicitation)>> {
+        self.read_snapshot(|| {
+            forge_harness_storage::question::interaction::latest(&self.connection, session)
+        })
+    }
+
     /// Persist an interaction's owned decision set before acknowledging its presentation.
     pub(crate) fn save_interaction_question(
         &mut self,
@@ -145,12 +163,8 @@ impl SqliteStore {
                 && matches!(&reply.response, QuestionReplyResponse::Answer { answer, .. } if answer == &message.text),
             "required answer authority changed before dispatch"
         );
-        let cancelled: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM exchange
-             WHERE session_id = ?1 AND id = ?2 AND close_cause = 'stopped')",
-            params![session_id, exchange_id],
-            |row| row.get(0),
-        )?;
+        let cancelled =
+            forge_harness_storage::question::exchange_stopped(connection, session_id, exchange_id)?;
         anyhow::ensure!(!cancelled, "required answer's exchange was cancelled");
         let task: Option<Task> = Self::event_task_payload(connection, session_id)?
             .as_deref()
@@ -170,6 +184,7 @@ impl SqliteStore {
         &mut self,
         permit: &crate::exchange::QuestionUpdatePermit<'_>,
         request: &crate::plan::PlanQuestionAnswerRequest,
+        prepare: &PreparePlanAnswer<'_>,
     ) -> std::result::Result<
         crate::plan::PlanQuestionAnswerCommit,
         crate::plan::PlanQuestionAnswerError,
@@ -180,7 +195,9 @@ impl SqliteStore {
             .session_admission(session_id)
             .map_err(PlanQuestionAnswerError::State)?;
         admission
-            .with_task_mutation(|| Ok(self.commit_question_answer_locked(session_id, request)))
+            .with_task_mutation(|| {
+                Ok(self.commit_question_answer_locked(session_id, request, prepare))
+            })
             .map_err(PlanQuestionAnswerError::State)?
     }
 
@@ -189,6 +206,7 @@ impl SqliteStore {
         &mut self,
         session_id: &str,
         request: &crate::plan::PlanQuestionAnswerRequest,
+        prepare: &PreparePlanAnswer<'_>,
     ) -> std::result::Result<
         crate::plan::PlanQuestionAnswerCommit,
         crate::plan::PlanQuestionAnswerError,
@@ -203,9 +221,9 @@ impl SqliteStore {
             let result = super::event_questions::answer_plan(
                 &transaction,
                 &files,
-                &self.data_root,
                 session_id,
                 request,
+                prepare,
             )?;
             let committed = result
                 .committed_interaction()
@@ -238,9 +256,20 @@ impl SqliteStore {
     ) -> Result<serde_json::Value> {
         let request = crate::plan::PlanQuestionAnswerRequest::parse(request.clone())?;
         let permit = crate::exchange::QuestionUpdatePermit::for_test(session_id);
-        Ok(serde_json::to_value(
-            self.commit_question_answer(&permit, &request)?,
-        )?)
+        let data_root = self.data_root.clone();
+        Ok(serde_json::to_value(self.commit_question_answer(
+            &permit,
+            &request,
+            &|answer, workspace, provider| {
+                answer.prepare_prompt(
+                    forge_provider_fixtures::catalog(),
+                    &data_root,
+                    workspace,
+                    session_id,
+                    provider,
+                )
+            },
+        )?)?)
     }
 }
 

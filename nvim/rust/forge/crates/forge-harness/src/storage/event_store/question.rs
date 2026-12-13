@@ -1,17 +1,16 @@
+//! Revalidate live question authority and apply plan decisions inside their original transaction.
+use crate::exchange::command::ExchangeContinuationAuthority as _;
+use crate::question::QuestionId;
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension};
 
-use crate::question::{
-    QuestionAnswer, QuestionContent, QuestionDelivery, QuestionId, QuestionMessage, QuestionRecord,
-    QuestionRequirement, QuestionResolution,
+mod presentation;
+use forge_harness_storage::question as stored;
+pub(crate) use forge_harness_storage::question::{
+    Opening, discuss, display, has_owned_question, interaction, open, position_for_tool, record,
+    records, retire_for_exchange, retire_task_questions, revise, settle, stopped_sources,
 };
-use crate::task::TaskPhase;
-
-use super::admission::{read_id, row_id};
-use super::{exchange::ExchangeOwner, state_code::StateCode};
-
-pub(super) mod display;
-pub(in crate::storage) mod interaction;
+pub(crate) use presentation::SavedQuestionPresentation;
 
 /// Revalidate the latest locally retained exchange and task in one snapshot.
 pub(crate) fn continuation_current(
@@ -24,14 +23,7 @@ pub(crate) fn continuation_current(
         .then(|| connection.unchecked_transaction())
         .transpose()?;
     let connection = read.as_deref().unwrap_or(connection);
-    let latest: Option<String> = connection
-        .query_row(
-            "SELECT id FROM exchange WHERE session_id = ?1 AND retracted_at_ms IS NULL
-         ORDER BY id DESC LIMIT 1",
-            [session_id],
-            |row| read_id(row, 0),
-        )
-        .optional()?;
+    let latest = stored::latest_exchange(connection, session_id)?;
     if latest.as_deref() != Some(selection.id().as_str()) {
         return Ok(false);
     }
@@ -40,11 +32,7 @@ pub(crate) fn continuation_current(
     else {
         return Ok(false);
     };
-    let task: Option<String> = connection.query_row(
-        "SELECT task FROM session WHERE id = ?1 AND deleted = 0",
-        [session_id],
-        |row| row.get(0),
-    )?;
+    let task = forge_harness_storage::session::task_payload(connection, session_id)?;
     let task: Option<crate::task::Task> = task.as_deref().map(serde_json::from_str).transpose()?;
     Ok(selection.validate(&exchange, task.as_ref()).is_ok())
 }
@@ -53,9 +41,9 @@ pub(crate) fn continuation_current(
 pub(in crate::storage) fn answer_plan(
     connection: &Connection,
     files: &crate::plan::PlanFileStore,
-    data_root: &std::path::Path,
     session_id: &str,
     request: &crate::plan::PlanQuestionAnswerRequest,
+    prepare: &crate::storage::question::PreparePlanAnswer<'_>,
 ) -> std::result::Result<crate::plan::PlanQuestionAnswerCommit, crate::plan::PlanQuestionAnswerError>
 {
     use crate::plan::{
@@ -63,17 +51,11 @@ pub(in crate::storage) fn answer_plan(
     };
     use crate::task::{SessionTaskController, Task, WorkflowSnapshot};
 
-    require_transaction(connection).map_err(PlanQuestionAnswerError::State)?;
+    stored::require_transaction(connection).map_err(PlanQuestionAnswerError::State)?;
     let operation = request.operation_id();
     let encoded = request.encode_receipt()?;
-    let previous: Option<(String, String)> = connection
-        .query_row(
-            "SELECT request_json, result_json FROM command_receipt
-             WHERE session_id = ?1 AND command_id = ?2 AND state = 'committed'",
-            params![session_id, format!("plan-question-answer:{operation}")],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
+    let previous = stored::plan_answer_receipt(connection, session_id, operation)
+        .map_err(PlanQuestionAnswerError::State)?;
     if let Some((previous_request, result)) = previous {
         if previous_request != encoded {
             return Err(PlanQuestionAnswerError::IdentityConflict);
@@ -82,13 +64,10 @@ pub(in crate::storage) fn answer_plan(
     }
     let rendered;
     let request = if request.needs_prompt_preparation() {
-        let (workspace, provider): (String, String) = connection.query_row(
-            "SELECT workspace_path, provider FROM session WHERE id = ?1 AND deleted = 0",
-            [session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let (workspace, provider) = stored::prompt_context(connection, session_id)
+            .map_err(PlanQuestionAnswerError::State)?;
         let mut answer = request.clone();
-        answer.prepare_prompt(data_root, &workspace, session_id, &provider)?;
+        prepare(&mut answer, &workspace, &provider)?;
         rendered = answer;
         &rendered
     } else {
@@ -109,16 +88,12 @@ pub(in crate::storage) fn answer_plan(
         )
         .map_err(PlanQuestionAnswerError::State)?;
         let result = PlanQuestionAnswerCommit::new(request, elicitation)?;
-        retain_plan_answer(connection, session_id, operation, encoded, &result)?;
+        stored::retain_plan_answer(connection, session_id, operation, encoded, &result)
+            .map_err(PlanQuestionAnswerError::State)?;
         return Ok(result);
     }
 
-    let current: Option<String> = connection
-        .query_row(
-            "SELECT task FROM session WHERE id = ?1 AND deleted = 0",
-            [session_id],
-            |row| row.get::<_, Option<String>>(0),
-        )
+    let current = forge_harness_storage::session::task_payload(connection, session_id)
         .optional()?
         .flatten();
     let mut task: Option<Task> = current.as_deref().map(serde_json::from_str).transpose()?;
@@ -165,160 +140,9 @@ pub(in crate::storage) fn answer_plan(
         super::session::set_task(connection, session_id, Some(task), now)
             .map_err(PlanQuestionAnswerError::State)?;
     }
-    retain_plan_answer(connection, session_id, operation, encoded, &result)?;
+    stored::retain_plan_answer(connection, session_id, operation, encoded, &result)
+        .map_err(PlanQuestionAnswerError::State)?;
     Ok(result)
-}
-
-fn retain_plan_answer(
-    connection: &Connection,
-    session_id: &str,
-    operation: &str,
-    encoded: String,
-    result: &crate::plan::PlanQuestionAnswerCommit,
-) -> std::result::Result<(), crate::plan::PlanQuestionAnswerError> {
-    connection.execute(
-        "INSERT INTO command_receipt (session_id, command_id, request_json, state, result_json)
-         VALUES (?1, ?2, ?3, 'committed', ?4)",
-        params![
-            session_id,
-            format!("plan-question-answer:{operation}"),
-            encoded,
-            serde_json::to_string(result)?
-        ],
-    )?;
-    Ok(())
-}
-
-/// Restore the Stop fence for answers that must wait for a later invocation.
-pub(crate) fn stopped_sources(
-    connection: &Connection,
-    session: &str,
-) -> Result<std::collections::BTreeSet<String>> {
-    use crate::exchange::ExchangeState;
-
-    let mut statement = connection.prepare_cached(
-        "SELECT DISTINCT exchange.id FROM exchange
-         JOIN question ON question.exchange_id = exchange.id
-         WHERE exchange.session_id = ?1 AND exchange.state IN (?2, ?3)
-           AND question.delivery IS NOT NULL",
-    )?;
-    Ok(statement
-        .query_map(
-            params![session, StateCode(ExchangeState::Cancelled), StateCode(ExchangeState::Interrupted)],
-            |row| read_id(row, 0),
-        )?
-        .collect::<rusqlite::Result<_>>()?)
-}
-
-/// Read current operational questions, optionally constrained to one local exchange.
-pub(crate) fn records(
-    connection: &Connection,
-    session_id: &str,
-    exchange: Option<&str>,
-) -> Result<Vec<QuestionRecord>> {
-    let exchange = exchange.map(row_id).transpose()?;
-    let mut statement = connection.prepare_cached(
-        "SELECT question.id FROM exchange
-         JOIN question ON question.exchange_id = exchange.id
-         WHERE exchange.session_id = ?1 AND (?2 IS NULL OR exchange.id = ?2)
-           AND question.delivery IS NOT NULL
-         ORDER BY question.display_at_ms, question.question_set_id, question.ordinal, question.id",
-    )?;
-    statement
-        .query_map(params![session_id, exchange], |row| row.get::<_, String>(0))?
-        .map(|key| {
-            let id = display::local_id(session_id, &key?)?;
-            display::record(connection, session_id, &id)?.context("listed question lost its row")
-        })
-        .collect()
-}
-
-/// Load a question with its revision and discussion in the supplied snapshot.
-pub(crate) fn record(
-    connection: &Connection,
-    session_id: &str,
-    id: &QuestionId,
-) -> Result<Option<QuestionRecord>> {
-    display::record(connection, session_id, id)
-}
-
-/// Find a question by its exact owner and operation-derived key.
-pub(crate) fn has_owned_question(
-    connection: &Connection,
-    session_id: &str,
-    exchange_id: &str,
-    id: &QuestionId,
-) -> Result<bool> {
-    Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM question WHERE id = ?1 AND exchange_id = ?2)",
-        params![display::stored_id(session_id, id), row_id(exchange_id)?],
-        |row| row.get(0),
-    )?)
-}
-
-/// Append a discussion message under its original question owner.
-pub(crate) fn discuss(
-    connection: &Connection,
-    session_id: &str,
-    question: &QuestionRecord,
-    message: &QuestionMessage,
-    occurred_at_ms: i64,
-) -> Result<()> {
-    save_display_message(
-        connection,
-        session_id,
-        &question.id,
-        message,
-        question.content.revision,
-        occurred_at_ms,
-    )
-}
-
-/// Retain the originating workflow and the first revision of a question.
-#[derive(Debug)]
-pub(crate) struct Opening {
-    pub(crate) task_id: Option<String>,
-    pub(crate) phase: Option<TaskPhase>,
-    pub(crate) requirement: QuestionRequirement,
-    pub(crate) delivery: QuestionDelivery,
-    pub(crate) content: QuestionContent,
-}
-
-/// Introduce a question under its validated session and exchange.
-pub(crate) fn open(
-    connection: &Connection,
-    session_id: &str,
-    exchange_id: &str,
-    id: &QuestionId,
-    opening: &Opening,
-    occurred_at_ms: i64,
-) -> Result<()> {
-    require_transaction(connection)?;
-    ensure!(
-        opening.content.revision == 1,
-        "question must open at revision 1"
-    );
-    save_display_opening(
-        connection,
-        session_id,
-        exchange_id,
-        id,
-        opening,
-        occurred_at_ms,
-    )?;
-    connection.execute(
-        "UPDATE question SET task_id = ?2, task_phase = ?3, delivery = ?4 WHERE id = ?1",
-        params![
-            display::stored_id(session_id, id),
-            opening.task_id,
-            opening
-                .phase
-                .map(|phase| serde_json::to_string(&phase))
-                .transpose()?,
-            StateCode(opening.delivery)
-        ],
-    )?;
-    Ok(())
 }
 
 /// Keep the native tool address so its eventual display row can attach the question.
@@ -342,343 +166,12 @@ pub(crate) fn open_from_tool(
         .item_id()
         .context("question has no original tool item")?;
     open(connection, session, exchange, id, opening, now)?;
-    connection.execute(
-        "UPDATE question SET asking_turn_id = ?2, asking_item_id = ?3, asking_tool_call_id = ?4 WHERE id = ?1",
-        params![display::stored_id(session, id), row_id(scope.turn_id.as_str())?, native_item.as_str(), call.saved_tool_id()],
-    )?;
-    Ok(())
-}
-
-/// Attach questions to the exact native tool row as it commits.
-pub(super) fn position_for_tool(
-    connection: &Connection,
-    turn: super::turn::TurnOwner<'_>,
-    native_item: &str,
-    tool_call_id: i64,
-) -> Result<()> {
-    require_transaction(connection)?;
-    connection.execute(
-        "UPDATE question SET asking_tool_call_id = ?4
-         WHERE exchange_id = ?1 AND asking_turn_id = ?2 AND asking_item_id = ?3
-           AND asking_tool_call_id IS NULL",
-        params![
-            row_id(turn.exchange_id)?,
-            row_id(turn.turn_id)?,
-            native_item,
-            tool_call_id
-        ],
-    )?;
-    Ok(())
-}
-
-/// Persist a revised question and retain its previous wording for prepared replies.
-pub(crate) fn revise(
-    connection: &Connection,
-    session_id: &str,
-    question: &QuestionRecord,
-) -> Result<()> {
-    display::revise(connection, session_id, &question.id, &question.content)?;
-    connection.execute(
-        "UPDATE question SET previous_content_json = ?2 WHERE id = ?1",
-        params![
-            display::stored_id(session_id, &question.id),
-            serde_json::to_string(&question.previous)?
-        ],
-    )?;
-    Ok(())
-}
-
-/// Resolve a guarded pending question row after its answer message commits.
-pub(crate) fn settle(
-    connection: &Connection,
-    session_id: &str,
-    question: &QuestionRecord,
-) -> Result<()> {
-    let resolution = match &question.resolution {
-        QuestionResolution::Pending => anyhow::bail!("question resolution is still pending"),
-        QuestionResolution::Answered { answer, message_id } => {
-            let selected_option_id = match answer {
-                QuestionAnswer::Selected {
-                    option_id,
-                    feedback,
-                } => {
-                    connection.execute(
-                        "UPDATE question SET answer_feedback = ?2 WHERE id = ?1",
-                        params![display::stored_id(session_id, &question.id), feedback],
-                    )?;
-                    Some(option_id.clone())
-                }
-                QuestionAnswer::Other { .. } => None,
-            };
-            display::Resolution::Answered {
-                source: display::ResolutionSource::User,
-                selected_option_id,
-                answer_message_id: message_id.clone(),
-                opening_exchange_id: None,
-            }
-        }
-        QuestionResolution::Dismissed => {
-            display::Resolution::Dismissed(display::ResolutionSource::User)
-        }
-        QuestionResolution::Withdrawn { reason } => display::Resolution::Withdrawn(reason.clone()),
-        QuestionResolution::Retired { reason } => display::Resolution::Retired(reason.clone()),
-    };
-    display::resolve(
+    stored::attach_tool(
         connection,
-        session_id,
-        &question.id,
-        question.content.revision,
-        &resolution,
-    )
-}
-
-/// Retire only pending questions and the interaction gate of an abandoned exchange.
-pub(super) fn retire_detached_for_exchange(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-) -> Result<()> {
-    retire_for_exchange(
-        connection,
-        owner,
-        "The exchange was interrupted when its session owner stopped.",
-    )
-}
-
-/// Retire the pending questions and interaction gate of the addressed exchange.
-pub(super) fn retire_for_exchange(
-    connection: &Connection,
-    owner: ExchangeOwner<'_>,
-    reason: &str,
-) -> Result<()> {
-    require_transaction(connection)?;
-    let exchange_id = row_id(owner.exchange_id)?;
-    let cleared = connection.execute(
-        "UPDATE exchange SET question_elicitation_json = NULL, question_elicitation_task_id = NULL
-         WHERE session_id = ?1 AND id = ?2 AND question_elicitation_json IS NOT NULL",
-        params![owner.session_id, exchange_id],
-    )?;
-    let retired = display::retire_pending_for_exchange(connection, exchange_id, reason)?;
-    if cleared != 0 || retired != 0 {
-        connection.execute(
-            "UPDATE session SET question_revision = question_revision + 1 WHERE id = ?1",
-            [owner.session_id],
-        )?;
-    }
-    Ok(())
-}
-
-/// Retire pending questions attributed to a task being removed from this session.
-pub(crate) fn retire_task_questions(
-    connection: &Connection,
-    session: &str,
-    task_id: &str,
-) -> Result<std::collections::BTreeSet<String>> {
-    let retired = display::retire_pending_for_task(connection, session, task_id)?;
-    if !retired.is_empty() {
-        connection.execute(
-            "UPDATE session SET question_revision = question_revision + 1 WHERE id = ?1",
-            [session],
-        )?;
-    }
-    Ok(retired)
-}
-
-fn require_transaction(connection: &Connection) -> Result<()> {
-    ensure!(
-        !connection.is_autocommit(),
-        "question mutation requires a write transaction"
-    );
-    Ok(())
-}
-
-fn save_display_opening(
-    connection: &Connection,
-    session_id: &str,
-    exchange_id: &str,
-    id: &QuestionId,
-    opening: &Opening,
-    occurred_at_ms: i64,
-) -> Result<()> {
-    let (question_set_id, ordinal) = id.operation_group().unwrap_or((id.as_str(), 0));
-    display::open(
-        connection,
-        display::QuestionOpening {
-            session_id,
-            exchange_id: row_id(exchange_id)?,
-            id,
-            question_set_id,
-            ordinal,
-            display_at_ms: occurred_at_ms,
-            requirement: opening.requirement,
-            allow_freeform: true,
-            content: &opening.content,
-        },
-    )
-}
-
-fn save_display_message(
-    connection: &Connection,
-    session_id: &str,
-    id: &QuestionId,
-    message: &QuestionMessage,
-    revision: u64,
-    occurred_at_ms: i64,
-) -> Result<()> {
-    let key = display::stored_id(session_id, id);
-    let text = display::QuestionText::write(
-        format!("question:{}:{key}:message:{}", key.len(), message.id),
-        &message.text,
-    )?;
-    display::discuss(
-        connection,
-        session_id,
+        session,
         id,
-        &display::SavedQuestionMessage {
-            id: message.id.clone(),
-            exchange_id: None,
-            display_at_ms: occurred_at_ms,
-            kind: message.kind,
-            text,
-            reply_to_id: message.reply_to.clone(),
-        },
-        revision,
+        &scope.turn_id,
+        native_item,
+        call.saved_tool_id(),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn task_retirement_advances_question_revision_and_releases_required_gate() -> Result<()> {
-        let mut connection = Connection::open_in_memory()?;
-        connection.execute_batch(include_str!("schema.sql"))?;
-        let transaction = connection.transaction()?;
-        let exchange = fixture_exchange(&transaction)?;
-        let id = QuestionId::try_from("required".to_owned())?;
-        open(
-            &transaction,
-            "source",
-            exchange.as_str(),
-            &id,
-            &Opening {
-                task_id: Some("task".to_owned()),
-                phase: None,
-                requirement: QuestionRequirement::Required,
-                delivery: QuestionDelivery::ToolResult,
-                content: QuestionContent {
-                    revision: 1,
-                    header: "Scope".to_owned(),
-                    question: "Which files?".to_owned(),
-                    options: Vec::new(),
-                },
-            },
-            2,
-        )?;
-        assert!(
-            record(&transaction, "source", &id)?
-                .context("missing pending question")?
-                .pending()
-        );
-        crate::question::retire_event_task(&transaction, "source", "task", 3)?;
-        let retired = record(&transaction, "source", &id)?.context("missing retired question")?;
-        assert_eq!(retired.delivery, QuestionDelivery::ToolResult);
-        assert!(matches!(
-            retired.resolution,
-            QuestionResolution::Retired { .. }
-        ));
-        assert_eq!(
-            transaction.query_row(
-                "SELECT question_revision FROM session WHERE id = 'source'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )?,
-            1
-        );
-        transaction.commit()?;
-        Ok(())
-    }
-
-    #[test]
-    fn interaction_questions_persist_timeout_and_skipped_answers_with_their_set() -> Result<()> {
-        use crate::plan::{PlanElicitation, PlanQuestion, PlanQuestionOption, PlanQuestionSet};
-
-        let mut connection = Connection::open_in_memory()?;
-        connection.execute_batch(include_str!("schema.sql"))?;
-        let transaction = connection.transaction()?;
-        let exchange = fixture_exchange(&transaction)?;
-        let mut elicitation = PlanElicitation::new(PlanQuestionSet {
-            id: "plan-set".to_owned(),
-            questions: vec![
-                PlanQuestion {
-                    id: "scope".to_owned(),
-                    header: "Scope".to_owned(),
-                    question: "Which files?".to_owned(),
-                    options: vec![PlanQuestionOption {
-                        label: "Changed".to_owned(),
-                        description: "Use the changed paths".to_owned(),
-                        recommended: true,
-                    }],
-                    allow_freeform: false,
-                },
-                PlanQuestion {
-                    id: "notes".to_owned(),
-                    header: "Notes".to_owned(),
-                    question: "Any other constraints?".to_owned(),
-                    options: Vec::new(),
-                    allow_freeform: true,
-                },
-            ],
-        });
-        interaction::save(&transaction, "source", exchange.as_str(), &elicitation, 2)?;
-        elicitation.expire()?;
-        interaction::save(&transaction, "source", exchange.as_str(), &elicitation, 3)?;
-        assert!(interaction::consume(
-            &transaction,
-            "source",
-            exchange.as_str(),
-            4
-        )?);
-        transaction.commit()?;
-
-        let questions = display::set(
-            &connection,
-            "source",
-            row_id(exchange.as_str())?,
-            "plan-set",
-        )?;
-        assert_eq!(questions.len(), 2);
-        assert_eq!(questions[0].id.as_str(), "scope");
-        assert!(!questions[0].allow_freeform);
-        assert!(matches!(
-            questions[0].resolution,
-            display::Resolution::Answered {
-                source: display::ResolutionSource::Timeout,
-                ..
-            }
-        ));
-        assert_eq!(
-            questions[1].resolution,
-            display::Resolution::Skipped(display::ResolutionSource::Timeout)
-        );
-        let details = display::details(&connection, &questions[0])?;
-        assert_eq!(details.messages[0].text.read(&connection)?, "Changed");
-        Ok(())
-    }
-
-    fn fixture_exchange(transaction: &rusqlite::Transaction<'_>) -> Result<String> {
-        transaction.execute(
-            "INSERT INTO session (id, workspace_path, name, session_type, provider, settings,
-                                  deleted, created_at_ms, updated_at_ms)
-             VALUES ('source', '/workspace', 'Source', 0, 'mock', '{}', 0, 0, 0)",
-            [],
-        )?;
-        let id: i64 = transaction.query_row(
-            "INSERT INTO exchange (session_id, state, opened_at_ms, opening_kind)
-             VALUES ('source', 1, 1, 0) RETURNING id",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(id.to_string())
-    }
 }

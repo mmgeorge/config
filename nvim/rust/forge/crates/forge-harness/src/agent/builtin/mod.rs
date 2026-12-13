@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+pub(crate) use forge_exchange::agent::BuiltinAgentId;
 
 use super::AgentProfileAccess;
 use crate::{
@@ -15,21 +15,12 @@ use crate::{
 mod plan_implementor;
 mod worker;
 
-/// Identify the built-in prompt to prepare for each assignment of a saved child.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum BuiltinAgentId {
-    PlanImplementor,
-}
-
-impl BuiltinAgentId {
-    /// Find the assignment prompt that a named profile needs the broker to prepare.
-    pub(crate) fn from_name(name: &str) -> Option<Self> {
-        CATALOG.iter().find_map(|profile| match profile {
-            BuiltinProfile::Assignment(id, agent) if agent.definition().name == name => Some(*id),
-            BuiltinProfile::Standing(..) | BuiltinProfile::Assignment(..) => None,
-        })
-    }
+/// Find the assignment prompt that a named profile needs the broker to prepare.
+pub(crate) fn builtin_id(name: &str) -> Option<BuiltinAgentId> {
+    CATALOG.iter().find_map(|profile| match profile {
+        BuiltinProfile::Assignment(id, agent) if agent.definition().name == name => Some(*id),
+        BuiltinProfile::Standing(..) | BuiltinProfile::Assignment(..) => None,
+    })
 }
 
 /// Describe a built-in in the shared profile catalog.

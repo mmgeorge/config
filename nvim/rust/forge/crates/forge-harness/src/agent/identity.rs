@@ -46,7 +46,7 @@ impl Agent {
     /// Create the persistent primary identity that owns a session timeline.
     pub fn primary(session_id: &str, now_ms: i64) -> Self {
         Self {
-            id: crate::session::HarnessSession::primary_agent_id(session_id),
+            id: forge_thread_identity::primary_agent_id(session_id),
             session_id: session_id.into(),
             provider_thread_id: None,
             definition: "primary".into(),
@@ -91,6 +91,6 @@ impl Agent {
 
     /// Return whether this identity owns the session's primary timeline.
     pub fn is_primary(&self) -> bool {
-        self.id == crate::session::HarnessSession::primary_agent_id(&self.session_id)
+        self.id == forge_thread_identity::primary_agent_id(&self.session_id)
     }
 }

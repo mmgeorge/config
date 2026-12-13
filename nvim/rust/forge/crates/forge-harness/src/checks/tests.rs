@@ -123,7 +123,7 @@ fn make_runner(workspace: &std::path::Path, data: &std::path::Path) -> Arc<Check
             root: data.into(),
         },
         Arc::new(Mutex::new(presentation)),
-        Arc::new(crate::trace::TraceStore::open(data).unwrap()),
+        Arc::new(crate::trace::open(data).unwrap()),
     )
     .unwrap()
 }

@@ -1,5 +1,6 @@
 //! Advance task control through owner collection, atomic task commits, and journaled input scheduling.
 
+use crate::exchange::command::ExchangeContinuationAuthority as _;
 use forge_protocol::message::SessionEvent;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::JoinHandle;
@@ -962,9 +963,11 @@ impl TaskCommandRun {
                                     .map_err(OperationFailure::Domain)?
                                     .filter(|current| task.validate(Some(current)).is_ok())
                                     .and_then(|current| task_change_notice(&current, replaced));
-                                self.stage = TaskStage::Ready(Box::new(Ok(
-                                    TaskCommandOutcome::Scheduled { task, input },
-                                )));
+                                self.stage =
+                                    TaskStage::Ready(Box::new(Ok(TaskCommandOutcome::Scheduled {
+                                        task,
+                                        input,
+                                    })));
                                 Ok(match (notice, control) {
                                     (Some(message), Some(control)) => {
                                         TaskCommandProgress::SteerInput(Box::new(TaskSteerStart {
@@ -2087,22 +2090,24 @@ fn task_change_notice(
         return None;
     }
     let id = crate::task::TaskInputId::fresh();
-    Some(crate::input::InputMessage::queued(crate::input::InputDraft {
-        id: id.as_str().into(),
-        text: format!(
-            "Harness: the user set a new goal while you were working.\n\nNew goal: {}\n\n\
+    Some(crate::input::InputMessage::queued(
+        crate::input::InputDraft {
+            id: id.as_str().into(),
+            text: format!(
+                "Harness: the user set a new goal while you were working.\n\nNew goal: {}\n\n\
              Bring your current step to a safe stopping point and end this turn. The goal \
              starts in the next turn, and work for the replaced task's completion tools no \
              longer applies.",
-            goal.objective
-        ),
-        purpose: crate::input::InputPurpose::TaskNotice {
-            revision: task.revision.clone(),
+                goal.objective
+            ),
+            purpose: crate::input::InputPurpose::TaskNotice {
+                revision: task.revision.clone(),
+            },
+            attachments: Vec::new(),
+            config: None,
+            intent: crate::input::InputIntent::Auto,
         },
-        attachments: Vec::new(),
-        config: None,
-        intent: crate::input::InputIntent::Auto,
-    }))
+    ))
 }
 
 /// Identify whether a saved-plan mutation also owns the current task lifecycle.

@@ -1,36 +1,13 @@
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::Connection;
 
-use crate::plan::{
-    PlanDocument, PlanExecutionLifecycleEvent, PlanExecutionRecord, PlanFileStore,
-    PlanLifecycleKind, PlanLifecycleRecord, PlanRecord, PlanState,
+use crate::plan::{PlanDocument, PlanFileStore, PlanLifecycleRecord, PlanRecord};
+use forge_harness_storage::plan::{append_lifecycle, validate_transition};
+
+pub(super) use forge_harness_storage::plan::{
+    PlanRow, execution_record, frozen_version, get, list, record,
 };
-use crate::storage::{PlanAmendmentHistory, PlanSubmissionHistory};
-
-pub(super) mod execution_record;
-pub(super) mod record;
-pub(super) use record::{get, list};
 mod runtime;
-
-/// Holds plan selection metadata independently of its editable and frozen files.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct PlanRow {
-    /// Stable identity across task attachments.
-    pub(super) id: String,
-    /// Owner used to locate the retained plan files.
-    pub(super) session_id: String,
-    /// Title available to selectors without opening any files.
-    pub(super) title: String,
-    /// Current review lifecycle.
-    pub(super) state: PlanState,
-    /// Version of the editable draft.
-    pub(super) draft_revision: u64,
-    /// Latest committed frozen revision.
-    pub(super) submitted_revision: Option<u32>,
-    /// Revision authorized for execution, including during amendment review.
-    pub(super) accepted_revision: Option<u32>,
-}
-
 impl From<&PlanRecord> for PlanRow {
     fn from(record: &PlanRecord) -> Self {
         Self {
@@ -128,106 +105,12 @@ pub(super) fn write(
 
     record::save(connection, &row, expected)?;
     if let Some((revision, document_version)) = fresh_revision {
-        let changed = connection.execute(
-            "UPDATE plan SET frozen_revisions_json = json_insert(frozen_revisions_json, ?3, ?4)
-             WHERE id = ?1 AND session_id = ?2
-               AND json_extract(frozen_revisions_json, ?3) IS NULL",
-            params![
-                row.id,
-                row.session_id,
-                revision_key(revision),
-                document_version
-            ],
-        )?;
-        ensure!(changed == 1, "plan revision already has committed metadata");
+        forge_harness_storage::plan::freeze_version(connection, &row, revision, document_version)?;
     }
     for event in lifecycle {
-        append_lifecycle(connection, files, &row, event)?;
+        append_lifecycle(connection, files.settings_root(), &row, event)?;
     }
     Ok(())
-}
-
-fn append_lifecycle(
-    connection: &Connection,
-    files: &PlanFileStore,
-    row: &PlanRow,
-    event: &PlanLifecycleRecord,
-) -> Result<()> {
-    ensure!(
-        event.plan_id == row.id && event.session_id == row.session_id,
-        "plan lifecycle event does not belong to its plan"
-    );
-    super::notice::record_plan_row(
-        connection,
-        files.settings_root(),
-        None,
-        &row.title,
-        event,
-        None,
-    )?;
-    super::question::interaction::plan_lifecycle_display(connection, event)
-}
-
-fn append_submission(
-    connection: &Connection,
-    files: &PlanFileStore,
-    row: &PlanRow,
-    submission: &PlanSubmissionHistory<'_>,
-) -> Result<()> {
-    let event = submission.lifecycle;
-    ensure!(
-        matches!(
-            event.kind,
-            PlanLifecycleKind::Created | PlanLifecycleKind::RevisionCreated
-        ) && row.submitted_revision == Some(event.model_revision),
-        "plan submission history does not describe the committed revision"
-    );
-    ensure!(
-        event.plan_id == row.id && event.session_id == row.session_id && event.anchor.is_some(),
-        "plan submission has no owned exchange anchor"
-    );
-    super::notice::record_plan_row(
-        connection,
-        files.settings_root(),
-        Some(super::admission::row_id(submission.turn_id)?),
-        &row.title,
-        event,
-        Some(submission.nodes),
-    )
-}
-
-fn append_amendment(
-    connection: &Connection,
-    files: &PlanFileStore,
-    row: &PlanRow,
-    execution: &PlanExecutionRecord,
-    amendment: &PlanAmendmentHistory<'_>,
-) -> Result<()> {
-    ensure!(
-        row.session_id == execution.session_id && execution.id == amendment.execution_id,
-        "plan amendment has a different execution owner"
-    );
-    let PlanExecutionLifecycleEvent::Review { revision, .. } = &amendment.lifecycle.event else {
-        anyhow::bail!("plan amendment has no review event");
-    };
-    ensure!(
-        row.submitted_revision == Some(*revision)
-            && amendment.artifact.revision_request
-            && amendment
-                .artifact
-                .declaration
-                .as_ref()
-                .is_some_and(|declaration| declaration.plan_id == row.id
-                    && declaration.revision == *revision),
-        "plan amendment history does not describe the committed revision"
-    );
-    super::notice::record_amendment_row(
-        connection,
-        files.settings_root(),
-        &row.session_id,
-        revision,
-        amendment,
-    )
 }
 
 /// Load a specific committed frozen revision. Missing or mismatching recorded files fail.
@@ -274,64 +157,6 @@ fn reconcile_files(
         );
     }
     files.reconcile_plan_artifacts(committed)
-}
-
-fn validate_transition(
-    expected: Option<&PlanRow>,
-    row: &PlanRow,
-    lifecycle: &[PlanLifecycleRecord],
-) -> Result<()> {
-    ensure!(!row.id.is_empty(), "plan identity is empty");
-    if let Some(expected) = expected {
-        ensure!(
-            row.session_id == expected.session_id,
-            "plan ownership cannot change"
-        );
-        ensure!(
-            row.submitted_revision >= expected.submitted_revision
-                && row.accepted_revision >= expected.accepted_revision,
-            "plan revision pointers cannot go backward"
-        );
-    }
-    ensure!(
-        row.submitted_revision != Some(0) && row.accepted_revision <= row.submitted_revision,
-        "invalid submitted or accepted plan revision"
-    );
-    ensure!(
-        lifecycle
-            .iter()
-            .all(|event| event.plan_id == row.id && event.session_id == row.session_id),
-        "plan lifecycle event does not belong to its plan"
-    );
-    if row.accepted_revision != expected.and_then(|plan| plan.accepted_revision) {
-        ensure!(
-            row.accepted_revision == row.submitted_revision
-                && lifecycle.iter().any(|event| {
-                    event.kind == PlanLifecycleKind::Accepted
-                        && Some(event.model_revision) == row.accepted_revision
-                }),
-            "plan acceptance requires an event for the submitted revision"
-        );
-    }
-    Ok(())
-}
-
-fn frozen_version(connection: &Connection, row: &PlanRow, revision: u32) -> Result<Option<u64>> {
-    let version = connection
-        .query_row(
-            "SELECT json_extract(frozen_revisions_json, ?3) FROM plan
-         WHERE id = ?1 AND session_id = ?2",
-            params![row.id, row.session_id, revision_key(revision)],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten();
-    Ok(version)
-}
-
-/// Address a frozen document version within its owning plan's revision map.
-pub(super) fn revision_key(revision: u32) -> String {
-    format!("$.\"{revision}\"")
 }
 
 fn read_document(

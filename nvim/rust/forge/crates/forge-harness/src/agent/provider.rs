@@ -1,6 +1,7 @@
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
+use forge_provider_api::registry::ProviderCatalog;
 
 use super::{AgentProfileAccess, AgentSelection, SpawnAccess, SpawnAgentRequest};
 use crate::provider::{
@@ -22,13 +23,7 @@ pub(crate) struct SpawnSelection {
     pub(crate) history: super::profile::ProfileHistory,
 }
 
-/// Keep the fitted record and exact source boundary fixed across launch retries.
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(crate) struct ManagedSpawnHistory {
-    pub(crate) through_session_id: String,
-    pub(crate) through_exchange_id: i64,
-    pub(crate) handoff: forge_provider_api::forge::Handoff,
-}
+pub(crate) use forge_exchange::ManagedSpawnHistory;
 
 /// Pin the source conversation and the owner that will receive its copy.
 pub(crate) struct AgentForkPoint {
@@ -63,9 +58,10 @@ impl PreparedAgentSpawn {
 /// Resolves configured adapters while retaining the root's portable preference scope.
 #[derive(Clone)]
 pub struct AgentProviderFactory {
+    providers: ProviderCatalog,
     launch_by_provider: HashMap<ProviderId, ProviderLaunch>,
     permission: Arc<crate::provider::approval::PermissionCoordinator>,
-    trace: Arc<crate::trace::TraceStore>,
+    trace: Arc<forge_trace::TraceStore>,
     settings_root: PathBuf,
     pub profiles: Arc<super::AgentProfileStore>,
 }
@@ -148,16 +144,18 @@ impl AgentProviderFactory {
     }
 
     pub fn new(
+        providers: ProviderCatalog,
         root: ProviderLaunch,
         configured: HashMap<ProviderId, ProviderLaunch>,
         permission: Arc<crate::provider::approval::PermissionCoordinator>,
-        trace: Arc<crate::trace::TraceStore>,
+        trace: Arc<forge_trace::TraceStore>,
         settings_root: PathBuf,
         profiles: Arc<super::AgentProfileStore>,
     ) -> Self {
         let mut launch_by_provider = configured;
         launch_by_provider.insert(root.kind.clone(), root);
         Self {
+            providers,
             launch_by_provider,
             permission,
             trace,
@@ -180,6 +178,7 @@ impl AgentProviderFactory {
             "configured child adapter has a different provider kind"
         );
         crate::provider::build(
+            self.providers,
             launch,
             self.permission.clone(),
             self.trace.clone(),
@@ -202,7 +201,9 @@ impl AgentProviderFactory {
         request.effort = "default".into();
         request.provider_session_id = None;
         request.control_context = None;
-        request.access = forge_providers::registry::resolve(&provider)?
+        request.access = self
+            .providers
+            .resolve(&provider)?
             .capability
             .resolve_access(request.access);
         let provider = self.build(provider)?;
@@ -246,7 +247,10 @@ impl AgentProviderFactory {
         root_provider: ProviderId,
         spawn: &SpawnAgentRequest,
     ) -> Result<SpawnSelection> {
-        ensure!(!spawn.text.trim().is_empty(), "child message must not be empty");
+        ensure!(
+            !spawn.text.trim().is_empty(),
+            "child message must not be empty"
+        );
         let (profile_name, profile) = self.profiles.resolve(spawn.profile.as_deref())?;
         let mut access = root.access.clone();
         access.write_access = resolve_spawn_write_scope(
@@ -258,7 +262,7 @@ impl AgentProviderFactory {
         let provider = profile.provider;
         let same_provider = provider == root_provider;
         ensure!(
-            forge_providers::registry::resolve(&provider)?.selectable || same_provider,
+            self.providers.resolve(&provider)?.selectable || same_provider,
             "This provider is not available for manual selection"
         );
         ensure!(
@@ -290,7 +294,9 @@ impl AgentProviderFactory {
             reasoning_effort: effort,
             context_window,
             service_tier,
-            access: forge_providers::registry::resolve(&provider)?
+            access: self
+                .providers
+                .resolve(&provider)?
                 .capability
                 .resolve_access(access),
             approval_mode: root.approval_mode,
@@ -316,7 +322,7 @@ impl AgentProviderFactory {
             spawn.access,
             &selection.profile,
         )?;
-        let capability = &forge_providers::registry::resolve(&selection.provider)?.capability;
+        let capability = &self.providers.resolve(&selection.provider)?.capability;
         ensure!(
             capability.resolve_access(access) == selection.access
                 && root.approval_mode == selection.approval_mode,
@@ -399,10 +405,12 @@ impl AgentProviderFactory {
             .await?;
         let point = match history {
             AgentHistory::Fresh => return Ok(PreparedAgentSpawn::fresh(selection)),
-            AgentHistory::Handoff(record) => return Ok(PreparedAgentSpawn {
-                selection,
-                history: AgentHistory::Handoff(record),
-            }),
+            AgentHistory::Handoff(record) => {
+                return Ok(PreparedAgentSpawn {
+                    selection,
+                    history: AgentHistory::Handoff(record),
+                });
+            }
             AgentHistory::Native(point) => point,
         };
         root.provider_session_id = Some(point.provider_session_id);
@@ -468,7 +476,9 @@ impl AgentProviderFactory {
             // The child runs on the access and approval mode captured at spawn: the live root's
             // settings never reach an existing child. The active task's workflow roots are not a
             // setting, so a Plan task keeps its children inside the plan's authoring directory.
-            access: forge_providers::registry::resolve(&selection.provider)?
+            access: self
+                .providers
+                .resolve(&selection.provider)?
                 .capability
                 .resolve_access(crate::session::AccessPolicy {
                     effective_write_roots: root.access.effective_write_roots.clone(),
@@ -529,4 +539,3 @@ fn resolve_spawn_write_scope(
         }
     }
 }
-

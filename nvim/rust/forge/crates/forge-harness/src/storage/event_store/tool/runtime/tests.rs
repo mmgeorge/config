@@ -14,6 +14,7 @@ use crate::{
 };
 
 use super::*;
+use forge_harness_storage::identity::row_id;
 
 #[test]
 fn ordinary_tool_writes_keep_the_original_group_after_turn_settlement() -> Result<()> {
@@ -42,13 +43,16 @@ fn ordinary_tool_writes_keep_the_original_group_after_turn_settlement() -> Resul
     };
     let owner = turn_owner("session", &call)?;
     let scope = address.scope.clone().into();
-    let start = crate::exchange::fixture::start(&mut exchange, &scope,
-            &ProviderEvent::Turn {
-                thread_id: address.thread_id.clone(),
-                turn_id: address.turn_id.clone(),
-                event: TurnEvent::Started(TurnStarted::new(10)),
-            })?
-        .context("missing initial start")?;
+    let start = crate::exchange::fixture::start(
+        &mut exchange,
+        &scope,
+        &ProviderEvent::Turn {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            event: TurnEvent::Started(TurnStarted::new(10)),
+        },
+    )?
+    .context("missing initial start")?;
     assert!(store.save_native_turn_start(&exchange, &start, &[])?);
     let event = |event| ProviderEvent::Item {
         thread_id: address.thread_id.clone(),
@@ -56,23 +60,24 @@ fn ordinary_tool_writes_keep_the_original_group_after_turn_settlement() -> Resul
         item_id: call.item_id.clone(),
         event,
     };
-    let admission = crate::exchange::fixture::lifecycle(exchange
-        .observe_provider_evidence(
-            &scope,
-            &event(ItemEvent::Started(ItemStart::CommandExecution(
-                ToolDescriptor {
-                    name: "exec".into(),
-                    title: "original".into(),
-                    semantics: Default::default(),
-                    arguments: InspectableArguments::new(serde_json::Value::Null),
-                },
-            ))),
-            11,
-            Vec::new(),
-        )?).context("missing tool admission")?;
+    let admission = crate::exchange::fixture::lifecycle(exchange.observe_provider_evidence(
+        &scope,
+        &event(ItemEvent::Started(ItemStart::CommandExecution(
+            ToolDescriptor {
+                name: "exec".into(),
+                title: "original".into(),
+                semantics: Default::default(),
+                arguments: InspectableArguments::new(serde_json::Value::Null),
+            },
+        ))),
+        11,
+        Vec::new(),
+    )?)
+    .context("missing tool admission")?;
     assert!(store.save_addressed_item_admission(&exchange, None, Some(&admission))?);
     let id = call.item_id.as_str();
     let tool = ToolOwner {
+        display: crate::storage::event_store::tool::DISPLAY,
         turn: owner,
         item_id: id,
     };
@@ -85,13 +90,13 @@ fn ordinary_tool_writes_keep_the_original_group_after_turn_settlement() -> Resul
         (ToolItemEvent::ExecutionStarted, 12),
         (ToolItemEvent::Backgrounded, 13),
     ] {
-        let update = crate::exchange::fixture::lifecycle(exchange
-            .observe_provider_evidence(
-                &scope,
-                &event(ItemEvent::Tool { event: observation }),
-                now,
-                Vec::new(),
-            )?).context("missing tool activity")?;
+        let update = crate::exchange::fixture::lifecycle(exchange.observe_provider_evidence(
+            &scope,
+            &event(ItemEvent::Tool { event: observation }),
+            now,
+            Vec::new(),
+        )?)
+        .context("missing tool activity")?;
         store.save_tool_lifecycle(&exchange, &update)?;
     }
     exchange.observe_provider_evidence(

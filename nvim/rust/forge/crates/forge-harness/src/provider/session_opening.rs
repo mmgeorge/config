@@ -65,7 +65,7 @@ impl SessionOpening {
     pub(super) async fn collect(
         &self,
         provider: &dyn forge_provider_api::provider::Provider,
-        trace: Arc<crate::trace::TraceStore>,
+        trace: Arc<forge_trace::TraceStore>,
         core: &crate::exchange::core_log::CoreEventLog,
         collection: Arc<super::bridge::BindingCollection>,
     ) -> Result<Option<OpenedSession>, ProviderError> {
@@ -155,7 +155,7 @@ impl SessionOpening {
     pub(super) async fn open(
         &self,
         provider: &dyn forge_provider_api::provider::Provider,
-        trace: Arc<crate::trace::TraceStore>,
+        trace: Arc<forge_trace::TraceStore>,
         core: &crate::exchange::core_log::CoreEventLog,
         request: SessionRequest,
         resources: Arc<crate::settings::SessionResources>,

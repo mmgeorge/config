@@ -1,22 +1,5 @@
-use crate::tools::ControlToolDefinition;
 use crate::tools::error::ToolContext;
-use serde_json::json;
-
-pub(super) const NAME: &str = "lsp_diagnostics";
-
-/// Describe diagnostics queries and their accepted inputs.
-pub(super) fn definition() -> ControlToolDefinition {
-    let (mut properties, required) = super::schema::base_schema("diagnostics");
-    let fields = &mut properties;
-    fields.insert("severity".into(), json!({"type":"string","enum":["all","error","warning","information","hint"],"default":"all"}));
-    ControlToolDefinition {
-        name: NAME,
-        description: "Use after edits for fast diagnostic checks. Refresh the named file, or changed files in the \
-                selected workspace, then return all matching push and pull diagnostics from its language server. \
-                Reports errors, warnings, information, and hints; request failures are explicit.",
-        input_schema: json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
-    }
-}
+pub(super) use forge_tools::lsp::DIAGNOSTICS as NAME;
 
 /// Execute lsp_diagnostics within the current turn authority.
 pub(super) async fn execute(

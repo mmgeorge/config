@@ -171,49 +171,87 @@ fn local_edits_publish_only_affected_blocks_and_preserve_replica_coordinates() {
     );
 }
 
-#[test]
-fn randomized_transactions_match_independent_block_model() {
-    let mut expected: Vec<_> = (0..30).map(|identity| block(identity, &["base"])).collect();
-    let mut document = BufferDocument::new(DocumentId("random".into()), expected.clone()).unwrap();
-    let mut random = 78123u64;
-    for iteration in 0..1000 {
-        random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
-        let lower = random as usize % (expected.len() / 2);
-        let upper = expected.len() / 2 + random as usize % (expected.len() - expected.len() / 2);
-        let mut lower_block = expected[upper].clone();
-        let mut upper_block = expected[lower].clone();
-        lower_block.text = BufferText::from_rows(vec!["lower"; iteration % 4]).unwrap();
-        upper_block.text = BufferText::from_rows(vec!["upper"; iteration % 3]).unwrap();
-        let mut replacement = vec![upper_block];
-        if iteration % 7 == 0 {
-            replacement.push(block(1000 + iteration, &["inserted"]));
+mod randomized_transactions_match_independent_block_model {
+    use super::*;
+
+    #[test]
+    fn first() {
+        run(0..200);
+    }
+
+    #[test]
+    fn second() {
+        run(200..400);
+    }
+
+    #[test]
+    fn third() {
+        run(400..600);
+    }
+
+    #[test]
+    fn fourth() {
+        run(600..800);
+    }
+
+    #[test]
+    fn fifth() {
+        run(800..1000);
+    }
+
+    fn run(interval: std::ops::Range<usize>) {
+        let mut expected: Vec<_> = (0..30).map(|identity| block(identity, &["base"])).collect();
+        let mut document = None;
+        let mut random = 78123u64;
+        for iteration in 0..interval.end {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let lower = random as usize % (expected.len() / 2);
+            let upper =
+                expected.len() / 2 + random as usize % (expected.len() - expected.len() / 2);
+            let mut lower_block = expected[upper].clone();
+            let mut upper_block = expected[lower].clone();
+            lower_block.text = BufferText::from_rows(vec!["lower"; iteration % 4]).unwrap();
+            upper_block.text = BufferText::from_rows(vec!["upper"; iteration % 3]).unwrap();
+            let mut replacement = vec![upper_block];
+            if iteration % 7 == 0 {
+                replacement.push(block(1000 + iteration, &["inserted"]));
+            }
+            // Replay the prefix only in the independent model to preserve the original random sequence.
+            if iteration < interval.start {
+                expected.splice(upper..upper + 1, replacement);
+                expected.splice(lower..lower + 1, [lower_block]);
+                continue;
+            }
+            let document = document.get_or_insert_with(|| {
+                BufferDocument::new(DocumentId("random".into()), expected.clone()).unwrap()
+            });
+            let before = document.snapshot();
+            let patch = document
+                .edit_many(vec![
+                    SequenceEdit {
+                        range: lower..lower + 1,
+                        block: vec![lower_block.clone()],
+                    },
+                    SequenceEdit {
+                        range: upper..upper + 1,
+                        block: replacement.clone(),
+                    },
+                ])
+                .unwrap()
+                .unwrap();
+            expected.splice(upper..upper + 1, replacement);
+            expected.splice(lower..lower + 1, [lower_block]);
+            assert_eq!(
+                apply_snapshot_reference(&before, &patch).unwrap(),
+                document.snapshot()
+            );
+            let reference = BufferDocument::new(DocumentId("random".into()), expected.clone())
+                .unwrap()
+                .snapshot();
+            let mut actual = document.snapshot();
+            actual.revision = reference.revision;
+            assert_eq!(actual, reference);
         }
-        let before = document.snapshot();
-        let patch = document
-            .edit_many(vec![
-                SequenceEdit {
-                    range: lower..lower + 1,
-                    block: vec![lower_block.clone()],
-                },
-                SequenceEdit {
-                    range: upper..upper + 1,
-                    block: replacement.clone(),
-                },
-            ])
-            .unwrap()
-            .unwrap();
-        expected.splice(upper..upper + 1, replacement);
-        expected.splice(lower..lower + 1, [lower_block]);
-        assert_eq!(
-            apply_snapshot_reference(&before, &patch).unwrap(),
-            document.snapshot()
-        );
-        let reference = BufferDocument::new(DocumentId("random".into()), expected.clone())
-            .unwrap()
-            .snapshot();
-        let mut actual = document.snapshot();
-        actual.revision = reference.revision;
-        assert_eq!(actual, reference);
     }
 }
 

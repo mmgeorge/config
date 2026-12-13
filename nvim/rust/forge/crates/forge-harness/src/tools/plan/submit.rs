@@ -1,38 +1,11 @@
+use crate::plan::WorkspaceDesign;
 use crate::plan::resolution_deadline::{LIMIT, ResolutionDeadline};
 use crate::plan::submission_trace::{SubmissionLog, measure, observe};
 use crate::plan::{PlanState, render_plan, validate_workspace_references};
-use crate::tools::ControlToolDefinition;
 use crate::tools::error::ToolContext;
-use crate::tools::schema::strict_object_input_schema;
-use crate::tools::schema::string_schema;
+pub(super) use forge_tools::plan::SUBMIT as NAME;
 use serde_json::json;
 use std::sync::Arc;
-
-pub(super) const NAME: &str = "plan_submit";
-
-/// Describe the plan_submit tool and its accepted inputs.
-pub(super) fn definition() -> ControlToolDefinition {
-    ControlToolDefinition {
-        name: NAME,
-        description: "Submit the planning directory for review. Supply plan_id and an optional reason. An amendment to the accepted contract requires a nonblank reason. Harness validates the draft and freezes the submitted revision. End the turn after successful submission.",
-        input_schema: strict_object_input_schema(
-            vec![
-                ("plan_id", string_schema()),
-                ("reason", string_schema()),
-                ("authoring_snapshot", string_schema()),
-                (
-                    "resolution_remaining",
-                    json!({"type":"object","properties":{"secs":{"type":"integer","minimum":0},"nanos":{"type":"integer","minimum":0,"maximum":999999999}},"required":["secs","nanos"],"additionalProperties":false}),
-                ),
-                (
-                    "expected_version",
-                    json!({ "type": "integer", "minimum": 1 }),
-                ),
-            ],
-            &["plan_id"],
-        ),
-    }
-}
 
 /// Execute plan_submit within the current turn authority.
 pub(super) async fn execute(
@@ -343,8 +316,7 @@ fn grouped_warnings(warnings: Vec<crate::plan::PlanViolation>) -> Vec<String> {
     let mut offsets = std::collections::HashMap::new();
     let mut groups = Vec::<(String, String, String, usize)>::new();
     for warning in warnings {
-        let (file, position) = warning.path.split_once(':')
-            .unwrap_or((&warning.path, ""));
+        let (file, position) = warning.path.split_once(':').unwrap_or((&warning.path, ""));
         let key = (file.to_owned(), warning.message);
         let offset = *offsets.entry(key).or_insert_with_key(|(file, message)| {
             groups.push((file.clone(), message.clone(), position.into(), 0));
@@ -352,31 +324,43 @@ fn grouped_warnings(warnings: Vec<crate::plan::PlanViolation>) -> Vec<String> {
         });
         groups[offset].3 += 1;
     }
-    groups.into_iter().map(|(file, message, position, count)| {
-        if count == 1 {
-            format!("{file}:{position}: warning: {message}")
-        } else {
-            format!("{file}: warning: {message} ({count} references)")
-        }
-    }).collect()
+    groups
+        .into_iter()
+        .map(|(file, message, position, count)| {
+            if count == 1 {
+                format!("{file}:{position}: warning: {message}")
+            } else {
+                format!("{file}: warning: {message} ({count} references)")
+            }
+        })
+        .collect()
 }
 
 #[test]
 fn warning_groups_preserve_first_seen_order_and_single_positions() {
     assert!(grouped_warnings(Vec::new()).is_empty());
-    let warnings = [("a:1", "x"), ("b:2:3", "x"), ("a:4", "y"), ("a:5", "x"), ("c", "x")]
-        .into_iter()
-        .map(|(path, message)| crate::plan::PlanViolation {
-            path: path.into(),
-            message: message.into(),
-        })
-        .collect();
-    assert_eq!(grouped_warnings(warnings), [
-        "a: warning: x (2 references)",
-        "b:2:3: warning: x",
-        "a:4: warning: y",
-        "c:: warning: x",
-    ]);
+    let warnings = [
+        ("a:1", "x"),
+        ("b:2:3", "x"),
+        ("a:4", "y"),
+        ("a:5", "x"),
+        ("c", "x"),
+    ]
+    .into_iter()
+    .map(|(path, message)| crate::plan::PlanViolation {
+        path: path.into(),
+        message: message.into(),
+    })
+    .collect();
+    assert_eq!(
+        grouped_warnings(warnings),
+        [
+            "a: warning: x (2 references)",
+            "b:2:3: warning: x",
+            "a:4: warning: y",
+            "c:: warning: x",
+        ]
+    );
 }
 
 /// Decode the tool's replayable completion fields.

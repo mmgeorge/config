@@ -291,8 +291,7 @@ pub(crate) struct StagedInteraction {
     pub(crate) input: ProviderInput,
     pub(crate) submission: Arc<crate::provider::submission::Submission>,
     resumed_user_steer: bool,
-    prepared_execution:
-        Option<Arc<crate::provider::session_execution::SessionExecution>>,
+    prepared_execution: Option<Arc<crate::provider::session_execution::SessionExecution>>,
     task_configuration: Option<TaskInvocationConfiguration>,
     pub(crate) events: Vec<SessionEvent>,
     pub(crate) effects: Vec<AppliedProviderEvent>,
@@ -2172,7 +2171,11 @@ impl HarnessBroker {
             for pending in self.pending.snapshot() {
                 if request.pending_message_ids.contains(&pending.id)
                     || self.pending.awaits_tool_confirmation(&pending.id)
-                    || !self.submission_store.pending_delivery_ready(&self.session.id, &pending.id, None)?
+                    || !self.submission_store.pending_delivery_ready(
+                        &self.session.id,
+                        &pending.id,
+                        None,
+                    )?
                 {
                     continue;
                 }
@@ -2463,9 +2466,16 @@ impl HarnessBroker {
                 if self.questions.reply_disposition(
                     question.task_id.as_deref(),
                     replies.iter(),
-                    ReplyContext::Opening { task: task.as_ref(), permit },
+                    ReplyContext::Opening {
+                        task: task.as_ref(),
+                        permit,
+                    },
                 )? != ReplyDisposition::IncludeWithTurn
-                    || !self.submission_store.pending_delivery_ready(&self.session.id, &pending.id, None)?
+                    || !self.submission_store.pending_delivery_ready(
+                        &self.session.id,
+                        &pending.id,
+                        None,
+                    )?
                 {
                     continue;
                 }
@@ -2508,6 +2518,7 @@ impl HarnessBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::WorkspaceDesign;
     use crate::session::SessionStore;
 
     /// Recover an admitted opening when its owner exits before requesting the native turn.
@@ -2528,7 +2539,10 @@ mod tests {
                 "model": "mock-model", "effort": "low",
             }))
         };
-        let mut broker = HarnessBroker::initialize(initialize("first", None)?)?;
+        let mut broker = HarnessBroker::initialize(
+            forge_provider_fixtures::catalog(),
+            initialize("first", None)?,
+        )?;
         let session = broker.session.id.clone();
         let queue = broker.observer().input.clone();
         let input = crate::exchange::command::InputId::new("opening-input")?;
@@ -2620,7 +2634,10 @@ mod tests {
         drop(queue);
         drop(broker);
 
-        let recovered = HarnessBroker::initialize(initialize("replacement", Some(&session))?)?;
+        let recovered = HarnessBroker::initialize(
+            forge_provider_fixtures::catalog(),
+            initialize("replacement", Some(&session))?,
+        )?;
         let exchanges = recovered.store.list_exchange(&session)?;
         let [opening] = exchanges.as_slice() else {
             anyhow::bail!("recovery must keep exactly one exchange for the opening");
@@ -2676,8 +2693,12 @@ mod tests {
                 turn_id: address.turn_id.clone(),
                 event: TurnEvent::Started(TurnStarted::new(20)),
             };
-            let start = crate::exchange::fixture::start(&mut original, &address.scope.clone().into(), &started)?
-                .context("check owner has no native start")?;
+            let start = crate::exchange::fixture::start(
+                &mut original,
+                &address.scope.clone().into(),
+                &started,
+            )?
+            .context("check owner has no native start")?;
             assert!(
                 broker
                     .store

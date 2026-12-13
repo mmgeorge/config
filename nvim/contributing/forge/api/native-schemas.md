@@ -7,7 +7,7 @@ These declarations specify the field names and types accepted by the native deco
 Opaque ID types serialize as strings, revision and sequence types as integers, collections as JSON arrays or objects, and `PathBuf` as a path string. Paths are interpreted by the owning local service. Resource identity, freshness, and authorization checks follow decoding and remain part of the method contract.
 
 The [local text-service contract](text.md) defines `text.initialize` and `text.correct`.
-Their authoritative Serde definitions are in [forge-text/contract.rs](../../../rust/forge/crates/forge-text/src/contract.rs).
+Their authoritative Serde definitions are in [forge-spelling/contract.rs](../../../rust/forge/crates/forge-spelling/src/contract.rs).
 Text ranges use UTF-8 bytes, and correction results use the `decision` tag with
 `unchanged` and `replace` variants.
 
@@ -44,7 +44,7 @@ and visibility scope, even when a raw hunk also contains excluded private edits.
 Saved timeline comparisons use captured sources. Missing or inconsistent captured
 evidence produces an explicit raw fallback without reading current worktree bytes.
 
-Source: [forge-diff view state](../../../rust/forge/crates/forge-diff/src/view.rs).
+Source: [forge-diff-view state](../../../rust/forge/crates/forge-diff-view/src/view.rs).
 
 Diff blocks can carry optional `source_anchor` metadata with an opaque `owner`
 scope identifying its owner and exact source pair, with nullable `before` and
@@ -223,7 +223,7 @@ Decoder source: [nvim/rust/forge/src/router.rs](../../../rust/forge/src/router.r
 struct ReviewSectionParams {
     document: DocumentId,
     directory: PathBuf,
-    section: forge_review::service::ReviewSectionKind,
+    section: forge_github_review::service::ReviewSectionKind,
     cursor: Option<String>,
 }
 ```
@@ -347,7 +347,7 @@ Decoder source: [nvim/rust/forge/src/router.rs](../../../rust/forge/src/router.r
 struct ReviewSetViewedParams {
     document: DocumentId,
     #[serde(flatten)]
-    selection: forge_review::service::ReviewSelection,
+    selection: forge_github_review::service::ReviewSelection,
     viewed: bool,
 }
 ```
@@ -403,8 +403,8 @@ Decoder source: [nvim/rust/forge/src/router.rs](../../../rust/forge/src/router.r
 #[serde(deny_unknown_fields)]
 struct ReviewBatchSubmitParams {
     document: DocumentId,
-    verdict: forge_review::review::ReviewVerdict,
-    revision: forge_review::review::ReviewDraftRevision,
+    verdict: forge_github_review::review::ReviewVerdict,
+    revision: forge_github_review::review::ReviewDraftRevision,
     summary: String,
 }
 ```
@@ -418,8 +418,8 @@ Decoder source: [nvim/rust/forge/src/router.rs](../../../rust/forge/src/router.r
 #[serde(deny_unknown_fields)]
 struct ReviewDraftApplyParams {
     document: DocumentId,
-    revision: forge_review::review::ReviewDraftRevision,
-    draft: forge_review::review::ReviewDraftOperation,
+    revision: forge_github_review::review::ReviewDraftRevision,
+    draft: forge_github_review::review::ReviewDraftOperation,
 }
 ```
 
@@ -447,7 +447,7 @@ Decoder source: [nvim/rust/forge/src/router.rs](../../../rust/forge/src/router.r
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StatusNavigationParams {
-    input: forge_status::StatusInput,
+    input: forge_git_status::StatusInput,
     forward: bool,
 }
 ```
@@ -517,19 +517,19 @@ enum StatusRequest {
         document: DocumentId,
     },
     Demand {
-        input: forge_status::StatusInput,
+        input: forge_git_status::StatusInput,
     },
     OpenTarget {
-        input: forge_status::StatusInput,
+        input: forge_git_status::StatusInput,
     },
     RevealLine {
-        input: forge_status::StatusInput,
+        input: forge_git_status::StatusInput,
         filename: PathBuf,
         line: usize,
     },
     Input {
-        input: forge_status::StatusInput,
-        selection: Option<forge_status::StatusSelection>,
+        input: forge_git_status::StatusInput,
+        selection: Option<forge_git_status::StatusSelection>,
     },
     CloseView {
         document: DocumentId,
@@ -580,10 +580,10 @@ Decoder source: [nvim/rust/forge/src/router.rs](../../../rust/forge/src/router.r
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum StatusContextRequest {
     Action {
-        input: forge_status::StatusInput,
+        input: forge_git_status::StatusInput,
     },
     Issues {
-        input: forge_status::StatusInput,
+        input: forge_git_status::StatusInput,
         text: String,
     },
     CommitMessage {
@@ -765,7 +765,7 @@ pub struct InitializeRequest {
 
 ## TextGenerationConfig
 
-Decoder source: [nvim/rust/forge/crates/forge-harness/src/service.rs](../../../rust/forge/crates/forge-harness/src/service.rs).
+Decoder source: [nvim/rust/forge/crates/forge-harness/src/generation/config.rs](../../../rust/forge/crates/forge-harness/src/generation/config.rs).
 
 ```rust
 /// Defines provider settings for one-shot generation without a conversation lease.

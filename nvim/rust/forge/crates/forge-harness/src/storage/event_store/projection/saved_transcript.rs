@@ -8,14 +8,19 @@ use forge_buffer::{
     patch::BufferSnapshot,
     width::WidthProfile,
 };
-use rusqlite::{Connection, OptionalExtension};
+use forge_harness_storage::projection as persisted;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::buffer::{projection::{HeadingDisplay, ProjectedEntry}, sections, session::preview_snapshot};
+use crate::buffer::{projection::ProjectedEntry, sections, session::preview_snapshot};
 use crate::storage::SqliteStore;
+use forge_transcript::heading::HeadingDisplay;
 
-use super::super::{activity, check::record as check, exchange::ExchangeOwner, notice, question::display as question};
+use super::super::{
+    activity, check::record as check, exchange::ExchangeOwner, notice,
+    question::display as question,
+};
 use super::{Body, DocumentBodyPage, HistoryView, display};
 
 /// One block's saved continuation or expandable section in a transcript snapshot.
@@ -30,7 +35,11 @@ pub(crate) struct SavedTranscriptTarget {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum DetailAddress {
-    Section { owner: EntryOwner, fold_id: FoldId, thought_child: bool },
+    Section {
+        owner: EntryOwner,
+        fold_id: FoldId,
+        thought_child: bool,
+    },
     Body {
         owner: EntryOwner,
         next_offset: usize,
@@ -73,26 +82,41 @@ impl SqliteStore {
         focus: Option<(&str, &str)>,
     ) -> Result<(BufferSnapshot, Vec<SavedTranscriptTarget>, Option<BlockId>)> {
         self.read_snapshot(|| {
-            let page = self.collapsed_document(session_id, width, heading_display, HistoryView::Recorded)?;
+            let page =
+                self.collapsed_document(session_id, width, heading_display, HistoryView::Recorded)?;
             let mut target = Vec::new();
             for entry in &page.entries {
                 target.extend(entry_targets(&self.connection, session_id, entry, None)?);
             }
             let focused = focus.and_then(|(exchange, stream)| {
                 page.entries.iter().find_map(|entry| {
-                    entry.entry.block.iter().find(|block| {
-                        block.metadata.transcript_exchange.as_deref() == Some(exchange)
-                            && entry.text_body.get(&block.id).is_some_and(|body| body.stream_id == stream)
-                    }).map(|block| block.id.clone())
+                    entry
+                        .entry
+                        .block
+                        .iter()
+                        .find(|block| {
+                            block.metadata.transcript_exchange.as_deref() == Some(exchange)
+                                && entry
+                                    .text_body
+                                    .get(&block.id)
+                                    .is_some_and(|body| body.stream_id == stream)
+                        })
+                        .map(|block| block.id.clone())
                 })
             });
             let mut snapshot = preview_snapshot(session_id, page.entries)?;
             retain_visible_targets(&snapshot.block, &mut target);
             keep_available_sections(&mut snapshot.block, &target, None);
             let focused = focused.filter(|id| {
-                snapshot.block.iter().any(|block| &block.id == id && block.text.row_count() > 0)
+                snapshot
+                    .block
+                    .iter()
+                    .any(|block| &block.id == id && block.text.row_count() > 0)
             });
-            anyhow::ensure!(focus.is_none() || focused.is_some(), "discussion message is no longer visible in the fork's saved timeline");
+            anyhow::ensure!(
+                focus.is_none() || focused.is_some(),
+                "discussion message is no longer visible in the fork's saved timeline"
+            );
             Ok((snapshot, target, focused))
         })
     }
@@ -105,9 +129,16 @@ impl SqliteStore {
         heading_display: HeadingDisplay,
         target: SavedTranscriptTarget,
     ) -> Result<SavedTranscriptDetail> {
-        self.read_snapshot(|| self.read_saved_transcript_detail(
-            display::DisplayView { session_id, width, heading_display }, target,
-        ))
+        self.read_snapshot(|| {
+            self.read_saved_transcript_detail(
+                display::DisplayView {
+                    session_id,
+                    width,
+                    heading_display,
+                },
+                target,
+            )
+        })
     }
 
     fn read_saved_transcript_detail(
@@ -115,12 +146,33 @@ impl SqliteStore {
         view: display::DisplayView<'_>,
         detail: SavedTranscriptTarget,
     ) -> Result<SavedTranscriptDetail> {
-        let SavedTranscriptTarget { block_id, version, address } = detail;
+        let SavedTranscriptTarget {
+            block_id,
+            version,
+            address,
+        } = detail;
         let (owner, fold, page, thought_child) = match &address {
-            DetailAddress::Section { owner, fold_id, thought_child } => (owner, Some(fold_id), None, *thought_child),
-            DetailAddress::Body { owner, next_offset, prefix, thought_child } => {
-                anyhow::ensure!(prefix.len() == *next_offset, "saved body offset differs from its prefix");
-                (owner, None, Some((*next_offset, prefix.as_str())), *thought_child)
+            DetailAddress::Section {
+                owner,
+                fold_id,
+                thought_child,
+            } => (owner, Some(fold_id), None, *thought_child),
+            DetailAddress::Body {
+                owner,
+                next_offset,
+                prefix,
+                thought_child,
+            } => {
+                anyhow::ensure!(
+                    prefix.len() == *next_offset,
+                    "saved body offset differs from its prefix"
+                );
+                (
+                    owner,
+                    None,
+                    Some((*next_offset, prefix.as_str())),
+                    *thought_child,
+                )
             }
         };
         let mut folds = HashSet::new();
@@ -136,12 +188,21 @@ impl SqliteStore {
         let Some(mut entry) = self.saved_target_entry(view, owner, &block_id, &folds)? else {
             return Ok(SavedTranscriptDetail::Missing { block_id });
         };
-        let Some(heading) = entry.entry.block.iter().position(|block| block.id == block_id) else {
+        let Some(heading) = entry
+            .entry
+            .block
+            .iter()
+            .position(|block| block.id == block_id)
+        else {
             return Ok(SavedTranscriptDetail::Missing { block_id });
         };
         let selected = &entry.entry.block[heading];
         if let Some(fold) = fold
-            && !selected.metadata.fold.iter().any(|candidate| &candidate.id == fold)
+            && !selected
+                .metadata
+                .fold
+                .iter()
+                .any(|candidate| &candidate.id == fold)
         {
             return Ok(SavedTranscriptDetail::Missing { block_id });
         }
@@ -149,7 +210,13 @@ impl SqliteStore {
         let Some(current) = (if let Some(body) = text.filter(|_| page.is_some()) {
             Some(text_version(body)?)
         } else {
-            section_version(&self.connection, view.session_id, owner, &entry.entry.block, heading)?
+            section_version(
+                &self.connection,
+                view.session_id,
+                owner,
+                &entry.entry.block,
+                heading,
+            )?
         }) else {
             return Ok(SavedTranscriptDetail::Missing { block_id });
         };
@@ -167,7 +234,9 @@ impl SqliteStore {
             }
             let text = text.load_next(&self.connection, offset, prefix)?;
             crate::buffer::session::saved_text_page(
-                &mut entry.entry.block[heading], &text, view.width,
+                &mut entry.entry.block[heading],
+                &text,
+                view.width,
             )?;
             if let Some(node) = &entry.entry.block[heading].metadata.node {
                 intent.insert(node.id.0.clone(), true);
@@ -175,21 +244,35 @@ impl SqliteStore {
             if text.has_more() {
                 continuation = Some(text.text()?.to_owned());
             }
-        } else if selected.metadata.fold.iter().any(|fold| {
-            fold.end.block.0 == format!("{}:summary", block_id.0)
-        }) {
+        } else if selected
+            .metadata
+            .fold
+            .iter()
+            .any(|fold| fold.end.block.0 == format!("{}:summary", block_id.0))
+        {
             let (offset, prefix) = page.unwrap_or((0, ""));
             let Some(page) = display::body_page(
-                &self.connection, &self.objects, view.session_id, &block_id,
-                offset, sections::PAGE_BYTES,
-            )? else {
+                &self.connection,
+                &self.objects,
+                view.session_id,
+                &block_id,
+                offset,
+                sections::PAGE_BYTES,
+            )?
+            else {
                 return Ok(SavedTranscriptDetail::Missing { block_id });
             };
             let next = page.next_offset;
             let mut bytes = prefix.as_bytes().to_vec();
             bytes.extend(page.bytes);
             let text = DocumentBodyPage::visible_text(&bytes, next.is_some())?;
-            crate::buffer::session::saved_summary_page(&mut entry.entry.block, heading, text, next.is_some(), view.width)?;
+            crate::buffer::session::saved_summary_page(
+                &mut entry.entry.block,
+                heading,
+                text,
+                next.is_some(),
+                view.width,
+            )?;
             intent.insert(block_id.0.clone(), true);
             if next.is_some() {
                 continuation = Some(text.to_owned());
@@ -210,7 +293,10 @@ impl SqliteStore {
         let Some(start) = block.iter().position(|block| block.id == block_id) else {
             return Ok(SavedTranscriptDetail::Missing { block_id });
         };
-        let end = block[start].metadata.fold.first()
+        let end = block[start]
+            .metadata
+            .fold
+            .first()
             .and_then(|fold| block.iter().position(|block| block.id == fold.end.block))
             .unwrap_or(start);
         block = block.drain(start..=end.max(start)).collect();
@@ -229,7 +315,11 @@ impl SqliteStore {
             });
         }
         keep_available_sections(&mut block, &target, Some(&block_id));
-        Ok(SavedTranscriptDetail::Ok { block_id, block, target })
+        Ok(SavedTranscriptDetail::Ok {
+            block_id,
+            block,
+            target,
+        })
     }
 
     fn saved_target_entry(
@@ -242,10 +332,20 @@ impl SqliteStore {
         let connection = &self.connection;
         match owner {
             EntryOwner::Exchange(exchange) => {
-                let Ok(exchange) = exchange.parse() else { return Ok(None) };
+                let Ok(exchange) = exchange.parse() else {
+                    return Ok(None);
+                };
                 display::expanded_saved_exchange(
-                    display::DisplayReader { connection, objects: &self.objects, root: &self.data_root },
-                    view, exchange, folds, None, Some(block_id),
+                    display::DisplayReader {
+                        connection,
+                        objects: &self.objects,
+                        root: &self.data_root,
+                    },
+                    view,
+                    exchange,
+                    folds,
+                    None,
+                    Some(block_id),
                 )
             }
             EntryOwner::Notice(id) => {
@@ -259,22 +359,21 @@ impl SqliteStore {
                 if notice.exchange_id.is_some() {
                     return Ok(None);
                 }
-                let renderer = crate::buffer::transcript::TranscriptRenderer::new(view.width)?;
-                display::render_notice(view.width, &renderer, view.session_id, None, &notice).map(Some)
+                let renderer = forge_transcript::transcript::TranscriptRenderer::new(view.width)?;
+                display::render_notice(view.width, &renderer, view.session_id, None, &notice)
+                    .map(Some)
             }
             EntryOwner::Compaction(id) => {
                 let Ok(id) = id.parse() else { return Ok(None) };
                 if block_id.0 != format!("compaction:{id}") {
                     return Ok(None);
                 }
-                let standalone = connection.query_row(
-                    "SELECT exchange_id IS NULL FROM compaction WHERE id = ?1 AND session_id = ?2",
-                    rusqlite::params![id, view.session_id], |row| row.get::<_, bool>(0),
-                ).optional()?;
-                if standalone != Some(true) {
+                if !persisted::standalone_compaction(connection, view.session_id, id)? {
                     return Ok(None);
                 }
-                let Some(compaction) = activity::visible_local_compaction_by_id(connection, view.session_id, id)? else {
+                let Some(compaction) =
+                    activity::visible_local_compaction_by_id(connection, view.session_id, id)?
+                else {
                     return Ok(None);
                 };
                 display::activity_render::render_compaction(view.width, None, id, &compaction)
@@ -303,10 +402,17 @@ fn entry_targets(
         } else {
             continue;
         };
-        let thought_child = block.metadata.node.as_ref()
+        let thought_child = block
+            .metadata
+            .node
+            .as_ref()
             .and_then(|node| node.parent.as_ref())
             .is_some_and(|parent| parent.0.ends_with(":exchange"));
-        if let Some(body) = entry.text_body.get(&block.id).filter(|body| body.byte_end > 0) {
+        if let Some(body) = entry
+            .text_body
+            .get(&block.id)
+            .filter(|body| body.byte_end > 0)
+        {
             let prefix = if body.has_more() {
                 body.text()?.to_owned()
             } else {
@@ -323,12 +429,17 @@ fn entry_targets(
                 },
             });
         } else if let Some(fold) = block.metadata.fold.first()
-            && let Some(version) = section_version(connection, session_id, &owner, &entry.entry.block, index)?
+            && let Some(version) =
+                section_version(connection, session_id, &owner, &entry.entry.block, index)?
         {
             target.push(SavedTranscriptTarget {
                 block_id: block.id.clone(),
                 version,
-                address: DetailAddress::Section { owner, fold_id: fold.id.clone(), thought_child },
+                address: DetailAddress::Section {
+                    owner,
+                    fold_id: fold.id.clone(),
+                    thought_child,
+                },
             });
         }
     }
@@ -358,12 +469,17 @@ fn section_version(
         };
         return notice.map(|notice| fingerprint(&notice)).transpose();
     }
-    if let Some(id) = key.strip_prefix("compaction:").and_then(|id| id.parse().ok()) {
+    if let Some(id) = key
+        .strip_prefix("compaction:")
+        .and_then(|id| id.parse().ok())
+    {
         let compaction = match exchange_id {
             Some(exchange_id) => display::exchange_compaction(connection, exchange_id, id)?,
             None => activity::visible_local_compaction_by_id(connection, session_id, id)?,
         };
-        return compaction.map(|compaction| fingerprint(&compaction)).transpose();
+        return compaction
+            .map(|compaction| fingerprint(&compaction))
+            .transpose();
     }
     let (EntryOwner::Exchange(exchange), Some(exchange_id)) = (owner, exchange_id) else {
         return Ok(None);
@@ -373,7 +489,10 @@ fn section_version(
         let mut inherited_tools = None;
         let mut tools = Vec::new();
         for member in &blocks[index + 1..] {
-            if let Some(id) = member.id.0.strip_prefix("display:indexed:")
+            if let Some(id) = member
+                .id
+                .0
+                .strip_prefix("display:indexed:")
                 .and_then(|id| id.strip_suffix(":tool"))
                 .and_then(|id| id.parse().ok())
             {
@@ -407,44 +526,51 @@ fn section_version(
         }
         return fingerprint(&tools).map(Some);
     }
-    match key.strip_prefix(exchange).and_then(|key| key.strip_prefix(':')) {
+    match key
+        .strip_prefix(exchange)
+        .and_then(|key| key.strip_prefix(':'))
+    {
         Some("summary") => {
             let activity = activity::exchange(connection, exchange_id)?;
             let mut questions = question::list(connection, &[exchange_id])?;
             questions.retain(|question| question.exchange_id == exchange_id);
             let mut notices = notice::current_for_exchanges(connection, &[exchange_id])?;
-            notices.retain(|notice| matches!(notice.kind,
-                notice::NoticeKind::Status(notice::StatusNotice::ApprovalTimeout)));
+            notices.retain(|notice| {
+                matches!(
+                    notice.kind,
+                    notice::NoticeKind::Status(notice::StatusNotice::ApprovalTimeout)
+                )
+            });
             return fingerprint(&(activity, questions, notices)).map(Some);
         }
         Some("agents") => {
             return fingerprint(&display::saved_agents(connection, exchange_id)?).map(Some);
         }
         Some("results:checks") => {
-            let source_session_id: String = connection.query_row(
-                "SELECT session_id FROM exchange WHERE id = ?1",
-                [exchange_id],
-                |row| row.get(0),
+            let source_session_id = persisted::source_session(connection, exchange_id)?;
+            let runs = check::runs_in_order(
+                connection,
+                ExchangeOwner {
+                    session_id: &source_session_id,
+                    exchange_id: exchange,
+                },
             )?;
-            let runs = check::runs_in_order(connection, ExchangeOwner {
-                session_id: &source_session_id,
-                exchange_id: exchange,
-            })?;
             return fingerprint(&runs).map(Some);
         }
         Some("start" | "origin" | "prompt") => {
-            let source: Option<(Option<String>, Option<i64>)> = connection.query_row(
-                "SELECT opening_stream_id, opening_text_end_byte FROM exchange WHERE id = ?1",
-                [exchange_id], |row| Ok((row.get(0)?, row.get(1)?)),
-            ).optional()?;
+            let source = persisted::opening_version(connection, exchange_id)?;
             let questions = question::list(connection, &[exchange_id])?;
             return fingerprint(&(source, questions)).map(Some);
         }
         Some(suffix) if suffix.starts_with("question-set:") => {
             let set_id = suffix.trim_start_matches("question-set:");
-            let questions: Vec<_> = question::list(connection, &[exchange_id])?.into_iter()
-                .filter(|question| question.question_set_id == set_id).collect();
-            let detail = questions.iter().map(|question| question::detail_version(connection, question))
+            let questions: Vec<_> = question::list(connection, &[exchange_id])?
+                .into_iter()
+                .filter(|question| question.question_set_id == set_id)
+                .collect();
+            let detail = questions
+                .iter()
+                .map(|question| question::detail_version(connection, question))
                 .collect::<Result<Vec<_>>>()?;
             return fingerprint(&(questions, detail)).map(Some);
         }
@@ -454,7 +580,12 @@ fn section_version(
 }
 
 fn text_version(body: &super::DocumentTextBody) -> Result<String> {
-    fingerprint(&(&body.stream_id, body.byte_end, body.role, &body.access_label))
+    fingerprint(&(
+        &body.stream_id,
+        body.byte_end,
+        body.role,
+        &body.access_label,
+    ))
 }
 
 fn fingerprint(value: &impl Serialize) -> Result<String> {
@@ -483,8 +614,17 @@ fn retain_visible_targets(block: &[BufferBlock], target: &mut Vec<SavedTranscrip
         let Some(block) = visible.get(&target.block_id) else {
             return false;
         };
-        if let DetailAddress::Body { next_offset, prefix, .. } = &mut target.address {
-            let full = block.metadata.node.as_ref().is_none_or(|node| node.display == NodeDisplay::Full);
+        if let DetailAddress::Body {
+            next_offset,
+            prefix,
+            ..
+        } = &mut target.address
+        {
+            let full = block
+                .metadata
+                .node
+                .as_ref()
+                .is_none_or(|node| node.display == NodeDisplay::Full);
             if !full {
                 *next_offset = 0;
                 prefix.clear();
@@ -504,7 +644,11 @@ impl super::DocumentTextBody {
         // The previous reply retained the prefix in the view. Fetch only the next range
         // and render with that prefix so Markdown can cross page boundaries.
         let mut bytes = prefix.as_bytes().to_vec();
-        bytes.extend(source.read(connection, offset, sections::PAGE_BYTES)?.content);
+        bytes.extend(
+            source
+                .read(connection, offset, sections::PAGE_BYTES)?
+                .content,
+        );
         Ok(Self {
             stream_id: self.stream_id.clone(),
             byte_end: self.byte_end,

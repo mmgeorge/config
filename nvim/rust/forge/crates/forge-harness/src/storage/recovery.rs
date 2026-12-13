@@ -1,31 +1,6 @@
 use super::SqliteStore;
-use crate::exchange::ExchangeOutcome;
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
-
-/// Pin the intended terminal outcome before capturing workspace evidence.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct ExchangeCloseIntent {
-    /// Outcome that the closing checkpoint and summary will commit with.
-    pub(crate) outcome: ExchangeOutcome,
-    /// Time of the terminal decision, independent of checkpoint capture latency.
-    pub(crate) occurred_at_ms: i64,
-}
-
-impl ExchangeCloseIntent {
-    /// Preserve the intended outcome when projecting or settling a detached exchange.
-    pub(in crate::storage) fn detached_outcome(
-        saved: Option<Self>,
-        stopped: bool,
-    ) -> ExchangeOutcome {
-        let detached = if stopped {
-            ExchangeOutcome::Cancelled
-        } else {
-            ExchangeOutcome::Interrupted
-        };
-        saved.map_or(detached, |intent| intent.outcome)
-    }
-}
+pub(crate) use forge_harness_storage::exchange::lifecycle::ExchangeCloseIntent;
 
 impl SqliteStore {
     /// Settle execution that has no runtime owner before publishing a restored session.

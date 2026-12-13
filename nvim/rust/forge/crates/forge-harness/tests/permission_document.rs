@@ -8,36 +8,35 @@ fn broker_fixture() -> (tempfile::TempDir, HarnessBroker) {
     let temporary = tempfile::tempdir().unwrap();
     let workspace = temporary.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::write(
-        workspace.join(".forge.json"),
-        json!({"checks":{}}).to_string(),
-    )
-    .unwrap();
-    forge_git::test_support::init_repository(&workspace);
-    let broker = HarnessBroker::initialize(InitializeRequest {
-        background: false,
-        provider_launch_by_provider: Default::default(),
-        config_dir: None,
-        data_root: temporary.path().join("data").to_string_lossy().into_owned(),
-        permission_file: Some(
-            temporary
-                .path()
-                .join("permissions.json")
-                .to_string_lossy()
-                .into_owned(),
-        ),
-        workspace: workspace.to_string_lossy().into_owned(),
-        client_id: "permission-test".into(),
-        provider: ProviderLaunch {
-            kind: forge_providers::registry::nonselectable_id().expect("registry fixture"),
-            command: vec!["mock".into()],
+    let broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        InitializeRequest {
+            background: false,
+            provider_launch_by_provider: Default::default(),
+            config_dir: None,
+            data_root: temporary.path().join("data").to_string_lossy().into_owned(),
+            permission_file: Some(
+                temporary
+                    .path()
+                    .join("permissions.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            workspace: workspace.to_string_lossy().into_owned(),
+            client_id: "permission-test".into(),
+            provider: ProviderLaunch {
+                kind: forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .expect("registry fixture"),
+                command: vec!["mock".into()],
+            },
+            model: "mock".into(),
+            effort: "low".into(),
+            session_id: None,
+            new_session_name: None,
+            goal_max_turns: 20,
         },
-        model: "mock".into(),
-        effort: "low".into(),
-        session_id: None,
-        new_session_name: None,
-        goal_max_turns: 20,
-    })
+    )
     .unwrap();
     (temporary, broker)
 }

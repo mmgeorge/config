@@ -1,5 +1,6 @@
 //! Advance the session's exchange owner through update steps: intake, admission, effects, and wakes.
 
+use crate::input::InputDeliveryPolicy;
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
@@ -24,7 +25,6 @@ use super::input_delivery::{
     InputDeliveryEvent, InputDeliveryOffer, InputDeliveryProgress, InputDeliveryRun,
     InputForegroundSource, RetainedInput, SteeringDeliveryOffer, SteeringDispatchTarget,
 };
-use crate::input::{InputOfferError, InputReadiness};
 #[cfg(test)]
 use super::input_receipts::InputReceiptError;
 use super::input_receipts::{InputReceiptFact, InputReceiptWake, InputReceipts};
@@ -39,7 +39,8 @@ use crate::broker::{
     DispatchResult, ForegroundAction, ForegroundJob, ForegroundSignal, HarnessBroker,
     TurnTransaction,
 };
-use crate::trace::TraceStore;
+use crate::input::{InputOfferError, InputReadiness};
+use forge_trace::TraceStore;
 
 mod admission;
 mod check_admission;
@@ -904,6 +905,10 @@ type InternalCompletion = Option<
     Result<(uuid::Uuid, Result<(), super::publication::PublicationError>), tokio::task::JoinError>,
 >;
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Each driver step consumes a single wake directly from the select loop without allocating another envelope."
+)]
 enum DriverWake {
     PublicationStoreRetry,
     /// A write-behind save failed in this state root; the next step checks this session.
@@ -2590,9 +2595,7 @@ fn notify(
         .as_ref()
         .is_ok_and(|result| result.response.error().is_none());
     let observed = match completion {
-        ForegroundCompletion::Caller(reply) => {
-            reply.send(outcome).is_ok()
-        }
+        ForegroundCompletion::Caller(reply) => reply.send(outcome).is_ok(),
         ForegroundCompletion::Retained {
             publications,
             messages,
@@ -2627,7 +2630,7 @@ fn notify(
 fn record_owner_core(
     queue: &mut super::queue::CommandQueue,
     record: super::core_log::CoreRecord,
-    trace: &crate::trace::TraceStore,
+    trace: &forge_trace::TraceStore,
     session: &str,
     step: u64,
 ) -> Result<(), TransitionFailure> {
@@ -2651,9 +2654,21 @@ mod tests {
     fn provider_error_message_configuration_deferral() {
         for message in [None, Some("busy child")] {
             for (operation, disposition, defer) in [
-                (ProviderOperation::ThreadConfigure, FailureDisposition::Unchanged, true),
-                (ProviderOperation::ThreadConfigure, FailureDisposition::Invalidated, false),
-                (ProviderOperation::ThreadOpen, FailureDisposition::Unchanged, false),
+                (
+                    ProviderOperation::ThreadConfigure,
+                    FailureDisposition::Unchanged,
+                    true,
+                ),
+                (
+                    ProviderOperation::ThreadConfigure,
+                    FailureDisposition::Invalidated,
+                    false,
+                ),
+                (
+                    ProviderOperation::ThreadOpen,
+                    FailureDisposition::Unchanged,
+                    false,
+                ),
             ] {
                 let error = ProviderError::from_failure(
                     ProviderFailure::new(operation, ProviderFailureKind::ExecutionActive)

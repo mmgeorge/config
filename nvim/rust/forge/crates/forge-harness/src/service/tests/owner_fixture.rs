@@ -1,4 +1,4 @@
-use super::super::{HarnessService, SessionController};
+use super::super::{SessionController, SessionFixture};
 use super::bootstrap::{initialize, service};
 use crate::storage::SqliteStore;
 use anyhow::{Context, Result};
@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 /// Keep real owner admission and held generic provider work under deterministic test control.
 pub(super) struct OwnerTransitionFixture {
-    pub(super) service: HarnessService,
+    pub(super) service: SessionFixture,
     pub(super) controller: Arc<SessionController>,
     pub(super) session: String,
     pub(super) provider: Arc<crate::provider::Provider>,
@@ -33,7 +33,7 @@ pub(super) async fn owner_transition_fixture() -> Result<OwnerTransitionFixture>
     let controller = registry.resolve(&session).await?;
     controller
         .trace
-        .configure_default(crate::trace::LogLevel::Trace)?;
+        .configure_default(forge_trace::LogLevel::Trace)?;
     controller.task_controller.change(
         &mut SqliteStore::open(&controller.data_root)?,
         None,

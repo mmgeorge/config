@@ -18,10 +18,6 @@ use anyhow::Result;
 use serde::Deserialize;
 
 use super::SqliteStore;
-use super::event_store::{
-    admission::{read_id, row_id},
-    state_code::StateCode,
-};
 use crate::exchange::ExchangeState;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -943,38 +939,13 @@ impl SqliteStore {
         {
             return Ok(Some(true));
         }
-        let active: bool = self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM exchange WHERE session_id = ?1 AND id = ?2
-                    AND state IN (?3, ?4, ?5) AND history_disposition = 0
-                    AND retracted_at_ms IS NULL)",
-            rusqlite::params![
-                session_id,
-                row_id(id)?,
-                StateCode(ExchangeState::Queued),
-                StateCode(ExchangeState::Running),
-                StateCode(ExchangeState::Finalizing)
-            ],
-            |row| row.get(0),
-        )?;
+        let active = forge_harness_storage::exchange::active(&self.connection, session_id, id)?;
         Ok(active.then_some(false))
     }
 
     fn admission_exchange_ids(&self, session_id: &str) -> Result<HashMap<String, bool>> {
-        let mut statement = self.connection.prepare(
-            "SELECT id FROM exchange WHERE session_id = ?1 AND state IN (?2, ?3, ?4)
-               AND history_disposition = 0 AND retracted_at_ms IS NULL",
-        )?;
-        let mut owned = statement
-            .query_map(
-                rusqlite::params![
-                    session_id,
-                    StateCode(ExchangeState::Queued),
-                    StateCode(ExchangeState::Running),
-                    StateCode(ExchangeState::Finalizing)
-                ],
-                |row| Ok((read_id(row, 0)?, false)),
-            )?
-            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        let mut owned =
+            forge_harness_storage::exchange::active_exchanges(&self.connection, session_id)?;
         for waiting in self.event_waiting_exchanges(session_id)? {
             owned.insert(waiting, true);
         }

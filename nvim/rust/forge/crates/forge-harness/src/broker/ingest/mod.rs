@@ -4,9 +4,9 @@ use super::*;
 use crate::exchange::{ExchangeChange, MessageAddress};
 use forge_provider_api::TurnEvent;
 
-pub(super) mod thread;
 mod child;
 mod root;
+pub(super) mod thread;
 mod turn;
 
 /// The only persistence decision that needs to distinguish a foreground start.
@@ -38,13 +38,26 @@ fn ingest(
 ) -> Result<ExchangeChange> {
     let now = context.observed_at_ms;
     let activity = context.activity_at;
-    let Some(address) = native_turn_address(observation).or_else(|| HarnessBroker::read_row_turn(observation)) else {
+    let Some(address) =
+        native_turn_address(observation).or_else(|| HarnessBroker::read_row_turn(observation))
+    else {
         return Ok(ExchangeChange::Unchanged);
     };
     let event = match observation {
-        HarnessEvent::Host { event: HostEvent::SkillRead { read, .. }, .. } => {
-            return target.apply_read(&address, crate::storage::ReadEvidence::Skills(read), now,
-                |record, start| context.store.save_addressed_read_rows(record, &address, start, now));
+        HarnessEvent::Host {
+            event: HostEvent::SkillRead { read, .. },
+            ..
+        } => {
+            return target.apply_read(
+                &address,
+                forge_exchange::ReadEvidence::Skills(read),
+                now,
+                |record, start| {
+                    context
+                        .store
+                        .save_addressed_read_rows(record, &address, start, now)
+                },
+            );
         }
         HarnessEvent::Host { .. } => return Ok(ExchangeChange::Unchanged),
         HarnessEvent::Native { event, .. } => event.as_ref(),
@@ -54,30 +67,45 @@ fn ingest(
             let store = context.store;
             if crate::exchange::tool_event(event) {
                 target.apply_tool(
-                    &crate::turn::ToolAddress { turn: address.clone(), item_id: item_id.clone() },
-                    event, now, |source, edit| store.save_tool(source, edit),
+                    &crate::turn::ToolAddress {
+                        turn: address.clone(),
+                        item_id: item_id.clone(),
+                    },
+                    event,
+                    now,
+                    |source, edit| store.save_tool(source, edit),
                 )?
             } else {
                 target.apply_message(
                     &MessageAddress::new(address.clone(), item_id.clone()),
-                    event, now, context.pending_checks,
+                    event,
+                    now,
+                    context.pending_checks,
                     |source, edit| store.save_message(source, edit),
                 )?
             }
         }
         ProviderEvent::Turn { event, .. } => turn::apply(&mut target, context, &address, event)?,
-        ProviderEvent::Provider { .. } | ProviderEvent::Thread { .. } | ProviderEvent::Agent { .. } => {
+        ProviderEvent::Provider { .. }
+        | ProviderEvent::Thread { .. }
+        | ProviderEvent::Agent { .. } => {
             return Ok(ExchangeChange::Unchanged);
         }
     };
-    if !matches!(change, ExchangeChange::Unchanged | ExchangeChange::Terminal(_)) {
+    if !matches!(
+        change,
+        ExchangeChange::Unchanged | ExchangeChange::Terminal(_)
+    ) {
         target.record_model_activity(&address, event, activity)?;
     }
     Ok(change)
 }
 
 impl HarnessBroker {
-    fn terminal_policy(&self, observation: &HarnessEvent) -> crate::exchange::TerminalCompactionPolicy {
+    fn terminal_policy(
+        &self,
+        observation: &HarnessEvent,
+    ) -> crate::exchange::TerminalCompactionPolicy {
         if self.capability.compaction.background {
             crate::exchange::TerminalCompactionPolicy::Preserve
         } else {

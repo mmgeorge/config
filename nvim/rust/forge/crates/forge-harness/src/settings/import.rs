@@ -669,9 +669,15 @@ mod test {
                 provider_session_id: None,
             };
             assert!(
-                SessionResources::load(root.path(), (&request).into(), provider, "test")?
-                    .launch
-                    .is_empty()
+                SessionResources::load(
+                    forge_provider_fixtures::catalog(),
+                    root.path(),
+                    (&request).into(),
+                    provider,
+                    "test"
+                )?
+                .launch
+                .is_empty()
             );
         }
         let mut desired = store.get(&workspace, "session", "fixture-gamma")?.desired;
@@ -685,8 +691,13 @@ mod test {
             approval_mode: crate::session::ApprovalMode::Ask,
             provider_session_id: None,
         };
-        let launched =
-            SessionResources::load(root.path(), (&request).into(), "fixture-delta", "test")?;
+        let launched = SessionResources::load(
+            forge_provider_fixtures::catalog(),
+            root.path(),
+            (&request).into(),
+            "fixture-delta",
+            "test",
+        )?;
         assert!(matches!(&launched.launch[0].transport,
             forge_provider_api::session::McpTransport::Stdio { environment, .. }
                 if environment.get("TOKEN").map(String::as_str) == Some("native-token-fixture")));

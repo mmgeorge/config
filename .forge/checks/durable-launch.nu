@@ -29,7 +29,7 @@ def main [--probe: path] {
   let compiled = ^rustc --edition 2024 ($repository | path join '.forge/checks/fixtures/process-collection.rs') -o $runner | complete
   assert equal $compiled.exit_code 0 $compiled.stderr
   let probe = $probe | default ($repository | path join 'nvim/rust/forge/target/debug/examples/process_collection.exe')
-  assert ($probe | path exists) 'Build forge-shell --example process_collection first'
+  assert ($probe | path exists) 'Build forge-process --example process_collection first'
   for stage in ['prepared' 'running'] {
     let identity = random uuid
     let owner = $scratch | path join $'($stage).owner'

@@ -5,7 +5,7 @@ use forge_provider_api::{DeliveryAttemptId, InvocationScope, SubmissionId};
 
 use crate::attachment::PromptDraft;
 use crate::provider::{
-    ScopeOwner, SessionId,
+    ScopeOwner,
     session_execution::AcceptedInputDelivery,
     submission::{SendAttemptState, Submission, SubmissionRecord, SubmissionStore},
 };
@@ -22,7 +22,7 @@ impl SqliteStore {
         root: &Path,
         receipt: &SubmissionId,
     ) -> Result<SubmissionRecord> {
-        let trace = Arc::new(crate::trace::TraceStore::open(root)?);
+        let trace = Arc::new(crate::trace::open(root)?);
         SubmissionStore::open(root, trace)?
             .submission(receipt.as_str())?
             .record()
@@ -71,7 +71,9 @@ impl SqliteStore {
                         "steering claim lost its prepared attempt before commit"
                     );
                     pending_messages::admit_view_input(
-                        transaction, &message.recipient_session_id, &message.id,
+                        transaction,
+                        &message.recipient_session_id,
+                        &message.id,
                     )?;
                     transaction.ensure_pending(message)
                 },
@@ -87,11 +89,10 @@ impl SqliteStore {
         workspace: &Path,
         draft: &PromptDraft,
     ) -> Result<()> {
-        let session_id = SessionId::from(session);
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        authored_prompt::insert(&transaction, &session_id, workspace, draft)?;
+        authored_prompt::insert(&transaction, session, workspace, draft)?;
         Ok(transaction.commit()?)
     }
 

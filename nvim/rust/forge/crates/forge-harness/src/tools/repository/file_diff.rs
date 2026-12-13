@@ -1,18 +1,5 @@
-use super::schema::input_schema as repository_input_schema;
-use crate::tools::ControlToolDefinition;
 use crate::tools::error::ToolContext;
-
-pub(super) const NAME: &str = "repository_file_diff";
-
-/// Describe the repository_file_diff tool and its accepted inputs.
-pub(super) fn definition() -> ControlToolDefinition {
-    ControlToolDefinition {
-        name: NAME,
-        description: "Inspect a changed file selected by exact path_hex from repository status. Inherits active \
-                interaction workspace and read policy. Returns bounded read-only staged or unstaged hunks.",
-        input_schema: repository_input_schema(true, true),
-    }
-}
+pub(super) use forge_tools::repository::FILE_DIFF as NAME;
 
 /// Execute repository_file_diff within the current turn authority.
 pub(super) async fn execute(

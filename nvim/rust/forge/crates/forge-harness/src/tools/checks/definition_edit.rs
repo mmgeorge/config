@@ -1,22 +1,5 @@
-use crate::tools::ControlToolDefinition;
 use crate::tools::error::ToolContext;
-
-pub(super) const NAME: &str = "check_definition_edit";
-
-/// Describe the check_definition_edit tool and its accepted inputs.
-pub(super) fn definition() -> ControlToolDefinition {
-    ControlToolDefinition {
-        name: NAME,
-        description: "Publish saved check definitions and managed helper changes when check editing is enabled. Read \
-                check_definition_list for expected_revision and check_definition_details for definitions to \
-                preserve, then supply the complete config list and optional captured helpers. Each definition \
-                declares exactly one command or builtin. Get the new revision, changed check/helper names, and \
-                checks_executed:false. Every submission requires review outside YOLO. Does not run commands or \
-                validate helper syntax. Use check_run separately for execution.",
-        input_schema: serde_json::to_value(schemars::schema_for!(crate::checks::ConfigureChecks))
-            .expect("check configuration schema is serializable"),
-    }
-}
+pub(super) use forge_tools::checks::DEFINITION_EDIT as NAME;
 
 /// Execute checks_definition_edit within the current turn authority.
 pub(super) async fn execute(

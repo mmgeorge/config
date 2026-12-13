@@ -1118,11 +1118,12 @@ impl SessionTaskController {
         let root = tempfile::tempdir().unwrap();
         let mut store = SqliteStore::open(root.path()).unwrap();
         let session: crate::session::HarnessSession = serde_json::from_value(serde_json::json!({
-            "id":"session", "primary_agent_id":crate::session::HarnessSession::primary_agent_id("session"),
+            "id":"session", "primary_agent_id":forge_thread_identity::primary_agent_id("session"),
             "name":"Test", "workspace":"workspace", "provider":"mock", "model":"mock",
             "effort":"", "approval_mode":"ask", "created_at_ms":0, "updated_at_ms":0,
             "provider_fork_state":{"state":"ready"}
-        })).unwrap();
+        }))
+        .unwrap();
         store.save_session(&session).unwrap();
         let controller =
             Arc::new(Self::new(store.session_admission(&session.id).unwrap()).unwrap());
@@ -2136,10 +2137,12 @@ impl SessionTaskController {
                             .review_questions()
                             .filter(|questions| questions.has_pending_decisions())
                     {
-                        return Err(crate::exchange::command::TaskCommandFailure::AwaitingAnswer {
-                            question_set: questions.question_set.id.clone(),
-                        }
-                        .into());
+                        return Err(
+                            crate::exchange::command::TaskCommandFailure::AwaitingAnswer {
+                                question_set: questions.question_set.id.clone(),
+                            }
+                            .into(),
+                        );
                     }
                     anyhow::bail!(
                         "the task is not paused, blocked, or failed, so there is nothing to resume"
@@ -2601,7 +2604,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
         let session: HarnessSession = serde_json::from_value(serde_json::json!({
-            "id":"session", "primary_agent_id":HarnessSession::primary_agent_id("session"),
+            "id":"session", "primary_agent_id":forge_thread_identity::primary_agent_id("session"),
             "name":"Test", "workspace":"workspace", "provider":"mock", "model":"mock",
             "effort":"", "approval_mode":"ask", "created_at_ms":0, "updated_at_ms":0,
             "provider_fork_state":{"state":"ready"}

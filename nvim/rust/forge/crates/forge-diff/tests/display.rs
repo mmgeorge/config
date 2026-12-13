@@ -1,10 +1,9 @@
-mod support;
-use support::retain;
+use forge_diff::test_support::retain;
 
 use forge_diff::cache::AnalysisHandle;
 use forge_diff::display::{ChunkLimits, DisplayCursor, DisplayRow, DisplayState};
 use forge_diff::raw::compute_hunks;
-use forge_diff::source::{Representation, SourcePair, SourceVersion};
+use forge_syntax::source::{Representation, SourcePair, SourceVersion};
 
 fn diff(old: &str, new: &str) -> AnalysisHandle {
     retain(compute_hunks(SourcePair {

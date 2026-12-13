@@ -34,7 +34,10 @@ impl RefreshState {
         }
     }
 
-    fn complete(&mut self, start: impl FnOnce() -> Read) -> Option<Result<Vec<Todo>, ProviderError>> {
+    fn complete(
+        &mut self,
+        start: impl FnOnce() -> Read,
+    ) -> Option<Result<Vec<Todo>, ProviderError>> {
         // A queued wake can outlive its turn. Only the original future owns the result.
         let result = match self {
             Self::Idle => return None,
@@ -81,7 +84,9 @@ impl TodoRefresh {
 
 impl Drop for TodoRefresh {
     fn drop(&mut self) {
-        if !self.todos.is_empty() && let Err(error) = self.publish(&[]) {
+        if !self.todos.is_empty()
+            && let Err(error) = self.publish(&[])
+        {
             tracing::warn!(%error, "failed to clear foreground todos");
         }
     }
@@ -93,10 +98,17 @@ pub(super) fn observe(
     transaction: &mut ForegroundTransaction,
     observation: &OwnerObservation,
 ) -> bool {
-    let OwnerObservation::Event(native @ HarnessEvent::Native { source, event, .. }) = observation else {
+    let OwnerObservation::Event(native @ HarnessEvent::Native { source, event, .. }) = observation
+    else {
         return false;
     };
-    if !matches!(event.as_ref(), ProviderEvent::Turn { event: TurnEvent::TodosChanged, .. }) {
+    if !matches!(
+        event.as_ref(),
+        ProviderEvent::Turn {
+            event: TurnEvent::TodosChanged,
+            ..
+        }
+    ) {
         return false;
     }
     let Some(turn) = native_turn_address(native) else {
@@ -106,7 +118,11 @@ pub(super) fn observe(
     if !current(transaction, &turn, binding, &broker.provider) {
         return true;
     }
-    if transaction.todos.as_ref().is_some_and(|refresh| refresh.turn != turn || &refresh.binding != binding) {
+    if transaction
+        .todos
+        .as_ref()
+        .is_some_and(|refresh| refresh.turn != turn || &refresh.binding != binding)
+    {
         transaction.todos = None;
     }
     let refresh = transaction.todos.get_or_insert_with(|| TodoRefresh {
@@ -116,7 +132,9 @@ pub(super) fn observe(
         todos: Vec::new(),
         presentation: broker.presentation.clone(),
     });
-    refresh.state.signal(|| start(&broker.provider, &refresh.turn, binding));
+    refresh
+        .state
+        .signal(|| start(&broker.provider, &refresh.turn, binding));
     true
 }
 
@@ -137,7 +155,10 @@ pub(super) fn complete(
     let Some(refresh) = transaction.todos.as_mut() else {
         return Ok(false);
     };
-    let Some(result) = refresh.state.complete(|| start(&broker.provider, &refresh.turn, &refresh.binding)) else {
+    let Some(result) = refresh
+        .state
+        .complete(|| start(&broker.provider, &refresh.turn, &refresh.binding))
+    else {
         return Ok(false);
     };
     refresh.apply(result)
@@ -146,7 +167,12 @@ pub(super) fn complete(
 /// Cancel an obsolete read and remove its rows at the same foreground transition.
 pub(super) fn retain_current(broker: &HarnessBroker, transaction: &mut ForegroundTransaction) {
     if transaction.todos.as_ref().is_some_and(|refresh| {
-        !current(transaction, &refresh.turn, &refresh.binding, &broker.provider)
+        !current(
+            transaction,
+            &refresh.turn,
+            &refresh.binding,
+            &broker.provider,
+        )
     }) {
         transaction.todos = None;
     }
@@ -164,10 +190,18 @@ fn current(
         && transaction.collection.is_none()
         && !transaction.failure_cleanup_active
         && transaction.finalization.is_none()
-        && !transaction.native.cancellation.requested.load(std::sync::atomic::Ordering::Acquire)
-        && transaction.state.interaction.record().turn.last().is_some_and(|active| {
-            active.provider() == turn && active.completed().is_none()
-        })
+        && !transaction
+            .native
+            .cancellation
+            .requested
+            .load(std::sync::atomic::Ordering::Acquire)
+        && transaction
+            .state
+            .interaction
+            .record()
+            .turn
+            .last()
+            .is_some_and(|active| active.provider() == turn && active.completed().is_none())
         && matches!(
             provider.binding_source_status(binding, &owner, Some(&turn.thread_id)),
             Ok(NativeBindingStatus::Active)
@@ -193,16 +227,27 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn failed_read_and_owner_retirement_remove_rows_and_cancel_unfinished_reads() -> Result<()> {
+    async fn failed_read_and_owner_retirement_remove_rows_and_cancel_unfinished_reads() -> Result<()>
+    {
         let presentation = Arc::new(Mutex::new(SessionPresentation::new("todos".into())));
         presentation.lock().unwrap().initialize(Vec::new())?;
-        let status = presentation.lock().unwrap().open(
-            DocumentId("todo-test".into()),
-            ViewId("todo-view".into()),
-            Default::default(),
-        )?.status.document;
+        let status = presentation
+            .lock()
+            .unwrap()
+            .open(
+                DocumentId("todo-test".into()),
+                ViewId("todo-view".into()),
+                Default::default(),
+            )?
+            .status
+            .document;
         let visible = || -> Result<bool> {
-            Ok(presentation.lock().unwrap().snapshot(&status)?.block.iter()
+            Ok(presentation
+                .lock()
+                .unwrap()
+                .snapshot(&status)?
+                .block
+                .iter()
                 .any(|block| block.id.0 == "harness:todos"))
         };
         let turn = crate::provider::test_support::address(&crate::provider::InvocationScope {
@@ -217,7 +262,10 @@ mod tests {
             todos: Vec::new(),
             presentation: presentation.clone(),
         };
-        let rows = vec![Todo { text: "Review".into(), status: TodoStatus::Pending }];
+        let rows = vec![Todo {
+            text: "Review".into(),
+            status: TodoStatus::Pending,
+        }];
         refresh.apply(Ok(rows.clone()))?;
         assert!(visible()?);
         refresh.apply(Err(ProviderError::Cancelled))?;
@@ -226,7 +274,9 @@ mod tests {
         refresh.apply(Ok(rows))?;
         assert!(visible()?);
         let (reply, response) = tokio::sync::oneshot::channel();
-        refresh.state.signal(|| Box::pin(async { response.await.unwrap() }));
+        refresh
+            .state
+            .signal(|| Box::pin(async { response.await.unwrap() }));
         assert!(futures_util::poll!(std::pin::pin!(refresh.state.read())).is_pending());
         drop(refresh);
         assert!(reply.send(Ok(Vec::new())).is_err());
@@ -241,10 +291,20 @@ mod tests {
         state.signal(|| panic!("started a concurrent read"));
         state.signal(|| panic!("started a third read"));
         state.read().await;
-        assert!(state.complete(|| Box::pin(async { Ok(Vec::new()) })).is_none());
+        assert!(
+            state
+                .complete(|| Box::pin(async { Ok(Vec::new()) }))
+                .is_none()
+        );
         assert!(state.complete(|| panic!("accepted a stale wake")).is_none());
         state.read().await;
-        assert!(state.complete(|| panic!("started a redundant read")).unwrap().unwrap().is_empty());
+        assert!(
+            state
+                .complete(|| panic!("started a redundant read"))
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
         assert!(futures_util::poll!(std::pin::pin!(state.read())).is_pending());
     }
 
@@ -253,21 +313,32 @@ mod tests {
         let workspace = super::super::test::repository();
         crate::checks::configure_fixture(workspace.path());
         let data = tempfile::tempdir()?;
-        let mut broker = HarnessBroker::initialize(serde_json::from_value(json!({
-            "workspace":workspace.path(), "data_root":data.path(), "client_id":"todo-test",
-            "provider":{"kind":"mock","command":["mock"]},
-        }))?)?;
+        let mut broker = HarnessBroker::initialize(
+            forge_provider_fixtures::catalog(),
+            serde_json::from_value(json!({
+                "workspace":workspace.path(), "data_root":data.path(), "client_id":"todo-test",
+                "provider":{"kind":"mock","command":["mock"]},
+            }))?,
+        )?;
         let session = broker.session.id.clone();
         let control = broker.provider.mock_response_control().unwrap();
         let presentation = broker.presentation.clone();
-        let status = presentation.lock().unwrap().open(
-            DocumentId("todo-test".into()),
-            ViewId("todo-view".into()),
-            Default::default(),
-        )?.status.document;
+        let status = presentation
+            .lock()
+            .unwrap()
+            .open(
+                DocumentId("todo-test".into()),
+                ViewId("todo-view".into()),
+                Default::default(),
+            )?
+            .status
+            .document;
         let current = || -> Result<Option<String>> {
             let snapshot = presentation.lock().unwrap().snapshot(&status)?;
-            Ok(snapshot.block.iter().find(|block| block.id.0 == "harness:todos")
+            Ok(snapshot
+                .block
+                .iter()
+                .find(|block| block.id.0 == "harness:todos")
                 .map(|block| block.text.rows().collect::<Vec<_>>().join("\n")))
         };
 
@@ -275,10 +346,13 @@ mod tests {
         let mut steps = Vec::new();
         for (index, text) in expected.into_iter().enumerate() {
             steps.push(TestPromptStep::Todos {
-                todos: text.into_iter().map(|text| Todo {
-                    text: text.into(),
-                    status: TodoStatus::Pending,
-                }).collect(),
+                todos: text
+                    .into_iter()
+                    .map(|text| Todo {
+                        text: text.into(),
+                        status: TodoStatus::Pending,
+                    })
+                    .collect(),
             });
             steps.push(TestPromptStep::Barrier {
                 id: TestHoldId::new(format!("todo-{index}"))?,
@@ -288,20 +362,27 @@ mod tests {
             content: TestMessageContent::Response,
             text: "Finished".into(),
         });
-        control.dispatch(&session, MockResponseCommand::Script {
-            script: TestPromptScript {
-                acceptance: Default::default(),
-                steps,
-                terminal: TestPromptTerminal::Completed,
-            },
-        }).await?;
+        control
+            .dispatch(
+                &session,
+                MockResponseCommand::Script {
+                    script: TestPromptScript {
+                        acceptance: Default::default(),
+                        steps,
+                        terminal: TestPromptTerminal::Completed,
+                    },
+                },
+            )
+            .await?;
 
         let prompt = broker.submit_prompt(json!({"text":"Show progress"}));
         tokio::pin!(prompt);
         let observe = async {
             for (index, text) in expected.into_iter().enumerate() {
                 let id = format!("todo-{index}");
-                control.dispatch(&session, MockResponseCommand::Wait { id: id.clone() }).await?;
+                control
+                    .dispatch(&session, MockResponseCommand::Wait { id: id.clone() })
+                    .await?;
                 loop {
                     let rows = current()?;
                     if rows.as_ref().map(|rows| rows.lines().count()) == text.map(|_| 2)
@@ -311,7 +392,9 @@ mod tests {
                     }
                     tokio::task::yield_now().await;
                 }
-                control.dispatch(&session, MockResponseCommand::Release { id }).await?;
+                control
+                    .dispatch(&session, MockResponseCommand::Release { id })
+                    .await?;
             }
             Ok::<(), anyhow::Error>(())
         };

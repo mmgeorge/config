@@ -334,18 +334,7 @@ fn script_path(invocation: &CommandInvocation) -> Option<&str> {
     (valid && !path.starts_with('-')).then_some(path)
 }
 
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
-/// Retains a confirmed selected-skill read and its originating provider tool.
-pub struct SkillRead {
-    /// Identifies the selected catalog definition, independently of profile aliases.
-    pub resource_id: String,
-    /// Names the skill displayed in the timeline.
-    pub name: String,
-    /// Opens the canonical skill definition after runtime profiles are removed.
-    pub path: String,
-    /// Identifies the provider tool within its owning turn.
-    pub tool_id: String,
-}
+pub use forge_exchange::SkillRead;
 
 struct SkillEventObserver(Arc<Mutex<SkillObserver>>);
 
@@ -388,6 +377,7 @@ impl crate::provider::events::EventObserver for SkillEventObserver {
 
 /// Expand a leading skill selector for a destination that carries authored text.
 pub(crate) fn expand_text_prompt(
+    providers: forge_provider_api::registry::ProviderCatalog,
     data_root: &std::path::Path,
     workspace: &str,
     session_id: &str,
@@ -399,8 +389,7 @@ pub(crate) fn expand_text_prompt(
         forge_provider_api::PromptInput::Text(text) => return Ok(text),
         forge_provider_api::PromptInput::Skill { name, arguments } => (name, arguments),
     };
-    let descriptor =
-        forge_providers::registry::descriptor(&forge_provider_api::ProviderId::new(provider)?)?;
+    let descriptor = providers.descriptor(&forge_provider_api::ProviderId::new(provider)?)?;
     let target = descriptor
         .capability
         .integration

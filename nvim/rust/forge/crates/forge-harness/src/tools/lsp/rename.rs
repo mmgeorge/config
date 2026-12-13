@@ -1,42 +1,11 @@
 use std::sync::Arc;
 
 use super::mutation_error::{MutationError, Result};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use forge_tools::lsp::rename::{Request, parse};
 
 use super::service::LspScope;
-use crate::tools::{ControlToolDefinition, ControlToolInvocation, ControlToolResult};
-
-pub(super) const SYMBOL: &str = "lsp_rename_symbol";
-pub(super) const FILE: &str = "lsp_rename_file";
-
-/// Describe symbol and resource renames without exposing arbitrary server commands.
-pub(super) fn definitions() -> Vec<ControlToolDefinition> {
-    let (mut fields, _) = super::schema::base_schema("definition");
-    fields.remove("limit");
-    fields.remove("offset");
-    fields.remove("token_budget");
-    fields.insert("new_name".into(), json!({"type":"string","minLength":1}));
-    vec![
-        ControlToolDefinition {
-            name: SYMBOL,
-            description: "Rename a symbol using its language server. Accepts the same exact target selectors as lsp_definition. Applies all returned text and file operations to disk. Requires existing write permission for every affected path; fails without prompting on denied access or unsaved affected buffers.",
-            input_schema: json!({"type":"object","additionalProperties":false,"required":["workspace","new_name"],"properties":fields}),
-        },
-        ControlToolDefinition {
-            name: FILE,
-            description: "Move a file or directory and update references using language servers. Requires willRenameFiles support, a vacant destination, existing read/write permission on all affected paths, and clean affected buffers. No permission prompts or plain filesystem fallback.",
-            input_schema: json!({"type":"object","additionalProperties":false,"required":["workspace","old_path","new_path"],"properties":{
-                "workspace":super::schema::workspace_schema(),"old_path":{"type":"string","minLength":1},"new_path":{"type":"string","minLength":1}
-            }}),
-        },
-    ]
-}
-
-/// Identify workspace-mutating LSP tools independently of read-only queries.
-pub(crate) fn is_mutation(name: &str) -> bool {
-    matches!(name, SYMBOL | FILE)
-}
+use crate::tools::{ControlToolInvocation, ControlToolResult};
+pub(crate) use forge_tools::lsp::is_mutation;
 
 /// Exclude mutations from every read-only interaction mode.
 pub(crate) fn allowed_mode(mode: crate::provider::PromptMode) -> bool {
@@ -46,74 +15,7 @@ pub(crate) fn allowed_mode(mode: crate::provider::PromptMode) -> bool {
         | PromptMode::ExecutePlan
         | PromptMode::GoalContinuation
         | PromptMode::RequestChanges => true,
-        PromptMode::Background
-        | PromptMode::Plan
-        | PromptMode::PlanDiscussion => false,
-    }
-}
-
-/// Carry only the fields required by each editor preparation operation.
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(super) enum Request {
-    Symbol {
-        workspace: super::request::WorkspaceSelection,
-        target: super::request::Target,
-        new_name: String,
-    },
-    File {
-        workspace: super::request::WorkspaceSelection,
-        old_path: String,
-        new_path: String,
-    },
-}
-
-/// Decode public arguments through the existing exact target validator.
-fn parse(name: &str, mut value: Value) -> Result<Request> {
-    let workspace = value
-        .as_object_mut()
-        .and_then(|fields| fields.remove("workspace"))
-        .ok_or(MutationError::Argument(
-            "workspace path and language are required",
-        ))?;
-    let workspace: super::request::WorkspaceSelection = serde_json::from_value(workspace)?;
-    if name == SYMBOL {
-        let new_name = value
-            .as_object_mut()
-            .ok_or(MutationError::Argument("expected object"))?
-            .remove("new_name")
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .ok_or(MutationError::Argument("new_name is required"))?;
-        if new_name.trim().is_empty() {
-            return Err(MutationError::Argument("new_name must be nonempty"));
-        }
-        super::request::Arguments::parse("lsp_definition", {
-            let mut arguments = value.clone();
-            arguments["workspace"] = json!(workspace);
-            arguments
-        })
-        .map_err(MutationError::Service)?;
-        Ok(Request::Symbol {
-            workspace,
-            target: serde_json::from_value(value)?,
-            new_name,
-        })
-    } else {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Paths {
-            old_path: String,
-            new_path: String,
-        }
-        let Paths { old_path, new_path } = serde_json::from_value(value)?;
-        if old_path.trim().is_empty() || new_path.trim().is_empty() {
-            return Err(MutationError::Argument("paths must be nonempty"));
-        }
-        Ok(Request::File {
-            workspace,
-            old_path,
-            new_path,
-        })
+        PromptMode::Background | PromptMode::Plan | PromptMode::PlanDiscussion => false,
     }
 }
 
@@ -154,7 +56,8 @@ pub(super) async fn execute(
         "Rename requires its original authenticated host call.",
     ))?;
     let name = invocation.name.clone();
-    let request = parse(&name, std::sync::Arc::unwrap_or_clone(invocation.arguments))?;
+    let request = parse(&name, std::sync::Arc::unwrap_or_clone(invocation.arguments))
+        .map_err(MutationError::from)?;
     let policy = scope
         .mutation_policy
         .read()
@@ -231,7 +134,7 @@ pub(super) async fn execute(
                 hold.committed = true;
                 let mut completion = crate::provider::ProviderCompletion::default();
                 completion.host_file_changes.push(super::HostFileChange {
-                    reservation: Some(transaction.reservation()),
+                    reservation: Some(std::sync::Arc::new(transaction.reservation())),
                     scope: original_scope,
                     call_id,
                     native_item_id: None,
@@ -255,39 +158,4 @@ pub(super) async fn execute(
         invocation: None,
         message: result,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{FILE, SYMBOL, parse};
-    use serde_json::json;
-
-    /// Keep both mutation tools on the same selector as read-only tools.
-    #[test]
-    fn rename_tools_accept_lua_project_selection() {
-        assert!(
-            parse(
-                SYMBOL,
-                json!({"workspace":{"path":"nvim","language":"lua"},
-            "path":"nvim/init.lua","symbol":"sample","new_name":"renamed"})
-            )
-            .is_ok()
-        );
-        assert!(
-            parse(
-                FILE,
-                json!({"workspace":{"path":"nvim","language":"lua"},
-            "old_path":"nvim/old.lua","new_path":"nvim/new.lua"})
-            )
-            .is_ok()
-        );
-        assert!(
-            parse(
-                FILE,
-                json!({"workspace":"nvim/.luarc.json",
-            "old_path":"nvim/old.lua","new_path":"nvim/new.lua"})
-            )
-            .is_err()
-        );
-    }
 }

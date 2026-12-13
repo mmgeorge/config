@@ -1,24 +1,3 @@
-use crate::tools::ControlToolDefinition;
-
-/// List the goals tools in presentation order.
-pub(in crate::tools) fn definitions() -> Vec<ControlToolDefinition> {
-    vec![
-        super::complete::definition(),
-        super::blocked::definition(),
-        super::status::definition(),
-    ]
-}
-
-/// Identify a tool owned by the goals family.
-pub(in crate::tools) fn is_tool(name: &str) -> bool {
-    [
-        super::complete::NAME,
-        super::blocked::NAME,
-        super::status::NAME,
-    ]
-    .contains(&name)
-}
-
 /// Dispatch an accepted goals call to its owning tool.
 pub(in crate::tools) async fn execute(
     runtime: &mut crate::tools::runtime::ControlToolRuntime,

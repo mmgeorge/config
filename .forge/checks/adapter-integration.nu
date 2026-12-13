@@ -38,7 +38,11 @@ export def --env host_request [method: string, params: record = {}] {
 }
 
 export def --env host_initialize [] {
-  let version = open ($repository | path join 'nvim/lua/forge/protocol_contract.json') | get version
+  let path = $repository | path join 'nvim/forge/protocol-version.txt'
+  let contents = open --raw $path
+  assert ($contents =~ '^[0-9]+\n\z') $"Expected an unsigned decimal version and LF in ($path)"
+  let version = $contents | str trim | into int
+  assert ($version <= 4294967295) $"Version exceeds u32 in ($path)"
   host_request 'host.initialize' {protocol_version: $version} | ignore
 }
 
@@ -54,29 +58,75 @@ def --env host_tool_start [name: string, arguments: record] {
   $previous
 }
 
-def --env host_tool_wait [previous: list] {
+def --env host_tool_wait [previous: list, --active] {
   let deadline = (date now) + 30sec
   loop {
     let exchanges = host_request 'session.exchange.list'
     for exchange in ($exchanges | reverse) {
-      if $exchange.state != 'complete' { continue }
+      # A check can keep the exchange open after the tool returns its run ID.
+      # The fixture needs that ID to inspect or cancel a still-running check.
+      if $exchange.state != 'complete' and not ($active and $exchange.paused? == true) { continue }
       let completed = executions $exchange | where {|tool|
         $tool.item_id not-in $previous and $tool.final_snapshot? != null
       }
-      if not ($completed | is-empty) { return [$exchange] }
+      if not ($completed | is-empty) {
+        let tool = $completed | only_item
+        return {exchange: $exchange.id, item: $tool}
+      }
     }
     if (date now) >= $deadline { error make {msg: 'Tool exchange did not complete'} }
     sleep 10ms
   }
 }
 
-export def --env host_tool [name: string, arguments: record] {
+export def --env host_tool [name: string, arguments: record, --active] {
   let previous = host_tool_start $name $arguments
-  host_tool_wait $previous
+  host_tool_wait $previous --active=$active
 }
 
-export def tool_snapshot [exchanges: list] {
-  $exchanges | latest_tool | get final_snapshot
+# Exchange listings carry execution metadata. Read the one scripted tool's complete
+# output through the same session document used by the editor.
+export def --env tool_snapshot [completed: record] {
+  let tool = $completed.item
+  let document = $"checks-($tool.item_id)"
+  let view = $"view-($tool.item_id)"
+  let width = {columns: 120, tabstop: 8}
+  let opened = host_request session.active.document {operation: open, document: $document, view: $view, width: $width}
+  mut snapshot = $opened.transcript
+  for step in [[kind sequence]; [exchange 1] [thought 2] [tool_group 3]] {
+    let nodes = $snapshot.block | where {|block|
+      $block.metadata.transcript_exchange? == $completed.exchange and $block.metadata.node?.kind? == $step.kind
+    }
+    let folded = $nodes | where {|b| $b.metadata.node.display == heading }
+    if ($folded | is-empty) { continue }
+    let node = $folded | last | get metadata.node
+    host_request session.active.document {
+      operation: node, document: $document, view: $view, sequence: $step.sequence,
+      node: $node.id, generation: $node.generation, action: set_expansion, expanded: true, rows: 48, width: $width
+    } | ignore
+    $snapshot = host_request session.active.document {operation: snapshot, document: $document}
+  }
+  let block = $snapshot.block | where {|b|
+    $b.metadata.transcript_exchange? == $completed.exchange and $b.metadata.node?.kind? == tool
+  } | last
+  let target = $block.metadata.target | first
+  let input = {
+    document: $document, revision: $snapshot.revision, view: $view, sequence: 4,
+    action: open, block: $block.id, target: $target.id, position: $target.range.start
+  }
+  let output = $"output-($tool.item_id)"
+  host_request session.active.document {operation: tool_open, document: $output, input: $input} | ignore
+  let export = host_request session.active.document {operation: tool_export, document: $output}
+  let text = open --raw $export.path
+  host_request session.active.document {operation: close, document: $output} | ignore
+  host_request session.active.document {operation: close, document: $document} | ignore
+  $tool.final_snapshot | insert output $text
+}
+
+def only_item [] {
+  let items = $in
+  assert equal ($items | length) 1 'Expected a single new scripted tool'
+  $items | first
 }
 
 # Result delivery can steer a tool into an older exchange or create a newer tool-free follow-up.
@@ -85,19 +135,8 @@ def executions [exchange: record] {
   | each {|tool| $tool.store.execution | values } | flatten
 }
 
-def latest_tool [] {
-  let exchanges = $in
-  for exchange in ($exchanges | reverse) {
-    let tools = executions $exchange
-    if not ($tools | is-empty) {
-      return ($tools | last)
-    }
-  }
-  null
-}
-
-def --env check_start [arguments: record] {
-  let snapshot = tool_snapshot (host_tool 'check_run' $arguments)
+export def --env check_start [arguments: record] {
+  let snapshot = tool_snapshot (host_tool 'check_run' $arguments --active)
   assert equal $snapshot.outcome.kind 'succeeded' $snapshot.output
   $snapshot.output | from json | get run_id
 }
@@ -977,7 +1016,7 @@ test = false
   }
   let probe = do {
     cd ($repository | path join 'nvim/rust/forge')
-    ^cargo build -p forge-shell --example process_collection --locked | complete
+    ^cargo build -p forge-process --example process_collection --locked | complete
   }
   assert equal $probe.exit_code 0 $probe.stderr
   let collection = ^$nu.current-exe --no-config-file ($repository | path join '.forge/checks/process-collection.nu') | complete

@@ -12,6 +12,10 @@ pub(crate) struct SessionReader {
 }
 
 impl SessionReader {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the inspection handle owns its independent history snapshot"
+    )]
     pub(crate) fn open(root: &Path) -> Result<Self> {
         let connection = super::database::HistoryConnection::read_only(root)?;
         connection.execute_batch("BEGIN DEFERRED")?;
@@ -42,7 +46,7 @@ impl SessionReader {
         session: &HarnessSession,
         mut visit: impl FnMut(ConversationSection<'_>) -> Result<()>,
     ) -> Result<()> {
-        super::event_store::inspection::exchanges(
+        forge_harness_storage::inspection::exchanges(
             &self.connection,
             &self.root,
             &session.id,
@@ -51,7 +55,7 @@ impl SessionReader {
     }
 
     pub(crate) fn exchange(&self, session: &str, id: &str) -> Result<Exchange> {
-        super::event_store::inspection::exchange(&self.connection, &self.root, session, id)?
+        forge_harness_storage::inspection::exchange(&self.connection, &self.root, session, id)?
             .context("exchange does not belong to the selected session")
     }
 

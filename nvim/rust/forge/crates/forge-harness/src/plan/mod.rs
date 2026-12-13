@@ -1,6 +1,63 @@
 use anyhow::{Context, Result};
+pub use forge_plan::audit::{
+    PlanAudit, PlanAuditPathDifference, PlanAuditTask, build_plan_audit, render_plan_audit,
+};
+pub use forge_plan::calls::{CallKind, FunctionBehavior, FunctionBody};
+pub use forge_plan::design::{CapturedSourceChanged, PlanSourceDrift};
+pub use forge_plan::design::{
+    DeclarationDesign, DeclarationFile, DesignPatchRequest, ParsedDeclarations,
+};
+pub use forge_plan::design_artifact::{PlanArtifact, authored_text as design_artifact_text};
+pub use forge_plan::design_document::DesignWalkthroughComment;
+pub use forge_plan::design_document::PlanTestScope;
+pub use forge_plan::design_tests::DesignTestChange;
+pub use forge_plan::design_tests::DesignTestFile;
+pub use forge_plan::design_tests::DesignTestSelection;
+pub use forge_plan::design_tests::validate as validate_design_tests;
+pub use forge_plan::deviation::{
+    EffectivePlan, PlanDeviation, PlanDeviationDisposition, PlanDeviationKind,
+    PlanDeviationRequest, build_effective_plan,
+};
+pub use forge_plan::document::*;
+pub use forge_plan::edit::{
+    PatchField, PlanEditRequest, PlanEditResult, PlanFieldPatch, PlanMutation, PlanMutationError,
+    PlanResourceDelete, PlanResourceRename, PlanResourceSet, PlanSemanticRename, apply_plan_edit,
+    apply_plan_mutation,
+};
+pub use forge_plan::graph::{PlanGraph, ResolvedPlanEntity};
+pub use forge_plan::resolution::{
+    PlanResolutionEvidence, PlanResolutionKind, PlanResolutionRecord, PlanTaskSummary,
+    PlanTestSummary, build_plan_resolution,
+};
+pub use forge_plan::scheduler::{
+    PlanScheduler, PlanTaskExecution, PlanTaskOutcome, PlanTaskReport, PlanTaskState,
+    PlanTestResult, PlanTestStatus,
+};
+pub use forge_plan::validation::{
+    PlanValidationError, PlanValidationPhase, PlanViolation, validate_plan_edit,
+    validate_plan_render, validate_plan_submission,
+};
+pub use forge_plan::{
+    DeclarationMismatch, ElicitationPurpose, ExchangeAnchor, ExchangeBoundary, ExchangePlanEvent,
+    ExecutionRevision, ManualCheckResult, PlanAnnotation, PlanAnnotationInput,
+    PlanAnnotationSubject, PlanEventContent, PlanLifecycleKind, PlanLifecycleRecord,
+    PlanNavigationAnchor, PlanQuestion, PlanQuestionAnswer, PlanQuestionLedger, PlanQuestionOption,
+    PlanQuestionResolution, PlanQuestionResolutionKind, PlanQuestionResponse, PlanQuestionSet,
+    PlanQuestionWithdrawal, PlanReviewReferenceKind, PlanReviewTarget, PlanSection,
+    ReviewDiffExcerpt, SubmissionWarnings, VerificationReport, VerificationStatus, calls,
+    conformance, design, design_artifact, design_tests, digest, document, edit, references,
+    resolution_deadline,
+};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+pub(crate) use workspace_design::PlanWorkspace;
+pub use workspace_design::{validate_workspace_references, workspace_source};
+
+use forge_plan_review::review_annotation::AnnotationSession;
+pub(crate) use forge_plan_review::{
+    design_review, edit_trace, review_cache, review_files, revision,
+};
+pub(crate) use workspace_design::WorkspaceDesign;
+mod workspace_design;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -13,64 +70,24 @@ mod authoring;
 pub(crate) mod capture_store;
 #[cfg(test)]
 pub(crate) use authoring::capture_fixture_source;
-pub(crate) use authoring::{PlanAuthoringScope, authoring_edit_label, is_authoring_path};
-pub(crate) use design::{CapturedSourceChanged, PlanSourceDrift};
-mod audit;
-mod comment_lint;
+pub(crate) use authoring::{PlanAuthoringScope, authoring_edit_label};
 pub(crate) mod comparison;
-pub(crate) mod conformance;
-mod documentation;
 pub(crate) mod implementation_report;
-pub(crate) use design::workspace_source;
-mod design;
-mod design_artifact;
-pub(crate) use design_artifact::{PlanArtifact, authored_text as design_artifact_text};
-mod design_document;
-pub use design_document::PlanTestScope;
-mod design_flows;
-mod design_tests;
-pub use design_tests::DesignTestChange;
-pub(crate) use design_tests::DesignTestFile;
-pub(crate) use design_tests::DesignTestSelection;
-pub(crate) use design_tests::validate as validate_design_tests;
-pub(crate) mod calls;
 use crate::codec;
-mod references;
-mod workspace_definition;
-pub use workspace_definition::{DefinitionLocation, WorkspaceDefinition};
-mod reference_context;
-pub use calls::{CallKind, FunctionBehavior, FunctionBody};
-mod design_review;
-mod deviation;
-mod document;
+pub use forge_plan_review::{DefinitionLocation, WorkspaceDefinition};
+use implementation_report::ReportStore;
 mod entry;
 mod question_answer;
-pub(crate) mod resolution_deadline;
 pub(crate) mod submission_trace;
 pub(crate) use question_answer::{
     PlanQuestionAnswerCommit, PlanQuestionAnswerError, PlanQuestionAnswerRequest, PlanQuestionOwner,
 };
-mod review_alignment;
-pub(crate) mod review_delivery;
-mod review_diff;
-mod review_file_layout;
-pub(crate) mod review_files;
-pub use design::{DeclarationDesign, DeclarationFile, DesignPatchRequest, ParsedDeclarations};
-pub use design_document::DesignWalkthroughComment;
-mod edit;
-pub(crate) mod edit_trace;
 pub(crate) mod event;
-mod source_edit;
-pub use event::{ExchangeAnchor, ExchangePlanEvent, PlanEventContent};
-mod graph;
 mod prompt;
-mod render;
-mod resolution;
 mod review_annotation;
-mod review_cache;
+pub(crate) mod review_delivery;
 pub(crate) use review_cache::PlanReviewRevision;
 mod review_feedback;
-pub(crate) mod revision;
 pub(crate) use review_annotation::resolve_annotations;
 pub use review_annotation::{ReviewAnnotation, ReviewAnnotationAnchor};
 pub(crate) use review_feedback::render as render_review_feedback;
@@ -79,69 +96,22 @@ pub(crate) use review_feedback::{
 };
 pub(crate) mod execution;
 pub(crate) mod review_document;
-mod review_projection;
 pub(crate) mod review_source;
-mod review_symbols;
-mod scheduler;
 pub use execution::{
     PlanExecutionLifecycleEvent, PlanExecutionLifecycleRecord, PlanExecutionRecord,
     PlanExecutionState,
 };
 pub mod state_machine;
-mod validation;
-
-pub use audit::{
-    PlanAudit, PlanAuditPathDifference, PlanAuditTask, build_plan_audit, render_plan_audit,
+pub use forge_plan_review::{
+    PlanNavigationIndex, RenderedPlan, render_plan, render_plan_at, render_plan_delta,
 };
-pub use deviation::{
-    EffectivePlan, PlanDeviation, PlanDeviationDisposition, PlanDeviationKind,
-    PlanDeviationRequest, build_effective_plan,
-};
-pub use document::*;
-pub use edit::{
-    PatchField, PlanEditRequest, PlanEditResult, PlanFieldPatch, PlanMutation, PlanMutationError,
-    PlanResourceDelete, PlanResourceRename, PlanResourceSet, PlanSemanticRename, apply_plan_edit,
-    apply_plan_mutation,
-};
-pub use graph::{PlanGraph, ResolvedPlanEntity};
 pub use prompt::{PlanExecutionPromptKind, PlanPrompt};
 pub(crate) use prompt::{
     check_edits, removed_test_edits, resolved_questions, step as task_step, test_scope_edits,
     with_unplaced_comments,
 };
-pub use render::{
-    PlanNavigationAnchor, PlanNavigationIndex, PlanReviewReferenceKind, PlanReviewTarget,
-    PlanSection, RenderedPlan, render_plan, render_plan_at, render_plan_delta,
-};
-pub use resolution::{
-    PlanResolutionEvidence, PlanResolutionKind, PlanResolutionRecord, PlanTaskSummary,
-    PlanTestSummary, build_plan_resolution,
-};
-pub use scheduler::{
-    PlanScheduler, PlanTaskExecution, PlanTaskOutcome, PlanTaskReport, PlanTaskState,
-    PlanTestResult, PlanTestStatus,
-};
-pub use validation::{
-    PlanValidationError, PlanValidationPhase, PlanViolation, validate_plan_edit,
-    validate_plan_render, validate_plan_submission, validate_workspace_references,
-};
 
-/// Represents the review lifecycle of one model-authored plan.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanState {
-    /// Retains the original request until project checks have been saved and validated.
-    ConfiguringChecks,
-    Generating,
-    AwaitingInput,
-    AwaitingReview,
-    Revising,
-    Accepted,
-    Rejected,
-    Cancelled,
-    Failed,
-}
-
+pub use forge_plan::PlanState;
 /// Represents one durable plan and the exact digest under review.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PlanRecord {
@@ -230,158 +200,6 @@ impl PlanRecord {
     }
 }
 
-/// Defines one durable event in a reviewed plan lifecycle.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanLifecycleKind {
-    QuestionAsked,
-    QuestionAnswered,
-    QuestionWithdrawn,
-    Created,
-    ChangesRequested,
-    RevisionCreated,
-    Accepted,
-    Cancelled,
-    /// A revision ended without a submission, so the plan returned to review.
-    RevisionStopped,
-}
-
-/// Represents one immutable plan lifecycle event in the session timeline.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct PlanLifecycleRecord {
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub anchor: Option<ExchangeAnchor>,
-    pub id: String,
-    pub session_id: String,
-    pub plan_id: String,
-    pub kind: PlanLifecycleKind,
-    pub model_revision: u32,
-    pub user_revision: u32,
-    pub overall_comment: Option<String>,
-    #[serde(default)]
-    pub annotation: Vec<PlanAnnotation>,
-    #[serde(default)]
-    pub question: Option<PlanQuestionSet>,
-    #[serde(default)]
-    pub answer: Option<String>,
-    pub created_at_ms: i64,
-}
-
-/// Represents one selectable answer for a planning question.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PlanQuestionOption {
-    #[serde(default)]
-    /// Marks the provider-recommended default for automatic answering.
-    pub recommended: bool,
-    pub label: String,
-    pub description: String,
-}
-
-/// Represents one structured decision requested while creating a plan.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PlanQuestion {
-    #[serde(default)]
-    pub id: String,
-    pub header: String,
-    pub question: String,
-    #[serde(default)]
-    pub options: Vec<PlanQuestionOption>,
-    #[serde(default = "default_allow_freeform")]
-    pub allow_freeform: bool,
-}
-
-/// Represents one atomic set of planning decisions presented to the user.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PlanQuestionSet {
-    #[serde(default)]
-    pub id: String,
-    pub questions: Vec<PlanQuestion>,
-}
-
-/// Defines one committed response to a planning question.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PlanQuestionResponse {
-    Selected {
-        option: String,
-        feedback: Option<String>,
-    },
-    Other {
-        text: String,
-    },
-    Skipped,
-}
-
-/// Defines how one planning question left the pending decision set.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanQuestionResolutionKind {
-    Answered,
-    Skipped,
-    Withdrawn,
-}
-
-/// Stores one immutable planning decision so resolved questions cannot become pending again.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PlanQuestionResolution {
-    pub question_id: String,
-    pub content_digest: String,
-    pub kind: PlanQuestionResolutionKind,
-    pub response: Option<PlanQuestionResponse>,
-    pub resolved_at_ms: i64,
-}
-
-/// Owns durable planning decisions independently from transient elicitation presentation.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PlanQuestionLedger {
-    #[serde(default)]
-    pub resolution: Vec<PlanQuestionResolution>,
-}
-
-impl PlanQuestionLedger {
-    /// Record one terminal decision without allowing its identity to resolve twice.
-    pub fn resolve(
-        &mut self,
-        question: &PlanQuestion,
-        response: Option<PlanQuestionResponse>,
-        resolved_at_ms: i64,
-    ) {
-        let content_digest = question.content_digest();
-        if self
-            .resolution
-            .iter()
-            .any(|item| item.question_id == question.id || item.content_digest == content_digest)
-        {
-            return;
-        }
-        let kind = match response.as_ref() {
-            Some(PlanQuestionResponse::Skipped) => PlanQuestionResolutionKind::Skipped,
-            Some(_) => PlanQuestionResolutionKind::Answered,
-            None => PlanQuestionResolutionKind::Withdrawn,
-        };
-        self.resolution.push(PlanQuestionResolution {
-            question_id: question.id.clone(),
-            content_digest,
-            kind,
-            response,
-            resolved_at_ms,
-        });
-    }
-
-    /// Remove questions whose logical identifier or canonical content already resolved.
-    pub fn unresolved(&self, mut question_set: PlanQuestionSet) -> Option<PlanQuestionSet> {
-        question_set.questions.retain(|question| {
-            let content_digest = question.content_digest();
-            !self.resolution.iter().any(|item| {
-                item.question_id == question.id || item.content_digest == content_digest
-            })
-        });
-        (!question_set.questions.is_empty()).then_some(question_set)
-    }
-}
-
 /// Tracks broker-owned planning retries and canonical document progress.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PlanGeneration {
@@ -407,46 +225,7 @@ impl PlanGeneration {
     }
 }
 
-/// Associates one durable response with its planning question.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PlanQuestionAnswer {
-    #[serde(default)]
-    /// Records whether the user or an elapsed deadline supplied this response.
-    pub source: crate::session::ResolutionSource,
-    pub question_id: String,
-    pub response: PlanQuestionResponse,
-}
-
-/// Represents one model-reported reason that no pending user decision remains.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PlanQuestionWithdrawal {
-    pub reason: String,
-}
-
-/// Tracks an unresolved planning decision set across answers and clarification turns.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PlanElicitation {
-    #[serde(default, skip_serializing_if = "ElicitationPurpose::is_workflow")]
-    purpose: ElicitationPurpose,
-    #[serde(default)]
-    /// Retains the original deadline across navigation and host recovery.
-    pub deadline: Option<crate::session::InputDeadline>,
-    #[serde(default)]
-    /// Records automatic submission even when every answer was already confirmed.
-    pub resolution_source: crate::session::ResolutionSource,
-    pub question_set: PlanQuestionSet,
-    pub revision: u32,
-    #[serde(default)]
-    pub answer_revision: u64,
-    #[serde(default)]
-    pub answer_order: std::collections::BTreeMap<String, (String, u64)>,
-    #[serde(default)]
-    pub answer: Vec<PlanQuestionAnswer>,
-    #[serde(default)]
-    pub current_index: usize,
-    #[serde(default)]
-    pub clarification_active: bool,
-}
+pub use forge_plan::PlanElicitation;
 
 /// Retain revision-scoped reviewer evidence and questions; presence is not a lifecycle state.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -527,22 +306,6 @@ impl PlanReview {
             "allow" => Ok(ApprovalMode::Allow),
             option => anyhow::bail!("unsupported execution access choice {option:?}"),
         }
-    }
-}
-
-/// Distinguish time-bounded workflow questions from review decisions requiring explicit confirmation.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ElicitationPurpose {
-    #[default]
-    Workflow,
-    PlanReview,
-}
-
-impl ElicitationPurpose {
-    /// Preserve the established wire shape for ordinary workflow elicitation.
-    fn is_workflow(&self) -> bool {
-        *self == Self::Workflow
     }
 }
 
@@ -630,358 +393,6 @@ const fn approval_mode_option_description(mode: ApprovalMode) -> &'static str {
     }
 }
 
-impl PlanElicitation {
-    /// Require explicit review confirmation independently of legacy question identifiers.
-    pub(crate) fn require_review_confirmation(&mut self) {
-        self.purpose = ElicitationPurpose::PlanReview;
-        self.deadline = None;
-    }
-
-    /// Report unresolved decisions from their identities rather than the presentation cursor.
-    pub fn has_pending_decisions(&self) -> bool {
-        self.question_set.questions.iter().any(|question| {
-            !self
-                .answer
-                .iter()
-                .any(|answer| answer.question_id == question.id)
-        })
-    }
-
-    /// Capture a workflow deadline while preserving explicit review confirmation.
-    pub fn start_timeout(
-        &mut self,
-        timeout: crate::session::InputTimeout,
-        now_ms: i64,
-    ) -> Result<()> {
-        if self.purpose == ElicitationPurpose::Workflow {
-            self.deadline = timeout.deadline(now_ms)?;
-        }
-        Ok(())
-    }
-
-    /// Preserve confirmed responses and fill only unanswered questions before automatic submission.
-    pub fn expire(&mut self) -> Result<()> {
-        anyhow::ensure!(
-            self.purpose != ElicitationPurpose::PlanReview,
-            "plan review requires explicit confirmation"
-        );
-        for question in self.question_set.questions.clone() {
-            if self
-                .answer
-                .iter()
-                .any(|answer| answer.question_id == question.id)
-            {
-                continue;
-            }
-            let selected = question
-                .options
-                .iter()
-                .find(|option| option.recommended)
-                .or_else(|| question.options.first());
-            let response = selected.map_or(PlanQuestionResponse::Skipped, |option| {
-                PlanQuestionResponse::Selected {
-                    option: option.label.clone(),
-                    feedback: None,
-                }
-            });
-            self.record_answer(
-                &question.id,
-                response,
-                crate::session::ResolutionSource::Timeout,
-            )?;
-        }
-        self.resolution_source = crate::session::ResolutionSource::Timeout;
-        self.deadline = None;
-        Ok(())
-    }
-
-    /// Build unresolved elicitation state from a normalized provider question set.
-    pub fn new(question_set: PlanQuestionSet) -> Self {
-        Self {
-            purpose: ElicitationPurpose::Workflow,
-            question_set,
-            deadline: None,
-            resolution_source: crate::session::ResolutionSource::User,
-            revision: 1,
-            answer_revision: 0,
-            answer_order: Default::default(),
-            answer: Vec::new(),
-            current_index: 0,
-            clarification_active: false,
-        }
-    }
-
-    /// Replace provider questions while preserving responses that remain structurally valid.
-    pub fn replace_question_set(&mut self, question_set: PlanQuestionSet) {
-        self.answer.retain(|answer| {
-            question_set
-                .questions
-                .iter()
-                .find(|question| question.id == answer.question_id)
-                .is_some_and(|question| validate_response(question, &answer.response).is_ok())
-        });
-        self.question_set = question_set;
-        self.revision = self.revision.saturating_add(1);
-        self.current_index = self
-            .question_set
-            .questions
-            .iter()
-            .position(|question| {
-                !self
-                    .answer
-                    .iter()
-                    .any(|answer| answer.question_id == question.id)
-            })
-            .unwrap_or(self.question_set.questions.len());
-        self.clarification_active = false;
-    }
-
-    /// Resolve the question currently presented by the review UI.
-    pub fn current_question(&self) -> Option<&PlanQuestion> {
-        self.question_set.questions.get(self.current_index)
-    }
-
-    /// Resolve a question by its durable identifier for non-linear review navigation.
-    pub fn question(&self, question_id: &str) -> Option<&PlanQuestion> {
-        self.question_set
-            .questions
-            .iter()
-            .find(|question| question.id == question_id)
-    }
-
-    /// Reopen a reviewed decision without consuming its prior selection as user feedback.
-    pub fn begin_clarification(&mut self, question_id: &str) -> Result<()> {
-        let question_index = if question_id == self.question_set.id {
-            self.current_index
-                .min(self.question_set.questions.len().saturating_sub(1))
-        } else {
-            self.question_set
-                .questions
-                .iter()
-                .position(|question| question.id == question_id)
-                .context("clarification question not found")?
-        };
-        let question = self
-            .question_set
-            .questions
-            .get(question_index)
-            .context("clarification requires a question")?;
-        self.answer
-            .retain(|answer| answer.question_id != question.id);
-        self.current_index = question_index;
-        self.revision = self.revision.saturating_add(1);
-        self.clarification_active = true;
-        Ok(())
-    }
-
-    /// Commit one response and advance presentation to the next question.
-    pub fn answer(&mut self, question_id: &str, response: PlanQuestionResponse) -> Result<()> {
-        self.record_answer(
-            question_id,
-            response,
-            crate::session::ResolutionSource::User,
-        )
-    }
-
-    fn record_answer(
-        &mut self,
-        question_id: &str,
-        response: PlanQuestionResponse,
-        source: crate::session::ResolutionSource,
-    ) -> Result<()> {
-        let question_index = self
-            .question_set
-            .questions
-            .iter()
-            .position(|question| question.id == question_id)
-            .context("planning question not found")?;
-        validate_response(&self.question_set.questions[question_index], &response)?;
-        self.answer
-            .retain(|answer| answer.question_id != question_id);
-        self.answer.push(PlanQuestionAnswer {
-            source,
-            question_id: question_id.to_owned(),
-            response,
-        });
-        self.answer_revision += 1;
-        self.current_index = self
-            .question_set
-            .questions
-            .iter()
-            .position(|question| {
-                !self
-                    .answer
-                    .iter()
-                    .any(|answer| answer.question_id == question.id)
-            })
-            .unwrap_or(self.question_set.questions.len());
-        self.clarification_active = false;
-        Ok(())
-    }
-
-    /// Commit an explicit conversational answer and reopen presentation at the next decision.
-    pub fn answer_from_model(
-        &mut self,
-        question_id: &str,
-        response: PlanQuestionResponse,
-    ) -> Result<()> {
-        self.answer(question_id, response)?;
-        self.revision = self.revision.saturating_add(1);
-        Ok(())
-    }
-
-    /// Serialize every decision for the planning continuation contract.
-    pub fn feedback(&self) -> String {
-        let mut line_list = vec!["Planning feedback:".to_owned()];
-        for question in &self.question_set.questions {
-            let answer = self
-                .answer
-                .iter()
-                .find(|answer| answer.question_id == question.id);
-            let value = match answer.map(|answer| &answer.response) {
-                Some(PlanQuestionResponse::Selected { option, feedback }) => feedback
-                    .as_ref()
-                    .filter(|feedback| !feedback.trim().is_empty())
-                    .map(|feedback| format!("{option} — {feedback}"))
-                    .unwrap_or_else(|| option.clone()),
-                Some(PlanQuestionResponse::Other { text }) => text.clone(),
-                Some(PlanQuestionResponse::Skipped) | None => {
-                    "[intentionally unanswered; continue with best judgment]".into()
-                }
-            };
-            let provenance = if answer
-                .is_some_and(|answer| answer.source == crate::session::ResolutionSource::Timeout)
-            {
-                " [automatic timeout]"
-            } else {
-                ""
-            };
-            line_list.push(format!("- {}{provenance}: {value}", question.header));
-        }
-        if self.resolution_source == crate::session::ResolutionSource::Timeout {
-            line_list.insert(0, "The questions timed out, and the user may be unavailable. Harness kept the answers the user confirmed, selected defaults for the rest, and skipped questions without options. Automatic selections are not user answers. Continue cautiously with the available context and existing permissions.".into());
-        }
-        line_list.join("\n")
-    }
-}
-
-fn validate_response(question: &PlanQuestion, response: &PlanQuestionResponse) -> Result<()> {
-    match response {
-        PlanQuestionResponse::Selected { option, .. } => anyhow::ensure!(
-            question
-                .options
-                .iter()
-                .any(|choice| choice.label == *option),
-            "selected planning option does not exist"
-        ),
-        PlanQuestionResponse::Other { text } => {
-            anyhow::ensure!(
-                question.allow_freeform,
-                "planning question forbids free-form answers"
-            );
-            anyhow::ensure!(
-                !text.trim().is_empty(),
-                "free-form planning answer cannot be empty"
-            );
-        }
-        PlanQuestionResponse::Skipped => {}
-    }
-    Ok(())
-}
-
-impl PlanQuestionSet {
-    /// Build a free-form fallback from an ordinary assistant question.
-    pub fn freeform(question: String) -> Self {
-        Self {
-            id: String::new(),
-            questions: vec![PlanQuestion {
-                id: String::new(),
-                header: "Planning feedback".into(),
-                question,
-                options: Vec::new(),
-                allow_freeform: true,
-            }],
-        }
-    }
-
-    /// Assign durable identifiers and validate the question set before persistence.
-    pub fn normalize(self) -> Result<Self> {
-        self.normalize_for(ElicitationPurpose::Workflow)
-    }
-
-    /// Validate option limits from the question's domain purpose instead of an opaque identifier.
-    fn normalize_for(mut self, purpose: ElicitationPurpose) -> Result<Self> {
-        anyhow::ensure!(
-            !self.questions.is_empty() && self.questions.len() <= 3,
-            "planning feedback must contain between one and three questions"
-        );
-        if self.id.is_empty() {
-            self.id = self.content_digest();
-        }
-        for (index, question) in self.questions.iter_mut().enumerate() {
-            anyhow::ensure!(
-                !question.question.trim().is_empty(),
-                "planning question text cannot be empty"
-            );
-            let option_count = match purpose {
-                ElicitationPurpose::Workflow => 2..=3,
-                ElicitationPurpose::PlanReview => 1..=4,
-            };
-            anyhow::ensure!(
-                question.options.is_empty() || option_count.contains(&question.options.len()),
-                "workflow questions require two or three choices; review questions require one to four"
-            );
-            for option in &mut question.options {
-                option.recommended |= option.label.to_ascii_lowercase().contains("(recommended)");
-                anyhow::ensure!(
-                    !option.label.trim().is_empty() && !option.description.trim().is_empty(),
-                    "planning question choices require labels and descriptions"
-                );
-            }
-            if question.id.is_empty() {
-                question.id = question.content_digest();
-            }
-            if question.header.trim().is_empty() {
-                question.header = format!("Question {}", index + 1);
-            }
-        }
-        Ok(self)
-    }
-}
-
-impl PlanQuestion {
-    /// Build a stable identity from the user-visible decision content.
-    pub fn content_digest(&self) -> String {
-        let mut digest = Sha256::new();
-        digest.update(self.question.trim().as_bytes());
-        digest.update([0]);
-        digest.update([u8::from(self.allow_freeform)]);
-        for option in &self.options {
-            digest.update([0]);
-            digest.update(option.label.trim().as_bytes());
-            digest.update([0]);
-            digest.update(option.description.trim().as_bytes());
-        }
-        format!("{:x}", digest.finalize())
-    }
-}
-
-impl PlanQuestionSet {
-    /// Build a stable set identity from ordered question content.
-    fn content_digest(&self) -> String {
-        let mut digest = Sha256::new();
-        for question in &self.questions {
-            digest.update(question.content_digest().as_bytes());
-            digest.update([0]);
-        }
-        format!("{:x}", digest.finalize())
-    }
-}
-
-fn default_allow_freeform() -> bool {
-    true
-}
-
 /// Describes one plan artifact for the Harness picker and winbar.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ArtifactSummary {
@@ -1004,51 +415,6 @@ impl From<&PlanRecord> for ArtifactSummary {
             updated_at_ms: plan.updated_at_ms,
         }
     }
-}
-
-/// Represents one raw review comment before Rust resolves its rendered range.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PlanAnnotationInput {
-    pub start_line: u32,
-    pub end_line: u32,
-    pub body: String,
-    /// Ordered source selections from the authored feedback.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<crate::attachment::AttachmentSelection>,
-    /// Earlier messages supplied separately so leading skill selectors stay at the start of the body.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread_context: Option<String>,
-    /// Preserve the displayed diff independently of editable feedback and internal plan offsets.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diff: Option<ReviewDiffExcerpt>,
-}
-
-/// Record the selection as displayed in its original saved comparison.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ReviewDiffExcerpt {
-    pub caption: String,
-    pub excerpt: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quote: Option<String>,
-}
-
-/// Represents one canonical plan subject covered by a review comment.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct PlanAnnotationSubject {
-    pub target: PlanReviewTarget,
-    pub json_path: String,
-    pub label: String,
-    pub path: Option<String>,
-}
-
-/// Represents one review comment anchored to an ordered canonical subject range.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct PlanAnnotation {
-    pub subject: Vec<PlanAnnotationSubject>,
-    pub label: String,
-    pub body: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diff: Option<ReviewDiffExcerpt>,
 }
 
 /// Selects enabled checks and removed test declarations in one plan edit.
@@ -1120,7 +486,7 @@ impl PreparedPlanSubmission {
             .and_then(|parsed| parsed.validation.as_ref())
             .map_or_else(
                 Vec::new,
-                crate::declaration::DeclarationValidation::warnings,
+                forge_plan::declaration::DeclarationValidation::warnings,
             )
     }
 }
@@ -1253,7 +619,7 @@ impl PlanFileStore {
         let root = dunce::canonicalize(root)?;
         Ok(Self {
             analysis: Default::default(),
-            objects: crate::storage::objects::ObjectStore::with_lease(&state_root, lease)?,
+            objects: crate::storage::objects::ObjectStore::with_lease(lease)?,
             root,
             state_root: dunce::canonicalize(state_root)?,
             workspace,
@@ -1275,7 +641,8 @@ impl PlanFileStore {
             return Ok(report.clone());
         }
         let report = std::sync::Arc::new(implementation_report::ImplementationReport::load(
-            &self.objects, reference,
+            &self.objects,
+            reference,
         )?);
         cache.insert(reference.object_id.clone(), report.clone());
         Ok(report)
@@ -1548,8 +915,7 @@ impl PlanFileStore {
             measure("broker.check_workspace", None, || {
                 design.check_workspace(&self.workspace)
             })?;
-            let configuration =
-                crate::checks::ConfigSnapshot::load_effective(&self.workspace, &self.root)?;
+            let configuration = crate::checks::load_effective(&self.workspace, &self.root)?;
             anyhow::ensure!(
                 design.check_configuration.as_ref() == Some(&configuration),
                 "configured checks changed during planning submission; submit the current draft again"
@@ -1560,7 +926,7 @@ impl PlanFileStore {
                 .as_ref()
                 .context("submission snapshot has no declaration validation report")?;
             anyhow::ensure!(
-                report.fingerprint == crate::declaration::fingerprint(design)?,
+                report.fingerprint == forge_plan::declaration::fingerprint(design)?,
                 "submission snapshot validation does not match its declarations"
             );
             report.ensure_valid()?;
@@ -1591,14 +957,13 @@ impl PlanFileStore {
         if let Some(design) = &document.design {
             design.validate()?;
             design.check_workspace(&self.workspace)?;
-            crate::declaration::DeclarationValidationError::ensure_empty(
+            forge_plan::declaration::DeclarationValidationError::ensure_empty(
                 design.authored_diagnostics(&self.workspace)?,
             )?;
         }
         document.validate_for_submission()?;
         if let Some(design) = &mut document.design {
-            let configuration =
-                crate::checks::ConfigSnapshot::load_effective(&self.workspace, &self.root)?;
+            let configuration = crate::checks::load_effective(&self.workspace, &self.root)?;
             anyhow::ensure!(
                 design.authoring_fingerprint.is_none()
                     || design
@@ -1608,10 +973,10 @@ impl PlanFileStore {
                 "configured checks changed during planning submission; submit the current draft again"
             );
             design.check_configuration = Some(configuration);
-            let fingerprint = crate::declaration::fingerprint(design)?;
+            let fingerprint = forge_plan::declaration::fingerprint(design)?;
             let report = match design.parsed_mut()?.validation.take() {
                 Some(report) if report.fingerprint == fingerprint => report,
-                _ => crate::declaration::DeclarationResolver::planned(
+                _ => forge_plan::declaration::DeclarationResolver::planned(
                     &self.workspace,
                     design,
                     false,
@@ -1666,7 +1031,7 @@ impl PlanFileStore {
             .as_ref()
             .context("execution revision requires semantic design")?;
         design.validate()?;
-        crate::declaration::DeclarationValidationError::ensure_empty(
+        forge_plan::declaration::DeclarationValidationError::ensure_empty(
             design.authored_diagnostics(&self.workspace)?,
         )?;
         design
@@ -2207,11 +1572,6 @@ fn write_bytes_atomically(path: &Path, value: &[u8]) -> Result<()> {
     result
 }
 
-/// Resolve a stable content digest for immutable plan acceptance.
-pub fn digest(content: &[u8]) -> String {
-    hex::encode(Sha256::digest(content))
-}
-
 #[cfg(test)]
 mod test {
     /// Selecting a check and then clearing it, or changing a coverage scope and changing it back,
@@ -2370,6 +1730,56 @@ mod test {
                 .iter()
                 .filter_map(|result| result.as_ref().err())
                 .all(|error| error.downcast_ref::<WorkingDocumentChanged>().is_some())
+        );
+        Ok(())
+    }
+}
+
+struct PlanDiagnostics(std::sync::Arc<forge_trace::TraceStore>);
+
+/// Forward planning events to the session trace without exposing its writer or lifetime.
+pub(crate) fn diagnostics(
+    trace: std::sync::Arc<forge_trace::TraceStore>,
+) -> std::sync::Arc<dyn forge_plan::diagnostics::PlanTrace> {
+    std::sync::Arc::new(PlanDiagnostics(trace))
+}
+
+impl forge_plan::diagnostics::PlanTrace for PlanDiagnostics {
+    fn is_enabled(&self) -> bool {
+        self.0.is_enabled()
+    }
+    fn record_ref(&self, session: &str, event: &str, payload: &serde_json::Value) {
+        self.0.record_ref(session, event, payload)
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::resolution_deadline::*;
+    use anyhow::Result;
+    use std::time::Duration;
+    use tokio::time::Instant;
+    /// Expiry at the owner uses the unused portion of the original allowance and gives the
+    /// agent a Harness diagnostic without the authored-plan retry instruction.
+    #[tokio::test(start_paused = true)]
+    async fn resolution_timeout_uses_the_remaining_budget_and_requests_a_bug_report() -> Result<()>
+    {
+        let tool = ResolutionDeadline::new(LIMIT);
+        tokio::time::advance(Duration::from_secs(57)).await;
+        let remaining = tool.remaining()?;
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let owner = ResolutionDeadline::new(remaining);
+        let start = Instant::now();
+        let error = owner
+            .wait(std::future::pending::<Result<()>>())
+            .await
+            .unwrap_err();
+        assert_eq!(start.elapsed(), Duration::from_secs(3));
+        let text =
+            crate::tools::control_tool_failure_text("plan_submit", error.as_ref(), None, None);
+        assert_eq!(
+            text,
+            format!("plan_submit: error[harness_plan_resolution_timeout]: {ResolutionTimeout}")
         );
         Ok(())
     }

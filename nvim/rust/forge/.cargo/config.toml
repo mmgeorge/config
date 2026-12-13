@@ -1,3 +1,7 @@
+# Allow scoped nextest runs to request workspace features without changing host builds.
+[unstable]
+feature-unification = true
+
 [build]
 rustflags = ["-Zthreads=8"]
 

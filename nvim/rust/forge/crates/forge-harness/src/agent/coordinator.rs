@@ -229,9 +229,9 @@ impl AgentCommandSender {
         task_id: &str,
         root: &std::path::Path,
         workspace: &std::path::Path,
-        access: crate::repository_access::RepositoryAccess,
+        access: crate::workspace_lock::RepositoryAccess,
         mut cancelled: watch::Receiver<bool>,
-    ) -> Result<Arc<crate::repository_access::RepositoryReservation>> {
+    ) -> Result<Arc<crate::workspace_lock::RepositoryReservation>> {
         loop {
             ensure!(
                 !*cancelled.borrow(),
@@ -255,7 +255,7 @@ impl AgentCommandSender {
                 }
             }
             // No coordinator or broker lock is held while inspecting repository ownership.
-            match crate::repository_access::RepositoryReservation::acquire_for_child(
+            match crate::workspace_lock::RepositoryReservation::acquire_for_child(
                 root, workspace, access,
             ) {
                 Ok(repository) => {
@@ -279,7 +279,7 @@ impl AgentCommandSender {
                     execution.repository = Some(repository.clone());
                     return Ok(repository);
                 }
-                Err(crate::repository_access::RepositoryAccessError::Busy(_)) => {
+                Err(crate::workspace_lock::RepositoryAccessError::Busy(_)) => {
                     tokio::select! {
                         _ = cancelled.wait_for(|cancelled| *cancelled) => anyhow::bail!("child assignment cancelled while waiting for repository ownership"),
                         _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
@@ -634,7 +634,7 @@ struct ChildExecution {
     /// Who requested the active task's interruption, so its report can name the cancel.
     interrupted_by: Option<AgentSource>,
     cleanup_failed: bool,
-    repository: Option<Arc<crate::repository_access::RepositoryReservation>>,
+    repository: Option<Arc<crate::workspace_lock::RepositoryReservation>>,
 }
 
 #[derive(Default)]
@@ -930,23 +930,6 @@ impl AgentCoordinator {
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
-    /// Capture unreported results selected by a borrowed predicate in completion order.
-    pub(crate) fn unreported_results(
-        &self,
-        mut select: impl FnMut(&AgentTask) -> bool,
-    ) -> Vec<Arc<AgentTask>> {
-        let state = self.state.lock().expect("agent state poisoned");
-        let mut result: Vec<_> = state
-            .task_by_id
-            .values()
-            .filter(|task| task.completed_at_ms.is_some() && !task.parent_reported && select(task))
-            .cloned()
-            .collect();
-        drop(state);
-        result.sort_by_key(|task| (task.completed_at_ms, task.created_at_ms, task.ordinal));
-        result
-    }
-
     pub fn begin_quiescence(self: &Arc<Self>) -> AgentQuiescence {
         self.state
             .lock()
@@ -1085,7 +1068,10 @@ impl AgentCoordinator {
         parent_exchange_id: &str,
         now_ms: i64,
     ) -> Result<AgentAdmission> {
-        let super::PreparedAgentSpawn { mut selection, history } = prepared;
+        let super::PreparedAgentSpawn {
+            mut selection,
+            history,
+        } = prepared;
         selection.forked = matches!(&history, super::AgentHistory::Native(_));
         validate_message(&spawn.text)?;
         ensure!(
@@ -1451,7 +1437,8 @@ impl AgentCoordinator {
     pub(crate) fn inbox_owner(&self, target: &str) -> Result<(String, Option<String>)> {
         let state = self.state.lock().expect("agent state poisoned");
         let agent = resolve_agent(&state, &self.session_id, target)?;
-        let assignment = state.latest_task(&agent.id)
+        let assignment = state
+            .latest_task(&agent.id)
             .filter(|task| task.completed_at_ms.is_none())
             .map(|task| task.id.clone());
         Ok((agent.id.clone(), assignment))

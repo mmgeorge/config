@@ -15,7 +15,7 @@ use std::time::Duration;
 struct RollbackScene {
     _workspace: tempfile::TempDir,
     _data: tempfile::TempDir,
-    service: super::super::HarnessService,
+    service: super::super::SessionFixture,
     controller: Arc<SessionController>,
     session_id: String,
     script: Arc<MockResponseControl>,
@@ -412,7 +412,11 @@ async fn undo_requests_are_served_while_a_turn_runs() -> Result<()> {
                 .await?,
         );
         let reverse = scene
-            .request(33, "session.active.exchange.recovery", json!({"action":"undo"}))
+            .request(
+                33,
+                "session.active.exchange.recovery",
+                json!({"action":"undo"}),
+            )
             .await?;
         succeeded(&reverse);
         let reverse_id = reverse["result"]["preview_id"]

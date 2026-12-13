@@ -6,17 +6,15 @@
 //! names the aside, never as the user's own words, so another model's text cannot borrow the
 //! origin user's authority.
 
-use super::schema::{strict_object_input_schema, string_schema};
-use super::{ControlToolDefinition, ControlToolInvocation, ControlToolResult, ToolResult};
+use super::{ControlToolInvocation, ControlToolResult, ToolResult};
 use crate::broker::session_message::{
     SessionMessage, SessionMessageDelivery, SessionMessageRouter,
 };
 use crate::session::{AsideOrigin, HarnessSession};
+pub(super) use forge_tools::origin::{NAME, is_tool};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
-
-pub(in crate::tools) const NAME: &str = "origin_message";
 
 /// Names an aside session's origin and carries its messages there.
 pub(crate) struct AsideToolScope {
@@ -66,32 +64,6 @@ struct OriginMessage {
     message: String,
     #[serde(default)]
     delivery: SessionMessageDelivery,
-}
-
-pub(in crate::tools) fn definitions() -> Vec<ControlToolDefinition> {
-    vec![ControlToolDefinition {
-        name: NAME,
-        description: "Send a message to the origin session this aside was forked from. The message arrives there as a \
-                message that names this session. delivery `queue`, the default, starts a turn when the \
-                origin is idle and otherwise waits behind its running turn and queued input. delivery `steer` \
-                enters the origin's running turn at once, as the user's own steering would. The call returns \
-                once the origin has queued the message, not when it answers; read the answer later with \
-                harness_session_exchange_list.",
-        input_schema: strict_object_input_schema(
-            vec![
-                ("message", string_schema()),
-                (
-                    "delivery",
-                    json!({ "type": "string", "enum": ["queue", "steer"] }),
-                ),
-            ],
-            &["message"],
-        ),
-    }]
-}
-
-pub(in crate::tools) fn is_tool(name: &str) -> bool {
-    name == NAME
 }
 
 /// Queue the message in the origin session's input.

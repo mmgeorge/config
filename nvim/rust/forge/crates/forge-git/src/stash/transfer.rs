@@ -9,10 +9,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use forge_diff::{
-    edit::EditSelection,
-    source::{Representation, SourceIdentity, SourcePair},
-};
+use forge_diff::edit::EditSelection;
+use forge_syntax::source::{Representation, SourceIdentity, SourcePair};
 use gix::{ObjectId, bstr::ByteSlice};
 
 use super::{

@@ -1,7 +1,6 @@
 use crate::{
     attachment::{InputAttachment, PromptDraft},
     input::{InputDraft, InputIntent, InputMessage, InputPurpose, SteeringTransfer},
-    provider::SessionId,
     session::SessionStore,
     storage::{
         authored_insert, pending_messages,
@@ -26,12 +25,7 @@ fn parked_exchange_transfers_an_unsent_prompt_and_its_attachment() -> Result<()>
         attachments: vec![selection.clone()],
     };
     let transaction = store.connection.transaction()?;
-    let prompt_id = authored_insert(
-        &transaction,
-        &SessionId::from(exchange.session_id.as_str()),
-        directory.path(),
-        &draft,
-    )?;
+    let prompt_id = authored_insert(&transaction, &exchange.session_id, directory.path(), &draft)?;
     transaction.commit()?;
     let mut input = InputMessage::queued(InputDraft {
         id: "queued-steering".into(),

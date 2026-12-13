@@ -1,19 +1,5 @@
-use super::schema::input_schema as repository_input_schema;
-use crate::tools::ControlToolDefinition;
 use crate::tools::error::ToolContext;
-
-pub(super) const NAME: &str = "repository_diff";
-
-/// Describe the repository_diff tool and its accepted inputs.
-pub(super) fn definition() -> ControlToolDefinition {
-    ControlToolDefinition {
-        name: NAME,
-        description: "Inspect staged or unstaged changes in the active interaction repository. At most 8 files per \
-                fresh page. Each file retains its complete source and hunks regardless of size. Read-only exact \
-                hunks include source hashes.",
-        input_schema: repository_input_schema(true, false),
-    }
-}
+pub(super) use forge_tools::repository::DIFF as NAME;
 
 /// Execute repository_diff within the current turn authority.
 pub(super) async fn execute(

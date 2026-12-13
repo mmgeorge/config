@@ -72,7 +72,7 @@ impl InspectionPage {
                 let Some(record) = log.snapshot.next(&mut check_active)? else {
                     break;
                 };
-                serde_json::to_writer(&mut self.file, &crate::trace::inspection_record(&record))?;
+                serde_json::to_writer(&mut self.file, &forge_trace::inspection_record(&record))?;
                 self.file.write_all(b"\n")?;
             }
             log.snapshot.prepare_next(&mut check_active)?;

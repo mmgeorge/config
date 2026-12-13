@@ -2,8 +2,8 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use forge_diff::raw::compute_hunks;
-use forge_diff::source::{Representation, SourcePair, SourceVersion};
 use forge_diff::unified::{write_file_header, write_unified};
+use forge_syntax::source::{Representation, SourcePair, SourceVersion};
 
 #[test]
 fn git_applies_and_reverses_exact_unified_bytes_including_crlf_and_missing_newlines() {

@@ -8,7 +8,7 @@ A language feature can work in one consumer and silently fail in another, becaus
 
 | Capability | Source of truth | Result |
 | --- | --- | --- |
-| Native syntax rendering | `forge-diff/src/syntax/assets.rs` and grammar dependencies | Highlight and injection captures |
+| Native syntax rendering | `forge-syntax/src/syntax/assets.rs` and grammar dependencies | Highlight and injection captures |
 | Source declarations | `query/forge/<language>/declarations.scm` | Named declarations, signature and body ranges, nesting, and visibility |
 | Declaration planning | `query/forge/<language>/design.scm` | Body-free interfaces, imports, fields, and documentation |
 | Complete configuration planning | `ConfigurationFormat::for_path` | Validated configuration with its original text |
@@ -25,13 +25,13 @@ Rust plan capture recognizes visible opaque types in `extern` blocks, including 
 
 ## Parsers and queries
 
-`forge-diff/Cargo.toml` selects upstream grammar crates at exact Git revisions, and `SyntaxLanguage::grammar` consumes each crate's language entry point. Prefer this path for a new language. WGSL, CUE, and LaTeX keep local parser sources, recorded in `forge-diff/grammar/manifest.json` and compiled by `forge-diff/build.rs`, because their upstream bindings need older Tree-sitter runtimes. The patched PowerShell grammar is a Cargo path patch under `forge/vendor/`.
+`forge-syntax/Cargo.toml` inherits upstream grammar dependencies pinned by the workspace manifest, and `SyntaxLanguage::grammar` consumes each crate's language entry point. Prefer this path for a new language. WGSL, CUE, and LaTeX keep local parser sources, recorded in `forge-syntax/grammar/manifest.json` and compiled by `forge-syntax/build.rs`, because their upstream bindings need older Tree-sitter runtimes. The patched PowerShell grammar is a Cargo path patch under `forge/vendor/`.
 
 Harness uses Bash, Zsh, and Nushell grammars for [shell approval analysis](permissions.md#shell-command-analysis), and its classifier must keep rejecting unresolved execution after parser updates. The repository-owned `algorithm` grammar parses plan Algorithm blocks.
 
-`forge-diff/query/manifest.json` records query provenance, and `QUERY_ASSET` embeds the query text. Neovim reads its own runtime overrides in `nvim/queries/`. Query node names, fields, predicates, and capture order must match the selected grammar.
+`forge-syntax/query/manifest.json` records query provenance, and `QUERY_ASSET` embeds the query text. Neovim reads its own runtime overrides in `nvim/queries/`. Query node names, fields, predicates, and capture order must match the selected grammar.
 
-Each Forge language directory under `forge-diff/query/forge/` supplies its own capabilities. `language.toml` gives the inspection filetype, qualified name separators, and trivia and delimiter spellings. The declaration query identifies each `@declaration` and `@declaration.name`, with optional body, value, prefix, and owner captures. An `@annotate` pattern can contribute facts to an existing record. Later patterns override earlier properties on the same node, and the widest owner sets the extent. Properties identify the role, member visibility, and initial fold state. The extractor establishes nesting from source ranges and resolves visibility after the parent is known.
+Each Forge language directory under `forge-syntax/query/forge/` supplies its own capabilities. `language.toml` gives the inspection filetype, qualified name separators, and trivia and delimiter spellings. The declaration query identifies each `@declaration` and `@declaration.name`, with optional body, value, prefix, and owner captures. An `@annotate` pattern can contribute facts to an existing record. Later patterns override earlier properties on the same node, and the widest owner sets the extent. Properties identify the role, member visibility, and initial fold state. The extractor establishes nesting from source ranges and resolves visibility after the parent is known.
 
 Plan consumers read the same declaration evidence for visibility, signatures, and ownership. Imports carry statement and leaf positions, and Rust group prefixes compose from the enclosing captures. The reference index adds scope and namespace evidence for plan validation without adding its local bindings to Status or the agent declaration list. Harness resolves those references against its Cargo and source-module graphs.
 
@@ -45,7 +45,7 @@ A `ParsedSource` owns the root and line offsets. Its declaration and import quer
 
 Plan projection admits signature-only captures for plan review. Complete configuration documents use their own validation and inspection filetype even when a highlighting grammar is unavailable. Formatting can move rows, so source-token maps stay separate from displayed coordinates.
 
-Forge's declaration files use a language-specific plan format, not a separate grammar or compilable source. `forge-diff/src/syntax/plan_surrogate.rs` adapts that format to the bundled source grammars. For example, the TypeScript adapter supplies temporary method bodies for decorated signatures and methods inside decorator arguments, then maps the tree back to the original plan byte ranges. Capture still parses real TypeScript as source, and the temporary bodies never enter saved or displayed declaration text.
+Forge's declaration files use a language-specific plan format, not a separate grammar or compilable source. `forge-syntax/src/syntax/plan_surrogate.rs` adapts that format to the bundled source grammars. For example, the TypeScript adapter supplies temporary method bodies for decorated signatures and methods inside decorator arguments, then maps the tree back to the original plan byte ranges. Capture still parses real TypeScript as source, and the temporary bodies never enter saved or displayed declaration text.
 
 `PlanSurrogate` also supplies the coordinate-preserving Rust public macro substitution and synthesizes Lua function signatures and qualified table members from captured source nodes.
 

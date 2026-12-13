@@ -2,7 +2,7 @@
 
 A remote GitHub write can succeed while its response is lost, and two writers to the same pull request can interleave. Forge therefore gives the shared host sole ownership of remote operations, durable GitHub data, and reconciliation. No GitHub request needs Harness initialization, and GitHub failures never invalidate Harness state.
 
-This chapter covers remote execution, storage, and issues. [Pull request review](pull-request-review.md) covers PR creation, review documents, and comments.
+`ForgeRuntime` gives the issue, notification and [pull request review](pull-request-review.md) services handles to one `GithubService`. Each service owns its documents. All three use `forge-github` directly for remote requests, synchronization, storage, leases and recovery.
 
 ## GitHub HTTP client
 
@@ -36,6 +36,8 @@ A process can die between a page commit and snapshot publication. Every preload 
 
 ## Issue details and metadata
 
+`forge-github-issues` owns issue edits, refresh and restoration. It schedules presentation work on the host's shared analysis pool and renders Markdown through `forge-markdown`. Issues and pull requests share the field revision, merge and save rules in `forge_buffer::edit` and the activity timestamps in `forge_buffer::presentation_time`.
+
 `github.detail` reads one issue through GraphQL, following every label, assignee, project item, and comment page, persists it under the repository lease, and returns a normalized `DetailRecord`. The decoder keeps every comment, label, assignee, and project item, and rejects mismatched repository or issue URLs. Lua shares one pending fetch per issue and may show a cached detail while refreshing.
 
 The issue buffer `forge://issue/` uses `acwrite`, so `:write` produces an explicit field capture. Typing sends no request, and closing a dirty buffer hides it, so reopening restores unsaved text.
@@ -46,11 +48,17 @@ The native issue editor uses the host's fence language and source byte ranges to
 
 The issue's `p` command opens a selectable description preview beside the editable issue. The preview uses the latest local description and its own window width. It refreshes when the local source or layout changes, including when text has yet to be saved.
 
-The issue layout owner stages one open, close, or resize while it prepares a reflow at the oldest live view's width. It checks that the source still matches before publishing the reflow and adopting the view change. Notification layout groups borrowed records by Saved, Done, and Unread precedence. Its rendered rows own their display text and keep the captured notification identity for actions.
+The issue layout owner stages one open, close, or resize while it prepares a reflow at the oldest live view's width. It checks that the source still matches before publishing the reflow and adopting the view change.
 
 `github.metadata` merges contributors and collaborators into a case-insensitive map of unique logins. One failed source still yields metadata with its diagnostic, and failure of both keeps the previous file. A metadata job honors a ten-minute freshness window and atomically replaces `metadata.json`. Invalid cached JSON reports a failure instead of an empty result. Lua reads this file and never writes it.
 
 Responses larger than one transport frame use request-correlated segmented delivery. Frame size bounds each chunk, never the total response.
+
+## Notification documents
+
+`forge-github-notifications` groups records by Saved, Done and Unread precedence. Each row carries a target tied to the notification identity. The service checks the document revision, view, input sequence and target position before dispatching an action. Opening a subject sends the captured input back to Lua so the editor can discard the effect if the cursor moved.
+
+Save and Done update the host's local grouping before asking `forge-github` to mark the notification read or done. An uncertain write keeps the local grouping and returns the recovery record. The document serializes the notification number as a decimal string so Lua preserves the full identity.
 
 ## Remote mutations
 

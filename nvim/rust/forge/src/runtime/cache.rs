@@ -3,7 +3,7 @@ use super::ForgeRuntime;
 impl ForgeRuntime {
     /// Count resident entries without loading a repository or starting a session.
     pub(crate) async fn cache_usage(&self) -> serde_json::Value {
-        let plan = self.harness.plan_cache_counts().await;
+        let plan = self.harness.sessions.plan_cache_counts().await;
         let syntax = self.syntax.usage();
         let (repositories, line_counts) = self.repositories.cache_counts();
         serde_json::json!({
@@ -53,7 +53,10 @@ mod tests {
     #[tokio::test]
     async fn empty_cache_snapshot_matches_editor_recording() -> anyhow::Result<()> {
         let runtime = ForgeRuntime::new()?;
-        forge_recorded_fixtures::assert_matches_recording("cache-usage.json", &runtime.cache_usage().await);
+        forge_protocol_fixtures::assert_matches_recording(
+            "cache-usage.json",
+            &runtime.cache_usage().await,
+        );
         Ok(())
     }
 }

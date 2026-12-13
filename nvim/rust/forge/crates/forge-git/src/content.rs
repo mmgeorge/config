@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use forge_diff::source::{Representation, SourceError, SourceIdentity, SourceVersion};
+use forge_syntax::source::{Representation, SourceError, SourceIdentity, SourceVersion};
 
 use crate::{
     RepositoryIdentity, RepositoryPath, WorktreeId,
@@ -21,6 +21,53 @@ pub(crate) mod conversion;
 mod lfs;
 pub(crate) use batch::ContentBatch;
 pub use conversion::ConversionIdentity;
+
+/// Explain why a requested source cannot participate in the comparison.
+#[derive(Debug)]
+pub struct SourceUnavailable(pub String);
+
+impl std::fmt::Display for SourceUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SourceUnavailable {}
+
+/// Read a comparison side, treating a missing side as empty canonical content.
+pub async fn acquire_source(
+    store: &RepositoryStore,
+    repository: &Arc<RepositoryState>,
+    source: Option<ContentSource>,
+) -> Result<SourceVersion> {
+    let Some(source) = source else {
+        return Ok(SourceVersion::new(
+            Vec::new(),
+            Representation::GitCanonical,
+        )?);
+    };
+    match repository
+        .content(
+            store,
+            ContentRequest {
+                source,
+                expected: None,
+            },
+        )
+        .await?
+        .value
+    {
+        ContentResult::Ready(content) => Ok(content.source),
+        ContentResult::Missing => Ok(SourceVersion::new(
+            Vec::new(),
+            Representation::GitCanonical,
+        )?),
+        ContentResult::Failed(error) => Err(error),
+        unavailable => {
+            Err(SourceUnavailable(format!("source unavailable: {unavailable:?}")).into())
+        }
+    }
+}
 
 pub(crate) fn verify_conversion(
     local: &mut gix::Repository,

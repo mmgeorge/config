@@ -747,7 +747,7 @@ mod tests {
         super::super::core_log::persist_test_session(root, "session")?;
         let submissions = crate::provider::submission::SubmissionStore::open(
             root,
-            std::sync::Arc::new(crate::trace::TraceStore::open(root)?),
+            std::sync::Arc::new(crate::trace::open(root)?),
         )?;
         SessionInputQueue::open(root, "session", &submissions, root)
     }

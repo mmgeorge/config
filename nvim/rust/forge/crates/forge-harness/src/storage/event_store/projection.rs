@@ -1,19 +1,22 @@
+use super::question::SavedQuestionPresentation as _;
 use std::{collections::HashSet, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use forge_buffer::block::{BlockMetadata, BufferBlock, ContentLayout};
 use forge_buffer::identity::{BlockId, FoldId};
 use forge_buffer::width::WidthProfile;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::buffer::projection::{HeadingDisplay, ProjectedEntry};
+use crate::buffer::projection::ProjectedEntry;
+use forge_transcript::heading::HeadingDisplay;
 
-use crate::buffer::transcript::TranscriptRenderer;
 use crate::storage::SqliteStore;
 pub(crate) use display::render_resident_compaction;
+use forge_transcript::transcript::TranscriptRenderer;
 
-use super::{content, fork_lineage};
+use super::fork_lineage;
+use forge_harness_storage::projection::{self as persisted, Body};
 
 pub(super) mod display;
 mod saved_transcript;
@@ -101,6 +104,10 @@ impl DocumentTextBody {
     }
 
     /// Read the next byte range without reselecting the stream.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "read only the requested saved content range without constructing session state"
+    )]
     pub(crate) fn load_more(&self, root: &Path) -> Result<Self> {
         let connection = crate::storage::database::HistoryConnection::read_only(root)?;
         let snapshot = connection.unchecked_transaction()?;
@@ -342,15 +349,7 @@ impl SqliteStore {
         session_id: &str,
         address: &crate::turn::ToolAddress,
     ) -> Result<Option<i64>> {
-        let scope = &address.turn.scope;
-        let exchange_id = scope.exchange_id.as_str().parse::<i64>()?;
-        let turn_id = scope.turn_id.as_str().parse::<i64>()?;
-        Ok(self.connection.query_row(
-            "SELECT tool.id FROM tool_call AS tool JOIN exchange AS owner ON owner.id = tool.exchange_id
-             WHERE owner.session_id = ?1 AND tool.exchange_id = ?2 AND tool.turn_id = ?3 AND tool.item_id = ?4",
-            params![session_id, exchange_id, turn_id, address.item_id.as_str()],
-            |row| row.get(0),
-        ).optional()?)
+        persisted::indexed_tool_opening(&self.connection, session_id, address)
     }
 
     /// Read saved entries through the same renderer used by the transcript.
@@ -362,7 +361,8 @@ impl SqliteStore {
         limit: usize,
         width: &WidthProfile,
     ) -> Result<Option<DocumentPage>> {
-        let mut page = self.indexed_session_preview_with_usage(session_id, width, HeadingDisplay::default())?;
+        let mut page =
+            self.indexed_session_preview_with_usage(session_id, width, HeadingDisplay::default())?;
         let end = cursor.unwrap_or(page.entries.len()).min(page.entries.len());
         let start = end.saturating_sub(limit);
         page.entries = page.entries.drain(start..end).collect();
@@ -437,14 +437,7 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Option<(String, String)>> {
-        Ok(self
-            .connection
-            .query_row(
-                "SELECT workspace_path, provider FROM session WHERE id = ?1 AND deleted = 0",
-                [session_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?)
+        persisted::indexed_preview_scope(&self.connection, session_id)
     }
 
     /// Read a session preview without acquiring a runtime owner or reading its operational events.
@@ -469,6 +462,10 @@ impl SqliteStore {
     ///
     /// The stable block identity fixes the introduction, and the current visible state
     /// selects its stream. An unknown block yields no indexed body.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "read only the requested saved content range without constructing session state"
+    )]
     pub(crate) fn indexed_transcript_body(
         root: &Path,
         session_id: &str,
@@ -478,7 +475,7 @@ impl SqliteStore {
     ) -> Result<Option<DocumentBodyPage>> {
         let connection = crate::storage::database::HistoryConnection::read_only(root)?;
         let snapshot = connection.unchecked_transaction()?;
-        let objects = crate::storage::objects::ObjectStore::open(root)?;
+        let objects = crate::storage::objects::open(root)?;
         let page = display::body_page(&snapshot, &objects, session_id, block, offset, limit)?;
         snapshot.commit()?;
         Ok(page)
@@ -630,46 +627,6 @@ fn implementation_report_markdown(
         let _ = writeln!(text, "\nUnavailable: {unavailable}");
     }
     text
-}
-
-pub(super) struct Body<'entry> {
-    stream_id: &'entry str,
-    byte_end: Option<usize>,
-}
-
-impl Body<'_> {
-    /// Read up to `limit` bytes inside the event's visible body extent.
-    ///
-    /// The caller owns the read snapshot. Invalid offsets and zero limits fail.
-    /// Byte boundaries can split UTF-8 sequences.
-    pub(super) fn read(
-        &self,
-        connection: &Connection,
-        offset: usize,
-        limit: usize,
-    ) -> Result<content::ContentPage<Vec<u8>>> {
-        ensure!(limit > 0, "body page limit must be greater than zero");
-        let Some(byte_end) = self.byte_end else {
-            return content::read_bytes(connection, self.stream_id, offset, limit);
-        };
-        ensure!(offset <= byte_end, "body offset exceeds its visible extent");
-        let count = limit.min(byte_end - offset);
-        if count == 0 {
-            return Ok(content::ContentPage {
-                content: Vec::new(),
-                total: byte_end,
-                next_offset: None,
-            });
-        }
-        let mut page = content::read_bytes(connection, self.stream_id, offset, count)?;
-        ensure!(
-            page.total >= byte_end,
-            "body extent exceeds its committed stream"
-        );
-        page.total = byte_end;
-        page.next_offset = (offset + count < byte_end).then_some(offset + count);
-        Ok(page)
-    }
 }
 
 #[cfg(test)]

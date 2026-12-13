@@ -36,7 +36,8 @@ async fn reopening_keeps_an_opening_retracted_after_a_committed_stop() -> Result
         "client_id": "stop-recovery",
         "provider": {"kind": "mock", "command": ["mock"]},
     }))?;
-    let mut broker = HarnessBroker::initialize(request.clone())?;
+    let mut broker =
+        HarnessBroker::initialize(forge_provider_fixtures::catalog(), request.clone())?;
     let session_id = broker.session.id.clone();
     request.session_id = Some(session_id.clone());
     let queue = SessionInputQueue::open(&data, &session_id, &broker.submission_store, root.path())?;
@@ -88,7 +89,7 @@ async fn reopening_keeps_an_opening_retracted_after_a_committed_stop() -> Result
     drop(submission);
     drop(broker);
 
-    let broker = HarnessBroker::initialize(request)?;
+    let broker = HarnessBroker::initialize(forge_provider_fixtures::catalog(), request)?;
     assert!(broker.store.load_exchange(&exchange_id)?.is_none());
     let queue = SessionInputQueue::open(&data, &session_id, &broker.submission_store, root.path())?;
     assert!(queue.snapshot()?.messages.is_empty());
@@ -251,15 +252,14 @@ async fn late_collection_signal_leaves_a_settled_exchange_unlabelled() -> Result
         .await?;
     let mut transaction = broker.construct_foreground_transaction(&mut Some(staged), engine)?;
     transaction.state.interaction.request_cancellation();
-    transaction
-        .state
-        .interaction
-        .commit_stop(broker.clock.now_ms(), |stopped, edits| {
-            broker
-                .store
-                .save_event_stopped_exchange(stopped, edits, &[], false)
-        })?;
-    let exchange_id = transaction.state.interaction.record().id.clone();
+    let mut exchange = transaction.state.interaction.into_record();
+    exchange.commit_stop(broker.clock.now_ms(), |stopped, edits| {
+        broker
+            .store
+            .save_event_stopped_exchange(stopped, edits, &[], false)
+    })?;
+    let exchange_id = exchange.id.clone();
+    transaction.state.interaction = ActiveExchange::new(exchange);
     let mut dispatch = TurnTransaction::Running {
         transaction: Box::new(transaction),
         admission,

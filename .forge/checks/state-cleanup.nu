@@ -1,5 +1,5 @@
 use std/assert
-use adapter-integration.nu [host_start host_request host_tool host_stopped tool_snapshot]
+use adapter-integration.nu [host_start host_initialize host_request host_tool host_stopped tool_snapshot]
 const repository = path self | path dirname | path dirname | path dirname
 
 # Exercise startup and check admission through the real host and MockProvider.
@@ -14,7 +14,7 @@ def --env main [] {
   let executable = $repository | path join 'nvim/rust/forge/target/debug' (if $nu.os-info.name == 'windows' { 'forge.exe' } else { 'forge' })
   host_start $executable $scratch
   try {
-    host_request 'host.initialize' {protocol_version: 42} | ignore
+    host_initialize
     let rejected = try {
       host_request 'session.initialize' {workspace: $workspace, data_root: $data, client_id: 'state-cleanup', provider: {kind: 'mock', command: ['mock']}}
       false

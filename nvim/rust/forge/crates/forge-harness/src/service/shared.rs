@@ -4,50 +4,69 @@ use forge_provider_api::capability::CapabilityId;
 
 /// Describe saved history together with its live ownership in this host.
 #[derive(serde::Serialize)]
-struct SessionListEntry {
+pub struct SessionListEntry {
     #[serde(flatten)]
     listed: crate::storage::ListedSession,
     active: bool,
 }
 
+/// Results of shared operations, projected before releasing admission or recording command completion.
+pub enum SharedReport {
+    ProviderPreference(Option<String>),
+    Sessions(Vec<SessionListEntry>),
+    Usage(Box<usage_breakdown::Report>),
+    Performance(Vec<forge_harness_storage::performance::ModelPerformance>),
+    ProviderFeatures {
+        revision: u64,
+        features: Value,
+    },
+    SavedSettings {
+        revision: u64,
+        operation: Option<String>,
+    },
+}
+
 pub(super) fn handles(method: RuntimeMethod) -> bool {
-    saved::handles(method) || matches!(
-        method,
-        RuntimeMethod::ThreadOpen
-            | RuntimeMethod::ThreadStatusGet
-            | RuntimeMethod::SettingsGet
-            | RuntimeMethod::SettingsProviderGet
-            | RuntimeMethod::SettingsProviderSet
-            | RuntimeMethod::SettingsUpdate
-            | RuntimeMethod::SettingsImportPreview
-            | RuntimeMethod::SettingsImportApply
-            | RuntimeMethod::SettingsSkillSetEnabled
-            | RuntimeMethod::SettingsMcpSetEnabled
-            | RuntimeMethod::AgentProfileGet
-            | RuntimeMethod::AgentProfileSave
-            | RuntimeMethod::ProviderModelPinList
-            | RuntimeMethod::ProviderModelJumplistGet
-            | RuntimeMethod::ProviderModelJumplistSet
-            | RuntimeMethod::ProviderModelPinSet
-            | RuntimeMethod::HostTraceStatus
-            | RuntimeMethod::HostTraceConfigure
-            | RuntimeMethod::SessionTraceClear
-            | RuntimeMethod::PermissionsDocumentOpen
-            | RuntimeMethod::PermissionsDocumentSave
-            | RuntimeMethod::SessionList
-            | RuntimeMethod::SessionPerformanceGet
-            | RuntimeMethod::SessionUsageBreakdownGet
-            | RuntimeMethod::SessionPinSet
-            | RuntimeMethod::SessionArchiveSet
-            | RuntimeMethod::SessionNew
-    )
+    saved::handles(method)
+        || matches!(
+            method,
+            RuntimeMethod::ThreadOpen
+                | RuntimeMethod::ThreadStatusGet
+                | RuntimeMethod::SettingsGet
+                | RuntimeMethod::SettingsProviderGet
+                | RuntimeMethod::SettingsProviderSet
+                | RuntimeMethod::SettingsUpdate
+                | RuntimeMethod::SettingsImportPreview
+                | RuntimeMethod::SettingsImportApply
+                | RuntimeMethod::SettingsSkillSetEnabled
+                | RuntimeMethod::SettingsMcpSetEnabled
+                | RuntimeMethod::AgentProfileGet
+                | RuntimeMethod::AgentProfileSave
+                | RuntimeMethod::ProviderModelPinList
+                | RuntimeMethod::ProviderModelJumplistGet
+                | RuntimeMethod::ProviderModelJumplistSet
+                | RuntimeMethod::ProviderModelPinSet
+                | RuntimeMethod::HostTraceStatus
+                | RuntimeMethod::HostTraceConfigure
+                | RuntimeMethod::SessionTraceClear
+                | RuntimeMethod::PermissionsDocumentOpen
+                | RuntimeMethod::PermissionsDocumentSave
+                | RuntimeMethod::SessionList
+                | RuntimeMethod::SessionPerformanceGet
+                | RuntimeMethod::SessionUsageBreakdownGet
+                | RuntimeMethod::SessionPinSet
+                | RuntimeMethod::SessionArchiveSet
+                | RuntimeMethod::SessionNew
+        )
 }
 
 pub(super) async fn dispatch(
+    runtime: &SessionRuntime,
     registry: Arc<SessionControllerRegistry>,
     session_id: Option<String>,
     request: Request,
     message_sink: &MessageSender,
+    report: ReportResponse,
 ) -> Result<()> {
     let method = RuntimeMethod::decode(&request.method)?;
     if method == RuntimeMethod::ThreadOpen {
@@ -67,7 +86,10 @@ pub(super) async fn dispatch(
             None => None,
         };
         message_sink
-            .send_response(Response::success(request.id, serde_json::to_value(status)?)?)
+            .send_response(Response::success(
+                request.id,
+                serde_json::to_value(status)?,
+            )?)
             .await?;
         return Ok(());
     }
@@ -86,19 +108,33 @@ pub(super) async fn dispatch(
             | crate::workspace::WorkspaceKind::Untracked(path) => path.clone(),
         };
         let request_id = request.id;
+        let providers = registry.runtime.providers;
         let result = tokio::task::spawn_blocking(move || {
-            saved::read(&root, Some(&workspace), session_id.as_deref(), method, request.params,
-                active.as_ref().map(|(id, state)| (id.as_str(), *state)))
+            saved::read(
+                providers,
+                &root,
+                Some(&workspace),
+                session_id.as_deref(),
+                method,
+                request.params,
+                active.as_ref().map(|(id, state)| (id.as_str(), *state)),
+            )
         })
         .await??;
-        message_sink.send_response(Response::success(request_id, result)?).await?;
+        message_sink
+            .send_response(Response::success(request_id, result)?)
+            .await?;
         return Ok(());
     }
     if method == RuntimeMethod::SessionUsageBreakdownGet {
         let session_id = session_id.context("usage breakdown requires a session")?;
         registry.saved_root(&session_id)?;
         let root = PathBuf::from(&registry.initialize.data_root);
-        return usage_breakdown::respond_saved(root, session_id, request, message_sink).await;
+        let usage = usage_breakdown::saved(root, session_id, request.params).await?;
+        message_sink
+            .send_response(report(request.id, SharedReport::Usage(Box::new(usage)))?)
+            .await?;
+        return Ok(());
     }
     if let Some(id) = &session_id {
         ensure!(
@@ -113,16 +149,12 @@ pub(super) async fn dispatch(
     match method {
         RuntimeMethod::SettingsProviderGet | RuntimeMethod::SettingsProviderSet => {
             let root = PathBuf::from(&registry.initialize.data_root);
-            if method == RuntimeMethod::SettingsProviderSet {
-                let provider = request.params["provider"]
-                    .as_str()
-                    .context("provider is required")?;
-                forge_providers::registry::select(provider)?;
-                crate::storage::preferences::host_set(&root, "provider", &provider)?;
-            }
-            let provider = crate::storage::preferences::host_get::<String>(&root, "provider")?;
+            let provider = runtime.provider_preference(&root, method, &request.params)?;
             message_sink
-                .send_response(Response::success(request.id, json!({"provider":provider}))?)
+                .send_response(report(
+                    request.id,
+                    SharedReport::ProviderPreference(provider),
+                )?)
                 .await?;
             Ok(())
         }
@@ -132,7 +164,7 @@ pub(super) async fn dispatch(
         | RuntimeMethod::SettingsImportApply
         | RuntimeMethod::SettingsSkillSetEnabled
         | RuntimeMethod::SettingsMcpSetEnabled => {
-            settings(registry, session_id, request, message_sink).await
+            settings(registry, session_id, request, message_sink, report).await
         }
         RuntimeMethod::AgentProfileGet | RuntimeMethod::AgentProfileSave => {
             profiles(registry, session_id, request, message_sink).await
@@ -168,16 +200,26 @@ pub(super) async fn dispatch(
         RuntimeMethod::PermissionsDocumentOpen | RuntimeMethod::PermissionsDocumentSave => {
             permissions(registry, request, message_sink).await
         }
-        RuntimeMethod::SessionList => list_sessions(registry, request, message_sink).await,
+        RuntimeMethod::SessionList => {
+            let id = request.id;
+            let sessions = list_sessions(registry, request).await?;
+            message_sink
+                .send_response(report(id, SharedReport::Sessions(sessions))?)
+                .await?;
+            Ok(())
+        }
         RuntimeMethod::SessionPerformanceGet => {
             let session_id = session_id.context("performance requires a session")?;
             let root = PathBuf::from(&registry.initialize.data_root);
             let result = tokio::task::spawn_blocking(move || {
                 let now_ms = crate::broker::Clock::now_ms(&crate::broker::SystemClock);
-                crate::storage::HistoryReader::current(&root)?.model_performance(&session_id, now_ms)
+                crate::storage::HistoryReader::current(&root)?
+                    .model_performance(&session_id, now_ms)
             })
             .await??;
-            message_sink.send_response(Response::success(request.id, result)?).await?;
+            message_sink
+                .send_response(report(request.id, SharedReport::Performance(result))?)
+                .await?;
             Ok(())
         }
         RuntimeMethod::SessionPinSet | RuntimeMethod::SessionArchiveSet => {
@@ -262,7 +304,10 @@ async fn open_thread(
     }
 
     let opening: Opening = serde_json::from_value(request.params)?;
-    ensure!(!opening.source_label.trim().is_empty(), "missing discussion source label");
+    ensure!(
+        !opening.source_label.trim().is_empty(),
+        "missing discussion source label"
+    );
     let fork_session_id = opening.fork_session_id.to_string();
     let root = PathBuf::from(&registry.initialize.data_root);
     let range = opening.reservation.anchor.range();
@@ -287,7 +332,9 @@ async fn open_thread(
     if existing {
         drop(admission);
         let child = registry.resolve_reopening(&fork_session_id).await?;
-        registry.await_provider_fork(&fork_session_id, &child, message_sink).await?;
+        registry
+            .await_provider_fork(&fork_session_id, &child, message_sink)
+            .await?;
     } else if let Some(origin_session_id) = origin_session_id {
         let (_, gate) = super::start_session_fork(
             Arc::clone(&registry),
@@ -299,7 +346,8 @@ async fn open_thread(
                 reservation: opening.reservation,
             },
             message_sink,
-        ).await?;
+        )
+        .await?;
         drop(admission);
         gate.wait().await?;
     } else {
@@ -339,9 +387,14 @@ async fn open_thread(
         })
         .await??;
     }
-    message_sink.send_response(Response::success(request.id, json!({
-        "fork_session_id": fork_session_id,
-    }))?).await?;
+    message_sink
+        .send_response(Response::success(
+            request.id,
+            json!({
+                "fork_session_id": fork_session_id,
+            }),
+        )?)
+        .await?;
     Ok(())
 }
 
@@ -350,6 +403,7 @@ async fn settings(
     session_id: Option<String>,
     request: Request,
     message_sink: &MessageSender,
+    report: ReportResponse,
 ) -> Result<()> {
     let method = RuntimeMethod::decode(&request.method)?;
     let controller = match &session_id {
@@ -382,18 +436,24 @@ async fn settings(
         .and_then(Value::as_str)
         .or_else(|| session_provider.as_ref().map(|provider| provider.as_str()))
         .unwrap_or(registry.initialize.provider.kind.as_str());
-    forge_providers::registry::select(provider)?;
+    registry.runtime.providers.select(provider)?;
     let mut settings = crate::settings::SettingsStore::open(
         PathBuf::from(&registry.initialize.data_root).as_path(),
     )?;
     if method == RuntimeMethod::SettingsGet {
         if request.params["provider_features_only"] == true {
             let (revision, saved) = settings.provider_features()?;
-            let features = saved.rows(&registry.runtime.provider_features);
+            let features = saved.rows(
+                registry.runtime.providers,
+                &registry.runtime.provider_features,
+            );
             message_sink
-                .send_response(Response::success(
+                .send_response(report(
                     request.id,
-                    json!({"revision":revision, "provider_features":features}),
+                    SharedReport::ProviderFeatures {
+                        revision,
+                        features: serde_json::to_value(features)?,
+                    },
                 )?)
                 .await?;
             return Ok(());
@@ -450,6 +510,7 @@ async fn settings(
             .as_u64()
             .context("settings require expected_revision")?;
         settings_defaults::save(
+            registry.runtime.providers,
             &mut settings,
             revision,
             provider,
@@ -457,9 +518,12 @@ async fn settings(
         )?;
         let snapshot = settings.get(&workspace, session_key, provider)?;
         message_sink
-            .send_response(Response::success(
+            .send_response(report(
                 request.id,
-                json!({"state":"saved","revision":snapshot.revision}),
+                SharedReport::SavedSettings {
+                    revision: snapshot.revision,
+                    operation: None,
+                },
             )?)
             .await?;
         return Ok(());
@@ -628,7 +692,15 @@ async fn settings(
         native_settings::apply(&controller, &request, message_sink).await?;
         return Ok(());
     }
-    message_sink.send_response(Response::success(request.id, json!({"id":operation_id,"state":"saved","revision":mutation.revision}))?).await?;
+    message_sink
+        .send_response(report(
+            request.id,
+            SharedReport::SavedSettings {
+                revision: mutation.revision,
+                operation: Some(operation_id),
+            },
+        )?)
+        .await?;
     Ok(())
 }
 
@@ -662,7 +734,7 @@ async fn profiles(
             .context("session context does not exist")?;
         (
             PathBuf::from(session.workspace),
-            forge_providers::registry::select(&session.provider)?,
+            registry.runtime.providers.select(&session.provider)?,
         )
     } else {
         (
@@ -670,7 +742,12 @@ async fn profiles(
             registry.initialize.provider.kind.clone(),
         )
     };
-    let profiles = crate::agent::AgentProfileStore::new(data_root, workspace, provider);
+    let profiles = crate::agent::AgentProfileStore::new(
+        registry.runtime.providers,
+        data_root,
+        workspace,
+        provider,
+    );
     let snapshot = if method == RuntimeMethod::AgentProfileSave {
         profiles.save(request.params)?
     } else {
@@ -830,8 +907,7 @@ async fn permissions(
 async fn list_sessions(
     registry: Arc<SessionControllerRegistry>,
     request: Request,
-    message_sink: &MessageSender,
-) -> Result<()> {
+) -> Result<Vec<SessionListEntry>> {
     let workspace = request
         .params
         .get("workspace")
@@ -876,10 +952,7 @@ async fn list_sessions(
             }
         })
         .collect::<Vec<_>>();
-    message_sink
-        .send_response(Response::success(request.id, sessions)?)
-        .await?;
-    Ok(())
+    Ok(sessions)
 }
 
 /// Refuse to fork a source chat that is doing anything, and hold its idle permit.
@@ -892,7 +965,13 @@ async fn require_idle_source(
     registry: &SessionControllerRegistry,
     source_id: &str,
 ) -> Result<Option<crate::command::ExecutionPermit>> {
-    let Some(controller) = registry.controller_by_id.read().await.get(source_id).cloned() else {
+    let Some(controller) = registry
+        .controller_by_id
+        .read()
+        .await
+        .get(source_id)
+        .cloned()
+    else {
         return Ok(None);
     };
     let permit = controller.coordinator.execution.try_acquire().map_err(|_| {
@@ -973,7 +1052,7 @@ pub(super) async fn create_session(
         .map(|provider| {
             let launch = registry.runtime.provider_launch(provider)?;
             ensure!(
-                forge_providers::registry::resolve(&launch.kind)?.selectable,
+                registry.runtime.providers.resolve(&launch.kind)?.selectable,
                 "provider is not selectable"
             );
             Ok(launch)

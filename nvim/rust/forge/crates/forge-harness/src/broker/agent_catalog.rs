@@ -2,11 +2,11 @@
 
 use std::collections::HashMap;
 
+use forge_transcript::heading::{ToolTally, tool_count_label};
 use serde_json::{Value, json};
 
 use crate::{
     agent::{Agent, AgentTask},
-    buffer::projection::{ToolTally, tool_count_label},
     exchange::{Exchange, ExchangeState, ToolCounter},
     provider::TurnAddress,
     turn::TurnState,

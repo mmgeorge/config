@@ -66,8 +66,10 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
     let finished = release.clone();
     let coverage = Arc::new(std::sync::Mutex::new(Vec::new()));
     let delivered = coverage.clone();
-    let mut descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().unwrap(),
+    let mut descriptor = forge_provider_fixtures::catalog().descriptor(
+        &forge_provider_fixtures::catalog()
+            .nonselectable_id()
+            .unwrap(),
     )?;
     descriptor.capability.native_conversation_rewind = false;
     let provider =
@@ -309,8 +311,10 @@ async fn stop_discards_queued_drafts(scenario: StopDrafts) -> Result<()> {
             Vec::<forge_provider_api::CoveredInput>::new(),
         ));
         let covered = coverage.clone();
-        let mut descriptor = forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().unwrap(),
+        let mut descriptor = forge_provider_fixtures::catalog().descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
         )?;
         // This fixture implements native interruption and leaves the stopped exchange in history.
         descriptor.capability.native_conversation_rewind = false;
@@ -526,10 +530,14 @@ async fn stop_discards_queued_drafts(scenario: StopDrafts) -> Result<()> {
             .await
             .context("the interrupted exchange did not settle")??;
         let history = crate::storage::HistoryReader::current(&controller.data_root)?;
-        assert!(history.list_exchange(&session)?.last()
-            .and_then(|exchange| exchange.input_node("unread-steer"))
-            .is_some_and(|input| input.consumption.is_consumed()),
-            "late echo was not recorded in the interrupted exchange");
+        assert!(
+            history
+                .list_exchange(&session)?
+                .last()
+                .and_then(|exchange| exchange.input_node("unread-steer"))
+                .is_some_and(|input| input.consumption.is_consumed()),
+            "late echo was not recorded in the interrupted exchange"
+        );
     }
     // Disconnect without acknowledging the drafts, then end the owner that could update them.
     drop(frames);
@@ -742,8 +750,10 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
     let interrupt_received = Arc::new(tokio::sync::Notify::new());
     let interrupted = interrupt_received.clone();
     let native = EventFixtureProvider::new(
-        forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().unwrap(),
+        forge_provider_fixtures::catalog().descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
         )?,
         move |request, sink, start, mut cancelled| {
             let started = started.clone();
@@ -893,43 +903,69 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
 
         let document = DocumentId("consumption".into());
         for _ in 0..2 {
-            let opened = service.document(
-                Some(session.clone()),
-                PresentationRequest::Open {
-                    document: document.clone(),
-                    view: ViewId("consumption-view".into()),
-                    width: Default::default(),
-                },
-                &sink,
-            ).await?;
+            let opened = service
+                .document(
+                    Some(session.clone()),
+                    PresentationRequest::Open {
+                        document: document.clone(),
+                        view: ViewId("consumption-view".into()),
+                        width: Default::default(),
+                    },
+                    &sink,
+                )
+                .await?;
             assert_eq!(opened["can_interrupt_steering"], true);
             let selected = super::super::cancellation::capture_steering_interrupt(&controller)?
                 .context("reconnected document lost the steer")?;
             assert_eq!(selected.steering, captured.steering);
-            service.document(
-                Some(session.clone()),
-                PresentationRequest::Close { document: document.clone() },
-                &sink,
-            ).await?;
+            service
+                .document(
+                    Some(session.clone()),
+                    PresentationRequest::Close {
+                        document: document.clone(),
+                    },
+                    &sink,
+                )
+                .await?;
         }
         finish_opening.notify_one();
         while super::super::cancellation::capture_steering_interrupt(&controller)?.is_some() {
             tokio::task::yield_now().await;
         }
         // A fresh action can interrupt this steer, but the captured action cannot.
-        submit_input(&service, &controller, &session, 3, "later-steer", "More context", &sink).await?;
+        submit_input(
+            &service,
+            &controller,
+            &session,
+            3,
+            "later-steer",
+            "More context",
+            &sink,
+        )
+        .await?;
         while !controller
             .presentation
             .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
             .live_exchange(opening.scope.exchange_id.as_str())
-            .is_some_and(|exchange| exchange.awaiting_inputs().any(|row| row.id == "later-steer"))
+            .is_some_and(|exchange| {
+                exchange
+                    .awaiting_inputs()
+                    .any(|row| row.id == "later-steer")
+            })
         {
             tokio::task::yield_now().await;
         }
         let later = super::super::cancellation::capture_steering_interrupt(&controller)?
             .context("missing newly accepted steer")?;
-        assert_eq!(later.steering.iter().map(|id| id.as_str()).collect::<Vec<_>>(), ["later-steer"]);
+        assert_eq!(
+            later
+                .steering
+                .iter()
+                .map(|id| id.as_str())
+                .collect::<Vec<_>>(),
+            ["later-steer"]
+        );
     }
     if turn_changes {
         controller
@@ -1059,10 +1095,13 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
     let pre_dispatch_gate = start_replacement.clone();
     let opened = std::sync::atomic::AtomicBool::new(false);
     let native = EventFixtureProvider::new(
-        forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().unwrap(),
-        )
-        .unwrap(),
+        forge_provider_fixtures::catalog()
+            .descriptor(
+                &forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .unwrap(),
+            )
+            .unwrap(),
         move |request, _sink, start, mut cancelled| {
             let started = started.clone();
             let replacement_pending = replacement_pending.clone();
@@ -1486,10 +1525,13 @@ async fn deferred_followup_can_start_checks() -> Result<()> {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let provider_gate = gate.clone();
     let native = crate::provider::test_support::EventFixtureProvider::new(
-        forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().unwrap(),
-        )
-        .unwrap(),
+        forge_provider_fixtures::catalog()
+            .descriptor(
+                &forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .unwrap(),
+            )
+            .unwrap(),
         move |request, _sink, start, _cancelled| {
             let started = started.clone();
             let checked = checked.clone();
@@ -1605,10 +1647,13 @@ async fn owner_cancel_before_first_acceptance_allows_immediate_new_input() -> Re
     let (prepared, mut preparation) = tokio::sync::mpsc::unbounded_channel();
     let (dispatched, mut dispatches) = tokio::sync::mpsc::unbounded_channel();
     let owner: Arc<std::sync::Mutex<std::sync::Weak<SessionController>>> = Arc::default();
-    let descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().unwrap(),
-    )
-    .unwrap();
+    let descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
+        )
+        .unwrap();
     let native = crate::provider::test_support::EventFixtureProvider::new(
         descriptor,
         move |request, sink, start, _cancelled| {
@@ -1657,7 +1702,10 @@ async fn owner_cancel_before_first_acceptance_allows_immediate_new_input() -> Re
             Ok(())
         }
     });
-    let mut broker = HarnessBroker::initialize(initialize(&root, "mock"))?;
+    let mut broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        initialize(&root, "mock"),
+    )?;
     let provider = crate::provider::test_support::host_fixture_provider(
         &broker.data_root,
         broker.permission_coordinator(),
@@ -1734,6 +1782,7 @@ async fn owner_close_preserves_shared_runtime_sibling() -> Result<()> {
     let fixture = owner_transition_fixture().await?;
     let registry = fixture.service.registry().await?;
     let sibling_record = prepare_new_session(
+        forge_provider_fixtures::catalog(),
         std::path::Path::new(&registry.initialize.data_root),
         &registry.initialize.client_id,
         "mock",
@@ -1844,7 +1893,7 @@ pub(super) async fn settle_exchanges(
 /// Submit one user input at the queue's current control revision, as the editor does, so input
 /// submitted after a control operation such as undo resumes the suspended queue.
 pub(super) async fn submit_input(
-    service: &super::super::HarnessService,
+    service: &super::super::SessionFixture,
     controller: &SessionController,
     session_id: &str,
     request_id: u64,
@@ -1875,7 +1924,7 @@ pub(super) async fn submit_input(
 /// Start a session's provider and finish its first exchange, so the session holds provider
 /// history that a fork copies. A session that ran no turn has none, and its fork copies nothing.
 pub(super) async fn finish_first_exchange(
-    service: &super::super::HarnessService,
+    service: &super::super::SessionFixture,
     controller: &std::sync::Arc<SessionController>,
     session_id: &str,
     sink: &forge_protocol::outbound::MessageSender,

@@ -100,7 +100,7 @@ impl HistoryOperations {
     pub(super) async fn fork(
         &self,
         native: &dyn forge_provider_api::provider::Provider,
-        trace: Arc<crate::trace::TraceStore>,
+        trace: Arc<forge_trace::TraceStore>,
         core: &crate::exchange::core_log::CoreEventLog,
         id: OperationId,
         prepare: impl Future<Output = Result<SessionForkRequest, ProviderError>>,
@@ -143,7 +143,7 @@ impl HistoryOperations {
     pub(super) async fn compact(
         &self,
         native: &dyn forge_provider_api::provider::Provider,
-        trace: Arc<crate::trace::TraceStore>,
+        trace: Arc<forge_trace::TraceStore>,
         core: &crate::exchange::core_log::CoreEventLog,
         id: OperationId,
         prepare: impl Future<Output = Result<CompactionTarget, ProviderError>>,

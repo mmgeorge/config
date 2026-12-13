@@ -292,7 +292,10 @@ impl Host {
         if let Some(session) = session {
             initialize["session_id"] = json!(session);
         }
-        let mut broker = HarnessBroker::initialize(serde_json::from_value(initialize)?)?;
+        let mut broker = HarnessBroker::initialize(
+            forge_provider_fixtures::catalog(),
+            serde_json::from_value(initialize)?,
+        )?;
         let provider = crate::provider::test_support::host_fixture_provider(
             &broker.data_root,
             broker.permission_coordinator(),

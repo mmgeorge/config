@@ -1,26 +1,3 @@
-use crate::tools::ControlToolDefinition;
-
-/// List the questions tools in presentation order.
-pub(in crate::tools) fn definitions() -> Vec<ControlToolDefinition> {
-    vec![
-        super::ask::definition(),
-        super::reply::definition(),
-        super::revise::definition(),
-        super::withdraw::definition(),
-    ]
-}
-
-/// Identify a tool owned by the questions family.
-pub(in crate::tools) fn is_tool(name: &str) -> bool {
-    [
-        super::ask::NAME,
-        super::reply::NAME,
-        super::revise::NAME,
-        super::withdraw::NAME,
-    ]
-    .contains(&name)
-}
-
 /// Dispatch an accepted questions call to its owning tool.
 pub(in crate::tools) async fn execute(
     runtime: &mut crate::tools::runtime::ControlToolRuntime,

@@ -66,7 +66,7 @@ impl QuestionTool {
         admission: QuestionToolAdmission<'_>,
         services: &OwnerServices,
         waits: &mut QuestionWaits,
-        trace: &crate::trace::TraceStore,
+        trace: &forge_trace::TraceStore,
         session: &str,
         step: u64,
     ) -> bool {
@@ -162,7 +162,7 @@ fn validate_live_source(
 fn trace_call(
     call: Option<&QuestionToolCall>,
     operation: &str,
-    trace: &crate::trace::TraceStore,
+    trace: &forge_trace::TraceStore,
     session: &str,
     step: u64,
 ) {
@@ -176,7 +176,7 @@ fn respond<T>(
     reply: oneshot::Sender<Result<T, QuestionEventError>>,
     result: Result<T, QuestionEventError>,
     operation: &str,
-    trace: &crate::trace::TraceStore,
+    trace: &forge_trace::TraceStore,
     session: &str,
     step: u64,
 ) -> bool {

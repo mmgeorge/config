@@ -1033,7 +1033,7 @@ mod receipt_tests {
             );
             assert!(matches!(
                 broker.ingest_root(&mut exchange, &observation, None, &[], None)?,
-        crate::exchange::ExchangeChange::Terminal(_)
+                crate::exchange::ExchangeChange::Terminal(_)
             ));
         }
         let retained_clock = broker
@@ -1042,10 +1042,12 @@ mod receipt_tests {
             .context("fixture exchange disappeared")?
             .clock;
         let change = crate::tools::lsp::HostFileChange {
-            reservation: Some(crate::checks::MutationReservation::acquire(
-                &(workspace.path()).join("harness-state"),
-                workspace.path(),
-            )?),
+            reservation: Some(std::sync::Arc::new(
+                crate::checks::MutationReservation::acquire(
+                    &(workspace.path()).join("harness-state"),
+                    workspace.path(),
+                )?,
+            )),
             scope: address.scope,
             call_id: forge_provider_api::control::ToolCallId::new("rename")?,
             native_item_id: None,

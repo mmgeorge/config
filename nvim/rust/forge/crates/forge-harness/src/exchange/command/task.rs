@@ -3,9 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Command, CommandDecodeError, PlanCancellation, PlanChangeRequest, PlanEdit,
-    PlanExecutionSelection, PlanId, PlanQuestionSetSelection, PlanRevisionSelection, PlanSelection,
-    PlanSourceGuard, TaskResumeRequest,
+    Command, PlanCancellation, PlanChangeRequest, PlanEdit, PlanExecutionSelection, PlanId,
+    PlanQuestionSetSelection, PlanRevisionSelection, PlanSelection, PlanSourceGuard,
+    TaskResumeRequest,
 };
 use crate::task::{Task, TaskId, TaskRevision, command::SessionAction};
 
@@ -181,7 +181,7 @@ impl TaskCommand {
             },
             TaskCommandOutcome::Paused { task } | TaskCommandOutcome::Unchanged { task } => {
                 match self {
-                    Self::Pause(target) => target.id == task.id,
+                    Self::Pause(target) => target.id() == task.id(),
                     Self::StartGoal(_)
                     | Self::StartPlan(_)
                     | Self::AttachPlan(_)
@@ -197,7 +197,7 @@ impl TaskCommand {
                 }
             }
             TaskCommandOutcome::Cleared { task } => match self {
-                Self::Clear(target) => &target.id == task,
+                Self::Clear(target) => target.id() == task,
                 Self::StartGoal(_)
                 | Self::StartPlan(_)
                 | Self::AttachPlan(_)
@@ -213,7 +213,7 @@ impl TaskCommand {
             },
             TaskCommandOutcome::AutoAcceptChanged { task, enabled } => match self {
                 Self::SetAutoAccept(policy) => {
-                    policy.target.id == task.id && policy.enabled == *enabled
+                    policy.target.id() == task.id() && policy.enabled == *enabled
                 }
                 Self::StartGoal(_)
                 | Self::StartPlan(_)
@@ -368,9 +368,9 @@ impl TaskCommand {
                 }
                 let plan = source_plan.ok_or(TaskCommandFailure::PlanMissing)?;
                 return Ok(if matches!(action, SessionAction::RequestChanges { .. }) {
-                        Self::RequestPlanChanges(PlanChangeRequest::capture(plan, current, review)?)
-                    } else {
-                        Self::CancelPlan(PlanCancellation::capture(plan, current, review)?)
+                    Self::RequestPlanChanges(PlanChangeRequest::capture(plan, current, review)?)
+                } else {
+                    Self::CancelPlan(PlanCancellation::capture(plan, current, review)?)
                 });
             }
             SessionAction::NewGoal { .. }
@@ -525,37 +525,41 @@ impl Serialize for TaskObjective {
     }
 }
 
-/// Select one task revision from a committed snapshot rather than whichever task is newest later.
+/// Check command authority against the task revision captured at admission.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(try_from = "RawTaskSelection", into = "RawTaskSelection")]
-pub(crate) struct TaskSelection {
-    id: TaskId,
-    revision: TaskRevision,
-}
+#[serde(transparent)]
+pub(crate) struct TaskSelection(pub(super) forge_exchange::input::SelectedTask);
 
 impl TaskSelection {
     /// Capture an existing task's identity and mutation revision.
     pub(crate) fn capture(task: &Task) -> Self {
-        Self {
+        Self(forge_exchange::input::SelectedTask {
             id: task.id.clone(),
             revision: task.revision.clone(),
-        }
+        })
     }
 
     /// Get the selected task identity for history and scope checks.
     pub(crate) fn id(&self) -> &TaskId {
-        &self.id
+        &self.0.id
     }
 
     /// Get the selected task revision for atomic mutation guards.
     pub(crate) fn revision(&self) -> &TaskRevision {
-        &self.revision
+        &self.0.revision
     }
 
     /// Reject absent, replaced, or revised task authority before starting effects.
     pub(crate) fn validate(&self, current: Option<&Task>) -> Result<(), TaskCommandFailure> {
+        Self::validate_selected(&self.0, current)
+    }
+
+    pub(super) fn validate_selected(
+        selected: &forge_exchange::input::SelectedTask,
+        current: Option<&Task>,
+    ) -> Result<(), TaskCommandFailure> {
         match current {
-            Some(task) if task.id == self.id && task.revision == self.revision => Ok(()),
+            Some(task) if task.id == selected.id && task.revision == selected.revision => Ok(()),
             Some(_) => Err(TaskCommandFailure::Changed),
             None => Err(TaskCommandFailure::MissingTask),
         }
@@ -567,30 +571,10 @@ impl TaskSelection {
         current: Option<&Task>,
     ) -> Result<(), TaskCommandFailure> {
         match current {
-            Some(task) if task.id == self.id => Ok(()),
+            Some(task) if task.id == self.0.id => Ok(()),
             Some(_) => Err(TaskCommandFailure::Changed),
             None => Err(TaskCommandFailure::MissingTask),
         }
-    }
-}
-
-impl TryFrom<RawTaskSelection> for TaskSelection {
-    type Error = CommandDecodeError;
-    /// Reject empty persisted or caller-supplied identities before constructing a task target.
-    fn try_from(raw: RawTaskSelection) -> Result<Self, Self::Error> {
-        let RawTaskSelection { id, revision } = raw;
-        if id.as_str().trim().is_empty() || revision.as_str().trim().is_empty() {
-            return Err(CommandDecodeError::EmptyIdentity);
-        }
-        Ok(Self { id, revision })
-    }
-}
-
-impl From<TaskSelection> for RawTaskSelection {
-    /// Preserve the selected task's wire spelling without exposing mutation access.
-    fn from(selection: TaskSelection) -> Self {
-        let TaskSelection { id, revision } = selection;
-        Self { id, revision }
     }
 }
 
@@ -926,13 +910,6 @@ pub(crate) enum TaskSynchronizationFailure {
     /// The committed postcondition could not be read for final validation.
     #[error("committed task state is unavailable for synchronization validation")]
     StateUnavailable,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct RawTaskSelection {
-    id: TaskId,
-    revision: TaskRevision,
 }
 
 #[derive(Deserialize, Serialize)]

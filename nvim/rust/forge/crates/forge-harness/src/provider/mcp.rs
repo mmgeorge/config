@@ -125,8 +125,12 @@ mod tests {
     /// Keep skipped, disabled, and unobservable servers honest before and after native open.
     #[tokio::test]
     async fn mcp_configured_only_refresh_preserves_current_preparation() {
-        let provider_id = forge_providers::registry::select("antigravity").unwrap();
-        let descriptor = forge_providers::registry::descriptor(&provider_id).unwrap();
+        let provider_id = forge_provider_fixtures::catalog()
+            .select("antigravity")
+            .unwrap();
+        let descriptor = forge_provider_fixtures::catalog()
+            .descriptor(&provider_id)
+            .unwrap();
         let native = EventFixtureProvider::new(descriptor, |_, _, _, _| async {
             Err(ProviderError::Cancelled)
         });

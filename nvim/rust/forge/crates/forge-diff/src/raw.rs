@@ -7,8 +7,8 @@ use imara_diff::{Algorithm, Diff, InternedInput};
 use sha2::{Digest, Sha256};
 
 use crate::declaration_change::DeclarationPartition;
-use crate::source::{Representation, SourceError, SourcePair};
-use crate::workers::{WorkBudget, WorkStop};
+use forge_syntax::source::{Representation, SourceError, SourcePair};
+use forge_syntax::workers::{WorkBudget, WorkStop};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct RawHunkId([u8; 32]);
@@ -371,10 +371,10 @@ mod partition_tests {
     use crate::edit::{EditDirection, EditError, EditSelection};
     use crate::engine::{DiffEngine, DiffMatcher, DiffRequest};
     use crate::semantic_view::SourceComparison;
-    use crate::source::{Representation, SourceVersion};
-    use crate::syntax::{SourceAnalysis, HighlightedSource, SyntaxLanguage, ParseRequest};
-    use crate::view::DiffVisibility;
-    use crate::workers::WorkPriority;
+    use crate::visibility::DiffVisibility;
+    use forge_syntax::source::{Representation, SourceVersion};
+    use forge_syntax::syntax::{HighlightedSource, ParseRequest, SourceAnalysis, SyntaxLanguage};
+    use forge_syntax::workers::WorkPriority;
 
     const BEFORE: &str =
         "fn a() {\n    setup();\n    x1();\n    x2();\n    x3();\n    x4();\n    finish();\n}\n";

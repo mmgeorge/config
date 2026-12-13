@@ -266,7 +266,7 @@ async fn stop_held_turn(held_turn: HeldTurn) -> Result<StoppedTurn> {
     let controller = registry.resolve(&session).await?;
     controller
         .trace
-        .configure_default(crate::trace::LogLevel::Trace)?;
+        .configure_default(forge_trace::LogLevel::Trace)?;
     let (sink, mut output) = forge_protocol::outbound::channel();
     let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let reported = errors.clone();
@@ -728,10 +728,13 @@ async fn a_stop_releases_the_steer_its_turn_deferred() -> Result<()> {
     let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
     let (refused, mut refusals) = tokio::sync::mpsc::unbounded_channel();
     let native = crate::provider::test_support::EventFixtureProvider::new(
-        forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().unwrap(),
-        )
-        .unwrap(),
+        forge_provider_fixtures::catalog()
+            .descriptor(
+                &forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .unwrap(),
+            )
+            .unwrap(),
         move |request, _sink, start, mut cancelled| {
             let started = started.clone();
             async move {

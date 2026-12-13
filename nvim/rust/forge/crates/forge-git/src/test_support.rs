@@ -107,9 +107,9 @@ pub fn set_identity(root: &Path) {
 
 /// Store a local LFS payload and produce its canonical pointer without invoking filters.
 pub fn lfs_pointer(storage: &Path, content: &[u8]) -> (String, std::path::PathBuf) {
-    let identity = forge_diff::source::SourceIdentity::from_bytes(
+    let identity = forge_syntax::source::SourceIdentity::from_bytes(
         content,
-        forge_diff::source::Representation::DisplayOnly,
+        forge_syntax::source::Representation::DisplayOnly,
     );
     let object = identity
         .content_hash

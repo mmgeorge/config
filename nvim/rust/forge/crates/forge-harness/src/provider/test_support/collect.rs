@@ -58,13 +58,13 @@ impl ProviderTestSession {
 
     /// Attach an adapter and explicit immutable metadata without reconstructing its descriptor.
     pub fn from_registered(
-        registration: forge_providers::registry::RegisteredProvider,
+        registration: forge_provider_api::registry::RegisteredProvider,
     ) -> anyhow::Result<Self> {
         Self::from_registered_in(registration, Arc::new(tempfile::tempdir()?))
     }
 
     fn from_registered_in(
-        registration: forge_providers::registry::RegisteredProvider,
+        registration: forge_provider_api::registry::RegisteredProvider,
         directory: Arc<tempfile::TempDir>,
     ) -> anyhow::Result<Self> {
         harness::storage::layout::prepare(directory.path())?;
@@ -81,12 +81,13 @@ impl ProviderTestSession {
     }
 
     fn with_permissions(
-        registration: forge_providers::registry::RegisteredProvider,
+        registration: forge_provider_api::registry::RegisteredProvider,
         permissions: Arc<harness::provider::approval::PermissionCoordinator>,
         directory: Arc<tempfile::TempDir>,
     ) -> anyhow::Result<Self> {
-        let trace = Arc::new(harness::trace::TraceStore::open(directory.path())?);
+        let trace = Arc::new(harness::trace::open(directory.path())?);
         let provider = Arc::new(harness::provider::Provider::new(
+            forge_provider_fixtures::catalog(),
             registration,
             permissions,
             trace.clone(),
@@ -98,7 +99,7 @@ impl ProviderTestSession {
     fn from_dyn_with_directory(
         provider: Arc<harness::provider::Provider>,
         directory: Arc<tempfile::TempDir>,
-        trace: Arc<harness::trace::TraceStore>,
+        trace: Arc<forge_trace::TraceStore>,
     ) -> anyhow::Result<Self> {
         let store =
             harness::provider::submission::SubmissionStore::open(directory.path(), trace.clone())?;
@@ -132,7 +133,7 @@ impl ProviderTestSession {
         &self,
         request: ProviderRequest,
         sink: Option<HarnessEventSink>,
-        trace: &harness::trace::TraceStore,
+        trace: &forge_trace::TraceStore,
         store: &Arc<harness::provider::submission::SubmissionStore>,
     ) -> Result<ProviderOutput, ProviderError> {
         let owner = request.owner()?;

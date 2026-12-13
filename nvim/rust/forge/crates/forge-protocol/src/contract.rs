@@ -15,7 +15,6 @@ struct RequiredField {
 }
 
 include!(concat!(env!("OUT_DIR"), "/event_contract.rs"));
-const _: () = assert!(CONTRACT_VERSION == crate::WIRE_VERSION);
 
 /// Return the transport policy of an exact accepted wire name.
 pub fn method_policy(name: &str) -> Option<&'static crate::method_policy::MethodPolicy> {

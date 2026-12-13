@@ -73,7 +73,9 @@ async fn run_command_requesting(
             &request.scope,
             PermissionRequest {
                 id: format!("fixture-approval-{}", request.turn_id),
-                provider: forge_providers::registry::nonselectable_id().unwrap(),
+                provider: forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .unwrap(),
                 subject: PermissionSubject::Tool(item_id.clone()),
                 reason: None,
                 target_list: vec![target],
@@ -82,16 +84,14 @@ async fn run_command_requesting(
         .await;
     let outcome = match response {
         PermissionResponse::Allow => crate::provider::ToolOutcome::Succeeded,
-        PermissionResponse::Deny { reason } => {
-            crate::provider::ToolOutcome::Denied {
-                reason: forge_provider_api::diagnostic::SanitizedMessage::new(
-                    provider_denial
-                        .or(reason.as_deref())
-                        .unwrap_or("fixture approval was not granted"),
-                )
-                .expect("static diagnostic is valid"),
-            }
-        }
+        PermissionResponse::Deny { reason } => crate::provider::ToolOutcome::Denied {
+            reason: forge_provider_api::diagnostic::SanitizedMessage::new(
+                provider_denial
+                    .or(reason.as_deref())
+                    .unwrap_or("fixture approval was not granted"),
+            )
+            .expect("static diagnostic is valid"),
+        },
         PermissionResponse::Cancelled => crate::provider::ToolOutcome::Cancelled,
     };
     sink.send_wait(tool_event(forge_provider_api::ItemEvent::Completed(
@@ -175,7 +175,8 @@ async fn start_recording_controller(
         "id":"fixture-model", "reasoning":["low","medium","high"],
         "context_window":[], "vision":false, "is_default":true,
     }))?]);
-    let mut broker = HarnessBroker::initialize(initialize(root, "mock"))?;
+    let mut broker =
+        HarnessBroker::initialize(forge_provider_fixtures::catalog(), initialize(root, "mock"))?;
     let provider = crate::provider::test_support::host_fixture_provider(
         &broker.data_root,
         broker.permission_coordinator(),
@@ -291,10 +292,13 @@ async fn run_expiring_approval(
     crate::checks::configure_fixture(root.path());
     let (continued, mut continuations) = tokio::sync::mpsc::unbounded_channel();
     let runs = Arc::new(AtomicUsize::new(0));
-    let descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().unwrap(),
-    )
-    .unwrap();
+    let descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
+        )
+        .unwrap();
     let native = crate::provider::test_support::EventFixtureProvider::new(
         descriptor,
         move |request, sink, start, _cancelled| {
@@ -568,10 +572,13 @@ async fn follow_up_submitted_during_an_approval_reaches_the_provider_after_it_ex
     crate::checks::configure_fixture(root.path());
     let (delivered, mut deliveries) = tokio::sync::mpsc::unbounded_channel();
     let runs = Arc::new(AtomicUsize::new(0));
-    let descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().unwrap(),
-    )
-    .unwrap();
+    let descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
+        )
+        .unwrap();
     let turn_deliveries = delivered.clone();
     let dispatch_deliveries = delivered.clone();
     // Input the provider accepted as steering, reported as covered by the turn it joined.
@@ -730,10 +737,13 @@ async fn follow_up_submitted_during_an_approval_reaches_the_provider_after_it_ex
 #[tokio::test(start_paused = true)]
 async fn steer_reaches_the_turn_while_a_tool_awaits_approval() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().unwrap(),
-    )
-    .unwrap();
+    let descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
+        )
+        .unwrap();
     let (delivered, mut deliveries) = tokio::sync::mpsc::unbounded_channel();
     let finish_turn = Arc::new(tokio::sync::Notify::new());
     let finish_fixture = finish_turn.clone();
@@ -750,7 +760,7 @@ async fn steer_reaches_the_turn_while_a_tool_awaits_approval() -> Result<()> {
                     _ = finish.notified() => {},
                     _ = request.permissions.authorize(&request.scope, PermissionRequest {
                         id: "steering-approval".into(),
-                        provider: forge_providers::registry::nonselectable_id().unwrap(),
+                        provider: forge_provider_fixtures::catalog().nonselectable_id().unwrap(),
                         subject: PermissionSubject::Unattached,
                         reason: None,
                         target_list: vec![PermissionTarget::Tool { target: "fixture-approval".into() }],
@@ -877,10 +887,13 @@ async fn decide_pending_approval_by_mode(
     crate::checks::configure_fixture(root.path());
     let runs = Arc::new(AtomicUsize::new(0));
     let (decided, mut decisions) = tokio::sync::mpsc::unbounded_channel();
-    let descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().unwrap(),
-    )
-    .unwrap();
+    let descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
+        )
+        .unwrap();
     let turn_runs = runs.clone();
     let native = crate::provider::test_support::EventFixtureProvider::new(
         descriptor,
@@ -895,7 +908,9 @@ async fn decide_pending_approval_by_mode(
                         &request.scope,
                         PermissionRequest {
                             id: "fixture-approval".into(),
-                            provider: forge_providers::registry::nonselectable_id().unwrap(),
+                            provider: forge_provider_fixtures::catalog()
+                                .nonselectable_id()
+                                .unwrap(),
                             subject: PermissionSubject::Unattached,
                             reason: None,
                             target_list: vec![PermissionTarget::Tool {
@@ -981,10 +996,13 @@ async fn decide_pending_approval_by_mode(
 async fn tool_outliving_its_deadline_records_the_timeout_beside_the_tool() -> Result<()> {
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
-    let descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().unwrap(),
-    )
-    .unwrap();
+    let descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
+        )
+        .unwrap();
     let native = crate::provider::test_support::EventFixtureProvider::new(
         descriptor,
         move |request, sink, start, mut cancelled| async move {
@@ -1208,10 +1226,13 @@ async fn wait_for_watchdog_exchange(
 async fn antigravity_denial_continues_without_replaying_the_request() -> Result<()> {
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
-    let mut descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().unwrap(),
-    )
-    .unwrap();
+    let mut descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
+        )
+        .unwrap();
     descriptor.kind = forge_provider_api::ProviderId::new("antigravity")?;
     let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
     let native = crate::provider::test_support::EventFixtureProvider::new(
@@ -1253,7 +1274,10 @@ async fn antigravity_denial_continues_without_replaying_the_request() -> Result<
         ensure!(received.try_recv()?.contains("Write the notes"));
         let feedback = received.try_recv().context("missing denial continuation")?;
         ensure!(!feedback.contains("Write the notes"));
-        ensure!(feedback.contains("writes files through the shell"), "{feedback}");
+        ensure!(
+            feedback.contains("writes files through the shell"),
+            "{feedback}"
+        );
         ensure!(received.try_recv().is_err(), "a repeated denial looped");
         Ok::<(), anyhow::Error>(())
     }
@@ -1272,10 +1296,13 @@ async fn antigravity_denial_continues_without_replaying_the_request() -> Result<
 async fn harness_refusal_before_any_approval_shows_its_reason_on_the_tool_row() -> Result<()> {
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
-    let descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().unwrap(),
-    )
-    .unwrap();
+    let descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
+        )
+        .unwrap();
     let native = crate::provider::test_support::EventFixtureProvider::new(
         descriptor,
         move |request, sink, start, _cancelled| async move {

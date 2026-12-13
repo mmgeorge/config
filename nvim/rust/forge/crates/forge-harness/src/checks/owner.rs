@@ -12,28 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 
 const CAPACITY: usize = forge_protocol::MAX_PENDING_FRAMES;
 
-/// Report normalized admission, ownership, or worker failures to the requesting tool.
-#[derive(Debug)]
-pub(crate) enum CheckOwnerFailure {
-    Unavailable,
-    StaleScope,
-    ConflictingRequest,
-    Worker(anyhow::Error),
-}
-
-impl std::fmt::Display for CheckOwnerFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unavailable => formatter.write_str("check owner is unavailable"),
-            Self::StaleScope => formatter.write_str("check request no longer owns its invocation"),
-            Self::ConflictingRequest => {
-                formatter.write_str("tool-call identity was reused with different check input")
-            }
-            Self::Worker(error) => write!(formatter, "check operation failed: {error:#}"),
-        }
-    }
-}
-impl std::error::Error for CheckOwnerFailure {}
+pub(crate) use forge_exchange::checks::CheckOwnerFailure;
 
 /// Carry only host-assigned invocation authority and normalized prepared check work.
 pub(crate) struct ToolCheckRequest {
@@ -537,11 +516,12 @@ impl CheckOwnerRuns {
             let cancelled =
                 *check.cancelled.borrow() || self.runner.queued_cancelled(&check.run.id);
             let preparing = check.purpose == CheckPurpose::Prepare;
-            if !cancelled && (!open
-                || barrier
-                || (preparing && index != 0)
-                || !self.can_start(check.purpose)
-                || check.ticket.as_ref().is_some_and(|ticket| !ticket.ready()))
+            if !cancelled
+                && (!open
+                    || barrier
+                    || (preparing && index != 0)
+                    || !self.can_start(check.purpose)
+                    || check.ticket.as_ref().is_some_and(|ticket| !ticket.ready()))
             {
                 barrier |= preparing;
                 index += 1;
@@ -702,11 +682,13 @@ mod tests {
     async fn queued_fix_preserves_start_order() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         crate::checks::configure_fixture(root.path());
-        let broker =
-            crate::broker::HarnessBroker::initialize(serde_json::from_value(serde_json::json!({
+        let broker = crate::broker::HarnessBroker::initialize(
+            forge_provider_fixtures::catalog(),
+            serde_json::from_value(serde_json::json!({
                 "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"ordered",
                 "provider":{"kind":"mock","command":[]}
-            }))?)?;
+            }))?,
+        )?;
         let mut owner = CheckOwnerRuns::new(broker.checks());
         let scope = InvocationScope::new(
             crate::provider::ThreadOwner::root(&owner.runner.session_id),

@@ -23,7 +23,7 @@ impl SqliteStore {
         if let Some(failure) = self.history_write_failure(&exchange.session_id) {
             return Err(failure.into());
         }
-        { self.save_event_exchange_resume(exchange, previous) }
+        self.save_event_exchange_resume(exchange, previous)
     }
 
     /// Commit a native user echo and the accepted input it identifies.
@@ -231,7 +231,7 @@ impl SqliteStore {
         let SessionEventKind::TaskStarted { .. } = &event.detail else {
             anyhow::bail!("accepted task start has different event content");
         };
-        { self.save_event_task_start_acceptance(exchange, scope, event, review_only) }
+        self.save_event_task_start_acceptance(exchange, scope, event, review_only)
     }
 }
 

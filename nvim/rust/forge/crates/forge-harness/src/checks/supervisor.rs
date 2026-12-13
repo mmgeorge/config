@@ -2,6 +2,7 @@ use super::explicit::ScopeBinding;
 use super::model::{CheckCommand, CheckEventKind, CheckRunContext, PreparedCheckRun};
 use super::publication::CheckNotification;
 use super::{CheckRun, CheckSelection, CheckState, CommandCheck, ConfigSnapshot, RunRequest};
+use crate::session::ShellCommand;
 use crate::{
     broker::publication::{SessionUpdate, SessionUpdateSink},
     buffer::session::SessionPresentation,
@@ -35,7 +36,7 @@ struct CheckExecutionContext<'target> {
     sink: Option<&'target SessionUpdateSink>,
     deadline: Option<CheckDeadline>,
     planned_inputs: Option<&'target super::discovery::DiscoveryInputs>,
-    process_owner: &'target Arc<dyn forge_shell::process::ProcessOwner>,
+    process_owner: &'target Arc<dyn forge_process::process::ProcessOwner>,
 }
 
 /// Bound a planned run from admission through its final source validation.
@@ -83,7 +84,7 @@ pub struct CheckSupervisor {
 
     notification: OnceLock<CheckNotification>,
     owner: OnceLock<CheckOwner>,
-    trace: Arc<crate::trace::TraceStore>,
+    trace: Arc<forge_trace::TraceStore>,
     changed: tokio::sync::Notify,
 }
 
@@ -313,7 +314,7 @@ impl CheckSupervisor {
     pub fn open(
         scope: CheckSupervisorContext,
         presentation: Arc<Mutex<SessionPresentation>>,
-        trace: Arc<crate::trace::TraceStore>,
+        trace: Arc<forge_trace::TraceStore>,
     ) -> Result<Arc<Self>> {
         let CheckSupervisorContext {
             session_id,
@@ -1048,7 +1049,7 @@ impl CheckSupervisor {
                 exit_code: None,
                 error,
                 output_bytes: 0,
-                live_output: super::model::LiveCheckOutput::default(),
+                live_output: super::LiveCheckOutput::default(),
                 preview: String::new(),
                 result: None,
                 adapter_progress: None,
@@ -1343,7 +1344,7 @@ impl CheckSupervisor {
         let planned_inputs = run
             .planned_tests
             .as_ref()
-            .map(|_| super::discovery::DiscoveryInputs::for_run(self, &run))
+            .map(|_| super::discovery::for_run(self, &run))
             .transpose()?;
         let purpose = if run.commands.iter().any(|command| {
             command.selected && command.context.purpose == super::CheckPurpose::Prepare
@@ -1358,11 +1359,10 @@ impl CheckSupervisor {
             purpose,
         )?;
         if purpose == super::CheckPurpose::Prepare {
-            super::discovery::DiscoveryInputs::for_run(self, &run)?;
+            super::discovery::for_run(self, &run)?;
         } else if run.context.snapshot.explicit.is_some() {
             ensure!(
-                ConfigSnapshot::load_effective(&self.workspace, &self.data_root)?
-                    == run.context.snapshot,
+                super::load_effective(&self.workspace, &self.data_root)? == run.context.snapshot,
                 "check configuration changed before admission"
             );
         }
@@ -1775,7 +1775,7 @@ impl CheckSupervisor {
             }
             let preparing = context.purpose == super::CheckPurpose::Prepare;
             if applying {
-                super::discovery::DiscoveryInputs::for_run(self, run)?;
+                super::discovery::for_run(self, run)?;
             }
             if let Some(deadline) = deadline {
                 deadline.check()?;
@@ -1785,7 +1785,7 @@ impl CheckSupervisor {
             }
             run.commands[index].state = CheckState::Running;
             run.commands[index].started_at_ms = Some(now_ms());
-            run.commands[index].live_output = super::model::LiveCheckOutput::new();
+            run.commands[index].live_output = super::LiveCheckOutput::new();
             run.record(
                 CheckEventKind::CheckStarted,
                 Some(context.definition_id.clone()),
@@ -2074,7 +2074,7 @@ impl CheckSupervisor {
             stop: Some(stop),
             collected: false,
         };
-        let watchdog = super::watchdog::CheckWatchdog::new();
+        let watchdog = forge_check_adapters::CheckWatchdog::new();
         let result = async {
             let mut stdout_buffer = [0u8; 8192];
             let mut stderr_buffer = [0u8; 8192];
@@ -2243,7 +2243,7 @@ impl CheckSupervisor {
                         interrupted = true;
                         stop.send_replace(true);
                     }
-                    () = processes.watchdog.expired(), if !interrupted => {
+                    () = processes.watchdog().expired(), if !interrupted => {
                         interrupted = true;
                         inactive = true;
                         stop.send_replace(true);
@@ -2261,7 +2261,7 @@ impl CheckSupervisor {
                     update = progress.changed() => {
                         if update.is_ok() {
                             let progress = progress.borrow_and_update().clone();
-                            processes.watchdog.update();
+                            processes.watchdog().update();
                             if let Some(progress) = progress
                                 && record_test_progress(&mut run.commands[index].adapter_progress, progress)
                                 && let Err(error) = self.update_progress(run, target.sink)
@@ -2374,7 +2374,7 @@ impl CheckSupervisor {
             AdapterContext, AdapterError, AdapterProcesses, AdapterProgress, AdapterResult,
             CategoryAdapter,
         };
-        let adapter = config.build(context.category)?;
+        let adapter = forge_check_adapters::build(&config, context.category)?;
         let deadline = match target.deadline {
             Some(deadline) => deadline,
             None => CheckDeadline::new(self.execution_timeout()?),
@@ -2421,7 +2421,7 @@ impl CheckSupervisor {
                     Err(error)
                 } else {
                     let operation = adapter.run(&adapter_context, &selection, &mut events);
-                    let operation = processes.watchdog.supervise(operation, &stop);
+                    let operation = processes.watchdog().supervise(operation, &stop);
                     tokio::pin!(operation);
                     let mut interrupted = false;
                     loop {
@@ -2434,7 +2434,7 @@ impl CheckSupervisor {
                             changed = progress.changed() => {
                                 if changed.is_ok() {
                                     let progress = progress.borrow_and_update().clone();
-                                    processes.watchdog.update();
+                                    processes.watchdog().update();
                                     if record_test_progress(&mut run.commands[index].adapter_progress, progress)
                                         && let Err(error) = self.update_progress(run, target.sink)
                                     {
@@ -2507,7 +2507,7 @@ impl CheckSupervisor {
                             }
                         }
                     };
-                    let operation = processes.watchdog.supervise(operation, &stop);
+                    let operation = processes.watchdog().supervise(operation, &stop);
                     tokio::pin!(operation);
                     let mut interrupted = false;
                     loop {
@@ -2520,7 +2520,7 @@ impl CheckSupervisor {
                             changed = progress.changed() => {
                                 if changed.is_ok() {
                                     run.commands[index].adapter_progress = Some(AdapterProgress::Diagnostics(progress.borrow_and_update().clone()));
-                                    processes.watchdog.update();
+                                    processes.watchdog().update();
                                     if let Err(error) = self.update_progress(run, target.sink) {
                                         stop.send_replace(true);
                                         let _ = operation.as_mut().await;
@@ -2606,7 +2606,7 @@ impl CheckSupervisor {
                             }
                         }
                     };
-                    let operation = processes.watchdog.supervise(operation, &stop);
+                    let operation = processes.watchdog().supervise(operation, &stop);
                     tokio::pin!(operation);
                     let mut interrupted = false;
                     loop {
@@ -2619,7 +2619,7 @@ impl CheckSupervisor {
                             changed = progress.changed() => {
                                 if changed.is_ok() {
                                     run.commands[index].adapter_progress = Some(AdapterProgress::Format(progress.borrow_and_update().clone()));
-                                    processes.watchdog.update();
+                                    processes.watchdog().update();
                                     if let Err(error) = self.update_progress(run, target.sink) {
                                         stop.send_replace(true);
                                         let _ = operation.as_mut().await;
@@ -2994,26 +2994,12 @@ impl CheckSupervisor {
 
 /// Decode one current-format run record, or `None` for a record from another history version.
 pub(super) fn saved_record(path: &Path, directory_name: &str) -> Result<Option<CheckRun>> {
-    decode_saved_record(&std::fs::read(path)?, CHECK_HISTORY_VERSION, directory_name)
-        .with_context(|| format!("decode check history {}", path.display()))
-}
-
-/// Decode the saved record for a selected state version and check identity.
-pub(crate) fn decode_saved_record(
-    bytes: &[u8],
-    version: u32,
-    directory_name: &str,
-) -> Result<Option<CheckRun>> {
-    let value: serde_json::Value = crate::codec::from_slice(bytes)?;
-    if value["version"] != version {
-        return Ok(None);
-    }
-    let run: CheckRun = crate::codec::from_value(value["run"].clone())?;
-    ensure!(
-        directory_name == run.id,
-        "check history identity differs from its directory"
-    );
-    Ok(Some(run))
+    forge_harness_storage::check::history::decode_saved_record(
+        &std::fs::read(path)?,
+        CHECK_HISTORY_VERSION,
+        directory_name,
+    )
+    .with_context(|| format!("decode check history {}", path.display()))
 }
 
 /// Atomically replaces one run record on a blocking persistence worker.
@@ -3097,12 +3083,7 @@ fn append_preview(preview: &mut String, bytes: &[u8]) {
     }
 }
 
-pub(crate) fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
-}
+pub(crate) use forge_exchange::checks::now_ms;
 
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -3284,7 +3265,7 @@ mod tests {
         ] {
             let mut opened = crate::storage::test::running_exchange(&format!("{session}-exchange"));
             opened.session_id = session.into();
-            opened.agent_id = crate::session::HarnessSession::primary_agent_id(session);
+            opened.agent_id = forge_thread_identity::primary_agent_id(session);
             store.save_session(&crate::storage::test::session(
                 session,
                 &path.display().to_string(),
@@ -3312,7 +3293,7 @@ mod tests {
                 root: data.path().join("fork-checks"),
             },
             Arc::new(Mutex::new(presentation)),
-            Arc::new(crate::trace::TraceStore::open(data.path())?),
+            Arc::new(crate::trace::open(data.path())?),
         )?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3323,7 +3304,10 @@ mod tests {
                 assert_eq!(run.state, CheckState::Failed);
                 for unknown in ["foreign-run", "removed-run", "missing-run"] {
                     let error = runner.detail_run(unknown).await.expect_err(unknown);
-                    assert!(format!("{error:#}").contains("unknown check run"), "{error:#}");
+                    assert!(
+                        format!("{error:#}").contains("unknown check run"),
+                        "{error:#}"
+                    );
                 }
                 Ok(())
             })

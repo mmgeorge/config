@@ -1,15 +1,19 @@
-use std::{collections::HashMap, sync::Mutex, time::{Duration, Instant}};
-use forge_diff::view::suggestion::SuggestionPages;
+use forge_diff_view::view::suggestion::SuggestionPages;
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Result, ensure};
 use forge_buffer::block::BufferBlock;
 use forge_buffer::identity::BlockId;
-use forge_buffer::markdown::{
-    MarkdownCode, MarkdownLink, MarkdownRenderer, MarkdownSourceRange, RenderedMarkdown,
-};
-use forge_buffer::suggestion::SuggestionTarget;
 use forge_buffer::width::WidthProfile;
 use forge_harness::buffer::markdown_code_decorate;
+use forge_markdown::markdown::{
+    MarkdownCode, MarkdownLink, MarkdownRenderer, MarkdownSourceRange, RenderedMarkdown,
+};
+use forge_markdown::suggestion::SuggestionTarget;
 use forge_protocol::contract::RequestEventName;
 use forge_protocol::message::{Message, RequestEvent};
 use forge_protocol::outbound::MessageSender;
@@ -37,7 +41,10 @@ pub(crate) struct Release {
 
 impl PreviewStore {
     pub(crate) fn release(&self, request: Release) {
-        self.0.lock().unwrap().remove(&(request.id, request.release_generation));
+        self.0
+            .lock()
+            .unwrap()
+            .remove(&(request.id, request.release_generation));
     }
 }
 
@@ -81,7 +88,7 @@ pub(crate) struct PreviewResult {
     code: Vec<MarkdownCode>,
     /// Preview rows and the verified edit, present for a valid suggestion.
     #[serde(skip_serializing_if = "Option::is_none")]
-    suggestion: Option<forge_buffer::suggestion::RenderedSuggestion>,
+    suggestion: Option<forge_markdown::suggestion::RenderedSuggestion>,
 }
 
 /// Turn a valid reply suggestion into preview rows when the card supplied its thread requests.
@@ -90,17 +97,28 @@ fn apply_suggestion(
     context: Option<&SuggestionContext>,
     retained: Option<&SuggestionPages>,
 ) -> Result<Option<SuggestionPages>> {
-    let Some(context) = context else { return Ok(None) };
-    ensure!(context.base.is_some() == retained.is_some(), "expired suggestion generation");
+    let Some(context) = context else {
+        return Ok(None);
+    };
+    ensure!(
+        context.base.is_some() == retained.is_some(),
+        "expired suggestion generation"
+    );
     let Some(target) = SuggestionTarget::resolve(&context.request, context.opening.as_deref())
-        else {
-            ensure!(retained.is_none(), "suggestion target changed");
-            return Ok(None);
-        };
+    else {
+        ensure!(retained.is_none(), "suggestion target changed");
+        return Ok(None);
+    };
     let pages = context.pages.max(1);
-    ensure!(pages == retained.map_or(1, |stream| stream.pages() + 1), "stale suggestion extent");
-    let next = forge_diff::view::suggestion::project(rendered, &target, retained, pages)?;
-    ensure!(retained.is_none() || next.is_some(), "suggestion fence changed");
+    ensure!(
+        pages == retained.map_or(1, |stream| stream.pages() + 1),
+        "stale suggestion extent"
+    );
+    let next = forge_diff_view::view::suggestion::project(rendered, &target, retained, pages)?;
+    ensure!(
+        retained.is_none() || next.is_some(),
+        "suggestion fence changed"
+    );
     Ok(next.filter(|_| !rendered.block.metadata.section.is_empty()))
 }
 
@@ -152,9 +170,14 @@ pub(crate) async fn render(
         rendered = MarkdownRenderer::render_with_math(id, &source, &width, &output)?;
     }
     let previous = suggestion.as_ref().and_then(|context| context.base);
-    let retained = previous.and_then(|base|
-        host.previews.0.lock().unwrap().get(&(rendered.block.id.clone(), base)).cloned()
-    );
+    let retained = previous.and_then(|base| {
+        host.previews
+            .0
+            .lock()
+            .unwrap()
+            .get(&(rendered.block.id.clone(), base))
+            .cloned()
+    });
     let stream = apply_suggestion(&mut rendered, suggestion.as_ref(), retained.as_ref())?;
     let syntax_deadline = Instant::now() + Duration::from_secs(10);
     if let Err(error) = markdown_code_decorate(
@@ -171,7 +194,9 @@ pub(crate) async fn render(
         let mut previews = host.previews.0.lock().unwrap();
         if let Some(base) = previous {
             ensure!(
-                previews.remove(&(rendered.block.id.clone(), base)).is_some(),
+                previews
+                    .remove(&(rendered.block.id.clone(), base))
+                    .is_some(),
                 "suggestion generation retired during render"
             );
         }
@@ -211,15 +236,20 @@ mod tests {
         };
         let render = |line: &str| {
             let source = format!("```suggestion 5-5\n{}```", line.repeat(260));
-            MarkdownRenderer::render(BlockId("card".into()), &source, &WidthProfile::default()).unwrap()
+            MarkdownRenderer::render(BlockId("card".into()), &source, &WidthProfile::default())
+                .unwrap()
         };
         let mut original = render("new()\n");
-        let stream = apply_suggestion(&mut original, Some(&context), None).unwrap().unwrap();
+        let stream = apply_suggestion(&mut original, Some(&context), None)
+            .unwrap()
+            .unwrap();
         context.pages = 2;
         context.base = Some(1);
         assert!(apply_suggestion(&mut render("new()\n"), Some(&context), None).is_err());
         assert!(apply_suggestion(&mut render("other()\n"), Some(&context), Some(&stream)).is_err());
-        let next = apply_suggestion(&mut render("new()\n"), Some(&context), Some(&stream)).unwrap().unwrap();
+        let next = apply_suggestion(&mut render("new()\n"), Some(&context), Some(&stream))
+            .unwrap()
+            .unwrap();
         assert_eq!(next.pages(), 2);
     }
 
@@ -237,7 +267,10 @@ mod tests {
                 .unwrap();
         apply_suggestion(&mut rendered, Some(&context), None).unwrap();
         let suggestion = rendered.suggestion.expect("suggestion result");
-        assert_eq!((suggestion.edit.start_line, suggestion.edit.end_line), (2, 2));
+        assert_eq!(
+            (suggestion.edit.start_line, suggestion.edit.end_line),
+            (2, 2)
+        );
         assert_eq!(suggestion.edit.replacement, ["TWO"]);
 
         let mut plain =

@@ -1,3 +1,4 @@
+use crate::exchange::ExchangeObservation as _;
 use crate::provider::ScopeOwner;
 mod continuation_policy;
 mod observed_agents;
@@ -44,12 +45,18 @@ pub(crate) use configuration::{
 mod execution;
 mod execution_progress;
 mod plan_execution;
-pub(crate) use execution::{ActiveExchange, ForegroundAdmission, ForegroundFinalization, PlanQuestionResult, PlanSubmissionResult, CommittedPlanSubmission};
-pub(crate) use plan_execution::{ExecutionControlStage, ExecutionControlEvidence, ExecutionControlReport, CommittedExecutionControl};
-pub(crate) use interaction::{AppliedQuestionEffect, StagedHostCompletion};
+pub(crate) use execution::{
+    ActiveExchange, CommittedPlanSubmission, ForegroundAdmission, ForegroundFinalization,
+    PlanQuestionResult, PlanSubmissionResult,
+};
 pub(crate) use execution::{
     DispatchStage, ForegroundFailureContext, ForegroundTransaction, OwnedForegroundTransaction,
     TurnTransaction, TurnWaitDetails,
+};
+pub(crate) use interaction::{AppliedQuestionEffect, StagedHostCompletion};
+pub(crate) use plan_execution::{
+    CommittedExecutionControl, ExecutionControlEvidence, ExecutionControlReport,
+    ExecutionControlStage,
 };
 mod fork;
 mod interaction;
@@ -59,8 +66,8 @@ mod prior_finalization;
 pub(crate) mod session_message;
 pub(crate) use prior_finalization::PriorFinalizationAction;
 mod ingest;
-mod todos;
 pub mod publication;
+mod todos;
 use publication::{SessionUpdate, TimelineUpdate};
 mod check_admission;
 mod check_completion;
@@ -79,7 +86,7 @@ pub(crate) mod plan_entry;
 mod project_checks;
 use check_admission::AutomaticCheckAction;
 mod host_settlement;
-pub(crate) mod review_question;
+mod review_question;
 pub(crate) use observation::BrokerObserver;
 
 pub use fork::ForkPreparation;
@@ -91,9 +98,7 @@ use self::agent_catalog::{AgentExchangeCatalog, agent_summaries};
 use crate::agent::{Agent, AgentRegistry, AgentState};
 use crate::buffer::session::SessionPresentation;
 use crate::checkpoint::{GitCheckpoint, checkpoint_diff, checkpoint_diff_for_paths};
-use crate::exchange::{
-    ActiveWait, Exchange, ExchangeNode, ExchangeState, ProviderChangeIndex,
-};
+use crate::exchange::{ActiveWait, Exchange, ExchangeNode, ExchangeState, ProviderChangeIndex};
 use crate::goal::{ContinuationDecision, GoalRecord, GoalState};
 use crate::permissions::store::PermissionStore;
 use crate::plan::state_machine::{PlanEvent, PlanStateMachine};
@@ -119,10 +124,10 @@ use crate::timeline::stream::TimelinePatch;
 use crate::timeline::{
     SessionEventKind, SessionEventRecord, TimelineEntry, TimelineProjection, TimelineProjector,
 };
-use crate::trace::TraceStore;
 use crate::workspace::WorkspaceKind;
 use anyhow::{Context, Result};
 use forge_protocol::message::{Request, Response, SessionEvent};
+use forge_trace::TraceStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -1034,7 +1039,7 @@ pub(crate) enum ForegroundJob {
     },
     AgentInterrupt {
         coordinator: Arc<PermissionCoordinator>,
-        operation: AgentInterrupt,
+        operation: Box<AgentInterrupt>,
     },
     AgentSpawnPrepare(Box<AgentSpawnJob>),
     AgentMessageSteer(Box<AgentMessageSteerJob>),
@@ -1079,8 +1084,13 @@ impl AgentPreparation {
     ) -> Result<crate::agent::PreparedAgentSpawn> {
         match self {
             Self::Spawn(selected, history) => {
-                let label = format!("prepare child {} on {}", selected.selection.profile, selected.selection.provider);
-                Box::pin(factory.prepare_spawn(root, selected, provider, history, prompt)).await.context(label)
+                let label = format!(
+                    "prepare child {} on {}",
+                    selected.selection.profile, selected.selection.provider
+                );
+                Box::pin(factory.prepare_spawn(root, selected, provider, history, prompt))
+                    .await
+                    .context(label)
             }
             Self::Followup(selection) => factory
                 .resolve_prompt_selection(root, selection, prompt)
@@ -1514,7 +1524,7 @@ impl ForegroundJob {
                         }
                     }
                 }
-                Ok(ForegroundSignal::AgentInterrupted(operation))
+                Ok(ForegroundSignal::AgentInterrupted(*operation))
             }
             Self::AgentSpawnPrepare(job) => {
                 let AgentSpawnJob {
@@ -1526,8 +1536,12 @@ impl ForegroundJob {
                     request,
                 } = *job;
                 let prepared = Box::pin(preparation.prepare(
-                    &factory, root, &provider, request.request.selection.as_ref(),
-                )).await;
+                    &factory,
+                    root,
+                    &provider,
+                    request.request.selection.as_ref(),
+                ))
+                .await;
                 Ok(ForegroundSignal::AgentSpawnPrepared {
                     request,
                     prepared: Box::new(prepared),
@@ -1549,7 +1563,9 @@ impl ForegroundJob {
                 let result = match registry.owner(owner).await {
                     Ok(engine) => engine
                         .steer_current_authorized(
-                            crate::provider::SteeringInput::AgentMessage(receipt.provider_message()),
+                            crate::provider::SteeringInput::AgentMessage(
+                                receipt.provider_message(),
+                            ),
                             authority,
                         )
                         .await
@@ -1871,7 +1887,10 @@ impl Drop for ExchangeRuntime {
 
 struct ChildExchangeRuntime {
     exchange: Exchange,
-    identity_source: Option<(forge_provider_api::BindingId, forge_provider_api::EventSequence)>,
+    identity_source: Option<(
+        forge_provider_api::BindingId,
+        forge_provider_api::EventSequence,
+    )>,
     pending: Arc<crate::storage::pending_messages::PendingInbox>,
     pending_offer: Option<(crate::provider::InvocationScope, Arc<[String]>)>,
     background_settled: Option<oneshot::Sender<Result<()>>>,
@@ -1885,6 +1904,7 @@ pub struct DispatchResult {
 
 /// Owns workspace services and retains one provider runtime per provider.
 pub struct BrokerRuntime {
+    pub(crate) providers: forge_provider_api::registry::ProviderCatalog,
     _state_lease: crate::storage::state::StateLease,
     pub(crate) lsp: Arc<crate::tools::lsp::LspService>,
     /// Routes messages between this host's sessions once the owning service binds it.
@@ -1997,6 +2017,7 @@ impl BrokerRuntime {
     /// Builds provider infrastructure for a workspace already resolved by the caller.
     /// Session controllers reuse its workspace, permission scope, and caller-owned analysis engine.
     pub fn initialize(
+        providers: forge_provider_api::registry::ProviderCatalog,
         request: &InitializeRequest,
         workspace_kind: WorkspaceKind,
         repositories: Arc<forge_git::store::RepositoryStore>,
@@ -2009,7 +2030,7 @@ impl BrokerRuntime {
                 path.to_string_lossy().into_owned()
             }
         };
-        let trace = Arc::new(TraceStore::open(&data_root)?);
+        let trace = Arc::new(crate::trace::open(&data_root)?);
         let permission_file = request
             .permission_file
             .as_deref()
@@ -2025,6 +2046,7 @@ impl BrokerRuntime {
         let mut provider_launch_by_id = request.provider_launch_by_provider.clone();
         provider_launch_by_id.insert(request.provider.kind.clone(), request.provider.clone());
         Ok(Arc::new(Self {
+            providers,
             _state_lease: state_lease,
             lsp: Arc::new(Default::default()),
             session_messages: Arc::default(),
@@ -2045,7 +2067,7 @@ impl BrokerRuntime {
 
     /// Resolve a provider launch against the configuration captured by this host.
     pub(crate) fn provider_launch(&self, provider: &str) -> Result<ProviderLaunch> {
-        let kind = forge_providers::registry::select(provider)?;
+        let kind = self.providers.select(provider)?;
         let launch = self
             .provider_launch_by_id
             .get(&kind)
@@ -2070,8 +2092,10 @@ impl BrokerRuntime {
             return Ok(runtime.clone());
         }
         let mut configured = launch.clone();
-        self.provider_features.apply(&mut configured);
+        self.provider_features
+            .apply(self.providers, &mut configured);
         let provider = crate::provider::build(
+            self.providers,
             configured,
             self.permission_coordinator.clone(),
             self.trace.clone(),
@@ -2303,7 +2327,7 @@ pub fn request_failure_code(error: &anyhow::Error) -> &'static str {
         "tool_timeout"
     } else if error.is::<SessionNotFound>() {
         "session_not_found"
-    } else if error.is::<crate::service::SessionOwnerUnavailable>() {
+    } else if error.is::<crate::session::SessionOwnerUnavailable>() {
         "session_not_active"
     } else if matches!(
         error.downcast_ref::<crate::exchange::provider_lifecycle::ProviderLifecycleFailure>(),
@@ -2417,6 +2441,7 @@ impl ExchangeAdmission {
 
 /// Coordinates provider turns, durable state, plan review, goals, and interaction checkpoints.
 pub struct HarnessBroker {
+    pub(crate) providers: forge_provider_api::registry::ProviderCatalog,
     question_model: Option<crate::settings::AskModel>,
     question_discussion: bool,
     pub(crate) questions: Arc<crate::question::QuestionController>,
@@ -2565,17 +2590,22 @@ impl HarnessBroker {
     }
 
     /// Initialize the broker and acquire one writable session lease.
-    pub fn initialize(request: InitializeRequest) -> Result<Self> {
-        Self::initialize_with_clock(request, Box::new(SystemClock))
+    pub fn initialize(
+        providers: forge_provider_api::registry::ProviderCatalog,
+        request: InitializeRequest,
+    ) -> Result<Self> {
+        Self::initialize_with_clock(providers, request, Box::new(SystemClock))
     }
 
     /// Initialize the broker with an injected clock for deterministic lease tests.
     pub fn initialize_with_clock(
+        providers: forge_provider_api::registry::ProviderCatalog,
         request: InitializeRequest,
         clock: Box<dyn Clock>,
     ) -> Result<Self> {
         let workspace_kind = crate::workspace::resolve(Path::new(&request.workspace))?;
         let runtime = BrokerRuntime::initialize(
+            providers,
             &request,
             workspace_kind,
             Arc::new(forge_git::store::RepositoryStore::default()),
@@ -2794,7 +2824,7 @@ impl HarnessBroker {
                             } else {
                                 crate::session::SessionPurpose::Conversation
                             },
-                            primary_agent_id: HarnessSession::primary_agent_id(&session_id),
+                            primary_agent_id: forge_thread_identity::primary_agent_id(&session_id),
                             id: session_id,
                             name: requested_new_session_name.unwrap_or_default().to_owned(),
                             workspace,
@@ -2879,9 +2909,11 @@ impl HarnessBroker {
                     session.access.writable_directory.clone(),
                 )
             });
-        shared
-            .desired
-            .apply(&mut session, provider_descriptor.capability.native_compact)?;
+        shared.desired.apply(
+            runtime.providers,
+            &mut session,
+            provider_descriptor.capability.native_compact,
+        )?;
         if let Some((scope, directories)) = discussion_writes {
             // Inherited settings must not grant writes when resuming a read-only discussion.
             session.access.write_access = scope;
@@ -2893,7 +2925,11 @@ impl HarnessBroker {
                 access: Some(source.access.clone()),
                 ..Default::default()
             }
-            .apply(&mut session, provider_descriptor.capability.native_compact)?;
+            .apply(
+                runtime.providers,
+                &mut session,
+                provider_descriptor.capability.native_compact,
+            )?;
         }
         if created_session && !request.background {
             let workspace_choice = store.load_preference(&session.workspace, &session.provider)?;
@@ -3018,21 +3054,25 @@ impl HarnessBroker {
             store.list_agent_task(&session.id)?,
         )?;
         let mut root_launch = request.provider.clone();
-        runtime.provider_features.apply(&mut root_launch);
+        runtime
+            .provider_features
+            .apply(runtime.providers, &mut root_launch);
         let mut child_launches = request.provider_launch_by_provider.clone();
         for launch in child_launches.values_mut() {
-            runtime.provider_features.apply(launch);
+            runtime.provider_features.apply(runtime.providers, launch);
         }
         let agent_provider_factory = crate::agent::AgentProviderFactory::new(
+            runtime.providers,
             root_launch,
             child_launches,
             permission_coordinator.clone(),
             trace.clone(),
             data_root.clone(),
             Arc::new(crate::agent::AgentProfileStore::new(
+                runtime.providers,
                 data_root.clone(),
                 PathBuf::from(&session.workspace),
-                forge_providers::registry::select(&session.provider)?,
+                runtime.providers.select(&session.provider)?,
             )),
         );
         agent_coordinator.set_profiles(agent_provider_factory.profiles.clone());
@@ -3063,6 +3103,7 @@ impl HarnessBroker {
         ));
         let plan_file = Arc::new(plan_file);
         let questions = Arc::new(crate::question::QuestionController::open_for_workspace(
+            runtime.providers,
             &data_root,
             &session.id,
             Path::new(&session.workspace),
@@ -3076,6 +3117,7 @@ impl HarnessBroker {
         let history_writer = crate::storage::writer::HistoryWriter::for_root(&data_root)?;
         let pending = history_writer.attach_pending(&session.id, input.changed.clone())?;
         let observer = Arc::new(observation::BrokerObserver {
+            providers: runtime.providers,
             presentation: Arc::clone(&presentation),
             pending: pending.clone(),
             input: input.clone(),
@@ -3128,6 +3170,7 @@ impl HarnessBroker {
         let provider_fork = crate::storage::HistoryReader::current(&data_root)?
             .event_is_continuation(&session.id)?;
         let mut broker = Self {
+            providers: runtime.providers,
             provider_fork,
             question_model: None,
             question_discussion: false,
@@ -3369,7 +3412,7 @@ impl HarnessBroker {
             plan_document: document,
             submission_log: plan.as_ref().map(|plan| {
                 crate::plan::submission_trace::SubmissionLog::new(
-                    self.trace.clone(),
+                    crate::plan::diagnostics(self.trace.clone()),
                     &self.session.id,
                     &plan.id,
                 )
@@ -3879,8 +3922,9 @@ impl HarnessBroker {
                 Ok((result, event))
             }
             RuntimeMethod::SessionAgentModelList => {
-                let provider =
-                    forge_providers::registry::select(&required_text(&params, "provider")?)?;
+                let provider = self
+                    .providers
+                    .select(&required_text(&params, "provider")?)?;
                 let model = self
                     .agent_provider_factory
                     .catalog(
@@ -3915,7 +3959,10 @@ impl HarnessBroker {
                 self.observer.record_prompt_history(params)
             }
             method if observation::saved::handles(method) => {
-                let value = self.observer.query(method, params)?.context("saved read is unavailable")?;
+                let value = self
+                    .observer
+                    .query(method, params)?
+                    .context("saved read is unavailable")?;
                 Ok((value, Vec::new()))
             }
             RuntimeMethod::SessionPlanCancel => {
@@ -4186,23 +4233,33 @@ impl HarnessBroker {
             Some(Ok(())) => MessageOutcome::Steered,
             Some(Err(error)) => {
                 let outcome = match error.downcast_ref::<ProviderError>() {
-                    Some(ProviderError::PreparationFailed(_) | ProviderError::NotConsumed
-                        | ProviderError::Unsupported(_)) => MessageOutcome::Pending,
+                    Some(
+                        ProviderError::PreparationFailed(_)
+                        | ProviderError::NotConsumed
+                        | ProviderError::Unsupported(_),
+                    ) => MessageOutcome::Pending,
                     Some(ProviderError::Failure { failure, .. })
-                        if failure.disposition() == forge_provider_api::FailureDisposition::Unchanged =>
+                        if failure.disposition()
+                            == forge_provider_api::FailureDisposition::Unchanged =>
                     {
                         MessageOutcome::Pending
                     }
                     _ => MessageOutcome::Unconfirmed,
                 };
-                self.trace.record(&self.session.id, "agent.message_queued", json!({
-                    "agent_id": agent_id, "outcome": outcome, "error": error.to_string(),
-                }));
+                self.trace.record(
+                    &self.session.id,
+                    "agent.message_queued",
+                    json!({
+                        "agent_id": agent_id, "outcome": outcome, "error": error.to_string(),
+                    }),
+                );
                 outcome
             }
         };
         if receipt.outcome != outcome
-            && let Err(error) = self.store.settle_managed_message(agent_id, &receipt, outcome)
+            && let Err(error) = self
+                .store
+                .settle_managed_message(agent_id, &receipt, outcome)
         {
             self.publish_managed_message(agent_id, receipt);
             return Err(error.context(format!("could not save child message outcome {outcome:?}")));
@@ -4362,7 +4419,9 @@ impl HarnessBroker {
                     let owner = crate::provider::ThreadOwner::root(&agent_id);
                     let result = match registry.owner(owner).await {
                         Ok(engine) => engine
-                            .steer_current(crate::provider::SteeringInput::AgentMessage(receipt.provider_message()))
+                            .steer_current(crate::provider::SteeringInput::AgentMessage(
+                                receipt.provider_message(),
+                            ))
                             .await
                             .map_err(anyhow::Error::from),
                         Err(error) => Err(error.into()),
@@ -4391,10 +4450,7 @@ impl HarnessBroker {
             AgentOperation::Followup { target, message } => ChildWork::Followup { target, message },
         };
         let builtin = match &work {
-            ChildWork::Spawn(spawn) => spawn
-                .profile
-                .as_deref()
-                .and_then(crate::agent::BuiltinAgentId::from_name),
+            ChildWork::Spawn(spawn) => spawn.profile.as_deref().and_then(crate::agent::builtin_id),
             ChildWork::Followup { target, .. } => self
                 .agent_coordinator
                 .resolve(target)?
@@ -4431,8 +4487,12 @@ impl HarnessBroker {
                 let root = self.spawn_request()?;
                 let preparation = self.capture_agent_start(&root, spawn, &admitted_parent.id)?;
                 let prepared = Box::pin(preparation.prepare(
-                    &self.agent_provider_factory, root, &self.provider, request.selection.as_ref(),
-                )).await?;
+                    &self.agent_provider_factory,
+                    root,
+                    &self.provider,
+                    request.selection.as_ref(),
+                ))
+                .await?;
                 anyhow::ensure!(
                     request.source != AgentSource::Model || self.agent_coordinator.enabled(),
                     "model-facing subagent tools are disabled"
@@ -4531,7 +4591,11 @@ impl HarnessBroker {
         let result = (|| {
             let admission = reserved.as_ref().expect("child reservation");
             let task = admit(
-                &mut self.store, &admission.agent, &admission.task, parent, admission.history.as_deref(),
+                &mut self.store,
+                &admission.agent,
+                &admission.task,
+                parent,
+                admission.history.as_deref(),
             )?;
             parent.id.clone_from(&task.parent_exchange_id);
             parent.commit_agent_task(&task, |_| {
@@ -4980,7 +5044,9 @@ impl HarnessBroker {
                     queued.decode()?
                 {
                     if let Some(id) = &message.task_id
-                        && self.agent_coordinator.task_handle(id)
+                        && self
+                            .agent_coordinator
+                            .task_handle(id)
                             .is_some_and(|task| task.ordinal > admission.task.ordinal)
                     {
                         break;
@@ -5018,7 +5084,10 @@ impl HarnessBroker {
                 );
                 request.execution_owner = Some(self.managed_execution_owner(&owner));
                 request.harness_session_id = child.id;
-                if let Some(handoff) = self.store.pending_managed_handoff(&request.harness_session_id)? {
+                if let Some(handoff) = self
+                    .store
+                    .pending_managed_handoff(&request.harness_session_id)?
+                {
                     let mut context = crate::tools::ControlTurnContext::inactive(PromptMode::Chat);
                     context.handoff = Some(Arc::new(handoff));
                     request.control_context = Some(context);
@@ -5477,7 +5546,10 @@ impl HarnessBroker {
         // reads to the parent model as a provider failure.
         task.error = match (&output, interrupted_by) {
             (Err(_), Some(source)) => Some(source.cancellation_reason().to_owned()),
-            (output, _) => output.as_ref().err().map(crate::provider::lifecycle_error::display),
+            (output, _) => output
+                .as_ref()
+                .err()
+                .map(crate::provider::lifecycle_error::display),
         };
         task.cancelled_by = interrupted_by.filter(|_| output.is_err());
         // The presentation draws a running child's clock from its last snapshot and the current
@@ -5494,7 +5566,9 @@ impl HarnessBroker {
         let settled_at_ms = self.clock.now_ms();
         task.completed_at_ms = Some(settled_at_ms);
         if let Ok(output) = &output
-            && self.child_exchange_runtime_by_agent.get(&agent.id)
+            && self
+                .child_exchange_runtime_by_agent
+                .get(&agent.id)
                 .is_none_or(|runtime| runtime.identity_source.is_none())
         {
             agent.provider_thread_id = output
@@ -6836,7 +6910,8 @@ impl HarnessBroker {
             .current_goal()?
             .is_some_and(|goal| matches!(goal.state, GoalState::Active | GoalState::Paused))
         {
-            let (_, goal_event) = self.dispatch_session_command("session.active.goal.pause", json!({}))?;
+            let (_, goal_event) =
+                self.dispatch_session_command("session.active.goal.pause", json!({}))?;
             event.extend(goal_event);
         }
         if let Some(mut exchange) = self
@@ -7027,7 +7102,7 @@ impl HarnessBroker {
                 .or_else(|| self.unprojected_child_closes.get(&exchange_id))
                 .or_else(|| presentation.resident_exchange(&exchange_id));
             // A managed route identifies a child session whose primary agent owns the exchange.
-            let agent_id = HarnessSession::primary_agent_id(&child_session_id);
+            let agent_id = forge_thread_identity::primary_agent_id(&child_session_id);
             let obligation = match record {
                 None => Some(DescendantObligation::Missing),
                 Some(child)
@@ -7153,7 +7228,8 @@ impl HarnessBroker {
             .invocation()
             .filter(|scope| *scope != &transaction.scope);
         anyhow::ensure!(
-            previous_invocation.is_none_or(|scope| transaction.interaction.record().has_invocation(scope)),
+            previous_invocation
+                .is_none_or(|scope| transaction.interaction.record().has_invocation(scope)),
             "foreground event crosses invocation ownership"
         );
         let (receipt, pending_message_ids) = if previous_invocation.is_some() {
@@ -7226,9 +7302,14 @@ impl HarnessBroker {
             let applied = self.apply_observed_child(&observation)?;
             return self.prepare_provider_delivery(applied);
         }
-        if let HarnessEvent::Native { source, scope, event } = &observation
+        if let HarnessEvent::Native {
+            source,
+            scope,
+            event,
+        } = &observation
             && let ProviderEvent::Thread {
-                thread_id, event: forge_provider_api::ThreadEvent::ContextUsage(report),
+                thread_id,
+                event: forge_provider_api::ThreadEvent::ContextUsage(report),
             } = event.as_ref()
         {
             let foreground = (transaction.finalization.is_none()
@@ -7236,12 +7317,22 @@ impl HarnessBroker {
                 && !transaction.failure_cleanup_active)
                 .then_some(&mut transaction.state);
             let (notification, change) = ingest::thread::apply_context_report(
-                self, &source.binding_id, scope, foreground, thread_id, report,
+                self,
+                &source.binding_id,
+                scope,
+                foreground,
+                thread_id,
+                report,
             )?;
-            let change = change.map_or(crate::exchange::ExchangeChange::Unchanged,
-                crate::exchange::ExchangeChange::Context);
+            let change = change.map_or(
+                crate::exchange::ExchangeChange::Unchanged,
+                crate::exchange::ExchangeChange::Context,
+            );
             let applied = publication::publish_change(
-                self, transaction.state.interaction.record(), change, notification,
+                self,
+                transaction.state.interaction.record(),
+                change,
+                notification,
             )?;
             return self.prepare_provider_delivery(applied);
         }
@@ -7331,7 +7422,10 @@ impl HarnessBroker {
             .runtime
             .as_mut()
             .context("foreground runtime is missing")?;
-        transaction.state.interaction.finish_initial_checkpoint(self, runtime, result)?;
+        transaction
+            .state
+            .interaction
+            .finish_initial_checkpoint(self, runtime, result)?;
         Ok(ForegroundAction::Wait)
     }
 
@@ -7580,12 +7674,12 @@ impl HarnessBroker {
         }
         Ok(ForegroundAction::Effect(ForegroundJob::AgentInterrupt {
             coordinator: self.permission_coordinator.clone(),
-            operation: AgentInterrupt {
+            operation: Box::new(AgentInterrupt {
                 items,
                 failures,
                 request,
                 result,
-            },
+            }),
         }))
     }
 
@@ -7812,10 +7906,7 @@ impl HarnessBroker {
                     return Ok(ForegroundAction::Wait);
                 }
                 let builtin_assignment = match self.prepare_builtin_assignment(
-                    spawn
-                        .profile
-                        .as_deref()
-                        .and_then(crate::agent::BuiltinAgentId::from_name),
+                    spawn.profile.as_deref().and_then(crate::agent::builtin_id),
                 ) {
                     Ok(assignment) => assignment,
                     Err(error) => {
@@ -7899,7 +7990,7 @@ impl HarnessBroker {
                     .authority
                     .as_ref()
                     .and_then(|authority| authority.task.clone());
-                let mut admit = || {
+                let admit = || {
                     self.validate_foreground_agent_identity(transaction, &owned)?;
                     self.store.append_agent_message(
                         &self.session.id,
@@ -8106,7 +8197,9 @@ impl HarnessBroker {
         // Capture them just before that gate revalidates the workflow generation.
         let builtin_assignment = (|| {
             if let AgentOperation::Spawn(spawn) = &owned.request.operation {
-                let prepared = prepared.as_ref().context("child spawn preparation is missing")?;
+                let prepared = prepared
+                    .as_ref()
+                    .context("child spawn preparation is missing")?;
                 self.validate_spawn_access(spawn, &prepared.selection)?;
             }
             if let AgentOperation::Followup { target, .. } = &owned.request.operation {
@@ -8208,9 +8301,9 @@ impl HarnessBroker {
                         run,
                         &task,
                     )?,
-                    None => {
-                        self.prepare_resident_agent_state(Some(transaction.state.interaction.record()))?
-                    }
+                    None => self.prepare_resident_agent_state(Some(
+                        transaction.state.interaction.record(),
+                    ))?,
                 };
                 Ok(ForegroundAction::Effect(ForegroundJob::Publication(
                     self.prepare_provider_delivery(effects)?,
@@ -8470,7 +8563,10 @@ impl HarnessBroker {
         result: Result<plan_execution::ExecutionControlEvidence>,
     ) -> Result<ForegroundAction> {
         let stage = result.and_then(|evidence| {
-            transaction.state.interaction.apply_execution_control(self, evidence)
+            transaction
+                .state
+                .interaction
+                .apply_execution_control(self, evidence)
         });
         match stage {
             Ok(plan_execution::ExecutionControlStage::Report(job)) => Ok(ForegroundAction::Effect(
@@ -8521,9 +8617,11 @@ impl HarnessBroker {
                     Ok(*committed),
                 )
             }
-            Err(error) => {
-                self.finish_foreground_control(response, transaction.state.interaction.record(), Err(error))
-            }
+            Err(error) => self.finish_foreground_control(
+                response,
+                transaction.state.interaction.record(),
+                Err(error),
+            ),
         }
     }
 
@@ -8569,9 +8667,16 @@ impl HarnessBroker {
             }
             result => {
                 let result = result.and_then(|report| {
-                    transaction.state.interaction.commit_execution_control_report(self, report)
+                    transaction
+                        .state
+                        .interaction
+                        .commit_execution_control_report(self, report)
                 });
-                self.finish_foreground_control(response, transaction.state.interaction.record(), result)
+                self.finish_foreground_control(
+                    response,
+                    transaction.state.interaction.record(),
+                    result,
+                )
             }
         }
     }
@@ -8772,8 +8877,11 @@ impl HarnessBroker {
                     event: forge_provider_api::ThreadEvent::CompactionUpdated { .. },
                     thread_id,
                 } => {
-                    if self.provider.binding_source_status(&source.binding_id, &scope.owner(), Some(thread_id))?
-                        == crate::provider::NativeBindingStatus::RetiredKnown
+                    if self.provider.binding_source_status(
+                        &source.binding_id,
+                        &scope.owner(),
+                        Some(thread_id),
+                    )? == crate::provider::NativeBindingStatus::RetiredKnown
                     {
                         return Ok(AppliedProviderEvent::None);
                     }
@@ -8793,9 +8901,15 @@ impl HarnessBroker {
                     event: forge_provider_api::ThreadEvent::ContextUsage(usage),
                 } => {
                     let (notification, _) = ingest::thread::apply_context_report(
-                        self, &source.binding_id, scope, None, thread_id, usage,
+                        self,
+                        &source.binding_id,
+                        scope,
+                        None,
+                        thread_id,
+                        usage,
                     )?;
-                    Ok(notification.map_or(AppliedProviderEvent::None, AppliedProviderEvent::Update))
+                    Ok(notification
+                        .map_or(AppliedProviderEvent::None, AppliedProviderEvent::Update))
                 }
                 ProviderEvent::Provider { .. }
                 | ProviderEvent::Thread { .. }
@@ -8932,7 +9046,8 @@ impl HarnessBroker {
                 == crate::provider::NativeBindingStatus::Active
         {
             self.apply_effective_capabilities(manifest.clone())?;
-            self.observer.publish_thread_name(Some((&self.provider, binding_id)));
+            self.observer
+                .publish_thread_name(Some((&self.provider, binding_id)));
             // Some providers report the conversation ID only in the open result.
             if let Some(history) = history
                 && self.session.provider_session_id.as_deref() != Some(history.as_str())
@@ -9496,9 +9611,8 @@ impl HarnessBroker {
         let now_ms = provider_event.observed_at_ms(self.clock.now_ms());
         let address = observed_compaction_address(&provider_event);
         let root = crate::provider::ThreadOwner::root(&self.session.id);
-        let (scope, compaction) = into_compaction_observation(
-            provider_event, &root, self.session.context_usage.as_ref(),
-        );
+        let (scope, compaction) =
+            into_compaction_observation(provider_event, &root, self.session.context_usage.as_ref());
         let owns_resident_attempt = self.owns_resident_compaction(&compaction);
         let matches_exchange = |exchange: &Exchange| {
             exchange.compactions().any(|existing| {
@@ -9551,16 +9665,26 @@ impl HarnessBroker {
                 }
             } else if matches_exchange(interaction) {
                 match compaction::retain_root_compaction(
-                    self, interaction, &compaction, now_ms, address.as_ref(), &root,
+                    self,
+                    interaction,
+                    &compaction,
+                    now_ms,
+                    address.as_ref(),
+                    &root,
                 ) {
                     Ok(change) => {
                         runtime.retraction_eligibility.consume();
                         let patch = publication::project_change(
-                            self, interaction, change, publication::ProjectionTarget::Root,
+                            self,
+                            interaction,
+                            change,
+                            publication::ProjectionTarget::Root,
                         )?;
                         return match patch {
                             Some(patch) => Ok(Some(patch)),
-                            None => self.reconcile_committed_live_interaction(interaction).map(Some),
+                            None => self
+                                .reconcile_committed_live_interaction(interaction)
+                                .map(Some),
                         };
                     }
                     Err(error) if error.is::<crate::storage::ExistingCompactionOwner>() => {
@@ -9592,7 +9716,7 @@ impl HarnessBroker {
             return Ok(Some(patch));
         }
         if interaction.state() == ExchangeState::Running
-            && interaction.agent_id == HarnessSession::primary_agent_id(&self.session.id)
+            && interaction.agent_id == forge_thread_identity::primary_agent_id(&self.session.id)
             && let ExternalCompaction::Exchange(edit) = &committed
             && edit.exchange_id != interaction.id
         {
@@ -9723,9 +9847,12 @@ impl HarnessBroker {
         edit: &crate::turn::TurnMetadataEdit,
         current: Option<&Exchange>,
     ) -> Result<TimelinePatch> {
-        if let Some(patch) = self.presentation.lock()
+        if let Some(patch) = self
+            .presentation
+            .lock()
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
-            .update_turn_metadata(exchange_id, edit)? {
+            .update_turn_metadata(exchange_id, edit)?
+        {
             return Ok(patch);
         }
         self.recover_late_projection(exchange_id, current)
@@ -10131,7 +10258,8 @@ impl HarnessBroker {
         current: Option<&Exchange>,
         now_ms: i64,
     ) -> Result<Option<Option<TimelinePatch>>> {
-        use crate::storage::{ReadEvidence, RetainedRead};
+        use crate::storage::RetainedRead;
+        use forge_exchange::ReadEvidence;
 
         if address.thread_id != address.scope.thread_id || address.turn_id != address.scope.turn_id
         {
@@ -11270,6 +11398,7 @@ impl HarnessBroker {
             NewSessionModel::resolve(&self.provider, &self.session.workspace, &params).await?;
         let now_ms = self.clock.now_ms();
         let child = prepare_new_session_with_model(
+            self.providers,
             &self.data_root,
             &self.client_id,
             self.provider_launch.kind.as_str(),
@@ -11430,7 +11559,10 @@ impl HarnessBroker {
                 compaction::CompactionTarget::OtherOwner
             } else {
                 compaction::compaction_target(
-                    None, address, &compaction, &crate::provider::ThreadOwner::root(&self.session.id),
+                    None,
+                    address,
+                    &compaction,
+                    &crate::provider::ThreadOwner::root(&self.session.id),
                 )
             };
             let record = if let Some(mut record) = existing {
@@ -11716,11 +11848,22 @@ impl HarnessBroker {
                     event: forge_provider_api::ThreadEvent::ContextUsage(usage),
                 } => {
                     let (notification, _) = ingest::thread::apply_context_report(
-                        self, &source.binding_id, scope, None, thread_id, usage,
+                        self,
+                        &source.binding_id,
+                        scope,
+                        None,
+                        thread_id,
+                        usage,
                     )?;
-                    return notification.map(|update| self.event(
-                        "provider_event", publication::encode_session_update(&update)?,
-                    )).transpose().map(|event| event.into_iter().collect());
+                    return notification
+                        .map(|update| {
+                            self.event(
+                                "provider_event",
+                                publication::encode_session_update(&update)?,
+                            )
+                        })
+                        .transpose()
+                        .map(|event| event.into_iter().collect());
                 }
                 ProviderEvent::Thread {
                     thread_id,
@@ -11741,14 +11884,18 @@ impl HarnessBroker {
                     event: forge_provider_api::ThreadEvent::CompactionUpdated { .. },
                     thread_id,
                 } => {
-                    if self.provider.binding_source_status(&source.binding_id, &scope.owner(), Some(thread_id))?
-                        == crate::provider::NativeBindingStatus::RetiredKnown
+                    if self.provider.binding_source_status(
+                        &source.binding_id,
+                        &scope.owner(),
+                        Some(thread_id),
+                    )? == crate::provider::NativeBindingStatus::RetiredKnown
                     {
                         return Ok(Vec::new());
                     }
                     let address = observed_compaction_address(&observation);
                     let (_, compaction) = into_compaction_observation(
-                        observation, &crate::provider::ThreadOwner::root(&self.session.id),
+                        observation,
+                        &crate::provider::ThreadOwner::root(&self.session.id),
                         self.session.context_usage.as_ref(),
                     );
                     let owns_resident_attempt = self.owns_resident_compaction(&compaction);

@@ -23,9 +23,8 @@ pub(crate) use live_host_effect::{LiveHostCommit, LiveHostEffect, LiveHostEffect
 pub mod events;
 pub use events::{HarnessEvent, HarnessEventSink, HarnessEventStream, NativeEventSource};
 mod host_event;
+pub(crate) use forge_provider_bridge::ownership::ObservedAgentAssociation;
 pub use host_event::*;
-mod ownership;
-pub(crate) use ownership::ObservedAgentAssociation;
 mod execution;
 mod host_invocation;
 pub(crate) mod lifecycle_error;
@@ -47,7 +46,6 @@ pub use catalog::{
     CatalogCapability, McpDefinition, McpStatus, McpToolDefinition, ProviderCatalogRequest,
     ProviderInput, ResourceScope, SkillDefinition,
 };
-mod thread_owner;
 pub use execution::{
     AgentId, EventScope, ExchangeId, InvocationScope, ScopeOwner, SessionId, TaskId, ThreadOwner,
     ThreadOwnerError, ToolAddress, TurnAddress, TurnEvent, TurnId,

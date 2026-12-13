@@ -9,7 +9,8 @@ use crate::exchange::command::{
 /// Recognize supported compatibility routes without exposing internal restart stages.
 pub(super) fn handles(request: &Request) -> bool {
     request.method == "session.active.permission.set"
-        || request.method == "session.active.command.apply" && request.params["action"] == "permission"
+        || request.method == "session.active.command.apply"
+            && request.params["action"] == "permission"
 }
 
 /// Decode execution-policy intent without accepting caller-controlled restart authority.
@@ -112,7 +113,11 @@ mod tests {
             "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"permission-fifo",
             "provider":{"kind":"mock","command":[]},
         }))?;
-        let controller = SessionController::new(HarnessBroker::initialize(initialize)?).await?;
+        let controller = SessionController::new(HarnessBroker::initialize(
+            forge_provider_fixtures::catalog(),
+            initialize,
+        )?)
+        .await?;
         let original = controller.observer.snapshot()?.session.access.write_access;
         let gate = controller
             .coordinator

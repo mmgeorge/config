@@ -1,19 +1,4 @@
-use crate::tools::ControlToolDefinition;
-use crate::tools::schema::strict_object_input_schema;
-use crate::tools::schema::string_schema;
-
-pub(super) const NAME: &str = "goal_blocked";
-
-/// Describe the goal_blocked tool and its accepted inputs.
-pub(super) fn definition() -> ControlToolDefinition {
-    ControlToolDefinition {
-        name: NAME,
-        description: "Report an active Goal or Implement task blocked when no authorized progress remains, with a \
-                concrete cause and what is needed to resume. Do not use for ordinary effort or user \
-                cancellation. This records a request for Harness to resolve when the exchange closes.",
-        input_schema: strict_object_input_schema(vec![("reason", string_schema())], &["reason"]),
-    }
-}
+pub(super) use forge_tools::goals::BLOCKED as NAME;
 
 /// Execute goals_blocked within the current turn authority.
 pub(super) async fn execute(
@@ -39,11 +24,9 @@ pub(super) fn record(
     invocation: &crate::tools::ControlToolInvocation,
     output: &mut crate::provider::ProviderCompletion,
 ) -> crate::tools::ToolResult<()> {
-    #[derive(serde::Deserialize)]
-    struct Input {
-        reason: String,
-    }
-    let input = <Input as serde::Deserialize>::deserialize(invocation.arguments.as_ref())?;
+    let input = <forge_tools::goals::Blockage as serde::Deserialize>::deserialize(
+        invocation.arguments.as_ref(),
+    )?;
     if let Some(permit) = &invocation.task_permit {
         output.goal_control = Some(crate::goal::GoalControl {
             request_id: format!(

@@ -1437,7 +1437,7 @@ contains the two one-based endpoints for display.
 A Status scope identifies a worktree and base commit. A Plan Review scope
 identifies a plan and saved revision. A pull request scope identifies the
 GitHub host, repository, PR number, and base and head commits. See the
-[scope and anchor declarations](../../../rust/forge/crates/forge-harness/src/storage/thread.rs)
+[scope and anchor declarations](../../../rust/forge/crates/forge-harness-storage/src/thread.rs)
 for their fields.
 
 ## `thread.exchange.list`

@@ -11,19 +11,18 @@ pub mod admission;
 pub mod agent;
 /// Typed file attachments captured independently of prompt text.
 pub mod attachment;
-pub mod background;
 pub mod broker;
 pub mod buffer;
 pub mod checkpoint;
 /// Project check configuration, execution, and recorded results.
 pub mod checks;
-pub(crate) mod codec;
+pub mod generation;
+pub(crate) use forge_protocol::codec;
 pub mod command;
 pub(crate) mod declaration;
 pub mod exchange;
 pub mod goal;
 pub(crate) mod input;
-mod limits;
 /// Host-side conversion for formulas in generated Markdown documents.
 pub mod markdown_math;
 pub mod permissions;
@@ -32,7 +31,6 @@ pub(crate) mod process;
 pub mod protocol;
 pub mod provider;
 pub(crate) mod question;
-pub(crate) mod repository_access;
 pub mod service;
 pub mod session;
 pub mod settings;
@@ -44,3 +42,4 @@ pub mod tools;
 pub mod trace;
 pub mod turn;
 pub mod workspace;
+pub(crate) mod workspace_lock;

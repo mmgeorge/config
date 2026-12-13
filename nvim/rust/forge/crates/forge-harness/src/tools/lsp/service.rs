@@ -218,7 +218,7 @@ impl LspService {
         path: &str,
         source: String,
         position: Option<(usize, usize)>,
-        syntax: &Arc<forge_diff::syntax::SourceAnalysis>,
+        syntax: &Arc<forge_syntax::syntax::SourceAnalysis>,
     ) -> Result<Value> {
         let Some((offset, total)) = position else {
             return self.analyze(session, id, path, source, syntax).await;
@@ -284,7 +284,7 @@ impl LspService {
         id: &str,
         path: &str,
         source: String,
-        syntax: &Arc<forge_diff::syntax::SourceAnalysis>,
+        syntax: &Arc<forge_syntax::syntax::SourceAnalysis>,
     ) -> Result<Value> {
         let (scope, mut lifetime) = {
             let pending = self.pending.lock().unwrap();
@@ -296,19 +296,19 @@ impl LspService {
             (request.scope.clone(), request.lifetime.subscribe())
         };
         scope.authorize(path).await?;
-        let language = forge_diff::syntax::SyntaxLanguage::for_path(path)
+        let language = forge_syntax::syntax::SyntaxLanguage::for_path(path)
             .context("unsupported source language")?;
         ensure!(
-            language.supports(forge_diff::syntax::LanguageCapability::Declarations),
+            language.supports(forge_syntax::syntax::LanguageCapability::Declarations),
             "unsupported structural language"
         );
-        let request = forge_diff::syntax::ParseRequest {
-            source: forge_diff::source::SourceVersion::new(
+        let request = forge_syntax::syntax::ParseRequest {
+            source: forge_syntax::source::SourceVersion::new(
                 source.into_bytes(),
-                forge_diff::source::Representation::Raw,
+                forge_syntax::source::Representation::Raw,
             )?,
             language,
-            priority: forge_diff::workers::WorkPriority::Foreground,
+            priority: forge_syntax::workers::WorkPriority::Foreground,
             deadline: Some(std::time::Instant::now() + Duration::from_secs(10)),
         };
         let analysis = syntax.declarations(request);
@@ -774,6 +774,6 @@ mod tests {
         .expect("valid diagnostic selector");
         let value = diagnostic_arguments(&arguments, vec![PathBuf::from("<workspace>/lib.rs")])
             .expect("diagnostic arguments serialize");
-        forge_recorded_fixtures::assert_matches_recording("lsp-diagnostic-refresh.json", &value);
+        forge_protocol_fixtures::assert_matches_recording("lsp-diagnostic-refresh.json", &value);
     }
 }

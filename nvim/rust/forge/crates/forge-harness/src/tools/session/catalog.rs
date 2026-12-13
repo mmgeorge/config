@@ -1,32 +1,3 @@
-use crate::tools::ControlToolDefinition;
-
-/// Toolset name shared by every session-history tool; `toolsets` tests keep it in step.
-pub(in crate::tools) const TOOLSET: &str = "harness_session_*";
-
-pub(in crate::tools) fn definitions() -> Vec<ControlToolDefinition> {
-    vec![
-        super::list::definition(),
-        super::search::definition(),
-        super::exchange_list::definition(),
-        super::exchange::definition(),
-        super::tool::definition(),
-        super::log::definition(),
-        super::status::definition(),
-    ]
-}
-pub(in crate::tools) fn is_tool(name: &str) -> bool {
-    [
-        super::list::NAME,
-        super::search::NAME,
-        super::exchange_list::NAME,
-        super::exchange::NAME,
-        super::tool::NAME,
-        super::log::NAME,
-        super::status::NAME,
-    ]
-    .contains(&name)
-}
-
 /// Dispatch an accepted session call to its owning tool.
 pub(in crate::tools) async fn execute(
     runtime: &mut crate::tools::runtime::ControlToolRuntime,

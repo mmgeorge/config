@@ -7,5 +7,5 @@ mod send;
 mod spawn;
 mod tool_output;
 
-pub(crate) use catalog::is_tool;
-pub(in crate::tools) use catalog::{TOOLSET, definitions, execute, record};
+pub(in crate::tools) use catalog::{execute, record};
+pub(crate) use forge_tools::agents::is_tool;

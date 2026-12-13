@@ -137,7 +137,7 @@ Call `fixture_evidence.release(passed)` only after the host process exits, becau
 
 A Lua adapter test that replays host responses reads them from a recorded fixture committed under `nvim/lua/forge/tests/fixtures/protocol/`. A Rust test never writes a file that a Lua test reads. Generated files make the Lua test depend on which Rust tests ran last, they go stale silently when the wire format changes, and they land in the checkout.
 
-The Rust test that produces the same payload checks the recording instead of writing it. It passes its output to `forge_recorded_fixtures::assert_matches_recording`, which normalizes microsecond timings, UUIDs, and workspace paths, then compares the result with the committed file. On a mismatch the test writes the new output under the OS temporary directory's `forge/recorded-fixtures` folder and fails with the command that copies it over the recording. Nothing rewrites a recording automatically.
+The Rust test that produces the same payload checks the recording instead of writing it. It passes its output to `forge_protocol_fixtures::assert_matches_recording`, which normalizes microsecond timings, UUIDs, and workspace paths, then compares the result with the committed file. On a mismatch the test writes the new output under the OS temporary directory's `forge/recorded-fixtures` folder and fails with the command that copies it over the recording. Nothing rewrites a recording automatically.
 
 Any change to a payload the host sends to Lua must keep its recordings current in the same change:
 
@@ -148,13 +148,13 @@ Any change to a payload the host sends to Lua must keep its recordings current i
 
 | Recording | Rust check | Lua reader |
 |---|---|---|
-| `status-semantic.json` | `forge-status` `tests::linked_status_diff_controls_publish_matching_bodies_and_protocol_fixture` | `integration/views/status/status.test.lua` |
+| `status-semantic.json` | `forge-git-status` `tests::linked_status_diff_controls_publish_matching_bodies_and_protocol_fixture` | `integration/views/status/status.test.lua` |
 | `standalone-thread-link.json` | `forge-harness` `standalone_discussion_reuses_the_read_only_reservation` | `integration/views/status/status.test.lua` |
-| `saved-diff-controls.json` | `forge-status` `source_document::tests::saved_diff_controls_preserve_unclassified_patch_and_independent_options` | `unit/source_document.test.lua` |
+| `saved-diff-controls.json` | `forge-source-view` `source_document::tests::saved_diff_controls_preserve_unclassified_patch_and_independent_options` | `unit/source_document.test.lua` |
 | `buffer-row-append.json` | `forge-harness` `row_append_patch_matches_editor_recording` | `unit/buffer.test.lua` |
-| `review-semantic.json` | `forge-review` `file_diff_controls_share_visibility_and_preserve_lazy_source_actions` | `unit/review_document.test.lua` |
+| `review-semantic.json` | `forge-github-review` `file_diff_controls_share_visibility_and_preserve_lazy_source_actions` | `unit/review_document.test.lua` |
 | `plan-review-behavior-signature.json` | `forge-harness` `behavior_only_edits_show_one_modified_signature` | `integration/views/plan_review/plan_review.test.lua` |
-| `review-commit-semantic.json` | `forge-review` `commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_refresh` | `unit/review_document.test.lua` |
+| `review-commit-semantic.json` | `forge-github-review` `commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_refresh` | `unit/review_document.test.lua` |
 | `notification.json` | none | `unit/notifications.test.lua` |
 | `status-layout.json` | `forge-harness` `selected_check_tree_matches_editor_recording` | `integration/views/harness/harness.test.lua` |
 | `session-token-spend.json` | `forge-harness` `session_token_spend_matches_editor_recording` | `integration/views/harness/harness.test.lua` |

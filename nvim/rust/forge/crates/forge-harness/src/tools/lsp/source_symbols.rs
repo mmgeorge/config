@@ -1,21 +1,5 @@
-use crate::tools::ControlToolDefinition;
 use crate::tools::error::ToolContext;
-use serde_json::json;
-
-pub(super) const NAME: &str = "lsp_source_symbols";
-
-/// Describe source_symbols queries and their accepted inputs.
-pub(super) fn definition() -> ControlToolDefinition {
-    let (mut properties, required) = super::schema::base_schema("source_symbols");
-    properties.remove("scope");
-    let fields = &mut properties;
-    fields.insert("query".into(), json!({"type":"string","minLength":1,"description":"Optional source declaration name filter."}));
-    ControlToolDefinition {
-        name: NAME,
-        description: "Search parsed source declarations without starting an LSP.",
-        input_schema: json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
-    }
-}
+pub(super) use forge_tools::lsp::SOURCE_SYMBOLS as NAME;
 
 /// Execute lsp_source_symbols within the current turn authority.
 pub(super) async fn execute(

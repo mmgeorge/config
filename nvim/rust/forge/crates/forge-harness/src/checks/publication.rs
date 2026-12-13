@@ -8,7 +8,7 @@ pub(super) struct CheckNotification {
     pending: Arc<std::sync::Mutex<PendingNotice>>,
     wake: tokio::sync::mpsc::Sender<()>,
     _worker: JoinHandle<()>,
-    trace: Arc<crate::trace::TraceStore>,
+    trace: Arc<forge_trace::TraceStore>,
     session_id: String,
 }
 
@@ -24,7 +24,7 @@ struct PendingNotice {
 impl CheckNotification {
     /// Starts a delivery worker with one pending progress slot.
     pub(super) fn new(
-        trace: Arc<crate::trace::TraceStore>,
+        trace: Arc<forge_trace::TraceStore>,
         session_id: String,
         publications: Option<Arc<crate::exchange::SessionPublications>>,
     ) -> Self {
@@ -152,7 +152,7 @@ mod tests {
 
         let root = tempfile::tempdir()?;
         let observer = CheckNotification::new(
-            Arc::new(crate::trace::TraceStore::open(root.path())?),
+            Arc::new(crate::trace::open(root.path())?),
             "session".into(),
             None,
         );

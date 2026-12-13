@@ -333,7 +333,11 @@ async fn interrupted_child_retains_conversation_and_all_children_guard_workspace
         )
     };
     let stale = identity("old-conversation");
-    for evidence in [identity("durable-child-conversation"), identity("durable-child-conversation"), stale] {
+    for evidence in [
+        identity("durable-child-conversation"),
+        identity("durable-child-conversation"),
+        stale,
+    ] {
         broker
             .observe_managed_agent(
                 owner.clone(),
@@ -439,7 +443,8 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
         forked: false,
         profile: "worker".into(),
         instructions: String::new(),
-        provider: forge_providers::registry::nonselectable_id()
+        provider: forge_provider_fixtures::catalog()
+            .nonselectable_id()
             .expect("registry supplies a nonselectable fixture identity"),
         model: "mock-model".into(),
         reasoning_effort: "low".into(),
@@ -546,7 +551,8 @@ async fn managed_child_replays_and_late_failures_preserve_sibling_and_followup_h
             .is_err()
     );
     let (_routing, routing_fixture) = routing_fixture(
-        forge_providers::registry::nonselectable_id()
+        forge_provider_fixtures::catalog()
+            .nonselectable_id()
             .expect("registry supplies a nonselectable fixture identity"),
         true,
     )?;
@@ -913,25 +919,29 @@ async fn durable_operation_receipts_prevent_duplicate_child_tasks_before_and_aft
     let session_id = broker.session.id.clone();
     broker.provider.shutdown().await?;
     drop(broker);
-    let mut recovered = HarnessBroker::initialize(InitializeRequest {
-        background: false,
-        provider_launch_by_provider: Default::default(),
-        config_dir: None,
-        data_root: data.path().to_string_lossy().into_owned(),
-        permission_file: None,
-        workspace: repository.path().to_string_lossy().into_owned(),
-        client_id: "receipt-reopen".into(),
-        provider: ProviderLaunch {
-            kind: forge_providers::registry::nonselectable_id()
-                .expect("registry supplies a nonselectable fixture identity"),
-            command: vec!["mock".into()],
+    let mut recovered = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        InitializeRequest {
+            background: false,
+            provider_launch_by_provider: Default::default(),
+            config_dir: None,
+            data_root: data.path().to_string_lossy().into_owned(),
+            permission_file: None,
+            workspace: repository.path().to_string_lossy().into_owned(),
+            client_id: "receipt-reopen".into(),
+            provider: ProviderLaunch {
+                kind: forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .expect("registry supplies a nonselectable fixture identity"),
+                command: vec!["mock".into()],
+            },
+            model: "mock-model".into(),
+            effort: "low".into(),
+            session_id: Some(session_id),
+            new_session_name: None,
+            goal_max_turns: 20,
         },
-        model: "mock-model".into(),
-        effort: "low".into(),
-        session_id: Some(session_id),
-        new_session_name: None,
-        goal_max_turns: 20,
-    })?;
+    )?;
     let replayed = recovered
         .start_agent(json!({"profile":"worker","text":"FIRST","operation_id":"spawn-receipt"}))
         .await?
@@ -958,7 +968,9 @@ struct ResultReceivingProvider {
 impl ResultReceivingProvider {
     fn fixture(self: &Arc<Self>) -> Arc<crate::provider::test_support::EventFixtureProvider> {
         let descriptor = crate::provider::ProviderDescriptor {
-            kind: forge_providers::registry::nonselectable_id().expect("fixture identity exists"),
+            kind: forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .expect("fixture identity exists"),
             label: "Normalized child result receiver".into(),
             capability: crate::provider::test_support::fixture_capability(),
         };
@@ -1063,7 +1075,7 @@ async fn child_results_reach_their_parent_exchange_once_on_continuation() -> Res
         broker.provider = super::workflow_fixture_bridge(&broker, provider.fixture());
         broker.agent_coordinator.set_enabled(true);
         let session_id = broker.session.id.clone();
-        crate::service::tests::settle_fixture_prompt(broker, "Research").await?;
+        crate::broker::test::test_support::settle_fixture_prompt(broker, "Research").await?;
         let history = crate::storage::SqliteStore::read_only(data.path())?;
         let turn_count = provider.turn.load(Ordering::Acquire);
         let input = provider.input.lock().unwrap();
@@ -1234,7 +1246,8 @@ pub(super) fn admit_model_task(
                 forked: false,
                 profile: "worker".into(),
                 instructions: String::new(),
-                provider: forge_providers::registry::nonselectable_id()
+                provider: forge_provider_fixtures::catalog()
+                    .nonselectable_id()
                     .expect("registry supplies a nonselectable fixture identity"),
                 model: "mock".into(),
                 reasoning_effort: "low".into(),
@@ -1271,11 +1284,13 @@ async fn managed_coordination_profile_catalog_reaches_the_model() -> Result<()> 
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
     broker.agent_coordinator.set_enabled(true);
     let profile = repository.path().join(".rulesync/subagents/atlas.md");
-    let definition = "---\nname: atlas\ndescription: Locate the atlas index\n---\nRead the index.\n";
+    let definition =
+        "---\nname: atlas\ndescription: Locate the atlas index\n---\nRead the index.\n";
     std::fs::write(&profile, definition)?;
     let openings = Arc::new(std::sync::Mutex::new(Vec::new()));
     let turns = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let native = Arc::new(ResultReceivingProvider::default()).fixture()
+    let native = Arc::new(ResultReceivingProvider::default())
+        .fixture()
         .with_session_open({
             let openings = openings.clone();
             move |request| {
@@ -1299,26 +1314,42 @@ async fn managed_coordination_profile_catalog_reaches_the_model() -> Result<()> 
             _ => {}
         }
         let prompt = format!("EXPLICIT_NEXT_TURN {step}");
-        broker.run_interaction(
-            prompt.clone().into(),
-            PromptMode::Chat,
-            Some(ExchangeAdmission::chat(prompt)),
-        ).await?;
+        broker
+            .run_interaction(
+                prompt.clone().into(),
+                PromptMode::Chat,
+                Some(ExchangeAdmission::chat(prompt)),
+            )
+            .await?;
     }
     let openings = openings.lock().unwrap();
     assert_eq!(openings.len(), 1);
-    let spawn = openings[0].iter().find(|tool| tool.name == "agent_spawn").context("spawn tool")?;
-    assert!(spawn.input_schema["properties"]["profile"].get("enum").is_none());
+    let spawn = openings[0]
+        .iter()
+        .find(|tool| tool.name == "agent_spawn")
+        .context("spawn tool")?;
+    assert!(
+        spawn.input_schema["properties"]["profile"]
+            .get("enum")
+            .is_none()
+    );
     assert!(spawn.input_schema["properties"].get("fork").is_none());
     assert!(spawn.description.contains("Checks cannot start"));
     for fork in [true, false] {
-        assert!(serde_json::from_value::<crate::agent::SpawnAgentRequest>(
-            json!({"profile":"worker","text":"Inspect","fork":fork}),
-        ).is_err());
+        assert!(
+            serde_json::from_value::<crate::agent::SpawnAgentRequest>(
+                json!({"profile":"worker","text":"Inspect","fork":fork}),
+            )
+            .is_err()
+        );
     }
     let turns = turns.lock().unwrap();
     assert_eq!(turns.len(), 5);
-    assert!(turns[0].contains("atlas: Locate the atlas index"), "{}", turns[0]);
+    assert!(
+        turns[0].contains("atlas: Locate the atlas index"),
+        "{}",
+        turns[0]
+    );
     assert!(turns[0].contains("Default: atlas"));
     assert!(!turns[1].contains("Locate the atlas index"));
     assert!(!turns[2].contains("Locate the atlas index"));
@@ -1331,7 +1362,11 @@ async fn managed_coordination_profile_catalog_reaches_the_model() -> Result<()> 
 /// Start a child through the host so the control addresses its own provider.
 async fn start_message_recipient(
     broker: &mut HarnessBroker,
-) -> Result<(String, String, crate::provider::mock_response::MockResponseControl)> {
+) -> Result<(
+    String,
+    String,
+    crate::provider::mock_response::MockResponseControl,
+)> {
     use crate::agent::{AgentOperation, AgentRequest, AgentSource};
     let mut events = Vec::new();
     let child = broker
@@ -1350,7 +1385,10 @@ async fn start_message_recipient(
             &mut events,
         )
         .await?;
-    let agent_id = child["agent"]["id"].as_str().context("child id")?.to_owned();
+    let agent_id = child["agent"]["id"]
+        .as_str()
+        .context("child id")?
+        .to_owned();
     let task_id = child["task"]["id"].as_str().context("task id")?.to_owned();
     let control = broker.child_provider_by_agent[&agent_id]
         .mock_response_control()
@@ -1373,7 +1411,9 @@ async fn verify_deferred_messages(reopen: bool) -> Result<()> {
     use crate::agent::{AgentOperation, AgentRequest, AgentSource};
     use crate::provider::mock_response::MockResponseCommand;
     use crate::session::SessionStore;
-    use forge_provider_api::testing::{TestHoldId, TestPromptScript, TestPromptStep, TestPromptTerminal};
+    use forge_provider_api::testing::{
+        TestHoldId, TestPromptScript, TestPromptStep, TestPromptTerminal,
+    };
 
     let repository = repository();
     let data = tempfile::tempdir()?;
@@ -1381,14 +1421,26 @@ async fn verify_deferred_messages(reopen: bool) -> Result<()> {
     broker.agent_coordinator.set_enabled(true);
     let (agent_id, task_id, control) = start_message_recipient(&mut broker).await?;
     let barrier = TestHoldId::new("responding")?;
-    control.dispatch(&agent_id, MockResponseCommand::Script {
-        script: TestPromptScript {
-            acceptance: Default::default(),
-            steps: vec![TestPromptStep::Barrier { id: barrier }],
-            terminal: TestPromptTerminal::Completed,
-        },
-    }).await?;
-    control.dispatch(&agent_id, MockResponseCommand::Wait { id: "responding".into() }).await?;
+    control
+        .dispatch(
+            &agent_id,
+            MockResponseCommand::Script {
+                script: TestPromptScript {
+                    acceptance: Default::default(),
+                    steps: vec![TestPromptStep::Barrier { id: barrier }],
+                    terminal: TestPromptTerminal::Completed,
+                },
+            },
+        )
+        .await?;
+    control
+        .dispatch(
+            &agent_id,
+            MockResponseCommand::Wait {
+                id: "responding".into(),
+            },
+        )
+        .await?;
     let mut events = Vec::new();
     while broker.drain_next_agent_command(None, &mut events).await {}
     let send = |id: &str, text: &str| AgentRequest {
@@ -1400,42 +1452,70 @@ async fn verify_deferred_messages(reopen: bool) -> Result<()> {
             message: text.to_owned().into(),
         },
     };
-    let old = broker.handle_agent_request(send("pause", "Pause for checks"), None, &mut events).await?;
-    let opened = broker.store.load_session(&agent_id)?.context("missing child")?
-        .provider_session_id.context("missing opening identity")?;
-    broker.interrupt_managed_agent(&agent_id, AgentSource::Model, &mut events).await?;
+    let old = broker
+        .handle_agent_request(send("pause", "Pause for checks"), None, &mut events)
+        .await?;
+    let opened = broker
+        .store
+        .load_session(&agent_id)?
+        .context("missing child")?
+        .provider_session_id
+        .context("missing opening identity")?;
+    broker
+        .interrupt_managed_agent(&agent_id, AgentSource::Model, &mut events)
+        .await?;
     settle_managed_children(&mut broker).await?;
-    let idle = broker.handle_agent_request(send("idle", "Read the notes"), None, &mut events).await?;
+    let idle = broker
+        .handle_agent_request(send("idle", "Read the notes"), None, &mut events)
+        .await?;
     if reopen {
         broker = reopen_parent(broker, data.path(), repository.path()).await?;
         broker.agent_coordinator.set_enabled(true);
-        let replay = broker.handle_agent_request(send("pause", "Pause for checks"), None, &mut events).await?;
+        let replay = broker
+            .handle_agent_request(send("pause", "Pause for checks"), None, &mut events)
+            .await?;
         assert_eq!(replay, old);
     }
-    broker.handle_agent_request(AgentRequest {
-        selection: None,
-        operation_id: "resume".into(),
-        source: AgentSource::User,
-        operation: AgentOperation::Followup {
-            target: agent_id.clone(),
-            message: "Checks passed. Resume editing".into(),
-        },
-    }, None, &mut events).await?;
+    broker
+        .handle_agent_request(
+            AgentRequest {
+                selection: None,
+                operation_id: "resume".into(),
+                source: AgentSource::User,
+                operation: AgentOperation::Followup {
+                    target: agent_id.clone(),
+                    message: "Checks passed. Resume editing".into(),
+                },
+            },
+            None,
+            &mut events,
+        )
+        .await?;
     let control = broker.child_provider_by_agent[&agent_id]
         .mock_response_control()
         .context("follow-up mock controls missing")?;
     settle_managed_children(&mut broker).await?;
-    let resumed = broker.store.load_session(&agent_id)?.context("missing resumed child")?;
-    assert_eq!(resumed.provider_session_id.as_deref(), Some(opened.as_str()));
+    let resumed = broker
+        .store
+        .load_session(&agent_id)?
+        .context("missing resumed child")?;
+    assert_eq!(
+        resumed.provider_session_id.as_deref(),
+        Some(opened.as_str())
+    );
     let inputs = control.submitted_inputs(&agent_id);
     let input = &inputs.last().context("follow-up missing")?.turn;
     let block = forge_provider_api::forge::input_block(input);
     assert!(block.contains("Resume editing"), "{block}");
     let pause = block.find("Pause for checks").context("pause missing")?;
-    let notes = block.find("Read the notes").context("idle message missing")?;
+    let notes = block
+        .find("Read the notes")
+        .context("idle message missing")?;
     let resume = block.find("Resume editing").context("assignment missing")?;
     assert!(pause < notes && notes < resume, "{block}");
-    assert!(block.contains(&format!("assignment_id=\"{task_id}\" sent_at_ms=\"100\">\nPause for checks")));
+    assert!(block.contains(&format!(
+        "assignment_id=\"{task_id}\" sent_at_ms=\"100\">\nPause for checks"
+    )));
     assert_eq!(block.matches("sent_at_ms=").count(), 3);
     assert!(block.contains("Your inbox also contains messages received before this run."));
     assert_eq!(old["outcome"], "pending");
@@ -1456,7 +1536,9 @@ struct HeldRecipient {
 impl HeldRecipient {
     async fn release(self) -> Result<()> {
         use crate::provider::mock_response::MockResponseCommand;
-        self.control.dispatch(&self.agent_id, MockResponseCommand::Release { id: self.id }).await?;
+        self.control
+            .dispatch(&self.agent_id, MockResponseCommand::Release { id: self.id })
+            .await?;
         Ok(())
     }
 }
@@ -1480,7 +1562,12 @@ async fn hold_recipient(broker: &mut HarnessBroker) -> Result<HeldRecipient> {
         .context("waiting for the child mock to receive the assignment")?;
     let mut events = Vec::new();
     while broker.drain_next_agent_command(None, &mut events).await {}
-    Ok(HeldRecipient { agent_id, task_id, control, id })
+    Ok(HeldRecipient {
+        agent_id,
+        task_id,
+        control,
+        id,
+    })
 }
 
 /// Send to the actual child bridge while the mock still accepts input.
@@ -1507,21 +1594,42 @@ async fn managed_coordination_live_message_reaches_only_the_running_child() -> R
     };
     let reply = broker.handle_agent_request(send(), None, &mut events).await;
     let retry = broker.handle_agent_request(send(), None, &mut events).await;
-    let pending = broker.child_exchange_runtime_by_agent[&agent_id].pending.snapshot();
+    let pending = broker.child_exchange_runtime_by_agent[&agent_id]
+        .pending
+        .snapshot();
     child.release().await?;
     sibling.release().await?;
     settle_managed_children(&mut broker).await?;
-    let other = broker.store.load_exchange(&sibling_id)?.context("sibling exchange")?;
-    assert!(!other.response().context("sibling response")?.1.text().contains("& report"));
+    let other = broker
+        .store
+        .load_exchange(&sibling_id)?
+        .context("sibling exchange")?;
+    assert!(
+        !other
+            .response()
+            .context("sibling response")?
+            .1
+            .text()
+            .contains("& report")
+    );
     let reply = reply?;
     assert!(pending.is_empty(), "accepted input stayed pending: {reply}");
     assert_eq!(reply["delivery"], "queued");
     assert_eq!(reply["outcome"], "steered");
     assert_eq!(reply["task_id"], task_id);
     assert_eq!(retry?, reply);
-    let exchange = broker.store.load_exchange(&task_id)?.context("child exchange")?;
+    let exchange = broker
+        .store
+        .load_exchange(&task_id)?
+        .context("child exchange")?;
     let response = exchange.response().context("child response")?.1.text();
-    assert_eq!(response.matches("Read &lt;/agent_message> & report").count(), 1, "{response}");
+    assert_eq!(
+        response
+            .matches("Read &lt;/agent_message> & report")
+            .count(),
+        1,
+        "{response}"
+    );
     Ok(())
 }
 
@@ -1537,29 +1645,42 @@ async fn managed_coordination_messages_follow_their_queued_assignments() -> Resu
     let target = &child.agent_id;
     let mut events = Vec::new();
     for name in ["first", "second"] {
-        let assignment = broker.handle_agent_request(AgentRequest {
-            selection: None,
-            operation_id: format!("assign-{name}"),
-            source: AgentSource::User,
-            operation: AgentOperation::Followup {
-                target: target.clone(),
-                message: format!("Inspect {name}"),
-            },
-        }, None, &mut events).await?;
-        let reply = broker.handle_agent_request(AgentRequest {
-            selection: None,
-            operation_id: format!("note-{name}"),
-            source: AgentSource::User,
-            operation: AgentOperation::Message {
-                target: target.clone(),
-                message: Arc::new(format!("Note for {name}")),
-            },
-        }, None, &mut events).await?;
+        let assignment = broker
+            .handle_agent_request(
+                AgentRequest {
+                    selection: None,
+                    operation_id: format!("assign-{name}"),
+                    source: AgentSource::User,
+                    operation: AgentOperation::Followup {
+                        target: target.clone(),
+                        message: format!("Inspect {name}"),
+                    },
+                },
+                None,
+                &mut events,
+            )
+            .await?;
+        let reply = broker
+            .handle_agent_request(
+                AgentRequest {
+                    selection: None,
+                    operation_id: format!("note-{name}"),
+                    source: AgentSource::User,
+                    operation: AgentOperation::Message {
+                        target: target.clone(),
+                        message: Arc::new(format!("Note for {name}")),
+                    },
+                },
+                None,
+                &mut events,
+            )
+            .await?;
         assert_eq!(reply["task_id"], assignment["task"]["id"]);
         assert_eq!(reply["outcome"], "pending");
     }
     let control = broker.child_provider_by_agent[target]
-        .mock_response_control().context("mock controls missing")?;
+        .mock_response_control()
+        .context("mock controls missing")?;
     let target = target.clone();
     child.release().await?;
     settle_managed_children(&mut broker).await?;
@@ -1567,8 +1688,12 @@ async fn managed_coordination_messages_follow_their_queued_assignments() -> Resu
     assert_eq!(inputs.len(), 3);
     for (input, name) in inputs[1..].iter().zip(["first", "second"]) {
         let block = forge_provider_api::forge::input_block(&input.turn);
-        let assignment = block.find(&format!("Inspect {name}")).context("missing assignment")?;
-        let note = block.find(&format!("Note for {name}")).context("missing note")?;
+        let assignment = block
+            .find(&format!("Inspect {name}"))
+            .context("missing assignment")?;
+        let note = block
+            .find(&format!("Note for {name}"))
+            .context("missing note")?;
         assert!(assignment < note, "{block}");
         assert_eq!(block.matches("Note for").count(), 1, "{block}");
     }
@@ -1595,9 +1720,10 @@ async fn managed_coordination_failed_acceptance_write_remains_unconfirmed() -> R
             message: Arc::new("Read the change".into()),
         },
     };
-    execute_fixture_sql(&broker.store,
+    execute_fixture_sql(
+        &broker.store,
         "CREATE TEMP TRIGGER reject_message_delete BEFORE DELETE ON pending_messages
-         BEGIN SELECT RAISE(ABORT,'receipt unavailable'); END;"
+         BEGIN SELECT RAISE(ABORT,'receipt unavailable'); END;",
     )?;
     let mut events = Vec::new();
     let result = broker.handle_agent_request(send(), None, &mut events).await;
@@ -1606,7 +1732,9 @@ async fn managed_coordination_failed_acceptance_write_remains_unconfirmed() -> R
     settle_managed_children(&mut broker).await?;
     assert!(format!("{:#}", result.unwrap_err()).contains("receipt unavailable"));
     let mut broker = reopen_parent(broker, data.path(), repository.path()).await?;
-    let replay = broker.handle_agent_request(send(), None, &mut events).await?;
+    let replay = broker
+        .handle_agent_request(send(), None, &mut events)
+        .await?;
     assert_eq!(replay["outcome"], "unconfirmed");
     assert_eq!(broker.agent_coordinator.resolve(&target)?.inbox.len(), 1);
     Ok(())
@@ -1632,7 +1760,11 @@ async fn verify_foreground_send(active: bool) -> Result<()> {
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
     broker.checkpoint = None;
     broker.agent_coordinator.set_enabled(true);
-    let held = if active { Some(hold_recipient(&mut broker).await?) } else { None };
+    let held = if active {
+        Some(hold_recipient(&mut broker).await?)
+    } else {
+        None
+    };
     let mut staged = broker.stage_foreground_interaction(
         "Inspect the sources",
         PromptMode::Chat,
@@ -1656,7 +1788,9 @@ async fn verify_foreground_send(active: bool) -> Result<()> {
                 text: "Inspect the entry point".into(),
             }),
         )?;
-        broker.child_execution_by_agent.insert(child.agent.id.clone(), registry);
+        broker
+            .child_execution_by_agent
+            .insert(child.agent.id.clone(), registry);
         child.agent
     };
     let parent_id = staged.exchange.id.clone();
@@ -1808,12 +1942,13 @@ async fn child_report_stays_pending_during_restart_finalization() -> Result<()> 
         ),
         "restart finalization selected a report for native steering"
     );
-    assert_eq!(
+    assert!(
         broker
             .agent_coordinator
-            .unreported_results(|task| task.id == report.id)
-            .len(),
-        1
+            .task_handle(&report.id)
+            .is_some_and(|task| {
+                task.id == report.id && task.completed_at_ms.is_some() && !task.parent_reported
+            })
     );
     Ok(())
 }
@@ -1909,25 +2044,29 @@ async fn reopen_parent(
     broker.provider.shutdown().await?;
     drop(broker);
 
-    HarnessBroker::initialize(InitializeRequest {
-        background: false,
-        provider_launch_by_provider: Default::default(),
-        config_dir: None,
-        data_root: data.to_string_lossy().into_owned(),
-        permission_file: None,
-        workspace: repository.to_string_lossy().into_owned(),
-        client_id: "stopped-child-reopen".into(),
-        provider: ProviderLaunch {
-            kind: forge_providers::registry::nonselectable_id()
-                .expect("registry supplies a nonselectable fixture identity"),
-            command: vec!["mock".into()],
+    HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        InitializeRequest {
+            background: false,
+            provider_launch_by_provider: Default::default(),
+            config_dir: None,
+            data_root: data.to_string_lossy().into_owned(),
+            permission_file: None,
+            workspace: repository.to_string_lossy().into_owned(),
+            client_id: "stopped-child-reopen".into(),
+            provider: ProviderLaunch {
+                kind: forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .expect("registry supplies a nonselectable fixture identity"),
+                command: vec!["mock".into()],
+            },
+            model: "mock-model".into(),
+            effort: "low".into(),
+            session_id: Some(session),
+            new_session_name: None,
+            goal_max_turns: 20,
         },
-        model: "mock-model".into(),
-        effort: "low".into(),
-        session_id: Some(session),
-        new_session_name: None,
-        goal_max_turns: 20,
-    })
+    )
 }
 
 /// Have the resumed model admit a new task and inspect all original child outcomes.
@@ -2071,7 +2210,8 @@ async fn interrupt_all_retries_every_child_cleanup_after_one_fails() -> Result<(
         .map(|(agent, _)| agent.id)
         .collect::<Vec<_>>();
     let (failing_native, _) = routing_fixture(
-        forge_providers::registry::nonselectable_id()
+        forge_provider_fixtures::catalog()
+            .nonselectable_id()
             .expect("registry supplies a nonselectable fixture identity"),
         false,
     )?;
@@ -2084,7 +2224,8 @@ async fn interrupt_all_retries_every_child_cleanup_after_one_fails() -> Result<(
         }),
     )?;
     let (_succeeding_native, succeeding) = routing_fixture(
-        forge_providers::registry::nonselectable_id()
+        forge_provider_fixtures::catalog()
+            .nonselectable_id()
             .expect("registry supplies a nonselectable fixture identity"),
         false,
     )?;
@@ -2384,10 +2525,12 @@ async fn child_file_change_reservation_requires_durable_completion() -> Result<(
         .await?;
     retain_fixture_child_failure(&mut broker, &owner, &work.task.id, &mut Vec::new()).await?;
     let change = crate::tools::lsp::HostFileChange {
-        reservation: Some(crate::checks::MutationReservation::acquire(
-            &(repository.path()).join("harness-state"),
-            repository.path(),
-        )?),
+        reservation: Some(std::sync::Arc::new(
+            crate::checks::MutationReservation::acquire(
+                &(repository.path()).join("harness-state"),
+                repository.path(),
+            )?,
+        )),
         scope: address.scope,
         call_id: forge_provider_api::control::ToolCallId::new("child-rename")?,
         native_item_id: None,
@@ -2455,7 +2598,9 @@ async fn child_file_change_reservation_requires_durable_completion() -> Result<(
 /// the root's failure reaches finalization.
 fn failing_root_after_spawn() -> Arc<crate::provider::test_support::EventFixtureProvider> {
     let descriptor = crate::provider::ProviderDescriptor {
-        kind: forge_providers::registry::nonselectable_id().expect("fixture identity exists"),
+        kind: forge_provider_fixtures::catalog()
+            .nonselectable_id()
+            .expect("fixture identity exists"),
         label: "Root failure after child admission".into(),
         capability: crate::provider::test_support::fixture_capability(),
     };
@@ -2833,7 +2978,10 @@ async fn managed_coordination_child_report_waits_for_owned_background_terminal()
             .retained_session_id(&broker.managed_execution_owner(&owner))
             .await
             .context("missing native opening identity")?;
-        let saved = broker.store.load_session(agent_id)?.context("child missing")?;
+        let saved = broker
+            .store
+            .load_session(agent_id)?
+            .context("child missing")?;
         assert_eq!(saved.provider_session_id.as_deref(), Some(opened.as_str()));
         if stop {
             broker
@@ -2875,7 +3023,10 @@ async fn managed_coordination_child_report_waits_for_owned_background_terminal()
             }
         }
         runtime.await??;
-        let saved = broker.store.load_session(agent_id)?.context("child missing")?;
+        let saved = broker
+            .store
+            .load_session(agent_id)?
+            .context("child missing")?;
         assert_eq!(saved.provider_session_id.as_deref(), Some(opened.as_str()));
         let task = broker
             .agent_coordinator
@@ -2927,10 +3078,10 @@ async fn write_off_child_dispatch_denies_writes_under_a_shared_reservation() -> 
     )?;
     let root = broker.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?;
     for (write_access, repository_access) in [
-        (None, crate::repository_access::RepositoryAccess::Write),
+        (None, crate::workspace_lock::RepositoryAccess::Write),
         (
             Some(crate::session::WriteScope::Off),
-            crate::repository_access::RepositoryAccess::Read,
+            crate::workspace_lock::RepositoryAccess::Read,
         ),
     ] {
         let mut agent = admitted.agent.clone();
@@ -2992,7 +3143,8 @@ async fn child_requests_keep_spawn_access_and_approval_after_root_changes() -> R
             text: "Work".into(),
         }),
     )?;
-    let spawn_root = broker.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?;
+    let spawn_root =
+        broker.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?;
     assert_ne!(spawn_root.access.write_access, WriteScope::Off);
     assert_ne!(spawn_root.approval_mode, ApprovalMode::Deny);
     let spawn_access = admitted
@@ -3096,7 +3248,8 @@ async fn cancel_collects_pending_children_without_execution_slots() -> Result<()
             forked: false,
             profile: "worker".into(),
             instructions: String::new(),
-            provider: forge_providers::registry::nonselectable_id()
+            provider: forge_provider_fixtures::catalog()
+                .nonselectable_id()
                 .expect("registry supplies a nonselectable fixture identity"),
             model: "mock".into(),
             reasoning_effort: "low".into(),
@@ -3302,7 +3455,7 @@ async fn child_spawn_access_follows_parent_and_profile() -> Result<()> {
     let workspace = repository();
     let data = tempfile::tempdir()?;
     let broker = planning_question_broker(workspace.path(), data.path(), false);
-    let provider = forge_providers::registry::select(&broker.session.provider)?;
+    let provider = forge_provider_fixtures::catalog().select(&broker.session.provider)?;
     let mut root = broker.provider_request(
         ProviderInput::from_user_text(String::new()),
         PromptMode::Chat,
@@ -3373,15 +3526,25 @@ async fn child_spawn_access_rechecks_authority_after_preparation() -> Result<()>
     broker.session.access.write_access = crate::session::WriteScope::Workspace;
     let spawn = serde_json::from_value(json!({"profile":"write-required","text":"Fix it."}))?;
     let root = broker.spawn_request()?;
-    let selection = broker.agent_provider_factory.select_spawn(
-        &root, forge_providers::registry::select(&broker.session.provider)?, &spawn,
-    )?.selection;
+    let selection = broker
+        .agent_provider_factory
+        .select_spawn(
+            &root,
+            forge_provider_fixtures::catalog().select(&broker.session.provider)?,
+            &spawn,
+        )?
+        .selection;
     broker.validate_spawn_access(&spawn, &selection)?;
     broker.session.access.write_access = crate::session::WriteScope::Off;
     assert!(broker.validate_spawn_access(&spawn, &selection).is_err());
     broker.session.access.write_access = crate::session::WriteScope::Workspace;
-    let file = workspace.path().join(".rulesync/subagents/write-required.md");
-    std::fs::write(&file, "---\nname: write-required\nforge:\n  write_access: read\n---\nRead only.")?;
+    let file = workspace
+        .path()
+        .join(".rulesync/subagents/write-required.md");
+    std::fs::write(
+        &file,
+        "---\nname: write-required\nforge:\n  write_access: read\n---\nRead only.",
+    )?;
     assert!(broker.validate_spawn_access(&spawn, &selection).is_err());
     std::fs::remove_file(file)?;
     assert!(broker.validate_spawn_access(&spawn, &selection).is_err());
@@ -3400,18 +3563,22 @@ async fn agent_spawn_forks_require_a_usable_checkpoint_and_preserve_copy_errors(
     let mut broker = planning_question_broker(workspace.path(), data.path(), false);
     let params = json!({"profile":"worker", "text":"Inspect the workspace."});
     let spawn = serde_json::from_value(params.clone())?;
-    let capture = |broker: &HarnessBroker| {
-        broker.capture_agent_start(&broker.spawn_request()?, &spawn, "")
-    };
+    let capture =
+        |broker: &HarnessBroker| broker.capture_agent_start(&broker.spawn_request()?, &spawn, "");
     let fresh = |broker: &HarnessBroker| -> Result<bool> {
-        Ok(matches!(capture(broker)?, AgentPreparation::Spawn(_, AgentHistory::Fresh)))
+        Ok(matches!(
+            capture(broker)?,
+            AgentPreparation::Spawn(_, AgentHistory::Fresh)
+        ))
     };
     broker.capability.native_fork = true;
     assert!(fresh(&broker)?);
     let connection = crate::storage::test::raw_connection(data.path())?;
     broker.session.provider_session_id = Some("source-thread".into());
-    connection.execute("UPDATE session SET provider_thread_id = 'source-thread' WHERE id = ?1",
-        [&broker.session.id])?;
+    connection.execute(
+        "UPDATE session SET provider_thread_id = 'source-thread' WHERE id = ?1",
+        [&broker.session.id],
+    )?;
     connection.execute(
         "INSERT INTO exchange (id, session_id, state, opened_at_ms, closed_at_ms, opening_kind, opening_text)
          VALUES (1, ?1, 3, 1, 9, 0, 'Inspect first')",
@@ -3424,7 +3591,10 @@ async fn agent_spawn_forks_require_a_usable_checkpoint_and_preserve_copy_errors(
         [],
     )?;
     assert!(fresh(&broker)?);
-    connection.execute("UPDATE turn SET provider_boundary_id = 'first-checkpoint' WHERE id = 1", [])?;
+    connection.execute(
+        "UPDATE turn SET provider_boundary_id = 'first-checkpoint' WHERE id = 1",
+        [],
+    )?;
     let AgentPreparation::Spawn(_, AgentHistory::Native(point)) = capture(&broker)? else {
         anyhow::bail!("missing checkpoint")
     };
@@ -3433,9 +3603,15 @@ async fn agent_spawn_forks_require_a_usable_checkpoint_and_preserve_copy_errors(
     broker.capability.native_fork = false;
     assert!(fresh(&broker)?);
     broker.capability.native_fork = true;
-    let failure = Box::pin(broker.start_agent(params)).await.err().context("copy failure was ignored")?;
+    let failure = Box::pin(broker.start_agent(params))
+        .await
+        .err()
+        .context("copy failure was ignored")?;
     let message = format!("{failure:#}");
-    assert!(message.contains("worker") && message.contains("fork the parent's provider conversation"), "{message}");
+    assert!(
+        message.contains("worker") && message.contains("fork the parent's provider conversation"),
+        "{message}"
+    );
     assert_eq!(broker.agent_coordinator.active_count(), 0);
     assert!(broker.store.list_agent_task(&broker.session.id)?.is_empty());
     broker.capability.conversation_rewind_stops_at_compaction = true;
@@ -3461,8 +3637,8 @@ async fn agent_spawn_forks_keep_model_handoff_with_lsp_enabled() -> Result<()> {
 
 /// Substitute the mock at the adapter boundary after selecting a cross-provider handoff.
 async fn assert_child_handoff(source: crate::agent::AgentSource, lsp_enabled: bool) -> Result<()> {
-    use crate::agent::{AgentCommit, AgentOperation, AgentRequest, AgentSource};
     use super::super::AgentPreparation;
+    use crate::agent::{AgentCommit, AgentOperation, AgentRequest, AgentSource};
 
     let workspace = repository();
     let data = tempfile::tempdir()?;
@@ -3474,46 +3650,75 @@ async fn assert_child_handoff(source: crate::agent::AgentSource, lsp_enabled: bo
     let spawn = serde_json::from_value::<crate::agent::SpawnAgentRequest>(json!({
         "profile": "worker", "access":"read", "text": "Inspect the workspace."
     }))?;
-    let root = broker.provider_request(ProviderInput::from_user_text(String::new()), PromptMode::Chat)?;
-    assert!(matches!(broker.capture_agent_start(&root, &spawn, "")?,
-        AgentPreparation::Spawn(_, crate::agent::AgentHistory::Fresh)));
+    let root = broker.provider_request(
+        ProviderInput::from_user_text(String::new()),
+        PromptMode::Chat,
+    )?;
+    assert!(matches!(
+        broker.capture_agent_start(&root, &spawn, "")?,
+        AgentPreparation::Spawn(_, crate::agent::AgentHistory::Fresh)
+    ));
     let prompt = "EXPLICIT_NEXT_TURN finished discovery";
     Box::pin(broker.run_interaction(
-        prompt.into(), PromptMode::Chat, Some(ExchangeAdmission::chat(prompt.into())),
-    )).await?;
+        prompt.into(),
+        PromptMode::Chat,
+        Some(ExchangeAdmission::chat(prompt.into())),
+    ))
+    .await?;
     let model = source == AgentSource::Model;
     let mut parent = if model {
         open_model_parent(&mut broker, "Active assignment", 110)?
     } else {
         Exchange::agent_admission(&broker.session.id, 2, "Active assignment".into(), 110)
     };
-    let root = broker.provider_request(ProviderInput::from_user_text(String::new()), PromptMode::Chat)?;
-    let AgentPreparation::Spawn(mut selected, history) = broker.capture_agent_start(&root, &spawn, &parent.id)? else {
+    let root = broker.provider_request(
+        ProviderInput::from_user_text(String::new()),
+        PromptMode::Chat,
+    )?;
+    let AgentPreparation::Spawn(mut selected, history) =
+        broker.capture_agent_start(&root, &spawn, &parent.id)?
+    else {
         anyhow::bail!("missing child preparation")
     };
     assert_eq!(selected.selection.provider.as_str(), "copilot");
     assert!(matches!(&history, crate::agent::AgentHistory::Handoff(_)));
     profiles.save(json!({"id":"builtin:worker","mode":"global","history":"fresh"}))?;
-    assert!(matches!(broker.capture_agent_start(&root, &spawn, &parent.id)?,
-        AgentPreparation::Spawn(_, crate::agent::AgentHistory::Fresh)));
+    assert!(matches!(
+        broker.capture_agent_start(&root, &spawn, &parent.id)?,
+        AgentPreparation::Spawn(_, crate::agent::AgentHistory::Fresh)
+    ));
 
-    selected.selection.provider = forge_providers::registry::nonselectable_id().unwrap();
-    let prepared = Box::pin(AgentPreparation::Spawn(selected, history)
-        .prepare(&broker.agent_provider_factory, root, &broker.provider, None)).await?;
-    assert_eq!(prepared.selection.access.write_access, crate::session::WriteScope::Off);
+    selected.selection.provider = forge_provider_fixtures::catalog()
+        .nonselectable_id()
+        .unwrap();
+    let prepared = Box::pin(AgentPreparation::Spawn(selected, history).prepare(
+        &broker.agent_provider_factory,
+        root,
+        &broker.provider,
+        None,
+    ))
+    .await?;
+    assert_eq!(
+        prepared.selection.access.write_access,
+        crate::session::WriteScope::Off
+    );
     let request = AgentRequest {
         selection: None,
         operation_id: "cross-provider".into(),
         source,
         operation: AgentOperation::Spawn(spawn.clone()),
     };
-    let admission = broker.agent_coordinator.reserve_spawn(&request, &spawn, prepared, &parent.id, 110)?;
+    let admission = broker
+        .agent_coordinator
+        .reserve_spawn(&request, &spawn, prepared, &parent.id, 110)?;
     let admit = if model {
         crate::storage::SqliteStore::admit_agent_with_history
     } else {
         crate::storage::SqliteStore::admit_manual_agent_task
     };
-    let AgentCommit::Admitted(work) = broker.commit_agent_reservation(&mut parent, admission, admit)? else {
+    let AgentCommit::Admitted(work) =
+        broker.commit_agent_reservation(&mut parent, admission, admit)?
+    else {
         anyhow::bail!("new child replayed")
     };
     let id = work.agent.id.clone();
@@ -3522,25 +3727,43 @@ async fn assert_child_handoff(source: crate::agent::AgentSource, lsp_enabled: bo
     broker.agent_registry.insert(work.agent.clone());
     let mut events = Vec::new();
     broker.launch_managed_agent(work, &mut events).await?;
-    let control = broker.child_provider_by_agent[&id].mock_response_control().unwrap();
+    let control = broker.child_provider_by_agent[&id]
+        .mock_response_control()
+        .unwrap();
     settle_managed_children(&mut broker).await?;
     let inputs = control.submitted_inputs(&id);
-    let block = &inputs.last().context("missing initial submission")?.message_block;
+    let block = &inputs
+        .last()
+        .context("missing initial submission")?
+        .message_block;
     assert!(block.contains("finished discovery"), "{block}");
     assert!(block.contains("background for your assignment"), "{block}");
     assert!(!block.contains("Active assignment"));
     assert!(block.find("</handoff>").unwrap() < block.find("Inspect the workspace.").unwrap());
     assert!(broker.store.pending_managed_handoff(&id)?.is_none());
-    let replay = broker.handle_agent_request(request, model.then_some(&mut parent), &mut events).await?;
+    let replay = broker
+        .handle_agent_request(request, model.then_some(&mut parent), &mut events)
+        .await?;
     assert_eq!(replay["replayed"], true);
     assert_eq!(replay["agent"]["id"], id);
-    broker.handle_agent_request(AgentRequest {
-        selection: None,
-        operation_id: "continue-child".into(),
-        source,
-        operation: AgentOperation::Followup { target: id.clone(), message: "Continue".into() },
-    }, model.then_some(&mut parent), &mut events).await?;
-    let control = broker.child_provider_by_agent[&id].mock_response_control().unwrap();
+    broker
+        .handle_agent_request(
+            AgentRequest {
+                selection: None,
+                operation_id: "continue-child".into(),
+                source,
+                operation: AgentOperation::Followup {
+                    target: id.clone(),
+                    message: "Continue".into(),
+                },
+            },
+            model.then_some(&mut parent),
+            &mut events,
+        )
+        .await?;
+    let control = broker.child_provider_by_agent[&id]
+        .mock_response_control()
+        .unwrap();
     settle_managed_children(&mut broker).await?;
     let inputs = control.submitted_inputs(&id);
     let block = &inputs.last().context("missing follow-up")?.message_block;
@@ -3566,7 +3789,9 @@ async fn run_parent_with_user_cancelled_child(
     cancel: UserChildCancel,
 ) -> Result<Arc<std::sync::Mutex<Vec<String>>>> {
     let descriptor = crate::provider::ProviderDescriptor {
-        kind: forge_providers::registry::nonselectable_id().expect("fixture identity exists"),
+        kind: forge_provider_fixtures::catalog()
+            .nonselectable_id()
+            .expect("fixture identity exists"),
         label: "Normalized delegating root".into(),
         capability: crate::provider::test_support::fixture_capability(),
     };
@@ -3576,10 +3801,10 @@ async fn run_parent_with_user_cancelled_child(
     )?;
     // Retain an exclusive operation until the interrupt has captured its targets.
     let reservation = Arc::new(std::sync::Mutex::new(Some(
-        crate::repository_access::RepositoryReservation::acquire(
+        crate::workspace_lock::RepositoryReservation::acquire(
             broker.trace.root(),
             workspace,
-            crate::repository_access::RepositoryAccess::Write,
+            crate::workspace_lock::RepositoryAccess::Write,
         )?,
     )));
     let input = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -3684,7 +3909,8 @@ async fn run_parent_with_user_cancelled_child(
         provider,
     );
     broker.agent_coordinator.set_enabled(true);
-    crate::service::tests::settle_fixture_prompt(broker, "Delegate two inspections").await?;
+    crate::broker::test::test_support::settle_fixture_prompt(broker, "Delegate two inspections")
+        .await?;
     Ok(input)
 }
 

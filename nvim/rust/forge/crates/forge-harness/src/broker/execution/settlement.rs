@@ -588,7 +588,9 @@ impl HarnessBroker {
         {
             return Ok(ForegroundAction::Wait);
         }
-        if let Some(owner) = self.retained_settlement_exchange(&transaction.state.interaction.record().id)? {
+        if let Some(owner) =
+            self.retained_settlement_exchange(&transaction.state.interaction.record().id)?
+        {
             transaction.state.interaction.restore_question_state(&owner);
         }
         let finalization = transaction
@@ -914,10 +916,7 @@ impl HarnessBroker {
                 transaction.native.restart(submission.run())?;
                 transaction.native_open = true;
                 transaction.question_enabled = true;
-                let old = std::mem::replace(
-                    dispatch,
-                    TurnTransaction::Transitioning,
-                );
+                let old = std::mem::replace(dispatch, TurnTransaction::Transitioning);
                 let TurnTransaction::Finalizing {
                     transaction,
                     admission,
@@ -1087,10 +1086,7 @@ impl HarnessBroker {
                 transaction.native_open = true;
                 transaction.question_enabled = true;
                 finalization.repair_active = true;
-                let old = std::mem::replace(
-                    dispatch,
-                    TurnTransaction::Transitioning,
-                );
+                let old = std::mem::replace(dispatch, TurnTransaction::Transitioning);
                 let TurnTransaction::Finalizing {
                     transaction,
                     admission,
@@ -1230,7 +1226,6 @@ impl HarnessBroker {
                     self,
                     finalization,
                     runtime,
-
                     result,
                 )
             }
@@ -1238,7 +1233,6 @@ impl HarnessBroker {
                 let action = transaction.state.interaction.checkpoint_completed(
                     self,
                     finalization,
-
                     result,
                 )?;
                 if finalization.phase == FinalizationPhase::FinalDrain {
@@ -1340,12 +1334,12 @@ impl HarnessBroker {
                         ) {
                             Ok(checkpoint_settlement::FinalCheckpointCommit::Committed(_)) => {}
                             Ok(checkpoint_settlement::FinalCheckpointCommit::Stale) => {
-                                interaction.set_finalization_error("closing checkpoint became stale".into());
+                                interaction.set_finalization_error(
+                                    "closing checkpoint became stale".into(),
+                                );
                             }
                             Err(error) if interaction.record().is_finished() => return Err(error),
-                            Err(error) => {
-                                interaction.set_finalization_error(format!("{error:#}"))
-                            }
+                            Err(error) => interaction.set_finalization_error(format!("{error:#}")),
                         }
                     }
                     if !interaction.record().is_finished() {
@@ -1436,7 +1430,8 @@ impl HarnessBroker {
                 admission.sink = None;
                 if park {
                     if let Some(mut runtime) = transaction.state.runtime.take() {
-                        runtime.waiting = Some(Box::new(transaction.state.interaction.into_record()));
+                        runtime.waiting =
+                            Some(Box::new(transaction.state.interaction.into_record()));
                         self.exchange_runtime = Some(runtime);
                     }
                 } else if closed_indexed_root {
@@ -1519,7 +1514,9 @@ impl HarnessBroker {
         };
         if output.goal_control.is_some()
             && (finalization.outcome.is_err()
-                || !crate::task::latest_turn_completed_normally(transaction.state.interaction.record())
+                || !crate::task::latest_turn_completed_normally(
+                    transaction.state.interaction.record(),
+                )
                 || self.requires_explicit_continuation(transaction.state.interaction.record())?)
         {
             output.goal_control.take();
@@ -1536,11 +1533,11 @@ impl HarnessBroker {
         output.dispatched_task_permit = transaction.dispatched_task_permit.clone();
         output.dispatched_execution_id = transaction.dispatched_execution_id.clone();
         output.dispatched_entry_id = transaction.dispatched_entry_id.clone();
-        let mut staged = transaction.state.interaction.stage_host_completion(
-            self,
-            output,
-            finalization.mode,
-        )?;
+        let mut staged =
+            transaction
+                .state
+                .interaction
+                .stage_host_completion(self, output, finalization.mode)?;
         if staged.output.goal_control.is_some()
             && staged.output.plan_question.is_none()
             && self.question_discussion
@@ -1576,7 +1573,12 @@ impl HarnessBroker {
             && staged.output.question_withdrawal.is_none()
             && staged.output.goal_control.is_none()
             && staged.output.dispatched_task_permit.is_none()
-            && transaction.state.interaction.record().elicitation().is_none()
+            && transaction
+                .state
+                .interaction
+                .record()
+                .elicitation()
+                .is_none()
             && !transaction.state.interaction.record().awaiting_input()
             && self.task_controller.current()?.is_none();
         if ordinary_chat {
@@ -1727,7 +1729,12 @@ impl HarnessBroker {
             if self.checkpoint.is_some()
                 && finalization.closing_checkpoint.is_none()
                 && transaction.state.interaction.record().state() == ExchangeState::Finalizing
-                && transaction.state.interaction.record().finalization_error.is_none()
+                && transaction
+                    .state
+                    .interaction
+                    .record()
+                    .finalization_error
+                    .is_none()
             {
                 let exchange = transaction.state.interaction.record();
                 let outcome = exchange
@@ -1741,7 +1748,10 @@ impl HarnessBroker {
                         )));
                     }
                     Err(error) => {
-                        transaction.state.interaction.set_finalization_error(format!("{error:#}"));
+                        transaction
+                            .state
+                            .interaction
+                            .set_finalization_error(format!("{error:#}"));
                     }
                 }
             }
@@ -1781,13 +1791,13 @@ impl HarnessBroker {
             }
             return Ok(action);
         }
-        let native_stopped = self.requires_explicit_continuation(transaction.state.interaction.record())?;
+        let native_stopped =
+            self.requires_explicit_continuation(transaction.state.interaction.record())?;
         if !native_stopped
-            && let Some((request, events)) = transaction.state.interaction.prepare_owned_clarification(
-                self,
-                &transaction.request,
-                admission,
-            )?
+            && let Some((request, events)) = transaction
+                .state
+                .interaction
+                .prepare_owned_clarification(self, &transaction.request, admission)?
         {
             let mut delivery = self.prepare_provider_delivery(AppliedProviderEvent::None)?;
             delivery.events = events;
@@ -1849,7 +1859,6 @@ impl HarnessBroker {
             self,
             finalization,
             runtime,
-
             outcome,
             delivered_question_replies,
         )
@@ -2089,7 +2098,7 @@ impl HarnessBroker {
         };
         let job = execution::plan_effect::PlanSubmissionJob {
             log: crate::plan::submission_trace::SubmissionLog::new(
-                self.trace.clone(),
+                crate::plan::diagnostics(self.trace.clone()),
                 &self.session.id,
                 &plan.id,
             ),
@@ -2553,7 +2562,9 @@ impl HarnessBroker {
         if let Some(discussion) = admission.question_discussion.take() {
             self.finish_question_discussion(discussion)?;
         }
-        if let Some(owner) = self.retained_settlement_exchange(&transaction.state.interaction.record().id)? {
+        if let Some(owner) =
+            self.retained_settlement_exchange(&transaction.state.interaction.record().id)?
+        {
             transaction.state.interaction.restore_question_state(&owner);
         }
         let snapshot = self.questions.snapshot()?;
@@ -2713,10 +2724,13 @@ mod cancellation_tests {
         let workspace = crate::broker::test::repository();
         let data = tempfile::tempdir()?;
         crate::checks::configure_fixture(workspace.path());
-        let mut broker = HarnessBroker::initialize(serde_json::from_value(json!({
-            "workspace": workspace.path(), "data_root": data.path(),
-            "client_id": "indexed-check-owner", "provider": {"kind":"mock","command":[]}
-        }))?)?;
+        let mut broker = HarnessBroker::initialize(
+            forge_provider_fixtures::catalog(),
+            serde_json::from_value(json!({
+                "workspace": workspace.path(), "data_root": data.path(),
+                "client_id": "indexed-check-owner", "provider": {"kind":"mock","command":[]}
+            }))?,
+        )?;
         let id = broker.session.id.clone();
         broker.checkpoint = None;
         broker
@@ -2816,7 +2830,6 @@ mod cancellation_tests {
             &mut broker,
             &mut finalization,
             transaction.state.runtime.as_mut().context("no runtime")?,
-
             crate::exchange::ExchangeOutcome::Complete,
             &[],
         )?;

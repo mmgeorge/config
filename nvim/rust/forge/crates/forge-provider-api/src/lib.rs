@@ -5,7 +5,6 @@ pub mod agent;
 pub mod approval;
 pub mod catalog;
 pub mod change;
-mod todo;
 pub mod compaction;
 pub mod context;
 pub mod control;
@@ -26,6 +25,8 @@ pub mod operations;
 pub mod permissions;
 pub mod progress;
 pub mod provider_session_id;
+pub mod registration;
+pub mod registry;
 pub mod request_identity;
 pub mod retained_operation;
 pub mod retry;
@@ -34,6 +35,7 @@ pub mod session;
 pub mod submission;
 pub mod terminal;
 pub mod testing;
+mod todo;
 pub mod tool;
 pub mod trace;
 pub mod turn;
@@ -50,7 +52,6 @@ pub use agent::{
 pub use capability::{CapabilityManifest, CapabilityRestriction};
 pub use catalog::{McpQuery, QueryContext, WorkspaceContext};
 pub use change::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
-pub use todo::{Todo, TodoStatus};
 pub use compaction::{Compaction, CompactionState};
 pub use diagnostic::{SanitizedMessage, SanitizedMessageError};
 pub use error::{
@@ -80,6 +81,7 @@ pub use request_identity::{
 };
 pub use service_tier::ServiceTier;
 pub use session::*;
+pub use todo::{Todo, TodoStatus};
 pub use tool::{
     InspectableArguments, TextUpdate, ToolCompletion, ToolDescriptor, ToolDiagnostic,
     ToolInputUpdate, ToolItemEvent, ToolOutcome, ToolStatus,

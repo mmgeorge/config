@@ -275,15 +275,20 @@ T["callback_isolation"] = function()
   emit({ request_id = sent["github.issue.list"], event = "result.complete", payload = { part_count = 1, total_bytes = 1 } })
   wait_until(function() return not client._client.ready end, "malformed protocol stopped being fatal")
   wait_until(function() return not client._client.process end, "malformed protocol host did not drain")
-  response_version = 999
-  local mismatch_reported = false
-  client.host_start(function(_, start_error)
-    assert(start_error:find("wire versions differ", 1, true))
-    mismatch_reported = true
-    error("mismatched startup UI fixture failure")
-  end)
-  wait_until(function() return mismatch_reported and not client._client.process end,
-    "consumer failure prevented initialization mismatch shutdown")
+  local version = require("forge.protocol").VERSION
+  for _, host_version in ipairs({ version - 1, version + 1 }) do
+    response_version = host_version
+    local mismatch_reported = false
+    client.host_start(function(_, start_error)
+      assert(start_error:find("wire versions differ", 1, true))
+      mismatch_reported = true
+      error("mismatched startup UI fixture failure")
+    end)
+    wait_until(function() return mismatch_reported and not client._client.process end,
+      "consumer failure prevented initialization mismatch shutdown")
+    eq(vim.tbl_isempty(client._client.pending), true)
+    eq(client._client.ready, false)
+  end
 end
 
 T["executable_copy"] = function()

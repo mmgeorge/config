@@ -31,7 +31,7 @@ pub(super) async fn apply(
     request: &Request,
     method: RuntimeMethod,
     sink: &MessageSender,
-) -> Result<()> {
+) -> Result<CommandReply> {
     let id = request
         .params
         .get("operation_id")
@@ -114,33 +114,22 @@ pub(super) async fn apply(
         .await;
     match result {
         Ok(result) => {
-            let mut response = match &result.outcome {
+            let body = match &result.outcome {
                 CommandOutcome::Agent(outcome) => agent_response(outcome)?,
                 CommandOutcome::Rollback(outcome) => rollback_response(outcome),
                 _ => anyhow::bail!("owner returned a different command family"),
             };
-            if method == RuntimeMethod::SessionCommandApply {
-                response["id"] = json!(result.id.as_str());
-                response["operation_id"] = json!(result.id.as_str());
-                response["state"] = json!("completed");
-                response["action"] = json!("undo");
-            }
-            if let Some(object) = response.as_object_mut() {
-                object.insert("command_result".into(), serde_json::to_value(&result)?);
-            }
-            sink.send_control_response(Response::success(request.id, response)?)
-                .await?;
+            Ok(CommandReply::Completed(CommandCompletion {
+                id: result.id.as_str().to_owned(),
+                body,
+                receipt: serde_json::to_value(&result)?,
+            }))
         }
-        Err(error) => {
-            sink.send_control_response(Response::failure(
-                request.id,
-                error.code(),
-                error.to_string(),
-            ))
-            .await?
-        }
+        Err(error) => Ok(CommandReply::Rejected {
+            code: error.code(),
+            message: error.to_string(),
+        }),
     }
-    Ok(())
 }
 
 /// Decode agent aliases without consulting mutable child ownership.
@@ -219,6 +208,7 @@ async fn prepare_agent_body(
         };
         let workspace = &controller.catalog_request.read().await.workspace;
         Some(crate::skill::expand_text_prompt(
+            controller.observer.providers,
             &controller.data_root,
             workspace,
             &destination,

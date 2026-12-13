@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use forge_diff::source::{Representation, SourceIdentity};
+use forge_syntax::source::{Representation, SourceIdentity};
 
 use crate::{
     RepositoryPath,

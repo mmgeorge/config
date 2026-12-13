@@ -146,7 +146,7 @@ Select `operation = "demand"`. The native declaration is in [StatusRequest](../.
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
 | `operation` | `"demand"` | Required discriminator |
-| `input` | `forge_status::StatusInput` | Required |
+| `input` | `forge_git_status::StatusInput` | Required |
 
 Producer: [nvim/lua/forge/status.lua:321](../../../../nvim/lua/forge/status.lua).
 
@@ -168,7 +168,7 @@ Select `operation = "open_target"`. The native declaration is in [StatusRequest]
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
 | `operation` | `"open_target"` | Required discriminator |
-| `input` | `forge_status::StatusInput` | Required |
+| `input` | `forge_git_status::StatusInput` | Required |
 
 Producer: [nvim/lua/forge/status.lua:545](../../../../nvim/lua/forge/status.lua).
 
@@ -179,8 +179,8 @@ Select `operation = "input"`. The native declaration is in [StatusRequest](../..
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
 | `operation` | `"input"` | Required discriminator |
-| `input` | `forge_status::StatusInput` | Required |
-| `selection` | `Option<forge_status::StatusSelection>` | Optional, null or omitted |
+| `input` | `forge_git_status::StatusInput` | Required |
+| `selection` | `Option<forge_git_status::StatusSelection>` | Optional, null or omitted |
 
 Producer: [nvim/lua/forge/status.lua:560](../../../../nvim/lua/forge/status.lua).
 
@@ -273,7 +273,7 @@ Select `operation = "action"`. The native declaration is in [StatusContextReques
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
 | `operation` | `"action"` | Required discriminator |
-| `input` | `forge_status::StatusInput` | Required |
+| `input` | `forge_git_status::StatusInput` | Required |
 
 Producer: [nvim/lua/forge/views/status/status_context.lua:381](../../../../nvim/lua/forge/views/status/status_context.lua).
 
@@ -284,7 +284,7 @@ Select `operation = "issues"`. The native declaration is in [StatusContextReques
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
 | `operation` | `"issues"` | Required discriminator |
-| `input` | `forge_status::StatusInput` | Required |
+| `input` | `forge_git_status::StatusInput` | Required |
 | `text` | `String` | Required |
 
 Producer: [nvim/lua/forge/views/status/status_context.lua:399](../../../../nvim/lua/forge/views/status/status_context.lua).
@@ -1041,7 +1041,7 @@ Producer: [nvim/lua/forge/views/status/status_context.lua:146](../../../../nvim/
 
 ## session.active.document / NodeAction / set_expansion
 
-Select `action = "set_expansion"`. These fields extend the `node` operation and its shared `NodeRequest` fields. The native declaration is in [NodeAction](../../../rust/forge/crates/forge-harness/src/buffer/nodes.rs).
+Select `action = "set_expansion"`. These fields extend the `node` operation and its shared `NodeRequest` fields. The native declaration is in [NodeAction](../../../rust/forge/crates/forge-transcript/src/nodes.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -1052,7 +1052,7 @@ Producer: [nvim/lua/forge/views/harness/presentation.lua:627](../../../../nvim/l
 
 ## session.active.document / NodeAction / load_more
 
-Select `action = "load_more"`. These fields extend the `node` operation and its shared `NodeRequest` fields. The native declaration is in [NodeAction](../../../rust/forge/crates/forge-harness/src/buffer/nodes.rs).
+Select `action = "load_more"`. These fields extend the `node` operation and its shared `NodeRequest` fields. The native declaration is in [NodeAction](../../../rust/forge/crates/forge-transcript/src/nodes.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |
@@ -1062,7 +1062,7 @@ Producer: [nvim/lua/forge/views/harness/presentation.lua:627](../../../../nvim/l
 
 ## session.active.document / NodeAction / retry_loading
 
-Select `action = "retry_loading"`. These fields extend the `node` operation and its shared `NodeRequest` fields. The native declaration is in [NodeAction](../../../rust/forge/crates/forge-harness/src/buffer/nodes.rs).
+Select `action = "retry_loading"`. These fields extend the `node` operation and its shared `NodeRequest` fields. The native declaration is in [NodeAction](../../../rust/forge/crates/forge-transcript/src/nodes.rs).
 
 | Field | Native type / JSON value | Presence |
 | --- | --- | --- |

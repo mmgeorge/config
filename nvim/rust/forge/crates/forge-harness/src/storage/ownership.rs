@@ -55,102 +55,10 @@ impl PreparedRollback {
     }
 }
 
-/// Name the unresolved obligation that keeps a delegated exchange tree unsettled.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DescendantObligation {
-    /// No stored exchange matches the delegation reference.
-    Missing,
-    /// The delegation names a different child agent than the stored exchange's owner.
-    OwnerMismatch,
-    /// The exchange has not reached a terminal outcome.
-    Unfinished,
-    /// The exchange is terminal but still records a running native turn.
-    RunningTurn,
-}
-
-impl std::fmt::Display for DescendantObligation {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Missing => "its stored state is missing",
-            Self::OwnerMismatch => "its delegation names a different child owner",
-            Self::Unfinished => "it has not reached a terminal outcome",
-            Self::RunningTurn => "it still records a running native turn",
-        })
-    }
-}
-
-/// Identify the first exchange in a delegation tree that has not settled.
-///
-/// The caller adds its operation, such as checkpoint save or rollback, as context; the fields
-/// identify the work without carrying prompts or provider output.
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-#[error(
-    "exchange {exchange_id} owned by {agent_id} (delegated by {}) is unsettled: {obligation}; state {}",
-    parent_exchange_id.as_deref().unwrap_or("the requested scope"),
-    state.map_or_else(|| "unknown".to_owned(), |state| format!("{state:?}"))
-)]
-pub(crate) struct DescendantUnsettled {
-    pub parent_exchange_id: Option<String>,
-    pub agent_id: String,
-    pub exchange_id: String,
-    pub state: Option<crate::exchange::ExchangeState>,
-    pub obligation: DescendantObligation,
-}
-
-/// Verify saved descendant settlement from the owned exchange and turn rows.
-pub(in crate::storage) fn require_saved_descendants(
-    connection: &rusqlite::Connection,
-    session_id: &str,
-    parent_id: i64,
-) -> Result<()> {
-    use super::event_store::{admission::read_id, state_code::StateCode};
-    use rusqlite::{OptionalExtension, params};
-
-    let pending = connection
-        .query_row(
-            "WITH RECURSIVE tree(id, session_id, assigning_exchange_id, state) AS (
-             SELECT id, session_id, assigning_exchange_id, state FROM exchange
-             WHERE id = ?1 AND session_id = ?2
-             UNION
-             SELECT child.id, child.session_id, child.assigning_exchange_id, child.state
-             FROM tree JOIN exchange AS child ON child.assigning_exchange_id = tree.id
-                  AND child.assigning_session_id = tree.session_id
-         )
-         SELECT child.assigning_exchange_id, child.session_id, child.id, child.state,
-             EXISTS (SELECT 1 FROM turn WHERE turn.exchange_id = child.id AND turn.state IN (0, 1))
-                AS has_open_turn
-         FROM tree AS child
-         WHERE child.id <> ?1 AND (child.state IN (0, 1, 2) OR has_open_turn)
-         ORDER BY child.id LIMIT 1",
-            params![parent_id, session_id],
-            |row| {
-                Ok((
-                    read_id(row, 0)?,
-                    row.get::<_, String>(1)?,
-                    read_id(row, 2)?,
-                    row.get::<_, StateCode<crate::exchange::ExchangeState>>(3)?
-                        .0,
-                    row.get::<_, bool>(4)?,
-                ))
-            },
-        )
-        .optional()?;
-    if let Some((parent_id, child_session, exchange_id, state, has_open_turn)) = pending {
-        return Err(DescendantUnsettled {
-            parent_exchange_id: Some(parent_id),
-            agent_id: crate::session::HarnessSession::primary_agent_id(&child_session),
-            exchange_id,
-            state: Some(state),
-            obligation: if has_open_turn {
-                DescendantObligation::RunningTurn
-            } else {
-                DescendantObligation::Unfinished
-            },
-        }
-        .into());
-    }
-    Ok(())
-}
+pub(crate) use forge_harness_storage::exchange::rollback::{
+    DescendantObligation, DescendantUnsettled, require_saved_descendants,
+};
+use forge_harness_storage::exchange::rollback::{indexed_checkpoint_owner, indexed_rollback_scope};
 
 impl SqliteStore {
     /// Require every listed exchange and each exchange it delegated to be terminal.
@@ -163,7 +71,7 @@ impl SqliteStore {
         roots: &[String],
     ) -> Result<()> {
         self.read_snapshot(|| {
-            Self::indexed_rollback_scope(&self.connection, session_id, roots).map(|_| ())
+            indexed_rollback_scope(&self.connection, session_id, roots).map(|_| ())
         })
     }
 
@@ -227,7 +135,7 @@ impl SqliteStore {
 
     /// Resolve a child selection to the primary exchange that owns its checkpoint.
     pub(crate) fn checkpoint_owner(&self, session_id: &str, exchange_id: &str) -> Result<String> {
-        self.indexed_checkpoint_owner(session_id, exchange_id)
+        indexed_checkpoint_owner(&self.connection, session_id, exchange_id)
     }
 }
 

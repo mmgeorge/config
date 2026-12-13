@@ -1,32 +1,5 @@
-use crate::tools::ControlToolDefinition;
 use crate::tools::error::ToolContext;
-use crate::tools::schema::strict_object_input_schema;
-use crate::tools::schema::string_schema;
-use serde_json::json;
-
-pub(super) const NAME: &str = "agent_tool_output";
-
-/// Describe the agent_tool_output tool and its accepted inputs.
-pub(super) fn definition() -> ControlToolDefinition {
-    ControlToolDefinition {
-        name: NAME,
-        description: "Read live output for a call_ref from agent_activity while the original exchange remains resident. \
-                Offsets and limits count Unicode characters. Default limit 8000, maximum 32000. \
-                Follow next_offset for more currently available output. A running call may produce more later. \
-                Never executes the tool again.",
-        input_schema: strict_object_input_schema(
-            vec![
-                ("call_ref", string_schema()),
-                ("offset", json!({"type":"integer","minimum":0})),
-                (
-                    "limit",
-                    json!({"type":"integer","minimum":1,"maximum":32000}),
-                ),
-            ],
-            &["call_ref"],
-        ),
-    }
-}
+pub(super) use forge_tools::agents::TOOL_OUTPUT as NAME;
 
 /// Execute agents_tool_output within the current turn authority.
 pub(super) async fn execute(

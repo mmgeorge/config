@@ -1,7 +1,7 @@
 const repository_root = path self | path dirname | path dirname | path dirname
 const asset_manifests = [
-  nvim/rust/forge/crates/forge-diff/grammar/manifest.json
-  nvim/rust/forge/crates/forge-diff/query/manifest.json
+  nvim/rust/forge/crates/forge-syntax/grammar/manifest.json
+  nvim/rust/forge/crates/forge-syntax/query/manifest.json
   nvim/rust/forge/vendor/grammar-manifest.json
 ]
 

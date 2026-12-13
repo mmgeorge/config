@@ -2,7 +2,7 @@
 
 An editor that blocks on its host, or a host that keeps running after its editor disappears, loses work in both directions. Forge therefore runs one local Rust host per editor process, carries document and operation identity on every request, and keeps each worker's ownership until its result or cancellation settles.
 
-The protocol version constants and the checked-in `forge/protocol_contract.json` are authoritative. [Building and testing](../building-and-testing.md) covers executable selection, and [Debugging](../debugging.md) covers logs.
+The host embeds [protocol-version.txt](../../../forge/protocol-version.txt) at compile time. Lua reads the same file from the runtime root that supplied `lua/forge/protocol_contract.json`. Keep the version as a single unsigned decimal integer followed by LF. Rebuild the host and restart the editor after a version change. A version-only edit leaves the shared Rust protocol library and its generator unchanged. [Building and testing](../building-and-testing.md) covers executable selection, and [Debugging](../debugging.md) covers logs.
 
 ## Ownership split
 
@@ -22,11 +22,25 @@ parameters, response bodies, and event payloads with their existing owners.
 
 ## Handshake and validation
 
-The client sends `protocol_version` during initialization, and the host requires the exact current `forge_protocol::WIRE_VERSION` before feature initialization. Any other value returns `protocol_mismatch` and exits, because no alternative decoder exists. Rebuilding and restarting is the only recovery. This handshake is separate from `session.initialize`, which lazily constructs Harness.
+The client sends `protocol_version` during initialization, and the host requires the exact current `forge::WIRE_VERSION` before feature initialization. Any other value returns `protocol_mismatch` and exits, because no alternative decoder exists. Rebuilding and restarting is the only recovery. This handshake is separate from `session.initialize`, which lazily constructs Harness.
 
 `RuntimeMethod` enumerates Harness runtime operations. The outer router handles
 initialization and live documents. It validates the method and envelope before
 touching Harness state.
+
+`forge-harness-service` normalizes the request before looking up its owner.
+It preserves the command envelope across task translation and carries typed
+question answers and the selected session handle through transport admission.
+The provider catalog and preferences with an explicit data root can be read
+before initialization. Both preference routes use the same selection check
+and store.
+
+`forge-harness` owns the controller map, admission guards and command receipts.
+It combines saved session rows with live queue state and reads usage and
+performance reports. The service converts these results and settings outcomes
+to wire responses while Harness holds admission. A request with a command
+identity always passes through the coordinator so its response observer can
+record the result before publication.
 
 Wire version 72 declares session ownership independently of the envelope's
 `session_context`. The host admits `session.active.*` against an existing local
@@ -250,9 +264,9 @@ The exchange owner checks closed intake before advancing input preparation. Afte
 
 ## Local text correction
 
-`forge-text` protects the union of configured terminology, SymSpell's frequency vocabulary, and the bundled expanded Harper 3.2.0 vocabulary before ranking spelling replacements. Harper's snapshot contains inflected forms exported by the upstream CLI and affects recognition only; SymSpell continues to own spelling candidates and frequency scores. Explicit contraction and capitalization rules still apply to recognized words.
+`forge-spelling` protects the union of configured terminology, SymSpell's frequency vocabulary, and the bundled expanded Harper 3.2.0 vocabulary before ranking spelling replacements. Harper's snapshot contains inflected forms exported by the upstream CLI and affects recognition only; SymSpell continues to own spelling candidates and frequency scores. Explicit contraction and capitalization rules still apply to recognized words.
 
-The model validates the bundled vocabulary checksum during initialization, including profiles with custom frequency files, and includes its bytes in the dictionary revision. Profiles and editor occurrences carry that revision, so results from another vocabulary cannot apply to the current input. The snapshot is compiled into the executable, uses no runtime network or Harper process, and leaves persistent user settings and personal vocabulary untouched; see [text correction](../../../docs/forge/text-correction.md) and the [asset provenance](../../../rust/forge/crates/forge-text/assets/LICENSES.md).
+The model validates the bundled vocabulary checksum during initialization, including profiles with custom frequency files, and includes its bytes in the dictionary revision. Profiles and editor occurrences carry that revision, so results from another vocabulary cannot apply to the current input. The snapshot is compiled into the executable, uses no runtime network or Harper process, and leaves persistent user settings and personal vocabulary untouched; see [text correction](../../../docs/forge/text-correction.md) and the [asset provenance](../../../rust/forge/crates/forge-spelling/assets/LICENSES.md).
 
 ## MCP endpoint
 

@@ -1,0 +1,28 @@
+[package]
+name = "forge-provider-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+test-fixtures = []
+
+[dependencies]
+async-trait = { workspace = true }
+dunce = { workspace = true }
+forge-provider-api = { workspace = true }
+forge-shell = { workspace = true }
+futures-util = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tracing = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+junction = { workspace = true }
+
+[dev-dependencies]
+forge-test-support = { workspace = true }
+tracing-subscriber = { workspace = true }

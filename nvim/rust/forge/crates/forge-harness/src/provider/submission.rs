@@ -11,8 +11,8 @@ use serde_json::json;
 
 use super::ProviderRequest;
 use super::contract::SubmissionInvocation;
-use crate::trace::TraceStore;
 use forge_provider_api::{DeliveryAttemptId, RecoveryToken, SubmissionId};
+use forge_trace::TraceStore;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -125,7 +125,10 @@ impl SubmissionRecord {
 
     /// Check whether Stop may restore this input to the composer.
     pub(crate) fn belongs_to_queue(&self) -> bool {
-        matches!(self.retention, InputRetention::Authored(_) | InputRetention::Queued)
+        matches!(
+            self.retention,
+            InputRetention::Authored(_) | InputRetention::Queued
+        )
     }
 
     /// Check whether only the captured invocation may receive this notice.
@@ -208,7 +211,10 @@ enum InputRetention {
 impl InputRetention {
     /// Preserve non-prompt queue entries such as typed session messages.
     fn queued(request: &ProviderRequest) -> Self {
-        request.input.authored_prompt_id().map_or(Self::Queued, Self::Authored)
+        request
+            .input
+            .authored_prompt_id()
+            .map_or(Self::Queued, Self::Authored)
     }
 }
 
@@ -380,7 +386,8 @@ impl SubmissionStore {
             );
             let editable = record.belongs_to_queue();
             ensure!(
-                existing.belongs_to_queue() == editable && existing.transient() == record.transient(),
+                existing.belongs_to_queue() == editable
+                    && existing.transient() == record.transient(),
                 "submission retry changed input ownership"
             );
             let fresh_retry = editable && existing.error.is_some();
@@ -565,7 +572,12 @@ impl SubmissionStore {
         input_message_id: Option<String>,
     ) -> Result<Arc<Submission>> {
         let request = Self::input_request(catalog, input);
-        self.prepare_record(&request, provider, input_message_id, InputRetention::queued(&request))
+        self.prepare_record(
+            &request,
+            provider,
+            input_message_id,
+            InputRetention::queued(&request),
+        )
     }
 
     /// Build a test request without adding invocation choices to discovery contracts.
@@ -1473,7 +1485,10 @@ mod tests {
             assert_eq!(facts.operation(), ProviderOperation::TurnStart);
             assert_eq!(facts.phase(), ProviderPhase::Persistence);
             assert_eq!(facts.disposition(), FailureDisposition::Uncertain);
-            assert_eq!(facts.terminal_inventory_error(), failure.terminal_inventory_error());
+            assert_eq!(
+                facts.terminal_inventory_error(),
+                failure.terminal_inventory_error()
+            );
             assert_eq!(error.message(), message);
         }
     }
@@ -1507,11 +1522,11 @@ mod tests {
         use crate::provider::{ProviderError, SteeringInput, SteeringLane};
 
         let root = tempfile::tempdir()?;
-        let trace = Arc::new(TraceStore::open(root.path())?);
+        let trace = Arc::new(crate::trace::open(root.path())?);
         let store = SubmissionStore::open(root.path(), trace)?;
         let submission = store.prepare_input_request(
             &request("task changed"),
-            forge_providers::registry::default_id(),
+            forge_provider_fixtures::catalog().default_id(),
             SubmissionPolicy::Notice(crate::exchange::command::InputId::new("notice")?),
         )?;
         let record = submission.record()?;
@@ -1526,7 +1541,9 @@ mod tests {
         }));
         assert!(futures_util::poll!(sending.as_mut()).is_pending());
         let command = active.receive().await.unwrap();
-        let deferred = command.settle_delivery(Err(ProviderError::NotConsumed.into())).await?;
+        let deferred = command
+            .settle_delivery(Err(ProviderError::NotConsumed.into()))
+            .await?;
         assert!(deferred.is_none());
         assert!(matches!(
             sending.await.unwrap_err().downcast_ref::<ProviderError>(),
@@ -1538,9 +1555,9 @@ mod tests {
     #[test]
     fn failed_send_retry_gets_a_fresh_attempt() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let trace = Arc::new(TraceStore::open(root.path())?);
+        let trace = Arc::new(crate::trace::open(root.path())?);
         let store = SubmissionStore::open(root.path(), trace)?;
-        let provider = forge_providers::registry::default_id();
+        let provider = forge_provider_fixtures::catalog().default_id();
         let request = request("original prompt");
         let prepare = || {
             store.prepare_record(
@@ -1564,9 +1581,12 @@ mod tests {
     #[test]
     fn dropping_the_host_discards_send_attempts() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let trace = Arc::new(TraceStore::open(root.path())?);
+        let trace = Arc::new(crate::trace::open(root.path())?);
         let store = SubmissionStore::open(root.path(), trace.clone())?;
-        let attempt = store.prepare(&request("work"), forge_providers::registry::default_id())?;
+        let attempt = store.prepare(
+            &request("work"),
+            forge_provider_fixtures::catalog().default_id(),
+        )?;
         let id = attempt.id().to_owned();
         attempt.sending(None)?;
         drop(attempt);
@@ -1585,9 +1605,12 @@ mod tests {
     #[test]
     fn stopping_before_dispatch_prevents_the_send() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let trace = Arc::new(TraceStore::open(root.path())?);
+        let trace = Arc::new(crate::trace::open(root.path())?);
         let store = SubmissionStore::open(root.path(), trace)?;
-        let attempt = store.prepare(&request("work"), forge_providers::registry::default_id())?;
+        let attempt = store.prepare(
+            &request("work"),
+            forge_provider_fixtures::catalog().default_id(),
+        )?;
         assert!(matches!(
             attempt.retire_prepared()?,
             SubmissionRetirement::Cancelled

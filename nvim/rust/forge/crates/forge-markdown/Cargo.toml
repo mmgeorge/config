@@ -1,0 +1,12 @@
+[package]
+name = "forge-markdown"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+forge-buffer = { workspace = true }
+pulldown-cmark = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+unicode-segmentation = { workspace = true }

@@ -350,7 +350,7 @@ pub struct ResourceSelection {
 /// weak identity only; cached operation metadata must not keep temporary resources alive.
 pub trait ResourceLease: Send + Sync {
     /// Get the host's launch authority, retained through native process collection.
-    fn process_owner(&self) -> Option<std::sync::Arc<dyn forge_shell::process::ProcessOwner>> {
+    fn process_owner(&self) -> Option<std::sync::Arc<dyn forge_process::process::ProcessOwner>> {
         None
     }
 }

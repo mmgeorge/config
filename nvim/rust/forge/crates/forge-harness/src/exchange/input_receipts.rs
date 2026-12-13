@@ -1,5 +1,6 @@
 //! Apply durable native input receipts to host state only in the session owner.
 
+use crate::input::InputPurposeExt as _;
 use std::{collections::HashMap, sync::Arc};
 
 use forge_provider_api::SubmissionId;
@@ -645,10 +646,7 @@ impl InputReceipts {
             Some(permit) => Some(permit),
             None => captured_task_receipt_authority(&message.purpose, services)?,
         };
-        if direct.is_some()
-            && task_permit.is_none()
-            && message.purpose.task_receipt().is_some()
-        {
+        if direct.is_some() && task_permit.is_none() && message.purpose.task_receipt().is_some() {
             return Err(InputReceiptError::StaleInput);
         }
         if let Some(permit) = &task_permit {
@@ -690,7 +688,9 @@ impl InputReceipts {
     /// Report whether acceptance of this receipt also acknowledges task entry or continuation
     /// input, which changes task state that clients read from the session snapshot.
     pub(super) fn carries_task_input(&self, id: &SubmissionId) -> bool {
-        self.pending.get(id).is_some_and(|tracked| tracked.task_permit.is_some())
+        self.pending
+            .get(id)
+            .is_some_and(|tracked| tracked.task_permit.is_some())
     }
 
     /// Revalidate durable acceptance independently of notification ordering.

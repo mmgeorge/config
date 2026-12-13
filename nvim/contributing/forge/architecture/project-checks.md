@@ -10,6 +10,8 @@ A prompt that would start a new exchange waits for the current exchange to close
 
 Automatic checks use the current exchange and its planning task in memory to authorize the result and any follow-up. An editor-requested check on saved history uses the addressed saved exchange.
 
+`forge_exchange::checks::completion` projects collected evidence into the provider's result message. `forge_harness_storage::check` commits the result artifact and any pending message in one transaction. Harness supplies the summary refresh for an exchange that has already closed and publishes pending input after commit.
+
 Check discovery and review retain the setup step on the owning exchange. A replacement owner can carry that step into a new ordinary exchange until this session records a matching configuration publication. Stop ends the stopped exchange's setup obligation.
 
 The owner also waits for this close before selecting the pending successor from
@@ -38,6 +40,32 @@ Plan and exchange checkpoints belong to their respective owners.
 
 ## Configuration and process ownership
 
+`forge-checks` validates definitions, commands and adapter options, computes
+snapshot digests, and selects checks from the supplied changes. Harness reads
+worktree exclusions, captures task preferences and translates plans into preview
+inputs. Selection and preview never construct a runner.
+
+`forge-check-adapters` builds the selected runner and owns discovery, progress
+decoding and inactivity tracking. It uses `forge-process` to launch and collect
+processes under the owner supplied by Harness. It writes to the live byte
+capture in `forge-checks`, which display readers can borrow without loading a runner. Case output uses
+`forge-stream` to share immutable chunks with retained snapshots. Harness
+matches resident runs, commands and cases before restoring transient captures.
+Saved evidence alone cannot restore the live bytes.
+
+The adapter validates each incoming event before building the test, diagnostic
+or formatter result defined in `forge_checks::results`. These records keep
+source coordinates, omitted counts, coverage and process outcomes together.
+`forge_exchange::checks::CheckRun` retains them with the planned selections
+and verifies their relationships when decoding a saved run. Harness compares
+the captured inputs with live definitions and task preferences before it
+accepts further evidence.
+
+`forge_exchange::checks::facts::CheckRunFacts` captures the counts, timings
+and diagnostics used in collapsed check groups. Storage writes those facts
+with the run. `forge-transcript` composes the heading and case rows from the
+same measurements for live and reopened details.
+
 The check definition resolves its serial group for both scheduling and
 `check_definition_list`. An explicit group takes precedence. Only `rust-nextest`
 has a default (`cargo`). Saved definitions retain the authored fields.
@@ -62,9 +90,9 @@ that directory in the configuration file and managed helper paths.
 
 Repository lock files live outside session state: `%LOCALAPPDATA%/forge/repository-reservations` on Windows and `$HOME/Library/Application Support/forge/repository-reservations` on macOS. `FORGE_REPOSITORY_RESERVATIONS_DIR` overrides that directory for isolated tests and must be absolute; all participating test hosts inherit the same value. Keys use filesystem-canonical repository paths, with Windows case normalization. Independent clones have separate locks. Lock files remain in place after release, because deleting them could let two owners lock different files for the same repository. Hosts built before this shared namespace do not participate in it.
 
-`repository_access/owner.rs` separates retained repository ownership from its execution slot. Admission takes a short exclusive gate before trying the shared or exclusive source lock; neither waits for another owner. An opaque scope may lend one slot to a descendant while its parent is idle. A read borrower cannot become a writer, context clones cannot admit concurrent borrowers, and retiring an ancestor revokes descendants without releasing their retained source lock. Scopes hold weak references, so an unused context cannot keep a completed owner alive. Named contention, expired-scope, wrong-repository, and read-only failures remain distinct from filesystem failures.
+`workspace_lock/owner.rs` separates retained repository ownership from its execution slot. Admission takes a short exclusive gate before trying the shared or exclusive source lock; neither waits for another owner. An opaque scope may lend one slot to a descendant while its parent is idle. A read borrower cannot become a writer, context clones cannot admit concurrent borrowers, and retiring an ancestor revokes descendants without releasing their retained source lock. Scopes hold weak references, so an unused context cannot keep a completed owner alive. Named contention, expired-scope, wrong-repository, and read-only failures remain distinct from filesystem failures.
 
-The gate validates `repository_access/journal.rs` records before granting access. Each operation records a unique owner nonce, PID for diagnostics, access mode, lifecycle phase, and last admitted borrower chain. A kernel-held lease identifies a live owner. An abandoned prepared operation can be retired under exclusive source access. A collected record is pruned only after its owner releases its lease. Terminal publication failures retain the source lock and lease in memory, and a subsequent admission in the same host retries that publication before continuing.
+The gate validates `workspace_lock/journal.rs` records before granting access. Each operation records a unique owner nonce, PID for diagnostics, access mode, lifecycle phase, and last admitted borrower chain. A kernel-held lease identifies a live owner. An abandoned prepared operation can be retired under exclusive source access. A collected record is pruned only after its owner releases its lease. Terminal publication failures retain the source lock and lease in memory, and a subsequent admission in the same host retries that publication before continuing.
 
 Forge cancels and collects checks it owns during normal operation. A replacement host does not inspect or terminate processes from a previous host. An interrupted journal record remains unchanged and does not block admission on its own.
 
@@ -130,11 +158,20 @@ Agent configuration replacements preserve ignored definitions. Legacy
 
 The validated definition selects a fixed CLI template or a builtin test adapter.
 Test command definitions advertise their own filter semantics. The nextest builtin
-lists matching compiled cases before execution, rejects incomplete exact-ID
-selections, and translates a name filter as literal text rather than a raw
-nextest expression. Forge compresses a complete binary or module into one
-predicate only after verifying the selection against eligible cases in that
-binary. Partial modules retain exact case names.
+lists eligible cases by binary and matches exact IDs, module prefixes and
+literal name substrings against that list. The same list supplies unselected
+siblings when Forge compresses the execution filter. It rejects missing exact
+IDs before running any case. Only fully selected modules or binaries can share
+a predicate. Source lookup visits only binaries with matches.
+
+Cargo metadata maps each binary ID to its owning package. In workspaces that
+enable `workspace.metadata.forge.package-scoped-nextest`, a single package
+selection uses `--package` for both list and run. Library-only IDs also use
+`--lib`. These commands request workspace feature unification through Cargo’s
+`--config` so normal host builds keep their own dependency features.
+Mixed packages, unknown owners, affected paths, name filters and
+explicit build or feature overrides retain workspace builds. Nextest still
+controls eligibility through the configured profile.
 
 The Vitest builtin starts pnpm in the configured package directory. The host
 supplies a bundled JavaScript reporter and creates an endpoint for each run,

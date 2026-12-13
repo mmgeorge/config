@@ -2,13 +2,13 @@
 
 A parser that builds can still rename nodes, invalidate queries, move token positions, or change declaration extraction, so a successful compile proves little. This guide takes a grammar update through each consumer. It assumes familiarity with [Languages](architecture/languages.md). To add a language, see [Adding language support](adding-language.md).
 
-Paths are relative to `nvim/rust/forge/crates/forge-diff/` unless stated otherwise.
+Paths are relative to `nvim/rust/forge/crates/forge-syntax/` unless stated otherwise.
 
 ## Asset ownership
 
 | Path | Owns |
 | --- | --- |
-| `Cargo.toml` and the workspace `Cargo.lock` | Upstream grammar dependencies and pinned revisions |
+| `Cargo.toml` and the workspace `Cargo.toml` and `Cargo.lock` | Upstream grammar dependencies and pinned revisions |
 | `grammar/manifest.json` and `grammar/<language>/` | Local grammar exceptions, file inventory, and hashes |
 | `build.rs` | Compilation of local parsers and scanners |
 | `query/manifest.json` and `query/` | Embedded queries and their provenance |

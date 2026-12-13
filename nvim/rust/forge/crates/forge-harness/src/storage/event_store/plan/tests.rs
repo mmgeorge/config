@@ -232,7 +232,7 @@ fn runtime_plan_evidence_preserves_ownership_and_original_admission_order() -> R
 
 #[test]
 fn execution_update_commits_without_selecting_a_durable_predecessor() -> Result<()> {
-    use crate::{plan::PlanExecutionState, storage::SqliteStore};
+    use crate::plan::PlanExecutionState;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
     let mut connection = Connection::open_in_memory()?;
@@ -255,8 +255,8 @@ fn execution_update_commits_without_selecting_a_durable_predecessor() -> Result<
         .findings
         .push("Verified the accepted workflow".into());
     let transaction = connection.transaction()?;
-    SqliteStore::plan_execution_write(&transaction, &original, None)?;
-    SqliteStore::plan_execution_write(&transaction, &completed, Some(&original))?;
+    super::execution_record::commit(&transaction, &original, None)?;
+    super::execution_record::commit(&transaction, &completed, Some(&original))?;
     transaction.commit()?;
 
     connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;

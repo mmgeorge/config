@@ -186,6 +186,7 @@ impl PlanQuestionAnswerRequest {
     /// Render source selections into the committed response, leaving the receipt intact.
     pub(crate) fn prepare_prompt(
         &mut self,
+        providers: forge_provider_api::registry::ProviderCatalog,
         data_root: &std::path::Path,
         workspace: &str,
         session_id: &str,
@@ -203,8 +204,10 @@ impl PlanQuestionAnswerRequest {
                 )));
             }
         };
-        *text = crate::skill::expand_text_prompt(data_root, workspace, session_id, provider, text)
-            .map_err(PlanQuestionAnswerError::InvalidAnswer)?;
+        *text = crate::skill::expand_text_prompt(
+            providers, data_root, workspace, session_id, provider, text,
+        )
+        .map_err(PlanQuestionAnswerError::InvalidAnswer)?;
         let references = crate::attachment::render_source_references(
             std::path::Path::new(workspace),
             std::mem::take(&mut self.request.attachments),

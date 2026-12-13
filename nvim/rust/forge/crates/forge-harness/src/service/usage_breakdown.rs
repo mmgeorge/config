@@ -93,7 +93,7 @@ struct Row {
 }
 
 #[derive(Serialize)]
-struct Report {
+pub struct Report {
     total: Row,
     main: Row,
     subagents: Row,
@@ -242,22 +242,18 @@ impl Breakdown {
 }
 
 /// Read committed token breakdowns without accessing the live provider binding.
-pub(super) async fn respond_saved(
+pub(super) async fn saved(
     data_root: std::path::PathBuf,
     session_id: String,
-    request: Request,
-    sink: &MessageSender,
-) -> Result<()> {
-    let Query { view } = crate::codec::from_value(request.params)?;
-    let report = tokio::task::spawn_blocking(move || {
+    params: serde_json::Value,
+) -> Result<Report> {
+    let Query { view } = crate::codec::from_value(params)?;
+    tokio::task::spawn_blocking(move || {
         let history = HistoryReader::current(&data_root)?;
         let usage = read_usage(&history, &session_id, view)?;
         Ok::<_, anyhow::Error>(usage.report(view, Vec::new()))
     })
-    .await??;
-    sink.send_response(Response::success(request.id, report)?)
-        .await?;
-    Ok(())
+    .await?
 }
 
 /// Read native billing and attribute it alongside committed token counts for the same view.
@@ -463,7 +459,7 @@ mod tests {
         assert_eq!(profile.rows.len(), 1);
         assert_eq!(profile.rows[0].name, "explore");
         assert_eq!(profile.rows[0].credits.amount, Some(12.24));
-        forge_recorded_fixtures::assert_matches_recording(
+        forge_protocol_fixtures::assert_matches_recording(
             "session-usage-breakdown.json",
             &serde_json::json!({
                 "model": report(View::Model), "profile": profile, "token_type": report(View::TokenType)

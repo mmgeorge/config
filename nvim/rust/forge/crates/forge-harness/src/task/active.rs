@@ -5,37 +5,10 @@ use crate::goal::GoalState;
 use crate::plan::{PlanExecutionRecord, PlanRecord};
 use crate::session::continuation::ContinuationBudget;
 
-/// Identifies one admitted task contract, independently of exchange and provider identities.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct TaskRevision(String);
-
-/// Identifies one task across phase transitions, workflow changes, and resumes.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct TaskId(String);
-
-impl TaskId {
-    /// Create a distinct identity for a newly installed task.
-    pub fn fresh() -> Self {
-        Self(uuid::Uuid::new_v4().to_string())
-    }
-
-    /// Get the stable serialized task identity.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TaskRevision {
-    pub fn fresh() -> Self {
-        Self(uuid::Uuid::new_v4().to_string())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
+pub use forge_exchange::task::{
+    TaskId, TaskInputId, TaskInputIdentityError, TaskOutcome, TaskOutcomeState, TaskRevision,
+    TaskTurnId,
+};
 
 /// Carries the only selected workflow in a session. Transcript entries do not own this state.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -309,52 +282,6 @@ impl Serialize for Task {
     }
 }
 
-/// Identifies a task-generated provider input across delivery retries.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct TaskInputId(String);
-
-impl TaskInputId {
-    /// Create a distinct identity for one task-generated input.
-    pub fn fresh() -> Self {
-        Self(uuid::Uuid::new_v4().to_string())
-    }
-    /// Get the opaque input identity for persistence and correlation.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for TaskInputId {
-    type Error = TaskInputIdentityError;
-    /// Reject missing authority while loading task/input journals or caller targets.
-    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
-        if value.trim().is_empty() {
-            return Err(TaskInputIdentityError);
-        }
-        Ok(Self(value))
-    }
-}
-
-impl From<TaskInputId> for String {
-    /// Persist an already-validated input identity without changing its spelling.
-    fn from(value: TaskInputId) -> Self {
-        value.0
-    }
-}
-
-/// Reject an empty task-generated input identity without retaining arbitrary supplied text.
-#[derive(Debug, thiserror::Error)]
-#[error("task input identity must be nonempty")]
-pub struct TaskInputIdentityError;
-
-/// Orders completed root turns without retaining prior exchanges in task state.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub struct TaskTurnId {
-    pub exchange_ordinal: u64,
-    pub turn_ordinal: usize,
-}
-
 /// Retains the latest observed turn and its durable continuation delivery intent.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TaskTurn {
@@ -465,23 +392,6 @@ pub struct ExecutionSnapshot {
     pub title: String,
     pub record: PlanExecutionRecord,
     pub continuation: ContinuationBudget,
-}
-
-/// Retains a terminal task result without retaining a task owner in the transcript.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct TaskOutcome {
-    pub id: TaskId,
-    pub kind: super::TaskKind,
-    pub title: String,
-    pub state: TaskOutcomeState,
-    pub summary: String,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskOutcomeState {
-    Complete,
-    Cancelled,
 }
 
 /// Binds a task-specific control call to the contract that admitted it.

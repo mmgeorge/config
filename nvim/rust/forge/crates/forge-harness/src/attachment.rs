@@ -1,79 +1,21 @@
 use anyhow::{Context, Result, ensure};
+pub use forge_exchange::input::{AttachmentSelection, InputAttachment, PromptDraft};
 use forge_provider_api::input::{AttachmentContents, FileAttachment, ImageAttachmentDelivery};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
-/// The ordered file path selected in the editor.
-pub type AttachmentSelection = PathBuf;
-
-/// The authored composer text and independently selected file paths.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PromptDraft {
-    /// Literal text typed in the composer.
-    pub text: String,
-    /// File paths in the order they were selected.
-    #[serde(default)]
-    pub attachments: Vec<AttachmentSelection>,
-}
-
-/// An absolute file selection that may be recalled even after the file disappears.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(try_from = "PathBuf", into = "PathBuf")]
-pub struct InputAttachment(PathBuf);
-
-impl InputAttachment {
-    /// Resolve an editor-supplied path relative to the owning workspace.
-    pub(crate) fn select(workspace: &Path, path: &Path) -> Result<Self> {
-        ensure!(
-            !path.as_os_str().is_empty(),
-            "attachment path must be nonempty"
-        );
-        let path = if path.is_absolute() {
-            path.to_owned()
-        } else {
-            workspace.join(path)
-        };
-        Self::try_from(path)
-    }
-
-    /// Borrow the path for storage and provider dispatch.
-    pub(crate) fn path(&self) -> &Path {
-        &self.0
-    }
-
-    /// Prepare the source file using the selected adapter's delivery mode.
-    pub(crate) fn prepare(
-        &self,
-        image_delivery: ImageAttachmentDelivery,
-    ) -> Result<FileAttachment> {
-        let label = self
-            .0
-            .file_name()
-            .context("attachment path has no filename")?;
-        prepare_source_file(&self.0, &label.to_string_lossy(), image_delivery)
-    }
-}
-
-impl TryFrom<PathBuf> for InputAttachment {
-    type Error = anyhow::Error;
-
-    fn try_from(path: PathBuf) -> Result<Self> {
-        ensure!(
-            path.is_absolute() && path.file_name().is_some(),
-            "attachment path must be an absolute file path: {}",
-            path.display()
-        );
-        Ok(Self(path))
-    }
-}
-
-impl From<InputAttachment> for PathBuf {
-    fn from(path: InputAttachment) -> Self {
-        path.0
-    }
+/// Prepare the source file using the selected adapter's delivery mode.
+pub(crate) fn prepare(
+    attachment: &InputAttachment,
+    image_delivery: ImageAttachmentDelivery,
+) -> Result<FileAttachment> {
+    let label = attachment
+        .path()
+        .file_name()
+        .context("attachment path has no filename")?;
+    prepare_source_file(attachment.path(), &label.to_string_lossy(), image_delivery)
 }
 
 /// Resolve attached paths without opening their files.
@@ -100,7 +42,7 @@ pub(crate) fn render_source_references(
 /// Verify that each selected path can be opened as a source file.
 pub(crate) fn validate_source_references(attachments: &[InputAttachment]) -> Result<()> {
     for attachment in attachments {
-        attachment.prepare(ImageAttachmentDelivery::SourcePath)?;
+        prepare(attachment, ImageAttachmentDelivery::SourcePath)?;
     }
     Ok(())
 }
@@ -222,19 +164,17 @@ mod tests {
         let path = directory.path().join("attachment.png");
         let attachment = InputAttachment::select(directory.path(), Path::new("attachment.png"))?;
         std::fs::write(&path, b"\x89PNG\r\n\x1a\noriginal")?;
-        let prepared = attachment.prepare(ImageAttachmentDelivery::SourcePath)?;
+        let prepared = prepare(&attachment, ImageAttachmentDelivery::SourcePath)?;
         assert_eq!(prepared.path, path);
         assert!(prepared.image_bytes().is_none());
 
         let replacement: &[u8] = b"\x89PNG\r\n\x1a\nreplacement";
         std::fs::write(&path, replacement)?;
-        let prepared = attachment.prepare(ImageAttachmentDelivery::Inline)?;
+        let prepared = prepare(&attachment, ImageAttachmentDelivery::Inline)?;
         assert_eq!(prepared.image_bytes(), Some(replacement));
 
         std::fs::remove_file(&path)?;
-        let error = attachment
-            .prepare(ImageAttachmentDelivery::Inline)
-            .unwrap_err();
+        let error = prepare(&attachment, ImageAttachmentDelivery::Inline).unwrap_err();
         assert!(error.to_string().contains(path.to_string_lossy().as_ref()));
         Ok(())
     }

@@ -1,13 +1,13 @@
 //! Compare one accepted revision against a single observation of workspace sources.
 
+use super::DeclarationDesign;
 use super::conformance::{self, declaration_mismatch};
 use super::execution::SemanticProgress;
 use super::implementation_report::ImplementationFile;
-use super::DeclarationDesign;
 use crate::checkpoint::CheckpointRecord;
 use crate::storage::objects::ObjectStore;
 use anyhow::Result;
-use forge_diff::syntax::{ConfigurationFormat, DeclarationOverview};
+use forge_syntax::syntax::{ConfigurationFormat, DeclarationOverview};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -34,6 +34,14 @@ struct Completion<'a> {
     candidates: BTreeSet<String>,
 }
 
+/// Pair the expected contents with the observed workspace source for one path.
+struct FileComparison<'a> {
+    path: &'a str,
+    planned: bool,
+    accepted: Option<String>,
+    source: Option<&'a str>,
+}
+
 impl ExecutionComparison {
     /// Compare accepted and checkpoint paths for an implementation completion request.
     pub(crate) fn collect(
@@ -44,7 +52,11 @@ impl ExecutionComparison {
         candidates: BTreeSet<String>,
         source_at: impl Fn(&str) -> Result<Option<String>>,
     ) -> Result<Self> {
-        let completion = Completion { initial, objects, candidates };
+        let completion = Completion {
+            initial,
+            objects,
+            candidates,
+        };
         Self::scan(design, workspace, Some(completion), source_at)
     }
 
@@ -57,8 +69,12 @@ impl ExecutionComparison {
     ) -> Result<Self> {
         let parsed = design.parsed()?;
         let mut result = Self::default();
-        let mut paths = parsed.proposed.keys().chain(design.baseline.keys())
-            .cloned().collect::<BTreeSet<_>>();
+        let mut paths = parsed
+            .proposed
+            .keys()
+            .chain(design.baseline.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>();
         if let Some(context) = &completion {
             paths.extend(context.candidates.iter().cloned());
             result.workspace_wide = context.initial.is_some();
@@ -83,32 +99,57 @@ impl ExecutionComparison {
             let source = match source_at(&path) {
                 Ok(source) => source,
                 Err(error) => {
-                    result.progress.unverified.push(format!("{path}: {error:#}"));
+                    result
+                        .progress
+                        .unverified
+                        .push(format!("{path}: {error:#}"));
                     continue;
                 }
             };
             let accepted = if planned {
                 expected.cloned()
-            } else if let Some(Completion { initial: Some(initial), objects, .. }) = &completion {
+            } else if let Some(Completion {
+                initial: Some(initial),
+                objects,
+                ..
+            }) = &completion
+            {
                 let before = initial.read(objects, &path)?;
                 if before.as_deref() == source.as_deref().map(str::as_bytes) {
                     continue;
                 }
-                before.map(|bytes| projection(&path, std::str::from_utf8(&bytes)?)).transpose()?
+                before
+                    .map(|bytes| projection(&path, std::str::from_utf8(&bytes)?))
+                    .transpose()?
             } else {
                 continue;
             };
-            result.progress.source_digest.insert(path.clone(), digest(source.as_deref()));
-            if let Err(error) = result.inspect(
-                workspace, &path, planned, accepted, source.as_deref(), &source_at, completion.is_some(),
-            ) {
-                result.progress.unverified.push(format!("{path}: {error:#}"));
+            result
+                .progress
+                .source_digest
+                .insert(path.clone(), digest(source.as_deref()));
+            let comparison = FileComparison {
+                path: &path,
+                planned,
+                accepted,
+                source: source.as_deref(),
+            };
+            if let Err(error) =
+                result.inspect(workspace, comparison, &source_at, completion.is_some())
+            {
+                result
+                    .progress
+                    .unverified
+                    .push(format!("{path}: {error:#}"));
             }
         }
         if completion.is_some() {
             result.digests = result.progress.source_digest.clone();
             for (path, source) in sources.into_inner() {
-                result.digests.entry(path).or_insert_with(|| digest(source.as_deref()));
+                result
+                    .digests
+                    .entry(path)
+                    .or_insert_with(|| digest(source.as_deref()));
             }
         }
         Ok(result)
@@ -118,13 +159,16 @@ impl ExecutionComparison {
     fn inspect(
         &mut self,
         workspace: &Path,
-        path: &str,
-        planned: bool,
-        accepted: Option<String>,
-        source: Option<&str>,
+        comparison: FileComparison<'_>,
         source_at: &impl Fn(&str) -> Result<Option<String>>,
         reporting: bool,
     ) -> Result<()> {
+        let FileComparison {
+            path,
+            planned,
+            accepted,
+            source,
+        } = comparison;
         let configuration = ConfigurationFormat::for_path(path).is_some();
         let mut file = ImplementationFile {
             path: path.into(),
@@ -140,27 +184,41 @@ impl ExecutionComparison {
             (None, Some(_)) => {
                 file.contract.push("Added file".into());
                 if planned {
-                    progress.different.push(format!("{path}: planned deletion still exists"));
+                    progress
+                        .different
+                        .push(format!("{path}: planned deletion still exists"));
                 } else if configuration {
-                    progress.warning.push(format!("{path}: additional configuration artifact"));
+                    progress
+                        .warning
+                        .push(format!("{path}: additional configuration artifact"));
                 }
             }
             (Some(expected), None) => {
                 file.contract.push("Removed file".into());
                 if planned {
                     progress.declaration_changes.push(declaration_mismatch(
-                        path, "Missing file", expected, "", "missing planned file",
+                        path,
+                        "Missing file",
+                        expected,
+                        "",
+                        "missing planned file",
                     )?);
                     progress.missing.push(path.into());
                 } else {
-                    progress.different.push(format!("{path}: unplanned deletion"));
+                    progress
+                        .different
+                        .push(format!("{path}: unplanned deletion"));
                 }
             }
             (Some(expected), Some(source)) if configuration => {
                 let differences = conformance::compare(path, expected, source)?;
                 if let Some(message) = differences.first() {
                     progress.declaration_changes.push(declaration_mismatch(
-                        path, "Configuration", expected, source, message,
+                        path,
+                        "Configuration",
+                        expected,
+                        source,
+                        message,
                     )?);
                     progress.different.push(format!("{path}: {message}"));
                     file.contract.push("Configuration changed".into());
@@ -177,17 +235,26 @@ impl ExecutionComparison {
         let implemented = source.map(|text| projection(path, text)).transpose()?;
         if !configuration {
             let delta = conformance::delta(
-                workspace, path, accepted.as_deref().unwrap_or(""),
-                implemented.as_deref().unwrap_or(""), source_at,
+                workspace,
+                path,
+                accepted.as_deref().unwrap_or(""),
+                implemented.as_deref().unwrap_or(""),
+                source_at,
             )?;
             if compare_contract {
                 if planned && delta.changes.is_empty() {
                     progress.matched.push(path.into());
                 }
                 for change in &delta.changes {
-                    progress.different.push(format!("{path}: {}", change.message));
+                    progress
+                        .different
+                        .push(format!("{path}: {}", change.message));
                     progress.declaration_changes.push(declaration_mismatch(
-                        path, &change.identity, &change.expected, &change.observed, &change.message,
+                        path,
+                        &change.identity,
+                        &change.expected,
+                        &change.observed,
+                        &change.message,
                     )?);
                 }
             }
@@ -204,8 +271,15 @@ impl ExecutionComparison {
                 }
             }
         }
-        if reporting && accepted != implemented && (!file.internal.is_empty() || !file.contract.is_empty()) {
-            self.differences.push(FileDifference { file, accepted, implemented });
+        if reporting
+            && accepted != implemented
+            && (!file.internal.is_empty() || !file.contract.is_empty())
+        {
+            self.differences.push(FileDifference {
+                file,
+                accepted,
+                implemented,
+            });
         }
         Ok(())
     }
@@ -222,7 +296,10 @@ pub(super) fn progress(
 
 /// Encode an observed source or its absence for final verification.
 pub(crate) fn digest(source: Option<&str>) -> String {
-    source.map_or_else(|| "absent".into(), |source| super::digest(source.as_bytes()))
+    source.map_or_else(
+        || "absent".into(),
+        |source| super::digest(source.as_bytes()),
+    )
 }
 
 /// Keep full configuration contents and declaration-only source text.
@@ -247,8 +324,9 @@ impl Observations {
         let before = stamp(workspace, path);
         let source = super::workspace_source(workspace, path)?;
         match before {
-            Ok(before) if before.is_some() == source.is_some()
-                && stamp(workspace, path).is_ok_and(|after| after == before) =>
+            Ok(before)
+                if before.is_some() == source.is_some()
+                    && stamp(workspace, path).is_ok_and(|after| after == before) =>
             {
                 self.files.insert(path.into(), before);
             }
@@ -259,9 +337,10 @@ impl Observations {
 
     /// Verify every observed version, including paths that did not exist.
     pub(crate) fn current(&self, workspace: &Path) -> bool {
-        !self.unstable && self.files.iter().all(|(path, expected)| {
-            stamp(workspace, path).is_ok_and(|current| current == *expected)
-        })
+        !self.unstable
+            && self.files.iter().all(|(path, expected)| {
+                stamp(workspace, path).is_ok_and(|current| current == *expected)
+            })
     }
 }
 
@@ -272,8 +351,13 @@ fn stamp(workspace: &Path, path: &str) -> Result<Option<crate::storage::objects:
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
         Ok(metadata) => {
-            anyhow::ensure!(metadata.is_file() && target.canonicalize()?.starts_with(workspace.canonicalize()?),
-                "invalid comparison source");
+            anyhow::ensure!(
+                metadata.is_file()
+                    && target
+                        .canonicalize()?
+                        .starts_with(workspace.canonicalize()?),
+                "invalid comparison source"
+            );
             crate::storage::objects::source_stamp(&target).map(Some)
         }
     }

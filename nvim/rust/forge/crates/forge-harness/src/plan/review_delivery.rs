@@ -10,6 +10,7 @@
 use super::review_annotation::{ReviewAnnotation, ReviewAnnotationStore};
 use super::{PlanFileStore, PlanRecord, RenderedPlan, digest};
 use anyhow::Result;
+use forge_plan_review::review_annotation::AnnotationSession;
 use forge_provider_api::forge::PlanEdit;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -207,6 +208,7 @@ impl PlanRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::WorkspaceDesign;
     use crate::plan::review_annotation::ReviewAnnotation;
 
     /// Write the planning directory and submit it as the next model revision.

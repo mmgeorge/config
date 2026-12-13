@@ -36,7 +36,10 @@ impl NewSessionModel {
             .as_str()
             .filter(|id| !id.trim().is_empty())
             .context("model must be a nonempty model ID")?;
-        ensure!(id != "default", "model must be an exact provider catalog ID");
+        ensure!(
+            id != "default",
+            "model must be an exact provider catalog ID"
+        );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let models = tokio::time::timeout_at(
             deadline,
@@ -78,7 +81,12 @@ impl NewSessionModel {
 }
 
 /// Persist a provider-empty child without entering the source session's serialized controller.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "provider definitions accompany the source session and its validated launch settings"
+)]
 pub fn prepare_new_session(
+    providers: forge_provider_api::registry::ProviderCatalog,
     data_root: &Path,
     client_id: &str,
     configured_provider: &str,
@@ -88,6 +96,7 @@ pub fn prepare_new_session(
     now_ms: i64,
 ) -> Result<HarnessSession> {
     prepare_new_session_with_model(
+        providers,
         data_root,
         client_id,
         configured_provider,
@@ -105,6 +114,7 @@ pub fn prepare_new_session(
     reason = "the optional verified selection augments the existing write inputs"
 )]
 pub(crate) fn prepare_new_session_with_model(
+    providers: forge_provider_api::registry::ProviderCatalog,
     data_root: &Path,
     client_id: &str,
     configured_provider: &str,
@@ -141,7 +151,7 @@ pub(crate) fn prepare_new_session_with_model(
         aside: None,
         git_checkpoints_disabled: false,
         purpose: crate::session::SessionPurpose::Conversation,
-        primary_agent_id: HarnessSession::primary_agent_id(&session_id),
+        primary_agent_id: forge_thread_identity::primary_agent_id(&session_id),
         id: session_id,
         name: params
             .get("name")
@@ -199,7 +209,9 @@ pub(crate) fn prepare_new_session_with_model(
         &child.id,
         &child.provider,
     )?;
-    shared.desired.apply(&mut child, native_compact)?;
+    shared
+        .desired
+        .apply(providers, &mut child, native_compact)?;
     shared.apply_provider_defaults(&mut child, preference.as_ref())?;
     if let Some(model) = model {
         model.apply(&mut child);

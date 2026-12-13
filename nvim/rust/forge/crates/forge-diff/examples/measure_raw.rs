@@ -4,9 +4,9 @@ use std::time::Instant;
 use forge_diff::declaration_change::DeclarationPartition;
 use forge_diff::engine::DiffEngine;
 use forge_diff::raw::{compute_hunks, compute_partitioned_hunks};
-use forge_diff::source::{Representation, SourcePair, SourceVersion};
-use forge_diff::syntax::{SourceAnalysis, SyntaxLanguage, ParseRequest};
-use forge_diff::workers::{WorkBudget, WorkPriority};
+use forge_syntax::source::{Representation, SourcePair, SourceVersion};
+use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage};
+use forge_syntax::workers::{WorkBudget, WorkPriority};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {

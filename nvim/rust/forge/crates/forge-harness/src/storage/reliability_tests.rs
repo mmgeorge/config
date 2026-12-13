@@ -9,7 +9,7 @@ fn deleted_session_requests_reclamation_until_the_idle_sweep_finishes() -> Resul
     let mut store = SqliteStore::open(root.path())?;
     store.save_session(&session("discarded", "workspace"))?;
     let object_id = store.objects.put(b"unreferenced session object")?;
-    let object = store.objects.path(&object_id)?;
+    let object = crate::storage::objects::path(root.path(), &object_id)?;
     let marker = super::state::directory(root.path()).join(super::OBJECT_RECLAMATION_PENDING);
 
     store.mark_event_session_deleted("discarded", 1)?;
@@ -29,6 +29,10 @@ fn deleted_session_requests_reclamation_until_the_idle_sweep_finishes() -> Resul
 
 /// A matching version cannot certify altered table constraints or a missing required index.
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "verify independent admission of altered disposable history"
+)]
 fn matching_version_rejects_changed_structure() -> Result<()> {
     let alterations = [
         "DROP INDEX session_workspace_activity",
@@ -53,6 +57,10 @@ fn matching_version_rejects_changed_structure() -> Result<()> {
 
 /// Both readers reject an older or newer version without modifying its records.
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "verify independent admission of altered disposable history"
+)]
 fn mismatched_versions_reject_both_open_modes() -> Result<()> {
     for version in [
         super::event_store::REVISION - 2,
@@ -78,6 +86,10 @@ fn mismatched_versions_reject_both_open_modes() -> Result<()> {
 
 /// A version marker cannot certify an incomplete schema or authorize repairing it in place.
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "verify independent admission of altered disposable history"
+)]
 fn matching_version_missing_table_is_rejected_on_every_open() -> Result<()> {
     let root = tempfile::tempdir()?;
     let connection = super::database::HistoryConnection::open(root.path())?;

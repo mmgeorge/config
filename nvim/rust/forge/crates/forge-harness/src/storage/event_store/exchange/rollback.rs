@@ -1,161 +1,27 @@
+#[cfg(test)]
+use crate::storage::event_store::exchange::ExchangeFixture as _;
 use std::collections::BTreeSet;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
+use forge_harness_storage::exchange::rollback::{
+    RollbackExchange, indexed_rollback_scope, record_rewind, snapshot,
+};
 use forge_provider_api::CheckpointId;
-use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use rusqlite::Connection;
 
 use crate::{
-    exchange::{ExchangeOutcome, ExchangeState, HistoryDisposition},
+    exchange::HistoryDisposition,
     session::HarnessSession,
     storage::{
         SqliteStore,
-        ownership::{
-            DescendantObligation, DescendantUnsettled, IndexedRollback, RemovedRollbackInput,
-            RollbackPublication,
-        },
+        ownership::{IndexedRollback, RemovedRollbackInput, RollbackPublication},
     },
 };
 
-use super::super::{
-    admission::{read_id, row_id},
-    notice, pending_messages, question,
-    session::observation,
-    state_code::StateCode,
-};
+use super::super::{notice, pending_messages, question, session::observation};
 use super::ExchangeOwner;
 
-/// Freeze the owning exchange and row facts that can invalidate a prepared rollback.
-#[derive(Debug, Serialize)]
-pub(in crate::storage) struct RollbackExchange {
-    session_id: String,
-    id: String,
-    root: usize,
-    created_at_ms: i64,
-    disposition: HistoryDisposition,
-    frontier: String,
-}
-
 impl SqliteStore {
-    pub(in crate::storage) fn indexed_checkpoint_owner(
-        &self,
-        session: &str,
-        selected: &str,
-    ) -> Result<String> {
-        self.connection
-            .query_row(
-                "WITH RECURSIVE ancestry(id) AS (
-                 SELECT ?2 UNION
-                 SELECT child.assigning_exchange_id FROM exchange AS child JOIN ancestry
-                   ON child.id = ancestry.id
-                 WHERE child.assigning_exchange_id IS NOT NULL
-             )
-             SELECT exchange.id FROM ancestry JOIN exchange ON exchange.id = ancestry.id
-             WHERE exchange.session_id = ?1
-               AND exchange.assigning_exchange_id IS NULL",
-                params![session, row_id(selected)?],
-                |row| read_id(row, 0),
-            )
-            .optional()?
-            .context("selected exchange has no checkpoint owner in this session")
-    }
-
-    /// Validate local roots and every managed child before a native rewind.
-    pub(in crate::storage) fn indexed_rollback_scope(
-        connection: &Connection,
-        session_id: &str,
-        roots: &[String],
-    ) -> Result<Vec<RollbackExchange>> {
-        let mut statement = connection.prepare_cached(
-            "WITH RECURSIVE tree(id, root) AS (
-                 SELECT value, CAST(key AS INTEGER) FROM json_each(?1)
-                 UNION
-                 SELECT child.id, tree.root
-                 FROM tree JOIN exchange AS child ON child.assigning_exchange_id = tree.id
-             ), unique_scope AS (SELECT id, min(root) AS root FROM tree GROUP BY id)
-             SELECT scope.id, scope.root, work.session_id, work.state, work.opened_at_ms,
-                    work.history_disposition,
-                    json_array(
-                        work.closed_at_ms, work.close_cause, work.close_intent_json,
-                        work.retracted_at_ms, work.baseline_checkpoint_id, work.closing_checkpoint_id,
-                        (SELECT json_group_array(json_array(id, state, finished_at_ms, provider_boundary_id,
-                                                           interruption_cause, input_tokens, output_tokens)
-                                                 ORDER BY id)
-                         FROM turn WHERE exchange_id = work.id),
-                        (SELECT json_group_array(json_array(id, outcome, input_text, file_changes_json)
-                                                 ORDER BY id)
-                         FROM tool_call WHERE exchange_id = work.id),
-                        (SELECT json_group_array(json_array(id, kind, stream_id, text_end_byte) ORDER BY id)
-                         FROM exchange_text WHERE exchange_id = work.id),
-                        (SELECT json_group_array(json_array(id, state, result_artifact_id) ORDER BY id)
-                         FROM \"check\" WHERE exchange_id = work.id),
-                        (SELECT json_group_array(json_array(id, state, revision) ORDER BY id)
-                         FROM question WHERE exchange_id = work.id),
-                        (SELECT json_group_array(json_array(id, kind, artifact_id, retired_at_ms) ORDER BY id)
-                         FROM notice WHERE exchange_id = work.id)
-                    ),
-                    EXISTS (SELECT 1 FROM turn
-                            WHERE exchange_id = work.id AND finished_at_ms IS NULL)
-             FROM unique_scope AS scope LEFT JOIN exchange AS work ON work.id = scope.id
-             ORDER BY scope.root, work.opened_at_ms, scope.id",
-        )?;
-        let root_rows = roots
-            .iter()
-            .map(|id| row_id(id))
-            .collect::<Result<Vec<_>>>()?;
-        let mut rows = statement.query([serde_json::to_string(&root_rows)?])?;
-        let mut scope = Vec::new();
-        while let Some(row) = rows.next()? {
-            let id = read_id(row, 0)?;
-            let root = usize::try_from(row.get::<_, i64>(1)?)?;
-            let owner: Option<String> = row.get(2)?;
-            let state = row
-                .get::<_, Option<StateCode<ExchangeState>>>(3)?
-                .map(|code| code.0);
-            let obligation = match (&owner, state, row.get::<_, bool>(7)?) {
-                (None, _, _) => Some(DescendantObligation::Missing),
-                (Some(owner), _, _) if roots[root] == id && owner != session_id => {
-                    Some(DescendantObligation::OwnerMismatch)
-                }
-                (_, Some(state), _) if ExchangeOutcome::try_from(state).is_err() => {
-                    Some(DescendantObligation::Unfinished)
-                }
-                (_, _, true) => Some(DescendantObligation::RunningTurn),
-                _ => None,
-            };
-            if let Some(obligation) = obligation {
-                return Err(DescendantUnsettled {
-                    parent_exchange_id: (roots[root] != id).then(|| roots[root].clone()),
-                    agent_id: HarnessSession::primary_agent_id(
-                        owner.as_deref().unwrap_or(session_id),
-                    ),
-                    exchange_id: id,
-                    state,
-                    obligation,
-                }
-                .into());
-            }
-            let owner = owner.context("rollback exchange has no owner")?;
-            scope.push(RollbackExchange {
-                session_id: owner,
-                id,
-                root,
-                created_at_ms: row.get(4)?,
-                disposition: row.get::<_, StateCode<HistoryDisposition>>(5)?.0,
-                frontier: row.get(6)?,
-            });
-        }
-        for root in roots {
-            ensure!(
-                scope
-                    .iter()
-                    .any(|entry| &entry.id == root && entry.session_id == session_id),
-                "rollback root belongs to another session"
-            );
-        }
-        Ok(scope)
-    }
-
     /// Capture the exact committed conversation before publishing a rewound provider boundary.
     pub(in crate::storage) fn prepare_indexed_rollback(
         &self,
@@ -163,7 +29,7 @@ impl SqliteStore {
         roots: &[String],
     ) -> Result<IndexedRollback> {
         self.read_snapshot(|| {
-            let scope = Self::indexed_rollback_scope(&self.connection, &session.id, roots)?;
+            let scope = indexed_rollback_scope(&self.connection, &session.id, roots)?;
             if let Some(root) = roots.first() {
                 ensure!(
                     scope.iter().any(|entry| &entry.id == root
@@ -190,7 +56,7 @@ impl SqliteStore {
             "rollback requires a write transaction"
         );
         let session = &rollback.replacement;
-        let scope = Self::indexed_rollback_scope(connection, &session.id, &rollback.roots)?;
+        let scope = indexed_rollback_scope(connection, &session.id, &rollback.roots)?;
         ensure!(
             snapshot(connection, &session.id, &scope)? == rollback.evidence,
             "rollback history or provider boundary changed before commit"
@@ -218,20 +84,13 @@ impl SqliteStore {
             publication.retired_notices =
                 notice::retire_standalone_tasks(connection, &session.id, first.created_at_ms, now)?;
         }
-        let updated = connection.execute(
-            "UPDATE session SET updated_at_ms = max(updated_at_ms,?4)
-             WHERE id = ?1 AND deleted = 0 AND provider = ?2 AND provider_thread_id IS ?3",
-            params![
-                session.id,
-                session.provider.as_str(),
-                session.provider_session_id,
-                now
-            ],
+        record_rewind(
+            connection,
+            &session.id,
+            session.provider.as_str(),
+            session.provider_session_id.as_deref(),
+            now,
         )?;
-        ensure!(
-            updated == 1,
-            "rollback cannot replace the native conversation owner"
-        );
         let checkpoint = session
             .provider_checkpoint_id
             .as_deref()
@@ -241,37 +100,6 @@ impl SqliteStore {
         observation::set_compaction_attempt(connection, &session.id, None)?;
         Ok(publication)
     }
-}
-
-fn snapshot(
-    connection: &Connection,
-    session_id: &str,
-    scope: &[RollbackExchange],
-) -> Result<String> {
-    let session: Option<String> = connection.query_row(
-        "SELECT json_array(id, workspace_path, name, session_type, provider, provider_thread_id, parent_id,
-                (SELECT json_array(state, source_turn_id, provider_session_id, provider_checkpoint_id, error)
-                 FROM fork WHERE session_id = ?1),
-                task, settings, deleted, created_at_ms, updated_at_ms,
-                question_revision, provider_resume_json, auto_compaction_attempt_turn_id,
-                (SELECT json_group_array(json_array(id, state, history_disposition, retracted_at_ms,
-                                                    baseline_checkpoint_id, closing_checkpoint_id)
-                                         ORDER BY id)
-                 FROM exchange WHERE session_id = ?1),
-                (SELECT json_group_array(json_array(turn.id, turn.state, turn.provider_boundary_id)
-                                         ORDER BY turn.id)
-                 FROM exchange JOIN turn ON turn.exchange_id = exchange.id
-                 WHERE exchange.session_id = ?1 AND exchange.history_disposition = 0),
-                (SELECT json_group_array(json_array(id, state, started_at_ms, completed_at_ms)
-                                         ORDER BY id)
-                 FROM compaction WHERE session_id = ?1))
-         FROM session WHERE id = ?1 AND deleted = 0",
-        [session_id], |row| row.get(0),
-    ).optional()?;
-    Ok(crate::codec::to_string(&(
-        session.context("rollback session is unavailable")?,
-        scope,
-    ))?)
 }
 
 fn retire_pending_work(

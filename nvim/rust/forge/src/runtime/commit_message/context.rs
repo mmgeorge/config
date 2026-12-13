@@ -3,14 +3,14 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use forge_diff::engine::{DiffEngine, DiffRequest};
-use forge_diff::source::{Representation, SourcePair, SourceVersion};
-use forge_diff::syntax::SourceAnalysis;
-use forge_diff::workers::WorkPriority;
 use forge_git::content::{ContentRequest, ContentResult, ContentSource, WorktreeConversion};
 use forge_git::repository::RepositoryState;
 use forge_git::snapshot::{ChangeKind, PathState};
 use forge_git::store::RepositoryStore;
 use forge_harness::provider::TextGeneration;
+use forge_syntax::source::{Representation, SourcePair, SourceVersion};
+use forge_syntax::syntax::SourceAnalysis;
+use forge_syntax::workers::WorkPriority;
 
 use super::excerpt::ChangedFile;
 use super::{Comparison, GenerationRequest, excerpt};
@@ -32,7 +32,7 @@ pub async fn collect(
     request: &GenerationRequest,
 ) -> Result<CommitContext> {
     let background =
-        forge_harness::background::BackgroundContext::read(store, &request.workspace).await?;
+        forge_harness::generation::BackgroundContext::read(store, &request.workspace).await?;
     let repository = store
         .open(PathBuf::from(&request.workspace))
         .await?
@@ -309,7 +309,7 @@ pub async fn collect(
 /// Frames the current changes with the comparison point and recent history the model may borrow
 /// style from.
 fn background_comparison_prompt(
-    background: &forge_harness::background::BackgroundContext,
+    background: &forge_harness::generation::BackgroundContext,
     diff: &str,
 ) -> String {
     format!(

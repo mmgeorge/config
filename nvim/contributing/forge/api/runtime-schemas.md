@@ -137,7 +137,7 @@ pub struct ActiveElicitation {
 
 ## PlanChoice
 
-Source: [broker/observation.rs](../../../rust/forge/crates/forge-harness/src/broker/observation.rs).
+Source: [broker/observation/saved.rs](../../../rust/forge/crates/forge-harness/src/broker/observation/saved.rs).
 
 ```rust
 #[derive(Serialize)]
@@ -155,7 +155,7 @@ struct PlanChoice {
 
 ## ActiveWait
 
-Source: [exchange/node.rs](../../../rust/forge/crates/forge-harness/src/exchange/node.rs).
+Source: [node.rs](../../../rust/forge/crates/forge-exchange/src/node.rs).
 
 ```rust
 /// Tracks transient waiting chrome without adding it to durable history.
@@ -392,7 +392,7 @@ pub enum SessionPhase {
 
 ## InputTimeout
 
-Source: [session/timeout.rs](../../../rust/forge/crates/forge-harness/src/session/timeout.rs).
+Source: [timeout.rs](../../../rust/forge/crates/forge-protocol/src/timeout.rs).
 
 ```rust
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -408,7 +408,7 @@ pub struct InputTimeout {
 
 ## TimeoutUnit
 
-Source: [session/timeout.rs](../../../rust/forge/crates/forge-harness/src/session/timeout.rs).
+Source: [timeout.rs](../../../rust/forge/crates/forge-protocol/src/timeout.rs).
 
 ```rust
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -444,7 +444,7 @@ pub struct AskModel {
 
 ## InputIntent
 
-Source: [input.rs](../../../rust/forge/crates/forge-harness/src/input.rs).
+Source: [input.rs](../../../rust/forge/crates/forge-exchange/src/input.rs).
 
 ```rust
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -458,7 +458,7 @@ pub enum InputIntent {
 
 ## InputRoute
 
-Source: [input.rs](../../../rust/forge/crates/forge-harness/src/input.rs).
+Source: [input.rs](../../../rust/forge/crates/forge-exchange/src/input.rs).
 
 ```rust
 /// Selects whether admission starts a queued turn or adds input to the active turn.
@@ -472,10 +472,10 @@ pub enum InputRoute {
 
 ## InputDelivery
 
-Source: [input.rs](../../../rust/forge/crates/forge-harness/src/input.rs).
+Source: [input.rs](../../../rust/forge/crates/forge-exchange/src/input.rs).
 
 ```rust
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputDelivery {
     #[default]
@@ -488,7 +488,7 @@ pub enum InputDelivery {
 
 ## InputPurpose
 
-Source: [input.rs](../../../rust/forge/crates/forge-harness/src/input.rs).
+Source: [input.rs](../../../rust/forge/crates/forge-exchange/src/input.rs).
 
 ```rust
 /// Keeps user input independent of task selection and fences generated task input by revision.
@@ -497,10 +497,53 @@ Source: [input.rs](../../../rust/forge/crates/forge-harness/src/input.rs).
 pub enum InputPurpose {
     #[default]
     User,
+    /// Run compaction at this entry's position in the live input queue.
+    Compact,
+    /// Deliver a collected result only to the exchange that requested its run.
+    CheckResult {
+        exchange_id: String,
+        run_id: String,
+    },
+    /// Resume the assigning exchange with child reports already in its recipient inbox.
+    ChildResults {
+        exchange_id: String,
+    },
+    /// Preserve the exact legacy planning/exchange question selected by the caller.
+    Clarification {
+        target: InputSubmissionTarget,
+    },
+    Question {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_revision: Option<u64>,
+        question_id: QuestionId,
+        task_id: Option<String>,
+        message_kind: QuestionMessageKind,
+        reply: forge_provider_api::QuestionReply,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        additional_replies: Vec<forge_provider_api::QuestionReply>,
+    },
+    /// Keep taskless continuation tied to the immutable exchange selected before admission.
+    #[serde(
+        rename = "workflow_continuation",
+        alias = "explicit_question_continuation"
+    )]
+    ExplicitQuestionContinuation {
+        exchange: ExchangeContinuationSelection,
+    },
+    QuestionContinuation {
+        exchange_id: String,
+    },
+    /// Notify only the captured invocation. The actual entry stays on the task.
+    #[serde(skip)]
+    TaskNotice {
+        revision: crate::task::TaskRevision,
+    },
     TaskEntry {
         revision: crate::task::TaskRevision,
         id: crate::task::TaskInputId,
-        start: crate::exchange::TaskStart,
+        /// Announce the task only on its first entry; a resumed entry continues the same task.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<crate::task::TaskStart>,
     },
     TaskContinuation {
         revision: crate::task::TaskRevision,
@@ -513,29 +556,34 @@ pub enum InputPurpose {
 
 ## InputMessage
 
-Source: [input.rs](../../../rust/forge/crates/forge-harness/src/input.rs).
+[InputMessage](../../../rust/forge/crates/forge-exchange/src/input/message.rs) serializes as the following record. Decoding validates the delivery, route, reservation and receipt together. The pending queue stores the authored prompt ID separately from the message and provider input.
 
 ```rust
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct InputMessage {
-    pub id: String,
+/// Decode the transport representation before validating its delivery combinations.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct InputRecord {
+    id: String,
     #[serde(default)]
-    pub revision: u64,
-    pub text: String,
+    revision: u64,
+    text: String,
     #[serde(default)]
-    pub purpose: InputPurpose,
+    purpose: InputPurpose,
     #[serde(default)]
-    pub attachments: Vec<Value>,
-    pub config: Option<Value>,
+    attachments: Vec<Value>,
+    config: Option<Value>,
     #[serde(default)]
-    pub intent: InputIntent,
+    intent: InputIntent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authored: Option<super::PromptDraft>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn: Option<Box<forge_provider_api::forge::TurnInput>>,
     #[serde(default)]
-    pub delivery: InputDelivery,
-    #[serde(default)]
-    pub route: Option<InputRoute>,
-    pub reservation: Option<String>,
-    pub submission_id: Option<String>,
-    pub error: Option<String>,
+    delivery: InputDelivery,
+    route: Option<InputRoute>,
+    reservation: Option<String>,
+    submission_id: Option<String>,
+    error: Option<String>,
 }
 ```
 
@@ -650,7 +698,7 @@ pub struct InputSnapshot {
 
 ## PromptDraft
 
-Source: [attachment.rs](../../../rust/forge/crates/forge-harness/src/attachment.rs).
+Source: [attachment.rs](../../../rust/forge/crates/forge-exchange/src/input/attachment.rs).
 
 ```rust
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -666,7 +714,7 @@ pub struct PromptDraft {
 
 ## AttachmentSelection
 
-Source: [attachment.rs](../../../rust/forge/crates/forge-harness/src/attachment.rs).
+Source: [attachment.rs](../../../rust/forge/crates/forge-exchange/src/input/attachment.rs).
 
 ```rust
 /// The ordered file path selected in the editor.
@@ -1177,7 +1225,7 @@ pub enum ApprovalResolution {
 
 ## CheckRunRequest
 
-Source: [checks/selection.rs](../../../rust/forge/crates/forge-harness/src/checks/selection.rs).
+Source: [forge-checks/selection.rs](../../../rust/forge/crates/forge-checks/src/selection.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
@@ -1194,7 +1242,7 @@ pub struct CheckRunRequest {
 
 ## CheckNames
 
-Source: [checks/selection.rs](../../../rust/forge/crates/forge-harness/src/checks/selection.rs).
+Source: [forge-checks/selection.rs](../../../rust/forge/crates/forge-checks/src/selection.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
@@ -1207,7 +1255,7 @@ pub enum CheckNames {
 
 ## CheckSelection
 
-Source: [checks/selection.rs](../../../rust/forge/crates/forge-harness/src/checks/selection.rs).
+Source: [forge-checks/selection.rs](../../../rust/forge/crates/forge-checks/src/selection.rs).
 
 ```rust
 #[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -1233,7 +1281,7 @@ pub enum CheckSelection {
 
 ## CheckScope
 
-Source: [checks/config.rs](../../../rust/forge/crates/forge-harness/src/checks/config.rs).
+Source: [forge-checks/config.rs](../../../rust/forge/crates/forge-checks/src/config.rs).
 
 ```rust
 #[derive(Clone, Copy, Debug, Default, Eq, JsonSchema, PartialEq, Serialize)]
@@ -1249,13 +1297,13 @@ pub enum CheckScope {
 
 ## CheckOverrides
 
-Source: [checks/tools.rs](../../../rust/forge/crates/forge-harness/src/checks/tools.rs).
+Source: [forge-checks/config.rs](../../../rust/forge/crates/forge-checks/src/config.rs).
 
 ```rust
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 /// Retains user-selected check states independently of the project configuration.
-pub(crate) struct CheckOverrides {
+pub struct CheckOverrides {
     #[serde(default)]
     pub enabled: BTreeMap<String, bool>,
     #[serde(default)]
@@ -1268,7 +1316,7 @@ pub(crate) struct CheckOverrides {
 
 ## CheckState
 
-Source: [checks/model.rs](../../../rust/forge/crates/forge-harness/src/checks/model.rs).
+Source: [forge-checks/config.rs](../../../rust/forge/crates/forge-checks/src/config.rs).
 
 ```rust
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1291,7 +1339,7 @@ pub enum CheckState {
 
 ## CommandCheck
 
-Source: [checks/model.rs](../../../rust/forge/crates/forge-harness/src/checks/model.rs).
+Source: [checks/model.rs](../../../rust/forge/crates/forge-exchange/src/checks/model.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1322,16 +1370,16 @@ pub struct CommandCheck<CommandContext = Option<CheckCommand>> {
     pub preview: String,
     /// Validated structured outcome of the adapter's category contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<super::adapter::AdapterResult>,
+    pub result: Option<forge_checks::adapter_result::AdapterResult>,
     /// Accepted live progress from the adapter's category contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adapter_progress: Option<super::adapter::AdapterProgress>,
+    pub adapter_progress: Option<forge_checks::adapter_result::AdapterProgress>,
 }
 ```
 
 ## CheckRun
 
-Source: [checks/model.rs](../../../rust/forge/crates/forge-harness/src/checks/model.rs).
+Source: [checks/model.rs](../../../rust/forge/crates/forge-exchange/src/checks/model.rs).
 
 ```rust
 /// Retains a Harness-owned gate without creating a provider exchange.
@@ -1345,7 +1393,7 @@ pub struct CheckRun<RunContext = Option<CheckRunContext>, CommandContext = Optio
     pub context: RunContext,
     #[serde(default)]
     pub lifecycle: Vec<CheckEvent>,
-    pub shell: crate::session::CheckShell,
+    pub shell: forge_checks::CheckShell,
     pub executable: Option<PathBuf>,
     pub workspace: String,
     pub environment_digest: String,
@@ -1353,7 +1401,7 @@ pub struct CheckRun<RunContext = Option<CheckRunContext>, CommandContext = Optio
     pub completed_at_ms: Option<i64>,
     #[serde(default)]
     /// Inputs of the cancelled attempt, used to prevent an automatic retry of unchanged work.
-    pub cancelled_inputs: Option<crate::checkpoint::CheckpointRecord>,
+    pub cancelled_inputs: Option<forge_checkpoint::CheckpointRecord>,
     #[serde(default)]
     /// Interrupted run that prevents automatic execution of unchanged inputs.
     pub cancelled_run_id: Option<String>,
@@ -1411,7 +1459,7 @@ invalidate that same run. Every retry captures a new input in a new check run.
 
 ## SubmissionWarnings
 
-Source: [checks/planned/submission.rs](../../../rust/forge/crates/forge-harness/src/checks/planned/submission.rs).
+Source: [forge-plan/submission.rs](../../../rust/forge/crates/forge-plan/src/submission.rs).
 
 `DeclarationDesign.submission_warnings` is an optional advisory record. When
 present, it requires `document_version`, `plan_inputs`, `source_snapshot`,
@@ -1430,7 +1478,7 @@ schema version 19; it is also present in the newer versions described above.
 
 ## CheckCommand
 
-`CheckPurpose` is defined in `checks/model.rs` and belongs to each admitted
+`CheckPurpose` is defined in `forge-checks/src/config.rs` and belongs to each admitted
 command. Definitions have no purpose field. Internal custom-runner records
 require `CheckOperation.prepare`; authored configuration retains its optional
 `action.prepare` flag, defaulting to false. Admission derives custom-command
@@ -1438,7 +1486,7 @@ purpose from that flag and adapter-command purpose from the selected operation.
 Current-version records with the removed definition field or a missing internal
 preparation flag are rejected.
 
-Source: [checks/model.rs](../../../rust/forge/crates/forge-harness/src/checks/model.rs).
+Source: [checks/model.rs](../../../rust/forge/crates/forge-exchange/src/checks/model.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1473,7 +1521,7 @@ pub struct CheckCommand {
 
 ## CheckRunContext
 
-Source: [checks/model.rs](../../../rust/forge/crates/forge-harness/src/checks/model.rs).
+Source: [checks/model.rs](../../../rust/forge/crates/forge-exchange/src/checks/model.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1488,7 +1536,7 @@ pub struct CheckRunContext {
     pub snapshot: super::ConfigSnapshot,
     pub overrides: BTreeMap<String, bool>,
     /// Task settings captured before reviewer exclusions are applied.
-    pub(crate) task_overrides: super::CheckOverrides,
+    pub task_overrides: super::CheckOverrides,
     /// Complete task-relative path changes used to evaluate all check triggers.
     pub changed_files: Vec<String>,
 }
@@ -1501,7 +1549,7 @@ across history restoration without adding them to project configuration.
 
 ## CheckEvent
 
-Source: [checks/model.rs](../../../rust/forge/crates/forge-harness/src/checks/model.rs).
+Source: [checks/model.rs](../../../rust/forge/crates/forge-exchange/src/checks/model.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1517,7 +1565,7 @@ pub struct CheckEvent {
 
 ## CheckEventKind
 
-Source: [checks/model.rs](../../../rust/forge/crates/forge-harness/src/checks/model.rs).
+Source: [checks/model.rs](../../../rust/forge/crates/forge-exchange/src/checks/model.rs).
 
 ```rust
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -1539,7 +1587,7 @@ pub enum CheckEventKind {
 
 ## TraceStatus
 
-Source: [trace/mod.rs](../../../rust/forge/crates/forge-harness/src/trace/mod.rs).
+Source: [store.rs](../../../rust/forge/crates/forge-trace/src/store.rs).
 
 ```rust
 #[derive(Clone, Debug, Serialize)]
@@ -1679,7 +1727,7 @@ pub struct PlanReview {
 
 ## PlanQuestionResponse
 
-Source: [plan/mod.rs](../../../rust/forge/crates/forge-harness/src/plan/mod.rs).
+Source: [forge-plan/src/question.rs](../../../rust/forge/crates/forge-plan/src/question.rs).
 
 ```rust
 /// Defines one committed response to a planning question.
@@ -1699,7 +1747,7 @@ pub enum PlanQuestionResponse {
 
 ## DesignTestSelection
 
-Source: [plan/design_tests.rs](../../../rust/forge/crates/forge-harness/src/plan/design_tests.rs).
+Source: [forge-plan/src/design/test_selection.rs](../../../rust/forge/crates/forge-plan/src/design/test_selection.rs).
 
 ```rust
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -1785,7 +1833,7 @@ The opening result includes all collapsed local history. Sync catches up from th
 
 ## OutputDelivery
 
-Source: [buffer/output.rs](../../../rust/forge/crates/forge-harness/src/buffer/output.rs).
+Source: [forge-session-view/src/output.rs](../../../rust/forge/crates/forge-session-view/src/output.rs).
 
 ```rust
 #[derive(Serialize)]

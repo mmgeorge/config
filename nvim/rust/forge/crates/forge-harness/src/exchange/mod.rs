@@ -1,14 +1,10 @@
-mod active;
 mod active_command;
 mod activity;
 pub use activity::{ActivityPhase, ActivitySnapshot};
 pub(crate) mod agent_command;
-mod change;
-mod change_result;
 pub(crate) mod command;
 mod compaction;
 mod configuration;
-mod content;
 mod deliverable;
 mod failure;
 #[cfg(test)]
@@ -18,13 +14,9 @@ mod foreground_publication;
 mod input_command;
 mod input_delivery;
 pub(crate) mod input_target;
-mod message;
-mod observation;
 mod observation_recovery;
-mod tool;
-mod turn;
-pub(crate) use observation::{ExchangeChange, ExchangeEdit, MessageChange, NativeInputChange, ToolEdit};
-pub(crate) use record::MessageAddress;
+pub(crate) use forge_exchange::MessageAddress;
+pub(crate) use forge_exchange::{ExchangeChange, ExchangeEdit, MessageChange, ToolEdit};
 pub(crate) mod provider_lifecycle;
 #[cfg(test)]
 pub(crate) use input_delivery::SteeringDeliveryOffer;
@@ -38,12 +30,10 @@ mod transition;
 pub(crate) use services::OwnerServices;
 mod driver;
 pub(crate) mod journal;
-mod lifecycle;
 mod live_effect_queue;
 pub(crate) mod metrics;
 mod native_command;
-mod node;
-mod opening;
+use forge_exchange::node;
 mod owner;
 mod plan_question;
 pub(crate) mod publication;
@@ -69,53 +59,51 @@ pub(crate) use reconnect::{ReconnectConfirmation, ReconnectError, ReconnectSnaps
 mod settings;
 mod shutdown;
 pub(crate) use driver::ProviderObservationError;
+pub(crate) use forge_exchange::ConversationSection;
 pub(crate) use owner::ExchangeOwner;
-mod history;
-pub(crate) use history::ConversationSection;
 mod record;
-mod source_sequence;
+use forge_exchange::source_sequence;
+pub(crate) use record::ExchangeObservation;
 pub use source_sequence::SourceSequence;
-mod interval_coverage;
-mod thought;
-pub(crate) mod tool_duration;
 
-pub use change::ProviderChangeIndex;
-pub(crate) use change::{ProviderDiffBuilder, change_paths};
-pub(crate) use change_result::{CheckpointComparison, ExchangeChangeResult};
-pub(crate) use lifecycle::{ExchangeClock, ExchangePhase, ExchangeQuestion, ToolClock};
-pub use metrics::ExchangeMetrics;
-pub(crate) use metrics::UserWait;
-pub(crate) use metrics::{
-    ThreadUsageBaseline, ToolTiming, UsageBreakdown, UsageCompletion, UsageMutation,
-    WaitBlockerState,
+#[cfg(test)]
+pub(crate) use forge_exchange::CompactionPredecessor;
+pub(crate) use forge_exchange::RunningTurn;
+pub use forge_exchange::change::ProviderChangeIndex;
+pub(crate) use forge_exchange::change::ProviderDiffBuilder;
+pub(crate) use forge_exchange::lifecycle::{
+    ExchangeClock, ExchangePhase, ExchangeQuestion, ToolClock,
 };
-pub(crate) use node::PlanSubmissionNodes;
-pub use node::{
-    ActiveWait, ArtifactChange, DeclarationRevision, ExchangeInput, ExchangeNode, InputConsumption,
-    InputIntent, PlanCommentResolution, QuestionInput, VerificationResult,
-};
-pub use opening::{ExchangeOpening, TaskStart};
-pub(crate) use active::RunningTurn;
-pub(crate) use record::tool_event;
-pub(crate) use record::{
+pub use forge_exchange::metrics::ExchangeMetrics;
+pub use forge_exchange::task::{ExchangeOpening, TaskStart};
+pub(crate) use forge_exchange::tool_event;
+pub(crate) use forge_exchange::{
     AcceptedInputSourceEdit, ApprovalObservationEdit, ChildSettlementProjection,
     CommittedBackgroundTool, CommittedInputPlacement, MessageAppend, MessageUpdate,
     NativeInputHistoryEdit, NativeInputSourceEdit, NativeTurnStart, PreparedInput, ProjectedInput,
     TerminalCompactionPolicy, TerminalTurn, ToolLifecycleUpdate, ToolMetadataUpdate,
     ToolOutputAppend, ToolOutputReplacement,
 };
-pub(crate) use record::{CompactionPredecessor, ExchangeActivity, ExchangeResumePredecessor};
-pub use record::{
+pub(crate) use forge_exchange::{CheckpointComparison, ExchangeChangeResult};
+pub(crate) use forge_exchange::{CheckpointSettlement, HostFileChangeEdit, StopSettlement};
+pub(crate) use forge_exchange::{
+    CommentaryView, EntryPart, ExchangeContentView, ThoughtCall, ThoughtGroup,
+};
+pub use forge_exchange::{
     Exchange, ExchangeCollection, ExchangeComment, ExchangeOutcome, ExchangeState,
     HistoryDisposition,
 };
-pub(crate) use record::{CheckpointSettlement, HostFileChangeEdit, MessagePredecessor, StopSettlement};
-pub(crate) use thought::{
-    CommentaryView, EntryPart, ExchangeContentView, ThoughtCall, ThoughtGroup,
+pub(crate) use forge_exchange::{ExchangeActivity, ExchangeResumePredecessor};
+pub(crate) use metrics::{ThreadUsageBaseline, ToolTiming, UsageMutation, WaitBlockerState};
+pub(crate) use node::PlanSubmissionNodes;
+pub use node::{
+    ActiveWait, ArtifactChange, DeclarationRevision, ExchangeInput, ExchangeNode, InputConsumption,
+    InputIntent, PlanCommentResolution, QuestionInput, VerificationResult,
 };
 
 pub use crate::turn::ToolCall;
 
-pub(crate) use content::ToolUndo;
-pub use content::{Commentary, CommentarySource, CommentaryTools, ExchangeEntry, ToolCounter};
+pub use forge_exchange::{
+    Commentary, CommentarySource, CommentaryTools, ExchangeEntry, ToolCounter,
+};
 pub(crate) mod core_log;

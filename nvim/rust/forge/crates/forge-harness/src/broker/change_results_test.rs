@@ -152,7 +152,7 @@ async fn captured_workspace_result_survives_formatting_external_edits_and_reopen
             &request,
             data.path().to_owned(),
             broker.diff.clone(),
-            forge_diff::syntax::SourceAnalysis::new(broker.diff.analysis_pool()),
+            forge_syntax::syntax::SourceAnalysis::new(broker.diff.analysis_pool()),
             broker.repositories.clone(),
         )
         .await

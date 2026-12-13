@@ -1,5 +1,7 @@
 use super::super::{HarnessBroker, SessionController};
 use super::bootstrap::{initialize, service};
+use crate::exchange::command::ExchangeContinuationAuthority as _;
+use crate::plan::WorkspaceDesign;
 use crate::storage::SqliteStore;
 use anyhow::{Context, Result};
 use forge_protocol::message::Request;
@@ -758,7 +760,9 @@ async fn plan_acceptance_case(cancel: bool, scan: bool) -> Result<()> {
             anyhow::bail!("expected implementation");
         };
         std::fs::write(
-            files.report_directory(&session_id, &execution.record.id).join("implementation.md"),
+            files
+                .report_directory(&session_id, &execution.record.id)
+                .join("implementation.md"),
             "Added the owner",
         )?;
         let Command::Task(TaskCommand::ExecutePlan(original)) = &repeated_command.command else {
@@ -940,6 +944,7 @@ async fn plan_acceptance_case(cancel: bool, scan: bool) -> Result<()> {
             .implementation_report
             .as_ref()
             .context("the completed execution has no saved report reference")?;
+        use crate::plan::implementation_report::ReportStore;
         let report = crate::plan::implementation_report::ImplementationReport::load(
             &store.objects,
             reference,
@@ -2042,7 +2047,10 @@ async fn task_creation_completes_at_dispatch_and_replay_preserves_replacement_ca
                 (CommandOutcome::Task(TaskCommandOutcome::Started { task, input, .. }), None) => {
                     (task, input)
                 }
-                (CommandOutcome::Task(TaskCommandOutcome::Scheduled { task, input }), Some(running)) => {
+                (
+                    CommandOutcome::Task(TaskCommandOutcome::Scheduled { task, input }),
+                    Some(running),
+                ) => {
                     script
                         .dispatch(&session_id, MockResponseCommand::Release { id: running })
                         .await?;
@@ -2270,7 +2278,10 @@ async fn task_pause_completes_at_local_commit_and_replay_preserves_fifo() -> Res
         InputSubmission, TaskCommand, TaskCommandOutcome, TaskSelection,
     };
     let root = tempfile::tempdir()?;
-    let broker = HarnessBroker::initialize(initialize(&root, "mock"))?;
+    let broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        initialize(&root, "mock"),
+    )?;
     let controller = SessionController::new(broker).await?;
     let task = controller
         .task_controller
@@ -2532,10 +2543,13 @@ impl StoppedGoalFixture {
         crate::checks::configure_fixture(root.path());
         let (accepted_sender, accepted) = tokio::sync::mpsc::unbounded_channel();
         let (unsent_sender, unsent) = tokio::sync::mpsc::unbounded_channel();
-        let descriptor = forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().unwrap(),
-        )
-        .unwrap();
+        let descriptor = forge_provider_fixtures::catalog()
+            .descriptor(
+                &forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .unwrap(),
+            )
+            .unwrap();
         let native = crate::provider::test_support::EventFixtureProvider::new(
             descriptor,
             move |request, _sink, start, mut cancelled| {
@@ -2585,7 +2599,10 @@ impl StoppedGoalFixture {
             "id":"fixture-model", "reasoning":["low","medium","high"],
             "context_window":[], "vision":false, "is_default":true,
         }))?]);
-        let mut broker = HarnessBroker::initialize(initialize(&root, "mock"))?;
+        let mut broker = HarnessBroker::initialize(
+            forge_provider_fixtures::catalog(),
+            initialize(&root, "mock"),
+        )?;
         let provider = crate::provider::test_support::host_fixture_provider(
             &broker.data_root,
             broker.permission_coordinator(),
@@ -2596,7 +2613,7 @@ impl StoppedGoalFixture {
         let controller = SessionController::new(broker).await?;
         controller
             .trace
-            .configure_default(crate::trace::LogLevel::Trace)?;
+            .configure_default(forge_trace::LogLevel::Trace)?;
         let mut store = SqliteStore::open(&controller.data_root)?;
         controller.task_controller.change(
             &mut store,

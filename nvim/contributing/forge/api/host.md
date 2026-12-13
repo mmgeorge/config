@@ -22,21 +22,21 @@ The first frame on a new connection must be this request. The decoder rejects un
 
 | Field | Type and default | Meaning |
 | --- | --- | --- |
-| `protocol_version` | Required unsigned 32-bit integer | Must equal `29`. |
+| `protocol_version` | Required unsigned 32-bit integer | Must equal the [wire version](../../../forge/protocol-version.txt) embedded when the host was built. |
 | `recovery_directory` | Optional path string, omitted/null means unconfigured | Directory for GitHub mutation recovery records. |
 | `status_ignored_directory` | Optional path string, omitted/null means unconfigured | Directory for persisted Status ignore state. |
 | `git_config_cache_path` | Optional absolute path string, omitted/null disables this initialization step | Git configuration-location cache file. A relative path fails validation. |
 
 Success returns `protocol_version`. When a Git cache path is supplied, `git_config_cache` also reports its initialization `state`. A cache failure returns `state: "error"` and `warning` without failing the handshake. Invalid recovery or ignore configuration returns `invalid_request`. A version mismatch returns `protocol_mismatch` with `data.expected_version`, and the host closes instead of admitting feature work. No progress events accompany the handshake. Wait for its response before sending other requests. Reconnecting starts a new handshake and does not recover unknown mutation outcomes by itself.
 
-The minimal exchange:
+For example, an editor and host using version 77 exchange these frames.
 
 ```json
-{"id":1,"method":"host.initialize","params":{"protocol_version":29}}
+{"id":1,"method":"host.initialize","params":{"protocol_version":77}}
 ```
 
 ```json
-{"id":1,"result":{"protocol_version":29}}
+{"id":1,"result":{"protocol_version":77}}
 ```
 
 ## `host.shutdown`

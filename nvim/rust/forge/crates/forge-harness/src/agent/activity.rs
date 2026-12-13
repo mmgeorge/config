@@ -79,7 +79,7 @@ impl AgentActivity {
         validate_limit(limit)?;
         let legacy_owner = exchange.session_id == agent.session_id && exchange.agent_id == agent.id;
         let child_owner = exchange.session_id == agent.id
-            && exchange.agent_id == crate::session::HarnessSession::primary_agent_id(&agent.id);
+            && exchange.agent_id == forge_thread_identity::primary_agent_id(&agent.id);
         ensure!(
             (legacy_owner || child_owner)
                 && task.session_id == agent.session_id

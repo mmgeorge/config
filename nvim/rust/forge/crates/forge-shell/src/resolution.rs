@@ -58,26 +58,7 @@ pub async fn validate_command_resolution(
     shell: CommandShell,
     working_directory: &Path,
 ) -> Result<(), ResolutionFailure> {
-    let normalized = normalize_command_in(command, shell);
-    if let Some(failure) = normalized.failure {
-        return Err(failure.into());
-    }
-    let mut names = BTreeSet::new();
-    for invocation in normalized.invocation_list {
-        if invocation.shell != CommandShell::PowerShell {
-            continue;
-        }
-        let tokens = shell_token_list(&invocation.source, invocation.shell)
-            .map_err(|error| CommandAnalysisFailure::Incomplete(error.to_string()))?;
-        let mut tokens = tokens.into_iter();
-        let name = tokens
-            .next()
-            .filter(|name| name != "&")
-            .or_else(|| tokens.next());
-        if let Some(name) = name {
-            names.insert(name);
-        }
-    }
+    let names = discovery_names(command, shell)?;
     if names.is_empty() {
         return Ok(());
     }
@@ -102,7 +83,7 @@ pub async fn validate_command_resolution(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = crate::process::spawn_owned(probe)
+    let mut child = forge_process::process::spawn_owned(probe)
         .map_err(|error| unavailable(format!("PowerShell discovery launch failed: {error}")))?;
     let output = tokio::time::timeout(Duration::from_secs(5), async {
         let mut output = Vec::new();
@@ -124,7 +105,41 @@ pub async fn validate_command_resolution(
             "PowerShell command discovery exited unsuccessfully".into(),
         ));
     }
-    let missing: Vec<String> = serde_json::from_slice(&output.1)
+    resolution_result(&output.1)
+}
+
+/// Extract literal invocation names before consulting the interpreter.
+fn discovery_names(
+    command: &str,
+    shell: CommandShell,
+) -> Result<BTreeSet<String>, ResolutionFailure> {
+    let normalized = normalize_command_in(command, shell);
+    if let Some(failure) = normalized.failure {
+        return Err(failure.into());
+    }
+    let mut names = BTreeSet::new();
+    for invocation in normalized.invocation_list {
+        if invocation.shell != CommandShell::PowerShell {
+            continue;
+        }
+        let tokens = shell_token_list(&invocation.source, invocation.shell)
+            .map_err(|error| CommandAnalysisFailure::Incomplete(error.to_string()))?;
+        let mut tokens = tokens.into_iter();
+        let name = tokens
+            .next()
+            .filter(|name| name != "&")
+            .or_else(|| tokens.next());
+        if let Some(name) = name {
+            names.insert(name);
+        }
+    }
+    Ok(names)
+}
+
+/// An empty JSON list means every invocation resolved.
+fn resolution_result(output: &[u8]) -> Result<(), ResolutionFailure> {
+    let unavailable = ResolutionFailure::DiscoveryUnavailable;
+    let missing: Vec<String> = serde_json::from_slice(output)
         .map_err(|error| unavailable(format!("invalid PowerShell discovery response: {error}")))?;
     if missing.is_empty() {
         return Ok(());
@@ -138,7 +153,10 @@ fn powershell_executable() -> Option<PathBuf> {
     for program in ["pwsh", "powershell"] {
         for directory in std::env::split_paths(&search_path).filter(|path| path.is_absolute()) {
             let candidate = directory.join(program);
-            if let Some(executable) = candidate.to_str().and_then(crate::process::executable) {
+            if let Some(executable) = candidate
+                .to_str()
+                .and_then(forge_process::process::executable)
+            {
                 return Some(executable);
             }
         }
@@ -150,17 +168,25 @@ fn powershell_executable() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    /// Answer discovery with the relevant executable, alias and module exports.
+    fn resolve(command: &str) -> Result<(), ResolutionFailure> {
+        let names = discovery_names(command, CommandShell::PowerShell)?;
+        let missing: Vec<_> = names
+            .into_iter()
+            .filter(|name| {
+                !matches!(
+                    name.as_str(),
+                    "git" | "Write-Output" | "%" | r"Microsoft.PowerShell.Management\Get-Item"
+                )
+            })
+            .collect();
+        resolution_result(&serde_json::to_vec(&missing).unwrap())
+    }
+
     /// Reject unquoted Git placeholders without executing any pipeline stage.
-    #[tokio::test]
-    async fn rejects_unresolved_pipeline_commands() {
-        let workspace = tempfile::tempdir().unwrap();
-        let failure = validate_command_resolution(
-            "git log -n 25 --format=%h|%ad|%s --date=short",
-            CommandShell::PowerShell,
-            workspace.path(),
-        )
-        .await
-        .unwrap_err();
+    #[test]
+    fn rejects_unresolved_pipeline_commands() {
+        let failure = resolve("git log -n 25 --format=%h|%ad|%s --date=short").unwrap_err();
         assert_eq!(
             failure,
             CommandAnalysisFailure::UnresolvedCommands(vec!["%ad".into(), "%s".into()]).into()
@@ -168,15 +194,13 @@ mod tests {
     }
 
     /// Preserve literal format arguments and the built-in percent alias without executing them.
-    #[tokio::test]
-    async fn accepts_percent_alias_and_quoted_format_without_execution() {
-        let workspace = tempfile::tempdir().unwrap();
-        validate_command_resolution(
-            r"git log --format='%h|%ad|%s'; Write-Output 1 | % { Write-Output $_ }; Microsoft.PowerShell.Management\Get-Item .",
-            CommandShell::PowerShell,
-            workspace.path(),
-        )
-        .await
-        .unwrap();
+    #[test]
+    fn accepts_percent_alias_and_quoted_format_without_execution() {
+        let command = r"git log --format='%h|%ad|%s'; Write-Output 1 | % { Write-Output $_ }; Microsoft.PowerShell.Management\Get-Item .";
+        let names = discovery_names(command, CommandShell::PowerShell).unwrap();
+        assert!(names.contains("%"));
+        assert!(names.contains("git"));
+        assert!(names.contains(r"Microsoft.PowerShell.Management\Get-Item"));
+        resolve(command).unwrap();
     }
 }

@@ -8,13 +8,13 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use forge_diff::engine::DiffEngine;
-use forge_diff::syntax::SourceAnalysis;
 use forge_git::store::RepositoryStore;
 use forge_harness::{
-    background::CancellationToken,
+    generation::{CancellationToken, TextGenerationConfig},
     provider::TextGeneration,
-    service::{HarnessService, TextGenerationConfig},
 };
+use forge_harness_service::HarnessService;
+use forge_syntax::syntax::SourceAnalysis;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -208,6 +208,7 @@ impl GenerationService {
         });
         if let Some(generation) = request.generation.as_ref() {
             harness
+                .sessions
                 .prepare_generation(
                     generation,
                     &request.workspace,
@@ -261,6 +262,7 @@ impl GenerationService {
         }
         response.message = Some(
             harness
+                .sessions
                 .generate_text(
                     request
                         .generation
@@ -319,7 +321,12 @@ mod tests {
         let repositories = Arc::new(RepositoryStore::default());
         let diff = DiffEngine::new(CacheLimits::default(), 1);
         let syntax = SourceAnalysis::new(diff.analysis_pool());
-        let harness = HarnessService::new(repositories.clone(), diff.clone(), syntax.clone());
+        let harness = HarnessService::new(
+            forge_providers::catalog(),
+            repositories.clone(),
+            diff.clone(),
+            syntax.clone(),
+        );
         let service = GenerationService::new(repositories, diff, syntax)?;
         for id in 1..=2 {
             let params = json!({"operation":"generate","workspace":workspace,"comparison":"status",

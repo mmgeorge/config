@@ -14,6 +14,19 @@ use std::{
     },
 };
 
+/// Inspect an already open binding without waiting for an opening or retiring owner.
+pub(crate) fn ready_binding(bridge: &ProviderBridge, owner: &ThreadOwner) -> Option<BindingId> {
+    let sessions = bridge.sessions.try_lock().ok()?;
+    let session = sessions.get(owner)?;
+    session.ensure_resource_admission().ok()?;
+    let bound = session.initialized.get()?;
+    (bridge
+        .binding_source_status(&bound.binding.id, owner, None)
+        .ok()?
+        == NativeBindingStatus::Active)
+        .then(|| bound.binding.id.clone())
+}
+
 #[tokio::test]
 async fn missing_attachment_refuses_before_native_handoff_and_can_be_reprepared()
 -> anyhow::Result<()> {
@@ -162,7 +175,9 @@ impl BridgeFixtureProvider {
 
     fn descriptor(&self) -> forge_provider_api::ProviderDescriptor {
         forge_provider_api::ProviderDescriptor {
-            kind: forge_providers::registry::nonselectable_id().expect("fixture provider identity"),
+            kind: forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .expect("fixture provider identity"),
             label: "bridge fixture".into(),
             capability: Default::default(),
         }
@@ -622,11 +637,21 @@ async fn bridge(
     root: &std::path::Path,
     native: Arc<BridgeFixtureProvider>,
 ) -> Result<ProviderBridge, anyhow::Error> {
+    bridge_with_descriptor(root, native.descriptor(), native)
+}
+
+/// Construct the fixture with the identity of the provider whose policy it exercises.
+fn bridge_with_descriptor(
+    root: &std::path::Path,
+    descriptor: forge_provider_api::ProviderDescriptor,
+    native: Arc<BridgeFixtureProvider>,
+) -> Result<ProviderBridge, anyhow::Error> {
     crate::storage::layout::prepare(root)?;
     Ok(ProviderBridge::new(
-        forge_providers::registry::RegisteredProvider::new(native.descriptor(), native, None),
+        forge_provider_fixtures::catalog(),
+        forge_provider_api::registry::RegisteredProvider::new(descriptor, native, None),
         PermissionCoordinator::load(root.join("permissions.json"), root)?,
-        Arc::new(crate::trace::TraceStore::open(root)?),
+        Arc::new(crate::trace::open(root)?),
         root.to_owned(),
     ))
 }
@@ -709,13 +734,7 @@ async fn duplicate_binding_quarantine() -> anyhow::Result<()> {
             Ok::<_, ProviderError>(())
         });
         provider.thread_open(request).await?;
-        let original = provider
-            .ownership
-            .lock()
-            .unwrap()
-            .get(&binding)
-            .unwrap()
-            .clone();
+        let original = provider.binding_collection.registry(&binding)?;
         let original_scope =
             forge_provider_api::InvocationScope::new(first_owner.clone(), "original-exchange");
         original.lock().unwrap().prepare(original_scope.clone())?;
@@ -778,7 +797,7 @@ async fn duplicate_binding_quarantine() -> anyhow::Result<()> {
         ));
         assert!(Arc::ptr_eq(
             &original,
-            provider.ownership.lock().unwrap().get(&binding).unwrap()
+            &provider.binding_collection.registry(&binding)?
         ));
         assert_eq!(
             original.lock().unwrap().source_status(&first_owner, None)?,
@@ -894,18 +913,22 @@ async fn assert_native_rejection(rejection: ProviderError, unconsumed: bool) -> 
     let bridge = bridge(root.path(), native.clone()).await?;
     let store = super::super::submission::SubmissionStore::open(
         root.path(),
-        Arc::new(crate::trace::TraceStore::open(root.path())?),
+        Arc::new(crate::trace::open(root.path())?),
     )?;
     let mut request = provider_request(root.path());
     let owner = request.owner()?;
-    request.submission = Some(store.prepare(
-        &request,
-        forge_providers::registry::nonselectable_id().unwrap(),
-    )?);
+    request.submission = Some(
+        store.prepare(
+            &request,
+            forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
+        )?,
+    );
     let scope = admit_turn_start(
         root.path(),
         &request,
-        &bridge.descriptor.kind,
+        &bridge.descriptor().kind,
         "native-rejection",
     )?;
     let error = bridge.turn_start(request, scope.clone()).await.unwrap_err();
@@ -1020,17 +1043,21 @@ async fn accepted_turns_deliver_each_context_section_once_per_change() -> anyhow
     let bridge = bridge(root.path(), native.clone()).await?;
     let store = super::super::submission::SubmissionStore::open(
         root.path(),
-        Arc::new(crate::trace::TraceStore::open(root.path())?),
+        Arc::new(crate::trace::open(root.path())?),
     )?;
     let owner = provider_request(root.path()).owner()?;
     let start = async |exchange: &str, approval: crate::session::ApprovalMode| {
         let mut request = provider_request(root.path());
         request.approval_mode = approval;
-        request.submission = Some(store.prepare(
-            &request,
-            forge_providers::registry::nonselectable_id().unwrap(),
-        )?);
-        let scope = admit_turn_start(root.path(), &request, &bridge.descriptor.kind, exchange)?;
+        request.submission = Some(
+            store.prepare(
+                &request,
+                forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .unwrap(),
+            )?,
+        );
+        let scope = admit_turn_start(root.path(), &request, &bridge.descriptor().kind, exchange)?;
         bridge.turn_start(request, scope).await?;
         Ok::<_, anyhow::Error>(())
     };
@@ -1072,16 +1099,17 @@ async fn antigravity_primary_prompts_always_carry_standing_context() -> anyhow::
     let root = tempfile::tempdir()?;
     let native = BridgeFixtureProvider::new(false);
     native.accept_input.store(true, Ordering::Release);
-    let mut bridge = bridge(root.path(), native.clone()).await?;
-    bridge.descriptor.kind = forge_provider_api::ProviderId::new("antigravity")?;
+    let mut descriptor = native.descriptor();
+    descriptor.kind = forge_provider_api::ProviderId::new("antigravity")?;
+    let bridge = bridge_with_descriptor(root.path(), descriptor, native.clone())?;
     let store = super::super::submission::SubmissionStore::open(
         root.path(),
-        Arc::new(crate::trace::TraceStore::open(root.path())?),
+        Arc::new(crate::trace::open(root.path())?),
     )?;
     for exchange in ["first", "unchanged"] {
         let mut request = provider_request(root.path());
-        request.submission = Some(store.prepare(&request, bridge.descriptor.kind.clone())?);
-        let scope = admit_turn_start(root.path(), &request, &bridge.descriptor.kind, exchange)?;
+        request.submission = Some(store.prepare(&request, bridge.descriptor().kind.clone())?);
+        let scope = admit_turn_start(root.path(), &request, &bridge.descriptor().kind, exchange)?;
         bridge.turn_start(request, scope).await?;
     }
     {
@@ -1164,7 +1192,7 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> any
         &definitions,
         crate::provider::host_invocation::HostInvocationResources {
             provider_closed: bridge.closed.clone(),
-            provider_id: bridge.descriptor.kind.clone(),
+            provider_id: bridge.descriptor().kind.clone(),
             permissions: permissions.clone(),
             directories: None,
             endpoint: endpoint.clone(),
@@ -1278,8 +1306,10 @@ async fn provider_error_message_active_writer_conflict_releases_resume() -> anyh
             forge_provider_api::ProviderPhase::Preparation,
             forge_provider_api::FailureDisposition::Unchanged,
         );
-        *native.open_failure.lock().unwrap() =
-            Some(ProviderError::from_failure(failure, message.map(str::to_owned)));
+        *native.open_failure.lock().unwrap() = Some(ProviderError::from_failure(
+            failure,
+            message.map(str::to_owned),
+        ));
         native.accept_input.store(true, Ordering::Release);
         let bridge = bridge(root.path(), native.clone()).await?;
         let mut request = provider_request(root.path());
@@ -1354,18 +1384,14 @@ async fn shutdown_revokes_pending_open_before_waiting_for_admission() -> anyhow:
     let error = worker
         .await?
         .expect_err("shutdown must interrupt the held open");
-    assert!(
-        matches!(error, ProviderError::Failure { failure, .. }
-            if failure.kind() == ProviderFailureKind::Cancelled)
-    );
+    assert!(matches!(error, ProviderError::Failure { failure, .. }
+            if failure.kind() == ProviderFailureKind::Cancelled));
     let error = bridge
         .thread_open(provider_request(root.path()))
         .await
         .expect_err("closed admission must reject reopening");
-    assert!(
-        matches!(error, ProviderError::Failure { failure, .. }
-            if failure.kind() == ProviderFailureKind::BindingClosed)
-    );
+    assert!(matches!(error, ProviderError::Failure { failure, .. }
+            if failure.kind() == ProviderFailureKind::BindingClosed));
     Ok(())
 }
 
@@ -1403,9 +1429,12 @@ async fn one_session_long_native_wait_does_not_stall_other_sessions() -> anyhow:
     .expect("a configure in another session must not wait for the held open")?;
     assert!(matches!(configured, ConfigureReceipt::Deferred));
     let owner = session_request(root.path(), "turn-session").owner()?;
-    tokio::time::timeout(std::time::Duration::from_secs(5), bridge.session_events(owner))
-        .await
-        .expect("another session's operation must not queue behind a configure")?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        bridge.session_events(owner),
+    )
+    .await
+    .expect("another session's operation must not queue behind a configure")?;
 
     assert!(!held.is_finished());
     bridge.shutdown().await?;
@@ -1445,9 +1474,12 @@ async fn configure_admission_wait_ends_at_its_deadline() -> anyhow::Result<()> {
     );
     assert!(tokio::time::Instant::now() >= deadline);
     let owner = session_request(root.path(), "other-session").owner()?;
-    tokio::time::timeout(std::time::Duration::from_secs(5), bridge.session_events(owner))
-        .await
-        .expect("an expired configure must not keep another session waiting")?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        bridge.session_events(owner),
+    )
+    .await
+    .expect("an expired configure must not keep another session waiting")?;
 
     bridge.shutdown().await?;
     let _ = held.await?;
@@ -1484,10 +1516,8 @@ async fn shutdown_supersedes_a_provisional_open_failure_after_native_collection(
     let error = worker
         .await?
         .expect_err("shutdown must interrupt the held open");
-    assert!(
-        matches!(error, ProviderError::Failure { failure, .. }
-            if failure.kind() == ProviderFailureKind::Cancelled)
-    );
+    assert!(matches!(error, ProviderError::Failure { failure, .. }
+            if failure.kind() == ProviderFailureKind::Cancelled));
     assert_eq!(native.shutdown_calls.load(Ordering::Acquire), 1);
     Ok(())
 }
@@ -1520,10 +1550,8 @@ async fn shutdown_settles_an_uncertain_open_after_native_collection() -> anyhow:
     let error = worker
         .await?
         .expect_err("shutdown must interrupt the held open");
-    assert!(
-        matches!(error, ProviderError::Failure { failure, .. }
-            if failure.kind() == ProviderFailureKind::Cancelled)
-    );
+    assert!(matches!(error, ProviderError::Failure { failure, .. }
+            if failure.kind() == ProviderFailureKind::Cancelled));
     if let Err(error) = bridge.shutdown().await {
         panic!("a retried shutdown reported the collected open again: {error}");
     }
@@ -1601,7 +1629,7 @@ async fn restart_after_forced_stop_with_a_streamed_event(
     let provider = Arc::new(bridge(root, native.clone()).await?);
     let registry = crate::provider::session_execution::SessionExecutionRegistry::new(
         provider.clone(),
-        Arc::new(crate::trace::TraceStore::open(root)?),
+        Arc::new(crate::trace::open(root)?),
     );
     let request = provider_request(root);
     let owner = request.owner()?;

@@ -1,6 +1,6 @@
 //! Immutable source evidence for saved multi-file diffs, independent of source acquisition.
 
-use crate::source::SourcePair;
+use forge_syntax::source::SourcePair;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]

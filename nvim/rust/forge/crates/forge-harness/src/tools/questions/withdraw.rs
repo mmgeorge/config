@@ -1,34 +1,5 @@
-use crate::tools::ControlToolDefinition;
 use crate::tools::error::ToolContext;
-use crate::tools::schema::strict_object_input_schema;
-use crate::tools::schema::string_schema;
-use serde_json::Value;
-use serde_json::json;
-
-pub(super) const NAME: &str = "question_withdraw";
-
-/// Describe the question_withdraw tool and its accepted inputs.
-pub(super) fn definition() -> ControlToolDefinition {
-    ControlToolDefinition {
-        name: NAME,
-        description: "Withdraw currently pending Harness questions only when no material user decision remains. Never \
-                call this while continuing a planning-feedback turn because Harness already resolved that \
-                question set.",
-        input_schema: question_withdraw_input_schema(),
-    }
-}
-
-/// Build the pending-question withdrawal input schema.
-pub fn question_withdraw_input_schema() -> Value {
-    strict_object_input_schema(
-        vec![
-            ("question_id", string_schema()),
-            ("revision", json!({"type":"integer","minimum":1})),
-            ("reason", string_schema()),
-        ],
-        &["question_id", "revision", "reason"],
-    )
-}
+pub(super) use forge_tools::questions::WITHDRAW as NAME;
 
 /// Withdraw a pending question under its recorded revision.
 pub(super) async fn execute(

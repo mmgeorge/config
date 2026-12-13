@@ -1,19 +1,5 @@
-use crate::tools::ControlToolDefinition;
 use crate::tools::error::ToolContext;
-use crate::tools::schema::strict_object_input_schema;
-
-pub(super) const NAME: &str = "check_definition_list";
-
-/// Describe the check_definition_list tool and its accepted inputs.
-pub(super) fn definition() -> ControlToolDefinition {
-    ControlToolDefinition {
-        name: NAME,
-        description: "List saved checks, their categories, and the operations and selectors each supports. \
-                Does not run commands or list test cases. Use check_definition_details with a listed check name \
-                for argv templates and directory, or check_run to execute an invocation.",
-        input_schema: strict_object_input_schema(vec![], &[]),
-    }
-}
+pub(super) use forge_tools::checks::DEFINITION_LIST as NAME;
 
 /// Execute checks_definition_list within the current turn authority.
 pub(super) async fn execute(

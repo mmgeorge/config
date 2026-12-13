@@ -1,10 +1,9 @@
-mod support;
-use support::retain;
+use forge_diff::test_support::retain;
 
 use forge_diff::body::BodyKind;
 use forge_diff::display::{ChunkLimits, DisplayCursor, DisplayState};
 use forge_diff::raw::{compute_hunks, patch_body};
-use forge_diff::source::{Representation, SourcePair, SourceVersion};
+use forge_syntax::source::{Representation, SourcePair, SourceVersion};
 
 #[test]
 fn full_file_preview_delivers_every_line_beyond_former_cutoff_without_losing_raw_actions() {

@@ -1,19 +1,5 @@
-use crate::tools::ControlToolDefinition;
 use crate::tools::error::ToolContext;
-use serde_json::json;
-
-pub(super) const NAME: &str = "lsp_workspace_list";
-
-/// Describe workspace_list queries and their accepted inputs.
-pub(super) fn definition() -> ControlToolDefinition {
-    let (properties, required) = super::schema::base_schema("workspace_list");
-
-    ControlToolDefinition {
-        name: NAME,
-        description: "List authorized project directories and language keys (rust, typescript, lua) for workspace selection without starting language servers.",
-        input_schema: json!({"type":"object","additionalProperties":false,"required":required,"properties":properties}),
-    }
-}
+pub(super) use forge_tools::lsp::WORKSPACE_LIST as NAME;
 
 /// Execute lsp_workspace_list within the current turn authority.
 pub(super) async fn execute(

@@ -1,4 +1,5 @@
 use super::*;
+use crate::exchange::command::ExchangeContinuationAuthority as _;
 
 /// Check admission even if delivery has removed the message from the queue.
 pub(crate) fn has_admitted_input(queue: &SessionInputQueue, id: &str) -> Result<bool> {

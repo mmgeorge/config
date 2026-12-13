@@ -3,68 +3,8 @@ use std::{
     sync::Arc,
 };
 
-use serde::{Deserialize, Serialize};
-
-use super::{
-    PlanAudit, PlanDeviation, PlanExecutionLifecycleEvent, PlanLifecycleRecord,
-    PlanResolutionRecord,
-};
 use crate::exchange::{Exchange, ExchangeNode};
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-/// Identifies a boundary in an exchange's append-only source node sequence.
-pub struct ExchangeAnchor {
-    /// Durable exchange identity created by admission.
-    pub exchange_id: String,
-    /// Number of source nodes preceding the event, excluding derived plan content.
-    pub node_count: usize,
-}
-
-impl ExchangeAnchor {
-    /// Capture the next insertion position without counting derived planning nodes.
-    pub fn capture(exchange: &Exchange) -> Self {
-        Self {
-            exchange_id: exchange.id.clone(),
-            node_count: exchange.source_node_count(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-/// Supplies planning content at an exchange-owned timeline position.
-pub enum PlanEventContent {
-    /// Plan review or question audit content with its recorded title.
-    Lifecycle {
-        title: String,
-        lifecycle: PlanLifecycleRecord,
-    },
-    /// Scheduler transition or deviation emitted by execution.
-    Execution { event: PlanExecutionLifecycleEvent },
-    /// Terminal execution evidence and its audit references.
-    Resolution {
-        resolution: PlanResolutionRecord,
-        deviation: Vec<PlanDeviation>,
-        audit: Option<PlanAudit>,
-    },
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-/// Retains a stable event identity while the owning exchange streams new content.
-pub struct ExchangePlanEvent {
-    /// Stable audit identity reused for folds and live replacement.
-    pub id: String,
-    /// Source boundary captured when the event was recorded.
-    pub node_count: usize,
-    /// When the event happened, from its durable record. The source boundary cannot tell a
-    /// result the turn produced from a decision recorded after the turn ended, because both
-    /// follow the turn's last node; the time can.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub occurred_at_ms: Option<i64>,
-    /// Resolved content for the exchange's renderer.
-    pub content: PlanEventContent,
-}
-
+pub use forge_plan::event::*;
 /// Merge derived planning content without moving it when provider nodes are appended.
 pub(crate) fn insert_events(exchange: &mut Exchange, mut events: Vec<Arc<ExchangePlanEvent>>) {
     exchange

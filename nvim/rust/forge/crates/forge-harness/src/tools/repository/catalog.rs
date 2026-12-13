@@ -1,26 +1,3 @@
-use crate::tools::ControlToolDefinition;
-
-/// List the repository tools in presentation order.
-pub(in crate::tools) fn definitions() -> Vec<ControlToolDefinition> {
-    vec![
-        super::status::definition(),
-        super::changed_paths::definition(),
-        super::diff::definition(),
-        super::file_diff::definition(),
-    ]
-}
-
-/// Identify a tool owned by the repository family.
-pub(in crate::tools) fn is_tool(name: &str) -> bool {
-    [
-        super::status::NAME,
-        super::changed_paths::NAME,
-        super::diff::NAME,
-        super::file_diff::NAME,
-    ]
-    .contains(&name)
-}
-
 /// Dispatch an accepted repository call to its owning tool.
 pub(in crate::tools) async fn execute(
     runtime: &mut crate::tools::runtime::ControlToolRuntime,

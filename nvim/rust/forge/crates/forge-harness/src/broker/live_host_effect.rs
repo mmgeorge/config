@@ -57,7 +57,7 @@ pub(crate) struct LiveHostState {
 
 impl LiveHostState {
     /// Resolve the current callback from its committed evidence when the foreground fails.
-    pub(super) fn fail_observer(&mut self, trace: &crate::trace::TraceStore, session: &str) {
+    pub(super) fn fail_observer(&mut self, trace: &forge_trace::TraceStore, session: &str) {
         if let Some(reply) = self.reply.take() {
             trace.record(session, "host_effect.lifecycle", json!({"scope":self.scope,"call_id":self.call_id,
                 "batch_revision":self.batch.revision,"stage":"replied",
@@ -207,7 +207,7 @@ impl HarnessBroker {
                 ForegroundJob::LivePlanSubmission(Box::new(
                     execution::plan_effect::PlanSubmissionJob {
                         log: crate::plan::submission_trace::SubmissionLog::new(
-                            self.trace.clone(),
+                            crate::plan::diagnostics(self.trace.clone()),
                             &self.session.id,
                             &plan.id,
                         ),

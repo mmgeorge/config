@@ -99,7 +99,6 @@ impl InputJournal {
                 };
                 {
                     use crate::{attachment::PromptDraft, storage::authored_insert};
-                    let session_id = crate::provider::SessionId::from(self.session_id.as_str());
                     for logical_id in submitted {
                         let Some(message) = snapshot.messages.iter().find(|message| {
                             message.id == logical_id && message.purpose.is_composer_input()
@@ -127,7 +126,7 @@ impl InputJournal {
                                     .collect::<serde_json::Result<_>>()?,
                             },
                         };
-                        let id = authored_insert(transaction, &session_id, workspace, &draft)?;
+                        let id = authored_insert(transaction, &self.session_id, workspace, &draft)?;
                         prompts.push((logical_id.to_owned(), id));
                     }
                 }
@@ -147,10 +146,17 @@ impl InputJournal {
                         .unwrap_or(&message);
                     let discussion = self.is_discussion_input(message);
                     if discussion || is_status_change(message) {
-                        let prompt_id = message.prompt_id().or_else(|| prompts.iter()
-                            .find_map(|(id, prompt)| (id == &message.id).then_some(*prompt)));
+                        let prompt_id = message.prompt_id().or_else(|| {
+                            prompts
+                                .iter()
+                                .find_map(|(id, prompt)| (id == &message.id).then_some(*prompt))
+                        });
                         crate::storage::pending_messages::save_view_input(
-                            transaction, &self.session_id, message, prompt_id, discussion,
+                            transaction,
+                            &self.session_id,
+                            message,
+                            prompt_id,
+                            discussion,
                         )?;
                     } else if matches!(message.purpose, super::InputPurpose::Clarification { .. }) {
                         transaction.enqueue_pending(PendingMessage::prepare_clarification(
@@ -171,13 +177,19 @@ impl InputJournal {
                         )?)?;
                     }
                 } else if let Some(super::InputAction::Commit { edits, .. }) = action {
-                    for message in snapshot.messages.iter()
+                    for message in snapshot
+                        .messages
+                        .iter()
                         .filter(|message| edits.iter().any(|edit| edit.id == message.id))
                     {
                         let discussion = self.is_discussion_input(message);
                         if discussion || is_status_change(message) {
                             crate::storage::pending_messages::save_view_input(
-                                transaction, &self.session_id, message, message.prompt_id(), discussion,
+                                transaction,
+                                &self.session_id,
+                                message,
+                                message.prompt_id(),
+                                discussion,
                             )?;
                         }
                     }

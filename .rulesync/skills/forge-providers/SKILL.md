@@ -3,8 +3,8 @@ name: forge-providers
 description: >-
   Design, implement, debug, and review Forge provider behavior across all native
   adapters. Use when a Harness feature needs native support, even when the request
-  names no provider, or when changing forge-provider-api, forge-providers, provider
-  capabilities, session operations, turn delivery, approvals, Stop, or recovery.
+  names no provider, or when changing forge-providers, a forge-provider-* crate,
+  provider capabilities, session operations, turn delivery, approvals, Stop, or recovery.
   Exclude editor-only presentation and Rulesync target configuration.
 targets:
   - '*'
@@ -28,8 +28,13 @@ caller through the provider boundary. Paths below start at the repository root.
    in `nvim/rust/forge/crates/forge-provider-api/src/provider.rs` and its callers.
 2. Enumerate the selectable entries in
    `nvim/rust/forge/crates/forge-providers/src/registry.rs`. Follow each entry to
-   its adapter. Antigravity uses `acp`. The mock exercises Harness behavior and
-   cannot establish native support.
+   `forge-provider-<name>/definition/src/lib.rs` for declared support, to
+   `src/registration.rs` for its factory, and to the native implementation
+   for negotiated support. Keep the ordered catalog in `forge-provider-fixtures`
+   in sync when adding an adapter. Antigravity uses ACP in
+   `forge-provider-antigravity`. The shared execution code lives in
+   `forge-provider-runtime`. The mock exercises Harness behavior and cannot
+   establish native support.
 3. For each provider, identify the native operation, the conditions under which
    it works, and the test that can demonstrate it. Check the installed SDK,
    protocol schema, negotiated capabilities, and existing wire fixtures. A CLI

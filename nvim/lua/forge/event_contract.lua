@@ -1,7 +1,35 @@
 local M = {}
 local path = assert(vim.api.nvim_get_runtime_file("lua/forge/protocol_contract.json", false)[1], "Forge event contract is missing")
 local contract = vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
-M.version = contract.version
+
+-- Another runtime may supply a version file before the one that owns the contract.
+---@param contract_path string
+---@return integer
+local function read_version(contract_path)
+  local root = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(contract_path)))
+  local resource = "forge/protocol-version.txt"
+  local version_path = vim.fs.normalize(vim.fs.joinpath(root, resource))
+  local found = false
+  for _, candidate in ipairs(vim.api.nvim_get_runtime_file(resource, true)) do
+    if vim.fs.normalize(candidate) == version_path then
+      found = true
+      break
+    end
+  end
+  assert(found, version_path .. ": missing Forge protocol version")
+  local file, open_error = io.open(version_path, "rb")
+  assert(file, version_path .. ": " .. tostring(open_error))
+  local contents, read_error = file:read("*a")
+  file:close()
+  assert(contents, version_path .. ": " .. tostring(read_error))
+  local digits = contents:match("^([0-9]+)\n$")
+  assert(digits, version_path .. ": expected one unsigned decimal integer followed by LF")
+  local version = tonumber(digits)
+  assert(version and version <= 4294967295, version_path .. ": version exceeds u32")
+  return version
+end
+
+M.version = read_version(path)
 
 ---@class ForgeMethodPolicy
 ---@field session_context "none"|"optional"|"required"

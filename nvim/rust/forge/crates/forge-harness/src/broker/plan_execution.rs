@@ -4,6 +4,7 @@ use crate::exchange::{Exchange, ExchangeNode};
 use crate::goal::GoalState;
 use crate::plan::comparison::{ExecutionComparison, Observations};
 use crate::plan::execution::SemanticProgress;
+use crate::plan::implementation_report::ReportStore;
 use crate::plan::{PlanExecutionRecord, PlanExecutionState, PlanState};
 use crate::timeline::stream::TimelinePatch;
 use anyhow::{Context, Result};
@@ -214,18 +215,19 @@ impl PlanCompletionWorkspace {
     /// Check versions without capturing the workspace, and hold access through commit.
     pub(super) async fn run(self) -> Result<crate::checks::CheckReservation> {
         tokio::task::spawn_blocking(move || {
-                let reservation = crate::checks::CheckReservation::acquire(
-                    &self.data_root,
-                    &self.workspace,
-                    crate::checks::CheckPurpose::Verify,
-                )?;
-                let current = CompletionFiles::read(self.initial.as_deref(), &self.workspace, &self.data_root)?;
-                if self.expected != current {
-                    return Err(CompletionRefused(self.expected.changed_since(&current)).into());
-                }
-                Ok(reservation)
-            })
-            .await?
+            let reservation = crate::checks::CheckReservation::acquire(
+                &self.data_root,
+                &self.workspace,
+                crate::checks::CheckPurpose::Verify,
+            )?;
+            let current =
+                CompletionFiles::read(self.initial.as_deref(), &self.workspace, &self.data_root)?;
+            if self.expected != current {
+                return Err(CompletionRefused(self.expected.changed_since(&current)).into());
+            }
+            Ok(reservation)
+        })
+        .await?
     }
 }
 
@@ -411,8 +413,10 @@ fn verify_sources(
     if let Some(report) = report {
         for (path, digest) in &report.digests {
             if let Some(previous) = expected.insert(path, digest) {
-                anyhow::ensure!(previous == digest,
-                    "{path}: implementation report differs from verification source; retry phase completion");
+                anyhow::ensure!(
+                    previous == digest,
+                    "{path}: implementation report differs from verification source; retry phase completion"
+                );
             }
         }
     }
@@ -423,7 +427,8 @@ fn verify_sources(
                 "{path} changed while completion was being checked. Another session, an \
                  editor, or a saved approval may have written it. Review the current source \
                  and request completion again."
-            )).into());
+            ))
+            .into());
         }
     }
     Ok(())
@@ -437,40 +442,58 @@ impl ImplementationReportJob {
                 report: self.report.project(comparison)?,
                 digests: comparison.digests.clone(),
             })
-        }).await?
+        })
+        .await?
     }
 }
 
 impl ExecutionConformanceJob {
     async fn run(self) -> Result<Arc<ComparisonRetry>> {
         let Self {
-            analysis, design, identity, previous, initial, workspace, data_root, objects,
+            analysis,
+            design,
+            identity,
+            previous,
+            initial,
+            workspace,
+            data_root,
+            objects,
         } = self;
-        tokio::task::spawn_blocking(move || analysis.clone().run(|| {
-            let started = std::time::Instant::now();
-            let files = CompletionFiles::read(initial.as_deref(), &workspace, &data_root)?;
-            if let Some(previous) = previous
-                && previous.identity == identity
-                && previous.files == files
-                && previous.sources.current(&workspace)
-            {
-                analysis.log("comparison", &identity.execution, true, started);
-                return Ok(previous);
-            }
-            let sources = std::cell::RefCell::new(Observations::default());
-            let comparison = ExecutionComparison::collect(
-                &design, initial.as_deref(), &objects, &workspace,
-                files.0.keys().cloned().collect(),
-                |path| sources.borrow_mut().read(&workspace, path),
-            )?;
-            analysis.log("comparison", &identity.execution, false, started);
-            Ok(Arc::new(ComparisonRetry {
-                identity,
-                files,
-                sources: sources.into_inner(),
-                comparison,
-            }))
-        })).await?
+        tokio::task::spawn_blocking(move || {
+            analysis.clone().run(|| {
+                let started = std::time::Instant::now();
+                let files = CompletionFiles::read(initial.as_deref(), &workspace, &data_root)?;
+                if let Some(previous) = previous
+                    && previous.identity == identity
+                    && previous.files == files
+                    && previous.sources.current(&workspace)
+                {
+                    analysis
+                        .declarations
+                        .log("comparison", &identity.execution, true, started);
+                    return Ok(previous);
+                }
+                let sources = std::cell::RefCell::new(Observations::default());
+                let comparison = ExecutionComparison::collect(
+                    &design,
+                    initial.as_deref(),
+                    &objects,
+                    &workspace,
+                    files.0.keys().cloned().collect(),
+                    |path| sources.borrow_mut().read(&workspace, path),
+                )?;
+                analysis
+                    .declarations
+                    .log("comparison", &identity.execution, false, started);
+                Ok(Arc::new(ComparisonRetry {
+                    identity,
+                    files,
+                    sources: sources.into_inner(),
+                    comparison,
+                }))
+            })
+        })
+        .await?
     }
 }
 
@@ -483,11 +506,12 @@ impl ExecutionScanJob {
             design,
             workspace,
         } = self;
-        let progress =
-            tokio::task::spawn_blocking(move || SemanticProgress::scan(&design, &workspace))
-                .await
-                .context("execution scan worker failed")
-                .and_then(|result| result);
+        let progress = tokio::task::spawn_blocking(move || {
+            crate::plan::execution::scan_progress(&design, &workspace)
+        })
+        .await
+        .context("execution scan worker failed")
+        .and_then(|result| result);
         ExecutionScanResult {
             permit,
             execution_id: execution.id,
@@ -754,9 +778,15 @@ impl HarnessBroker {
             let design = document
                 .design
                 .context("execution requires a semantic design")?;
-            Some(self.prepare_execution_conformance(
-                &execution, design, plan.accepted_digest.clone().context("missing accepted digest")?,
-            )?)
+            Some(
+                self.prepare_execution_conformance(
+                    &execution,
+                    design,
+                    plan.accepted_digest
+                        .clone()
+                        .context("missing accepted digest")?,
+                )?,
+            )
         } else {
             None
         };
@@ -978,7 +1008,10 @@ impl HarnessBroker {
                 title = "Plan revision awaiting review";
                 execution.generation += 1;
             }
-            ExecutionOperation::Complete { markdown, explanations } => {
+            ExecutionOperation::Complete {
+                markdown,
+                explanations,
+            } => {
                 anyhow::ensure!(!markdown.trim().is_empty(), "implementation.md is empty");
                 let verified = comparison.context("missing completion evidence")?;
                 let progress = verified.comparison.progress.clone();
@@ -988,17 +1021,25 @@ impl HarnessBroker {
                     execution.findings = progress.findings();
                     execution.progress = progress;
                     self.task_controller.apply(
-                        &mut self.store, task_permit,
-                        crate::task::TaskEvent::ExecutionUpdated(Box::new(execution)), now_ms,
+                        &mut self.store,
+                        task_permit,
+                        crate::task::TaskEvent::ExecutionUpdated(Box::new(execution)),
+                        now_ms,
                     )?;
                     anyhow::bail!("Comparison unavailable. {detail}");
                 }
                 let mut job = ImplementationReportJob {
                     verified: verified.clone(),
-                    report: crate::plan::implementation_report::ImplementationReport::new(&execution),
+                    report: crate::plan::implementation_report::ImplementationReport::new(
+                        &execution,
+                    ),
                 };
                 self.comparison_retry = Some(verified);
-                let review = job.report.review.as_mut().context("missing execution report")?;
+                let review = job
+                    .report
+                    .review
+                    .as_mut()
+                    .context("missing execution report")?;
                 review.markdown = markdown;
                 review.explanations = explanations;
                 report = Some(job);
@@ -1053,21 +1094,36 @@ impl HarnessBroker {
         captured: ExecutionControlReport,
     ) -> Result<ReportDecision> {
         let ExecutionControlReport { proposal, report } = captured;
-        let review = report.report.review.as_ref().context("missing execution report")?;
+        let review = report
+            .report
+            .review
+            .as_ref()
+            .context("missing execution report")?;
         let progress = &proposal.execution.progress;
         for (path, digest) in &progress.source_digest {
-            anyhow::ensure!(report.digests.get(path) == Some(digest),
-                "{path}: source changed while comparing the report. Retry plan_complete");
+            anyhow::ensure!(
+                report.digests.get(path) == Some(digest),
+                "{path}: source changed while comparing the report. Retry plan_complete"
+            );
         }
-        anyhow::ensure!(progress.conforms() || !review.deviations.is_empty(),
-            "Comparison unavailable. {}", progress.findings().join("\n"));
+        anyhow::ensure!(
+            progress.conforms() || !review.deviations.is_empty(),
+            "Comparison unavailable. {}",
+            progress.findings().join("\n")
+        );
         if let Err(reason) = review.validate() {
             let mut execution = self.current_execution()?.context("execution is missing")?;
-            let differences = review.deviations.iter().zip(&report.report.file)
-                .map(|(change, file)| json!({
-                    "id":change.id, "path":change.path, "changes":file.contract,
-                    "internal":file.internal,
-                })).collect::<Vec<_>>();
+            let differences = review
+                .deviations
+                .iter()
+                .zip(&report.report.file)
+                .map(|(change, file)| {
+                    json!({
+                        "id":change.id, "path":change.path, "changes":file.contract,
+                        "internal":file.internal,
+                    })
+                })
+                .collect::<Vec<_>>();
             let detail = json!({
                 "status":"explanations_required", "reason":reason.to_string(),
                 "deviations":differences,
@@ -1075,8 +1131,10 @@ impl HarnessBroker {
             execution.findings = vec![detail.to_string()];
             execution.progress = progress.clone();
             self.task_controller.apply(
-                &mut self.store, &proposal.permit,
-                crate::task::TaskEvent::ExecutionUpdated(Box::new(execution)), proposal.now_ms,
+                &mut self.store,
+                &proposal.permit,
+                crate::task::TaskEvent::ExecutionUpdated(Box::new(execution)),
+                proposal.now_ms,
             )?;
             return Ok(ReportDecision::Explain(detail));
         }
@@ -1132,7 +1190,11 @@ impl HarnessBroker {
         {
             return Err(invalid().into());
         }
-        verify_sources(workspace, &proposal.execution.progress, pending.report.as_ref())?;
+        verify_sources(
+            workspace,
+            &proposal.execution.progress,
+            pending.report.as_ref(),
+        )?;
         let mut execution = proposal.execution.clone();
         let report = pending
             .report
@@ -1291,7 +1353,11 @@ impl HarnessBroker {
                         == Some(crate::plan::digest(&serde_json::to_vec(&document)?).as_str()),
                 "accepted plan revision changed during control validation"
             );
-            verify_sources(Path::new(&self.session.workspace), &execution.progress, report.as_ref())?;
+            verify_sources(
+                Path::new(&self.session.workspace),
+                &execution.progress,
+                report.as_ref(),
+            )?;
         }
         // Apply only this control's additions to the latest exchange; stream events
         // observed while evidence was collected remain owned by the foreground.
@@ -1468,14 +1534,19 @@ impl HarnessBroker {
             "execution interrupted while capturing implementation report"
         );
         if let Some(review) = &mut report.review {
-            let runs = self.store.execution_checks(&self.session.id, execution.created_at_ms)?;
+            let runs = self
+                .store
+                .execution_checks(&self.session.id, execution.created_at_ms)?;
             for run in runs {
                 for command in run.commands.iter().filter(|command| command.selected) {
-                    let label = command.context.as_ref()
+                    let label = command
+                        .context
+                        .as_ref()
                         .map(|context| context.label())
                         .unwrap_or_else(|| command.command.clone());
                     review.checks.push(format!(
-                        "- `{label}` · {:?} (run `{}`)", command.state, run.id
+                        "- `{label}` · {:?} (run `{}`)",
+                        command.state, run.id
                     ));
                 }
             }
@@ -1592,8 +1663,10 @@ impl HarnessBroker {
                 instructions: format!(
                     "{}\nWrite the editable Markdown execution report to {}. Describe what changed, important decisions, manual verification and limitations. Harness adds recorded checks and the plan deviations. End with a brief completion notice.",
                     execution.instructions(),
-                    self.plan_file.report_directory(&self.session.id, &execution.id)
-                        .join("implementation.md").display()
+                    self.plan_file
+                        .report_directory(&self.session.id, &execution.id)
+                        .join("implementation.md")
+                        .display()
                 ),
                 findings: execution.findings.clone(),
                 approval_comments: execution.approval_comments.clone(),
@@ -1612,9 +1685,10 @@ mod comparison_tests {
         let workspace = tempfile::tempdir()?;
         let data = tempfile::tempdir()?;
         let analysis = Arc::new(crate::plan::analysis::PlanAnalysisCache::default());
-        let objects = crate::storage::objects::ObjectStore::open(data.path())?;
+        let objects = crate::storage::objects::open(data.path())?;
         let design = crate::plan::DeclarationDesign::scratch(BTreeMap::from([(
-            "lib.rs".into(), "pub fn planned();\n".into(),
+            "lib.rs".into(),
+            "pub fn planned();\n".into(),
         )]))?;
         let job = |previous, revision| ExecutionConformanceJob {
             analysis: analysis.clone(),
@@ -1639,7 +1713,10 @@ mod comparison_tests {
         assert!(Arc::ptr_eq(&first, &retry));
         let amended = job(Some(retry.clone()), 2).run().await?;
         assert!(!Arc::ptr_eq(&retry, &amended));
-        std::fs::write(workspace.path().join("Cargo.toml"), "[package]\nname='library'\n")?;
+        std::fs::write(
+            workspace.path().join("Cargo.toml"),
+            "[package]\nname='library'\n",
+        )?;
         let dependency = job(Some(first.clone()), 1).run().await?;
         assert!(!Arc::ptr_eq(&first, &dependency));
         std::fs::remove_file(workspace.path().join("lib.rs"))?;

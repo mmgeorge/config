@@ -9,7 +9,8 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 use super::super::activity;
 use super::display::body_page;
-use crate::buffer::projection::{HeadingDisplay, TranscriptAction};
+use crate::buffer::projection::TranscriptAction;
+use forge_transcript::heading::HeadingDisplay;
 
 const SHOWN: HeadingDisplay = HeadingDisplay {
     token_usage: true,
@@ -214,20 +215,31 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
     for token_usage in [false, true] {
         for context_growth in [false, true] {
             let display = HeadingDisplay::from_settings(Some(token_usage), Some(context_growth));
-            let reopened = store.indexed_transcript_expansion_with_usage(
-                "session", "1", &width, &folds, display,
-            )?.context("expanded saved exchange")?;
+            let reopened = store
+                .indexed_transcript_expansion_with_usage("session", "1", &width, &folds, display)?
+                .context("expanded saved exchange")?;
             for (id, root) in [("1:summary", true), ("1:agents:5", false)] {
-                let block = reopened.entry.block.iter().find(|block| block.id.0 == id)
+                let block = reopened
+                    .entry
+                    .block
+                    .iter()
+                    .find(|block| block.id.0 == id)
                     .context("missing saved heading")?;
                 // Wrapped continuation rows include the section's hanging indent.
-                let row = block.text.wire_rows().iter()
+                let row = block
+                    .text
+                    .wire_rows()
+                    .iter()
                     .map(|line| line.trim())
                     .collect::<Vec<_>>()
                     .join(" ");
                 assert_eq!(row.contains("30 tps"), token_usage, "{row}");
                 assert_eq!(row.contains("cached"), token_usage, "{row}");
-                assert_eq!(row.contains("ctx 0 → 58.7k"), root && context_growth, "{row}");
+                assert_eq!(
+                    row.contains("ctx 0 → 58.7k"),
+                    root && context_growth,
+                    "{row}"
+                );
                 if !root {
                     assert!(row.contains("fixture-model"), "{row}");
                     assert!(row.contains("1 file changed"), "{row}");
@@ -343,42 +355,76 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
             .any(|action| matches!(action, TranscriptAction::Tool { .. }))
     );
 
-    let (saved, target, _) = store.saved_transcript("session", &width, SHOWN,None)?;
+    let (saved, target, _) = store.saved_transcript("session", &width, SHOWN, None)?;
     let target = serde_json::to_value(target)?;
     let target = target.as_array().context("saved target list is missing")?;
-    let thought = target.iter().find(|target| target["block_id"] == "1:summary")
+    let thought = target
+        .iter()
+        .find(|target| target["block_id"] == "1:summary")
         .context("saved Thought target is missing")?;
     let read_detail = |target: &serde_json::Value| -> Result<serde_json::Value> {
         let detail = store.saved_transcript_detail(
-            "session", &width, SHOWN,serde_json::from_value(target.clone())?,
+            "session",
+            &width,
+            SHOWN,
+            serde_json::from_value(target.clone())?,
         )?;
         Ok(serde_json::to_value(detail)?)
     };
-    assert!(!saved.block.iter().any(|block| block.id.0 == "history-tools:8"));
+    assert!(
+        !saved
+            .block
+            .iter()
+            .any(|block| block.id.0 == "history-tools:8")
+    );
     let detail = read_detail(thought)?;
     assert_eq!(detail["status"], "ok");
-    let tool = detail["target"].as_array().context("saved section target list is missing")?
-        .iter().find(|target| target["block_id"] == "history-tools:8")
+    let tool = detail["target"]
+        .as_array()
+        .context("saved section target list is missing")?
+        .iter()
+        .find(|target| target["block_id"] == "history-tools:8")
         .context("saved Tools target is missing")?;
     connection.flush_prepared_statement_cache();
     connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-        AuthAction::Read { table_name: "exchange", column_name: "opening_text" }
-        | AuthAction::Read { table_name: "exchange_text", column_name: "body" }
-        | AuthAction::Read { table_name: "notice", column_name: "body_text" } => Authorization::Deny,
+        AuthAction::Read {
+            table_name: "exchange",
+            column_name: "opening_text",
+        }
+        | AuthAction::Read {
+            table_name: "exchange_text",
+            column_name: "body",
+        }
+        | AuthAction::Read {
+            table_name: "notice",
+            column_name: "body_text",
+        } => Authorization::Deny,
         _ => Authorization::Allow,
     }))?;
-    assert!(read_detail(tool)?["block"].to_string().contains("Fixture tool"));
+    assert!(
+        read_detail(tool)?["block"]
+            .to_string()
+            .contains("Fixture tool")
+    );
     connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
     connection.flush_prepared_statement_cache();
     connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-        AuthAction::Read { table_name: "session_event", .. } => Authorization::Deny,
+        AuthAction::Read {
+            table_name: "session_event",
+            ..
+        } => Authorization::Deny,
         _ => Authorization::Allow,
     }))?;
     for (stream, block) in [("opening", "1:prompt"), ("answer", "1:response")] {
-        let (_, _, focus) = store.saved_transcript("session", &width, SHOWN,Some(("1", stream)))?;
+        let (_, _, focus) =
+            store.saved_transcript("session", &width, SHOWN, Some(("1", stream)))?;
         assert_eq!(focus, Some(BlockId(block.into())));
     }
-    assert!(store.saved_transcript("session", &width, SHOWN,Some(("2", "answer"))).is_err());
+    assert!(
+        store
+            .saved_transcript("session", &width, SHOWN, Some(("2", "answer")))
+            .is_err()
+    );
     connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
 
     connection.execute(
@@ -387,13 +433,32 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
          VALUES (12, 'session', 1, 14, 0, 'running-opening', 'Still running', 13)",
         [],
     )?;
-    let (running, _, _) = store.saved_transcript("session", &width, SHOWN,None)?;
-    assert_eq!(running.block.iter().filter(|block| block.id.0 == "12:prompt").count(), 1);
-    let running_heading = running.block.iter().find(|block| block.id.0 == "12:summary")
+    let (running, _, _) = store.saved_transcript("session", &width, SHOWN, None)?;
+    assert_eq!(
+        running
+            .block
+            .iter()
+            .filter(|block| block.id.0 == "12:prompt")
+            .count(),
+        1
+    );
+    let running_heading = running
+        .block
+        .iter()
+        .find(|block| block.id.0 == "12:summary")
         .context("recorded running heading is missing")?;
-    assert!(running_heading.text.wire_rows().join(" ").contains("Thinking"));
+    assert!(
+        running_heading
+            .text
+            .wire_rows()
+            .join(" ")
+            .contains("Thinking")
+    );
     assert_eq!(read_detail(thought)?["status"], "ok");
-    connection.execute("UPDATE tool_call SET title = 'Revised tool' WHERE id = 8", [])?;
+    connection.execute(
+        "UPDATE tool_call SET title = 'Revised tool' WHERE id = 8",
+        [],
+    )?;
     assert_eq!(read_detail(thought)?["status"], "changed");
 
     connection.execute_batch(
@@ -429,12 +494,25 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
     )?;
     connection.flush_prepared_statement_cache();
     connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-        AuthAction::Read { table_name: "session_event", .. } => Authorization::Deny,
+        AuthAction::Read {
+            table_name: "session_event",
+            ..
+        } => Authorization::Deny,
         _ => Authorization::Allow,
     }))?;
     let (partial_fork, _, _) = store.saved_transcript("fork", &width, SHOWN, None)?;
-    assert!(partial_fork.block.iter().any(|block| block.id.0 == "2:prompt"));
-    assert!(!partial_fork.block.iter().any(|block| block.id.0 == "1:prompt"));
+    assert!(
+        partial_fork
+            .block
+            .iter()
+            .any(|block| block.id.0 == "2:prompt")
+    );
+    assert!(
+        !partial_fork
+            .block
+            .iter()
+            .any(|block| block.id.0 == "1:prompt")
+    );
 
     let (inherited, _, _) = store.saved_transcript("fork-full", &width, SHOWN, None)?;
     assert!(inherited.block.iter().any(|block| block.id.0 == "2:prompt"));
@@ -475,7 +553,11 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
     )?;
     let mixed = store.indexed_session_preview_with_usage("fork-full", &width, SHOWN)?;
     assert_eq!(
-        mixed.entries.iter().map(|row| row.entry.id.as_str()).collect::<Vec<_>>(),
+        mixed
+            .entries
+            .iter()
+            .map(|row| row.entry.id.as_str())
+            .collect::<Vec<_>>(),
         ["13", "2", "1"],
     );
 
@@ -500,7 +582,13 @@ fn collapsed_local_history_uses_indexed_rows_and_addressed_details() -> Result<(
         "UPDATE exchange SET history_disposition = 1, rolled_back_at_ms = 0 WHERE id IN (1, 2)",
         [],
     )?;
-    assert!(store.saved_transcript("fork", &width, SHOWN, None)?.0.block.is_empty());
+    assert!(
+        store
+            .saved_transcript("fork", &width, SHOWN, None)?
+            .0
+            .block
+            .is_empty()
+    );
     let fork = store.indexed_session_preview_with_usage("fork", &width, SHOWN)?;
     assert!(fork.entries.is_empty());
     assert!(
@@ -562,14 +650,20 @@ fn saved_body_pages_keep_markdown_prefixes_and_unopened_bodies_deferred() -> Res
     )?;
 
     let width = WidthProfile::default();
-    let (_, targets, _) = store.saved_transcript("session", &width, SHOWN,None)?;
+    let (_, targets, _) = store.saved_transcript("session", &width, SHOWN, None)?;
     let targets = serde_json::to_value(targets)?;
-    let target = targets.as_array().context("missing saved targets")?
-        .iter().find(|target| target["block_id"] == "notice:1")
+    let target = targets
+        .as_array()
+        .context("missing saved targets")?
+        .iter()
+        .find(|target| target["block_id"] == "notice:1")
         .context("missing paged notice target")?;
     let read = |target: &serde_json::Value| -> Result<serde_json::Value> {
         Ok(serde_json::to_value(store.saved_transcript_detail(
-            "session", &width, SHOWN,serde_json::from_value(target.clone())?,
+            "session",
+            &width,
+            SHOWN,
+            serde_json::from_value(target.clone())?,
         )?)?)
     };
     let first = read(target)?;

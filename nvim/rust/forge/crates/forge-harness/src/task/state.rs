@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::active::TaskSnapshot;
 use super::{TaskStatus, WorkflowSnapshot};
@@ -34,15 +34,7 @@ pub enum GoalState {
     Work(GoalWork),
 }
 
-/// Describe the workflow's current phase without exposing mutation authority.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskPhase {
-    Draft,
-    Review,
-    Implement,
-    Work,
-}
+pub use forge_exchange::task::TaskPhase;
 
 /// Select work from the committed phase rather than from caller-supplied flags.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

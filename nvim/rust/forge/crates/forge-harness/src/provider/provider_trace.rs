@@ -1,8 +1,11 @@
 use crate::provider::ScopeOwner;
-use crate::trace::TraceStore;
 use forge_provider_api::trace::{ProviderTrace, ProviderTraceRecord};
+use forge_trace::TraceStore;
 
-impl ProviderTrace for TraceStore {
+/// Route normalized provider events to their owning Harness conversation.
+pub(super) struct BindingTrace(pub(super) std::sync::Arc<TraceStore>);
+
+impl ProviderTrace for BindingTrace {
     fn record(&self, record: ProviderTraceRecord) {
         let owner = record
             .scope
@@ -10,7 +13,7 @@ impl ProviderTrace for TraceStore {
             .map(|scope| scope.owner().session_id().to_string())
             .unwrap_or_else(|| record.binding_id.as_str().to_owned());
         if let Ok(payload) = serde_json::to_value(&record) {
-            TraceStore::record(self, &owner, "provider.lifecycle", payload);
+            self.0.record(&owner, "provider.lifecycle", payload);
         }
     }
 }

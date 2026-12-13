@@ -2,7 +2,7 @@
 //! `session.resume`, keeping its transcript and input, while a healthy session keeps its owner,
 //! and input sent into the failing turn settles with it instead of holding the restart.
 
-use super::super::{HarnessService, SessionController, SessionControllerRegistry};
+use super::super::{SessionController, SessionControllerRegistry, SessionFixture};
 use super::bootstrap::{initialize, service};
 use super::owner_transition::submit_input;
 use crate::input::InputDelivery;
@@ -71,7 +71,7 @@ impl Output {
 
 /// Drive one mock session whose next provider restart fails.
 struct FailingSession {
-    service: HarnessService,
+    service: SessionFixture,
     registry: Arc<SessionControllerRegistry>,
     controller: Arc<SessionController>,
     session: String,

@@ -1,0 +1,36 @@
+[package]
+name = "forge-provider-codex"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+forge-provider-codex-definition = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+forge-process = { workspace = true }
+forge-protocol = { workspace = true }
+forge-provider-api = { workspace = true }
+forge-provider-runtime = { workspace = true }
+forge-shell = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+process-wrap = { workspace = true, features = ["tokio1", "job-object", "kill-on-drop", "process-group", "creation-flags"] }
+semver = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+strip-ansi-escapes = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v4", "serde"] }
+
+[dev-dependencies]
+shlex = { workspace = true }
+forge-test-support = { workspace = true }
+tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

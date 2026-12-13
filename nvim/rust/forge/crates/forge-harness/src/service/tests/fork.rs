@@ -215,18 +215,30 @@ async fn agent_spawn_forks_only_finished_parent_history() -> Result<()> {
         }
         let assignments = store.list_agent_task(&session_id)?;
         assert_eq!(assignments.len(), number);
-        let task = assignments.iter().find(|task| task.parent_exchange_id == exchange.id)
+        let task = assignments
+            .iter()
+            .find(|task| task.parent_exchange_id == exchange.id)
             .context("missing the child for this assigning exchange")?;
-        let agent = store.list_agent_run(&session_id)?.into_iter()
+        let agent = store
+            .list_agent_run(&session_id)?
+            .into_iter()
             .find(|agent| agent.id == task.agent_id)
             .context("child was not retained")?;
         let selection = agent.selection.context("child selection missing")?;
         assert_eq!(selection.forked, number == 2);
-        assert_eq!(selection.access.write_access, crate::session::WriteScope::Off);
+        assert_eq!(
+            selection.access.write_access,
+            crate::session::WriteScope::Off
+        );
         let child_thread = agent.provider_thread_id.context("child thread missing")?;
         let parent = store.load_session(&session_id)?.context("parent missing")?;
-        assert_ne!(parent.provider_session_id.as_deref(), Some(child_thread.as_str()));
-        let exchange = store.load_exchange(&task.id)?.context("child exchange missing")?;
+        assert_ne!(
+            parent.provider_session_id.as_deref(),
+            Some(child_thread.as_str())
+        );
+        let exchange = store
+            .load_exchange(&task.id)?
+            .context("child exchange missing")?;
         assert_eq!(task.state, crate::exchange::ExchangeState::Complete);
         assert!(exchange.checkpoint_before.is_none());
         assert!(exchange.checkpoint_after.is_none());
@@ -296,7 +308,7 @@ async fn failed_fork_refuses_input_while_its_source_cannot_be_copied() -> Result
 
 /// Open one mock session whose first exchange finished and whose second is held mid-turn.
 pub(super) async fn fork_transcript(
-    service: &crate::service::HarnessService,
+    service: &crate::service::SessionFixture,
     session_id: &str,
     sink: &forge_protocol::outbound::MessageSender,
 ) -> Result<String> {
@@ -321,7 +333,7 @@ pub(super) async fn fork_transcript(
 }
 
 struct RunningSourceFixture {
-    service: super::super::HarnessService,
+    service: super::super::SessionFixture,
     controller: Arc<SessionController>,
     session_id: String,
     script: crate::provider::mock_response::MockResponseControl,
@@ -476,7 +488,11 @@ async fn fork_at_lists_and_copies_only_the_inherited_prefix() -> Result<()> {
         assert_eq!(fixture.native_checkpoints(&source_id).await?, checkpoints);
 
         let options = fixture.fork_options(&source_id, 21).await?;
-        assert_eq!(options.len(), 2, "the picker must include both inherited exchanges");
+        assert_eq!(
+            options.len(),
+            2,
+            "the picker must include both inherited exchanges"
+        );
         assert_eq!(options[0]["id"], exchanges[0].id);
         assert_eq!(options[1]["id"], exchanges[1].id);
         assert!(options[0].get("fork_unavailable").is_none());
@@ -487,7 +503,10 @@ async fn fork_at_lists_and_copies_only_the_inherited_prefix() -> Result<()> {
                 "turn_id": options[0]["turn_id"],
             }))
             .await?;
-        assert_eq!(fixture.native_checkpoints(&nested_id).await?, checkpoints[..1]);
+        assert_eq!(
+            fixture.native_checkpoints(&nested_id).await?,
+            checkpoints[..1]
+        );
         assert_eq!(fixture.fork_options(&nested_id, 22).await?, options[..1]);
 
         let refusal = super::super::start_session_fork(
@@ -501,7 +520,10 @@ async fn fork_at_lists_and_copies_only_the_inherited_prefix() -> Result<()> {
         .await
         .err()
         .context("a later source turn must be invisible in the fork")?;
-        assert!(refusal.to_string().contains("outside session"), "{refusal:#}");
+        assert!(
+            refusal.to_string().contains("outside session"),
+            "{refusal:#}"
+        );
         assert_eq!(fixture.native_checkpoints(&source_id).await?, checkpoints);
         Ok(())
     }
@@ -650,11 +672,7 @@ impl RunningSourceFixture {
     }
 
     /// Read the exchange picker through the host's saved history route.
-    async fn fork_options(
-        &self,
-        session_id: &str,
-        id: u64,
-    ) -> Result<Vec<serde_json::Value>> {
+    async fn fork_options(&self, session_id: &str, id: u64) -> Result<Vec<serde_json::Value>> {
         self.service
             .dispatch(
                 Some(session_id.to_owned()),
@@ -939,7 +957,7 @@ async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> 
         .await?;
     let listed = super::response_for(&mut output, 6).await?;
     assert_eq!(listed["result"][0]["fork_session_id"], id);
-    forge_recorded_fixtures::assert_matches_recording(
+    forge_protocol_fixtures::assert_matches_recording(
         "standalone-thread-link.json",
         &listed["result"],
     );
@@ -1171,16 +1189,19 @@ async fn inline_discussion_reuses_its_reserved_fork_at_the_committed_boundary() 
         assert_eq!(link["result"][0]["source"]["discussion_session_id"], fork_id);
         assert_eq!(link["result"][0]["prompt"], "Make the change.");
         assert_eq!(link["result"].as_array().context("missing Status links")?.len(), 1);
-        fixture.service.dispatch(
-            Some(fixture.session_id.clone()),
+        {
+        let history = fixture.service.history(&fixture.sink).await?;
+        let transcript = history.transcript(
+            fixture.session_id.clone(),
             Request { id: 27, method: "session.transcript.get".into(), params: json!({
                 "focus": {
                     "exchange_id": link["result"][0]["exchange_id"],
                     "stream_id": link["result"][0]["stream_id"]
                 }
             }) },
-            &fixture.sink,
         ).await?;
+        fixture.sink.send_response(transcript).await?;
+        }
         let timeline = fixture.response(27).await;
         assert!(timeline["result"]["focus_block"].is_string(), "{timeline}");
         Ok(())
@@ -1246,12 +1267,17 @@ async fn fork_of_a_preparing_fork_copies_the_pinned_turn() -> Result<()> {
             .await
             .retry_provider_fork()?
             .context("missing retry")?;
-        fixture.release(&fixture.session_id, &fixture.hold_id).await?;
+        fixture
+            .release(&fixture.session_id, &fixture.hold_id)
+            .await?;
         settle_exchanges(&fixture.controller, &fixture.session_id, 2).await?;
         let checkpoints = fixture.native_checkpoints(&fixture.session_id).await?;
         assert_eq!(checkpoints.len(), 2);
         let (_, nested_id) = fixture.fork_with(json!({"session_id": child_id})).await?;
-        assert_eq!(fixture.native_checkpoints(&nested_id).await?, checkpoints[..1]);
+        assert_eq!(
+            fixture.native_checkpoints(&nested_id).await?,
+            checkpoints[..1]
+        );
         let transcript = fixture.transcript(&nested_id).await?;
         assert!(transcript.contains("Remember the word harbor"));
         assert!(!transcript.contains("Keep working on the task"));
@@ -1292,7 +1318,9 @@ async fn fork_of_a_fork_uses_the_inherited_checkpoint_until_its_first_finish() -
         let (before, gate) = forked.context("fork from the inherited checkpoint")?;
         gate.wait().await?;
         assert_eq!(
-            fixture.native_checkpoints(before.observer.session_id()).await?,
+            fixture
+                .native_checkpoints(before.observer.session_id())
+                .await?,
             fixture.native_checkpoints(&fixture.session_id).await?
         );
 
@@ -1384,9 +1412,13 @@ async fn fork_at_keeps_the_native_copy_after_deleting_a_grandparent() -> Result<
     let fixture = RunningSourceFixture::start().await?;
     let scenario = async {
         let (branch, branch_id) = fixture.fork().await?;
-        fixture.release(&fixture.session_id, &fixture.hold_id).await?;
+        fixture
+            .release(&fixture.session_id, &fixture.hold_id)
+            .await?;
         settle_exchanges(&fixture.controller, &fixture.session_id, 2).await?;
-        let hold = fixture.hold_turn(&branch, &branch_id, 30, "Branch work").await?;
+        let hold = fixture
+            .hold_turn(&branch, &branch_id, 30, "Branch work")
+            .await?;
         fixture.release(&branch_id, &hold).await?;
         settle_exchanges(&branch, &branch_id, 1).await?;
         let (_, nested_id) = fixture.fork_with(json!({"session_id": branch_id})).await?;

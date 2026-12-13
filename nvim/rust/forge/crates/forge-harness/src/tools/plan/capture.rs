@@ -1,18 +1,7 @@
 use crate::tools::error::{ToolContext, ToolResult};
 use crate::tools::runtime::ControlToolRuntime;
-use crate::tools::schema::{strict_object_input_schema, string_schema};
-use crate::tools::{ControlToolDefinition, ControlToolInvocation, ControlToolResult};
-
-pub(super) const NAME: &str = "plan_capture_file";
-
-/// Describe fixed-destination capture without exposing a caller-selected output path.
-pub(super) fn definition() -> ControlToolDefinition {
-    ControlToolDefinition {
-        name: NAME,
-        description: "Capture an existing repository-relative source or configuration file into the active planning directory's files/ tree at the same relative path. Supply only the source path, never a destination. Captures save trusted original source evidence; repeating capture preserves existing proposal edits and planned deletions. Call this before proposing any change to an existing file; never hand-write its proposal. Read the returned absolute proposal path, then edit it in place with your file-editing tool rather than shell commands. New repository files can be created directly under files/ without capture. Source proposals contain declarations, not executable bodies; configuration proposals contain complete contents.",
-        input_schema: strict_object_input_schema(vec![("path", string_schema())], &["path"]),
-    }
-}
+use crate::tools::{ControlToolInvocation, ControlToolResult};
+pub(super) use forge_tools::plan::CAPTURE as NAME;
 
 /// Prepare the captured copy under the invocation's existing task and permission authority.
 pub(super) async fn execute(

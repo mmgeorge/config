@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::storage::event_store::exchange::ExchangeFixture as _;
 use forge_provider_api::{
     CheckpointId, TurnId,
     turn::{TurnCompletionReason, TurnOutcome},
@@ -9,6 +11,7 @@ use crate::{
     session::{ContextUsage, SessionStore},
     storage::{SqliteStore, test::session},
 };
+use forge_harness_storage::session::row::publish_fork_boundary;
 
 #[test]
 fn ordinary_session_operations_use_current_history() -> Result<()> {

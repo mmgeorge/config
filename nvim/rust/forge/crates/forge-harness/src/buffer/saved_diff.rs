@@ -4,8 +4,8 @@ use anyhow::{Context, Result, ensure};
 use forge_diff::{
     patch::UnifiedPatch,
     saved_source::{SavedDiffSource, SavedFileSource},
-    source::{Representation, SourcePair, SourceVersion},
 };
+use forge_syntax::source::{Representation, SourcePair, SourceVersion};
 use std::{path::Path, sync::Arc};
 
 type CheckpointPair = (CheckpointRecord, CheckpointRecord, ObjectStore);
@@ -147,7 +147,7 @@ fn load_checkpoint_pair(data_root: &Path, checkpoint: &SavedCheckpoint) -> Resul
         before.workspace == after.workspace,
         "saved checkpoint workspaces differ"
     );
-    Ok((before, after, ObjectStore::open(data_root)?))
+    Ok((before, after, crate::storage::objects::open(data_root)?))
 }
 
 fn read_source(

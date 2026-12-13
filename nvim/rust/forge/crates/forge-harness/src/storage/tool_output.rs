@@ -1,24 +1,7 @@
 use anyhow::{Context, Result, ensure};
-use rusqlite::params;
 
-use super::{SqliteStore, event_store::admission::read_id};
+use super::SqliteStore;
 use crate::exchange::{CommittedBackgroundTool, Exchange, ToolEdit};
-
-const MANAGED_SESSION_TREE: &str = "
-    WITH RECURSIVE member(id) AS (
-        SELECT id FROM session WHERE id = ?1
-        UNION
-        SELECT child.id FROM session AS child JOIN member ON child.parent_id = member.id
-        WHERE child.session_type = 4
-    )";
-
-const INDEXED_DELEGATED_EXCHANGES: &str = "
-    FROM member JOIN session AS child ON child.id = member.id
-    JOIN subagent ON subagent.session_id = child.id
-    JOIN exchange AS work ON work.session_id = child.id
-    JOIN exchange AS parent ON parent.id = work.assigning_exchange_id
-    JOIN member AS owner ON owner.id = parent.session_id
-    WHERE work.retracted_at_ms IS NULL";
 
 pub(crate) enum SettledToolUpdate {
     Unresolved,
@@ -102,23 +85,17 @@ impl SqliteStore {
                     .filter(|agent| agent.session_id == session && !agent.is_primary())
                     .map(|agent| agent.id.as_str())
                     .collect::<Vec<_>>();
-                let mut statement = self.connection.prepare_cached(&format!(
-                    "{MANAGED_SESSION_TREE} SELECT work.id {INDEXED_DELEGATED_EXCHANGES}
-                     AND child.deleted = 0 AND child.id IN (SELECT value FROM json_each(?2))
-                     ORDER BY child.id, work.opened_at_ms, work.id",
-                ))?;
-                let ids = statement
-                    .query_map(
-                        params![session, serde_json::to_string(&requested)?],
-                        |row| read_id(row, 0),
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                ids.into_iter()
-                    .map(|id| {
-                        self.load_event_exchange_metadata(&id)?
-                            .context("managed assignment lost its exchange metadata")
-                    })
-                    .collect()
+                forge_harness_storage::tool_output::delegated_exchanges(
+                    &self.connection,
+                    session,
+                    &requested,
+                )?
+                .into_iter()
+                .map(|id| {
+                    self.load_event_exchange_metadata(&id)?
+                        .context("managed assignment lost its exchange metadata")
+                })
+                .collect()
             })
         }
     }
@@ -179,8 +156,9 @@ mod tests {
             turn_id: address.turn_id.clone(),
             event: TurnEvent::Started(TurnStarted::new(30)),
         };
-        let start = crate::exchange::fixture::start(exchange, &address.scope.clone().into(), &event)?
-            .context("fixture native turn start")?;
+        let start =
+            crate::exchange::fixture::start(exchange, &address.scope.clone().into(), &event)?
+                .context("fixture native turn start")?;
         assert!(store.save_native_turn_start(exchange, &start, &[])?);
         Ok(())
     }
@@ -201,7 +179,9 @@ mod tests {
             forked: false,
             profile: "worker".into(),
             instructions: "Produce output".into(),
-            provider: forge_providers::registry::nonselectable_id().context("fixture provider")?,
+            provider: forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .context("fixture provider")?,
             model: "mock".into(),
             reasoning_effort: "low".into(),
             context_window: None,
@@ -252,30 +232,30 @@ mod tests {
             event,
         };
         let scope = address.scope.clone().into();
-        let opened = crate::exchange::fixture::lifecycle(exchange
-            .observe_provider_evidence(
-                &scope,
-                &event(ItemEvent::Started(ItemStart::CommandExecution(
-                    ToolDescriptor {
-                        name: "exec".into(),
-                        title: title.into(),
-                        semantics: Default::default(),
-                        arguments: InspectableArguments::new(Value::Null),
-                    },
-                ))),
-                at,
-                Vec::new(),
-            )?).context("fixture tool opening")?;
+        let opened = crate::exchange::fixture::lifecycle(exchange.observe_provider_evidence(
+            &scope,
+            &event(ItemEvent::Started(ItemStart::CommandExecution(
+                ToolDescriptor {
+                    name: "exec".into(),
+                    title: title.into(),
+                    semantics: Default::default(),
+                    arguments: InspectableArguments::new(Value::Null),
+                },
+            ))),
+            at,
+            Vec::new(),
+        )?)
+        .context("fixture tool opening")?;
         assert!(store.save_addressed_item_admission(exchange, None, Some(&opened))?);
-        let started = crate::exchange::fixture::lifecycle(exchange
-            .observe_provider_evidence(
-                &scope,
-                &event(ItemEvent::Tool {
-                    event: ToolItemEvent::ExecutionStarted,
-                }),
-                at,
-                Vec::new(),
-            )?).context("fixture tool activity")?;
+        let started = crate::exchange::fixture::lifecycle(exchange.observe_provider_evidence(
+            &scope,
+            &event(ItemEvent::Tool {
+                event: ToolItemEvent::ExecutionStarted,
+            }),
+            at,
+            Vec::new(),
+        )?)
+        .context("fixture tool activity")?;
         store.save_tool_lifecycle(exchange, &started)
     }
 
@@ -451,7 +431,10 @@ mod tests {
             ToolItemEvent::Output(TextUpdate::Append("raw-tool-prefix".into())),
         ] {
             exchange.edit(&address.scope)?.apply_tool(
-                &call, &ItemEvent::Tool { event }, 50, |source, edit| store.save_tool(source, edit),
+                &call,
+                &ItemEvent::Tool { event },
+                50,
+                |source, edit| store.save_tool(source, edit),
             )?;
         }
         let saved = store
@@ -473,7 +456,10 @@ mod tests {
             60,
             |source, edit| store.save_tool(source, edit),
         )?;
-        assert!(matches!(completion, crate::exchange::ExchangeChange::Tool(ToolEdit::Lifecycle(_))));
+        assert!(matches!(
+            completion,
+            crate::exchange::ExchangeChange::Tool(ToolEdit::Lifecycle(_))
+        ));
         let saved = store
             .load_exchange(&exchange.id)?
             .context("completed exchange")?;
@@ -588,7 +574,10 @@ mod tests {
                 },
                 time,
             )?;
-            store.save_tool_lifecycle(&exchange, &crate::exchange::fixture::lifecycle(update).context("tool start")?)?;
+            store.save_tool_lifecycle(
+                &exchange,
+                &crate::exchange::fixture::lifecycle(update).context("tool start")?,
+            )?;
         }
         apply(
             &mut exchange,
@@ -629,7 +618,10 @@ mod tests {
             })),
             65,
         )?;
-        store.save_tool_lifecycle(&exchange, &crate::exchange::fixture::lifecycle(completed).context("completion")?)?;
+        store.save_tool_lifecycle(
+            &exchange,
+            &crate::exchange::fixture::lifecycle(completed).context("completion")?,
+        )?;
         let message = apply(
             &mut exchange,
             &message,
@@ -638,7 +630,9 @@ mod tests {
             },
             70,
         )?;
-        let Some(crate::exchange::MessageUpdate::Appended(append)) = crate::exchange::fixture::message(message) else {
+        let Some(crate::exchange::MessageUpdate::Appended(append)) =
+            crate::exchange::fixture::message(message)
+        else {
             anyhow::bail!("expected an accepted message append");
         };
         assert!(!append.text.is_empty());

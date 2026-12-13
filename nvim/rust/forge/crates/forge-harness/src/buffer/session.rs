@@ -1,5 +1,5 @@
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -25,11 +25,11 @@ use crate::timeline::{
 use super::document::{TranscriptChange, TranscriptDocument, TranscriptEntry};
 use super::output::OutputDocument;
 use super::projection::{
-    HeadingDisplay, ProjectedEntry, ProjectionOptions, ProjectionSource, RenderedTail, ResponseTail, TranscriptAction,
+    ProjectedEntry, ProjectionOptions, ProjectionSource, RenderedTail, TranscriptAction,
     project_with_options,
 };
+use forge_transcript::heading::HeadingDisplay;
 
-const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
 /// Elapsed labels show whole seconds, so a faster refresh would publish identical text.
 /// Elapsed labels show whole seconds, so no label waits longer than this for its next value.
 const ACTIVITY_LABEL_INTERVAL_MS: i64 = 1_000;
@@ -42,7 +42,7 @@ pub struct SessionPresentation {
     session_id: String,
     timeline: TimelineStream,
     retracted_exchange: Option<Box<Exchange>>,
-    open: Option<OpenPresentation>,
+    open: Option<OpenSession>,
     check_runs: crate::checks::ResidentCheckRuns,
     batch_section_refresh: bool,
     pending_input: Option<staging::PendingInputRows>,
@@ -68,10 +68,10 @@ pub(crate) struct InlineThreadStatus {
     block: forge_buffer::block::BufferBlock,
 }
 
-struct OpenPresentation {
+struct OpenSession {
     diff: diff_view::TimelineDiffStore,
     status: super::status::StatusDocument,
-    display: super::identity::DisplayRegistry,
+    view: forge_session_view::presentation::OpenPresentation<super::projection::ActivityHeadings>,
     unsettled_exchange: Vec<String>,
     syntax_done: HashSet<TargetId>,
     /// Targets captured for analysis whose highlight has not been applied yet.
@@ -82,58 +82,19 @@ struct OpenPresentation {
     syntax: HashMap<TargetId, super::syntax::MarkdownSyntax>,
     agent_scope: Option<String>,
     saved_agent_scope: bool,
-    last_width: WidthProfile,
-    transcript: TranscriptDocument,
-    sections: super::sections::SectionProjection,
-    transcript_id: DocumentId,
     history: Option<IndexedHistory>,
-    submission_sequence: u64,
-    pending_submission: Option<u64>,
-    accepted_submission: Option<u64>,
     staging: staging::Staging,
-    selection_sequence: u64,
-    entry: HashMap<String, EntryPresentation>,
     action: HashMap<TargetId, TranscriptAction>,
-    output: HashMap<DocumentId, OutputDocument>,
-    pending: VecDeque<(BufferPatch, usize)>,
-    pending_bytes: usize,
     check_runs: crate::checks::ResidentCheckRuns,
-    batch_section_refresh: bool,
-    section_refresh_pending: bool,
     status_refresh_pending: bool,
-    input: HashMap<ViewId, InputSequence>,
-    failure: Option<String>,
 }
 
-struct IndexedHistory {
-    root: PathBuf,
-    /// Saved owners present in the canonical document, whose entry order lives in the document.
-    entries: HashSet<String>,
-    /// Explicit fold choices needed to load a saved entry's current detail scopes.
-    expanded: HashMap<String, HashSet<FoldId>>,
-    body: HashMap<String, IndexedBodyPrefix>,
-    text_body: HashMap<BlockId, DocumentTextBody>,
-}
+use forge_session_view::history::{IndexedBodyPrefix, LivePosition};
+use forge_session_view::presentation::Activation;
+type IndexedHistory = forge_session_view::history::IndexedHistory<DocumentTextBody>;
 
-struct IndexedBodyPrefix {
-    bytes: Vec<u8>,
-    next_offset: Option<usize>,
-}
-
-struct EntryPresentation {
-    streams: HashMap<BlockId, forge_buffer::markdown::stream::MarkdownStream>,
-    order: Option<crate::timeline::order::DisplayOrder>,
-    prompt: Vec<forge_buffer::identity::BlockId>,
-    response: Vec<forge_buffer::identity::BlockId>,
-    response_exchange: Option<bool>,
-    response_tail: Option<ResponseTail>,
-    activity_tail: Option<super::projection::ActivityTail>,
-    target: HashSet<TargetId>,
-    syntax: HashSet<TargetId>,
-    tool: Vec<super::identity::DisplayId>,
-    activity: super::projection::ActivityHeadings,
-    message_tail: HashMap<forge_buffer::identity::BlockId, RenderedTail>,
-}
+type EntryPresentation =
+    forge_session_view::entry::EntryPresentation<super::projection::ActivityHeadings>;
 
 #[derive(Serialize)]
 pub struct PresentationOpen {
@@ -141,7 +102,7 @@ pub struct PresentationOpen {
     pub can_interrupt_steering: bool,
     /// Throughput for the newest exchange on this timeline, independent of heading verbosity.
     pub exchange_speed: Option<String>,
-    pub diff_view: forge_diff::view::DiffViewOptions,
+    pub diff_view: forge_diff_view::view::DiffViewOptions,
     pub status: BufferSnapshot,
     pub syntax_pending: bool,
     pub transcript: BufferSnapshot,
@@ -157,7 +118,7 @@ pub struct PresentationSync<'presentation> {
     pub can_interrupt_steering: bool,
     /// Current exchange throughput, absent until the provider reports complete timing.
     pub exchange_speed: Option<String>,
-    pub diff_view: forge_diff::view::DiffViewOptions,
+    pub diff_view: forge_diff_view::view::DiffViewOptions,
     pub status: BufferSnapshot,
     pub syntax_pending: bool,
     pub patch: Vec<&'presentation BufferPatch>,
@@ -296,7 +257,7 @@ pub enum PresentationRequest {
     },
 }
 
-impl OpenPresentation {
+impl OpenSession {
     fn saved_agent_session(&self) -> Option<&str> {
         self.agent_scope
             .as_deref()
@@ -322,10 +283,10 @@ impl OpenPresentation {
             return Ok(false);
         }
         let indexed_session = self.saved_agent_session().unwrap_or(session_id).to_owned();
-        let Some(owner) = self.sections.entry_owner(node) else {
+        let Some(owner) = self.view.sections.entry_owner(node) else {
             return Ok(false);
         };
-        let fold_kind = self.sections.nodes.kind(node);
+        let fold_kind = self.view.sections.nodes.kind(node);
         if !matches!(
             fold_kind,
             Some(NodeKind::Exchange | NodeKind::Thought | NodeKind::ToolGroup)
@@ -359,7 +320,12 @@ impl OpenPresentation {
             return Ok(false);
         }
         let store = crate::storage::HistoryReader::current(&history.root)?;
-        let width = self.transcript.views.profile().unwrap_or(&self.last_width);
+        let width = self
+            .view
+            .transcript
+            .views
+            .profile()
+            .unwrap_or(&self.view.last_width);
         let Some(mut projected) = store.indexed_transcript_expansion_with_checks(
             &indexed_session,
             &owner,
@@ -386,7 +352,7 @@ impl OpenPresentation {
 
     fn replace_indexed_entry(&mut self, mut projected: ProjectedEntry) -> Result<()> {
         let id = projected.entry.id.clone();
-        let replaces = self.transcript.entry_position(&id).is_some();
+        let replaces = self.view.transcript.entry_position(&id).is_some();
         let history = self
             .history
             .as_ref()
@@ -395,7 +361,7 @@ impl OpenPresentation {
         let mut previous_blocks = Vec::new();
         let mut unloaded_nodes = HashSet::new();
         if replaces {
-            for block in self.transcript.source_entry(&id)?.block {
+            for block in self.view.transcript.source_entry(&id)?.block {
                 previous_blocks.push(block.id.clone());
                 if let Some(node) = &block.metadata.node {
                     unloaded_nodes.insert(node.id.clone());
@@ -403,7 +369,12 @@ impl OpenPresentation {
                 unloaded_nodes.extend(block.metadata.fold.iter().map(|fold| fold.id.clone()));
             }
         }
-        let width = self.transcript.views.profile().unwrap_or(&self.last_width);
+        let width = self
+            .view
+            .transcript
+            .views
+            .profile()
+            .unwrap_or(&self.view.last_width);
         record_indexed_suggestions(
             &mut self.excerpts,
             &projected.text_body,
@@ -436,13 +407,13 @@ impl OpenPresentation {
             projected.syntax.extend(rendered.syntax);
             *block = rendered.block;
         }
-        self.diff.overlay(&self.transcript, &mut projected)?;
+        self.diff.overlay(&self.view.transcript, &mut projected)?;
         let mut retained_syntax = HashSet::new();
         for block in &mut projected.entry.block {
             let target = TargetId(format!("{}:markdown-syntax", block.id.0));
             if let Some(syntax) = projected.syntax.get(&target)
                 && self.syntax.get(&target) == Some(syntax)
-                && let Some(previous) = self.transcript.document.block(&block.id)
+                && let Some(previous) = self.view.transcript.document.block(&block.id)
                 && previous.text == block.text
                 && previous
                     .metadata
@@ -465,22 +436,29 @@ impl OpenPresentation {
             .retain_summary_inputs(&id, &projected.entry.block);
         let entry = entry_presentation(&mut projected);
         if !replaces {
-            let index = self.transcript.insertion_index(|existing| {
-                self.entry.get(existing).and_then(|entry| entry.order)
+            let index = self.view.transcript.insertion_index(|existing| {
+                self.view
+                    .entry
+                    .get(existing)
+                    .and_then(|entry| entry.order)
                     .is_some_and(|order| Some(order) <= entry.order)
             });
-            self.transcript.insert_history(index, vec![projected.entry])?;
+            self.view
+                .transcript
+                .insert_history(index, vec![projected.entry])?;
         } else {
-            self.transcript.replace_entries(vec![projected.entry])?;
+            self.view
+                .transcript
+                .replace_entries(vec![projected.entry])?;
         }
         for node in unloaded_nodes {
             if settling {
-                self.sections.nodes.retire(&node.0);
+                self.view.sections.nodes.retire(&node.0);
             } else {
-                self.sections.nodes.release_source(&node.0);
+                self.view.sections.nodes.release_source(&node.0);
             }
         }
-        if let Some(previous) = self.entry.insert(id.clone(), entry) {
+        if let Some(previous) = self.view.entry.insert(id.clone(), entry) {
             for target in previous.target {
                 if !projected.action.contains_key(&target) {
                     self.diff.root.remove(&target);
@@ -499,7 +477,7 @@ impl OpenPresentation {
                 }
             }
             for call in previous.tool {
-                if let Some(mut retained) = self.sections.nodes.tool.remove(&call)
+                if let Some(mut retained) = self.view.sections.nodes.tool.remove(&call)
                     && let Some(tool) = projected.tool.get_mut(&call)
                     && retained.retain(tool)
                 {
@@ -515,8 +493,9 @@ impl OpenPresentation {
             .keys()
             .filter_map(|&call| {
                 let node = format!("{call}:tool");
-                (self.sections.expansion(&node) == Some(true)).then(|| {
+                (self.view.sections.expansion(&node) == Some(true)).then(|| {
                     let limit = self
+                        .view
                         .sections
                         .nodes
                         .tool_limit
@@ -529,8 +508,8 @@ impl OpenPresentation {
             .collect();
         self.action.extend(projected.action);
         self.syntax.extend(projected.syntax);
-        self.excerpts.suggestion.extend(projected.suggestion);
-        self.sections.nodes.tool.extend(projected.tool);
+        self.excerpts.retain_suggestions(projected.suggestion);
+        self.view.sections.nodes.tool.extend(projected.tool);
         let history = self
             .history
             .as_mut()
@@ -540,7 +519,7 @@ impl OpenPresentation {
             history.body.remove(&block.0);
         }
         if settling {
-            self.display.retire_owner(&id);
+            self.view.display.retire_owner(&id);
         }
         history.entries.insert(id);
         history.text_body.extend(projected.text_body);
@@ -560,12 +539,17 @@ impl OpenPresentation {
         let Some(history) = self.history.as_mut() else {
             return Ok(false);
         };
-        let width = self.transcript.views.profile().unwrap_or(&self.last_width);
+        let width = self
+            .view
+            .transcript
+            .views
+            .profile()
+            .unwrap_or(&self.view.last_width);
         let expanded = history
             .expanded
             .get(id)
             .cloned()
-            .unwrap_or_else(|| self.sections.expanded_folds(id));
+            .unwrap_or_else(|| self.view.sections.expanded_folds(id));
         let indexed = if expanded.is_empty() {
             store.indexed_transcript_summary_with_usage(session_id, id, width, heading_display)?
         } else {
@@ -605,10 +589,10 @@ impl OpenPresentation {
         let Some(history) = self.history.as_mut() else {
             return Ok(false);
         };
-        let folds = self.sections.expanded_folds(&exchange.id);
+        let folds = self.view.sections.expanded_folds(&exchange.id);
         if !folds.is_empty() {
             let mut indexed = store.indexed_transcript_fold_aliases(exchange, &folds)?;
-            for (source, call) in self.display.tools(&exchange.id) {
+            for (source, call) in self.view.display.tools(&exchange.id) {
                 if folds.contains(&FoldId(format!("{call}:tool")))
                     && let Some(opening) =
                         store.indexed_tool_opening(&exchange.session_id, source)?
@@ -617,7 +601,7 @@ impl OpenPresentation {
                     indexed.insert(FoldId(format!("{call}:tool")));
                 }
             }
-            self.sections.keep_expansions(&indexed);
+            self.view.sections.keep_expansions(&indexed);
             history.expanded.insert(exchange.id.clone(), indexed);
         }
         self.refresh_indexed_exchange(store, &exchange.session_id, &exchange.id, heading_display)
@@ -631,22 +615,24 @@ impl OpenPresentation {
         else {
             return Ok(false);
         };
-        let Some(index) = self.transcript.entry_position(id) else {
+        let Some(index) = self.view.transcript.entry_position(id) else {
             return Ok(false);
         };
-        for block in self.transcript.source_entry(id)?.block {
+        for block in self.view.transcript.source_entry(id)?.block {
             history.text_body.remove(&block.id);
             history.body.remove(&block.id.0);
         }
-        self.transcript.tool_layout(vec![TranscriptChange::Remove {
-            index,
-            id: id.to_owned(),
-        }])?;
+        self.view
+            .transcript
+            .tool_layout(vec![TranscriptChange::Remove {
+                index,
+                id: id.to_owned(),
+            }])?;
         self.staging.retire_summary_inputs(id);
         history.entries.remove(id);
         history.expanded.remove(id);
-        self.sections.retire_entry(id);
-        if let Some(previous) = self.entry.remove(id) {
+        self.view.sections.retire_entry(id);
+        if let Some(previous) = self.view.entry.remove(id) {
             for target in previous.target.into_iter().chain(previous.syntax) {
                 self.diff.root.remove(&target);
                 self.action.remove(&target);
@@ -655,7 +641,7 @@ impl OpenPresentation {
                 self.syntax_in_flight.remove(&target);
             }
             for call in previous.tool {
-                self.sections.nodes.tool.remove(&call);
+                self.view.sections.nodes.tool.remove(&call);
             }
         }
         Ok(true)
@@ -672,10 +658,11 @@ impl OpenPresentation {
         };
         let store = crate::storage::HistoryReader::current(&history.root)?;
         let width = self
+            .view
             .transcript
             .views
             .profile()
-            .unwrap_or(&self.last_width)
+            .unwrap_or(&self.view.last_width)
             .clone();
         let Some(mut page) =
             store.indexed_transcript_summaries_with_usage(session_id, &width, heading_display)?
@@ -709,10 +696,11 @@ impl OpenPresentation {
         let history = self.history.as_ref().context("saved history is not open")?;
         let store = crate::storage::HistoryReader::current(&history.root)?;
         let width = self
+            .view
             .transcript
             .views
             .profile()
-            .unwrap_or(&self.last_width)
+            .unwrap_or(&self.view.last_width)
             .clone();
         let page = store
             .indexed_transcript_summaries_with_usage(session_id, &width, heading_display)?
@@ -772,7 +760,12 @@ impl OpenPresentation {
         heading_display: HeadingDisplay,
     ) -> Result<()> {
         let history = self.history.as_ref().context("saved history is not open")?;
-        let width = self.transcript.views.profile().unwrap_or(&self.last_width);
+        let width = self
+            .view
+            .transcript
+            .views
+            .profile()
+            .unwrap_or(&self.view.last_width);
         let mut entries = store.read_snapshot(|| {
             let mut page = store
                 .indexed_transcript_summaries_with_usage(session_id, width, heading_display)?
@@ -814,7 +807,7 @@ impl OpenPresentation {
         for entry in entries {
             self.replace_indexed_entry(entry)?;
         }
-        retain_patches(self, Vec::new())
+        self.view.apply_projection()
     }
 
     fn recent_response_window(&self, timeline: &TimelineStream) -> Vec<String> {
@@ -824,11 +817,12 @@ impl OpenPresentation {
         };
         indexed_response_window(
             live,
-            self.transcript.entry_ids().rev().filter_map(|id| {
+            self.view.transcript.entry_ids().rev().filter_map(|id| {
                 if !history.entries.contains(id) {
                     return None;
                 }
-                self.entry
+                self.view
+                    .entry
                     .get(id)?
                     .response_exchange
                     .map(|response| (id, response))
@@ -837,7 +831,12 @@ impl OpenPresentation {
     }
 
     fn refresh_staging(&mut self, timeline: &TimelineStream) -> Result<()> {
-        let width = self.transcript.views.profile().unwrap_or(&self.last_width);
+        let width = self
+            .view
+            .transcript
+            .views
+            .profile()
+            .unwrap_or(&self.view.last_width);
         self.staging.refresh(timeline, width, &mut self.status)
     }
 
@@ -847,7 +846,7 @@ impl OpenPresentation {
         exchange: &str,
         source: &crate::turn::ToolAddress,
     ) -> Option<super::identity::DisplayId> {
-        self.display.tool(
+        self.view.display.tool(
             if self.agent_scope.is_some() {
                 exchange
             } else {
@@ -863,7 +862,7 @@ impl OpenPresentation {
     ) -> Result<&'presentation mut Self> {
         let open = slot.as_mut().context("session presentation is not open")?;
         ensure!(
-            &open.transcript_id == document,
+            &open.view.transcript_id == document,
             "transcript document identity changed"
         );
         Ok(open)
@@ -876,9 +875,7 @@ impl SessionPresentation {
         exchange: &Exchange,
         update: &crate::exchange::ToolMetadataUpdate,
     ) -> Result<Option<TimelinePatch>> {
-        let patch = self
-            .timeline
-            .update_tool_metadata(exchange, update)?;
+        let patch = self.timeline.update_tool_metadata(exchange, update)?;
         if let Some(patch) = &patch {
             self.project_patch(patch);
         }
@@ -982,20 +979,16 @@ impl SessionPresentation {
                 sequence,
                 target,
             } => {
-                let open = OpenPresentation::document_mut(&mut self.open, &document)?;
-                let previous = open
-                    .input
-                    .get_mut(&view)
-                    .context("unknown status action view")?;
-                ensure!(sequence > *previous, "stale status action sequence");
-                let action = open.status.action(&status, revision, &target)?;
-                *previous = sequence;
+                let open = OpenSession::document_mut(&mut self.open, &document)?;
+                let action = open.view.status_action(&view, sequence, || {
+                    open.status.action(&status, revision, &target)
+                })?;
                 Ok(to_value(action)?)
             }
             PresentationRequest::Node { request } => {
                 use super::nodes::NodeAction;
-                let open = OpenPresentation::document_mut(&mut self.open, &request.document)?;
-                if !open.sections.admit(
+                let open = OpenSession::document_mut(&mut self.open, &request.document)?;
+                if !open.view.sections.admit(
                     &request.view,
                     request.sequence,
                     &request.node,
@@ -1026,11 +1019,12 @@ impl SessionPresentation {
                     release_indexed_summary(open, &request.node)?;
                 }
                 if let Some(call) = super::identity::DisplayId::from_node(&request.node)
-                    && open.sections.nodes.tool.contains_key(&call)
-                    && (more || open.sections.expansion(&request.node) != Some(expanded))
+                    && open.view.sections.nodes.tool.contains_key(&call)
+                    && (more || open.view.sections.expansion(&request.node) != Some(expanded))
                 {
                     let limit = if more {
-                        open.sections
+                        open.view
+                            .sections
                             .nodes
                             .tool_limit
                             .get(&request.node)
@@ -1049,15 +1043,17 @@ impl SessionPresentation {
                     )?;
                 }
                 let source_advanced = expanded
-                    && (!more || open.sections.expansion(&request.node) != Some(false))
-                    && if more && (advance_suggestion(open, &request.node)?
-                        || render_indexed_text(open, &request.node, true)?) {
+                    && (!more || open.view.sections.expansion(&request.node) != Some(false))
+                    && if more
+                        && (advance_suggestion(open, &request.node)?
+                            || render_indexed_text(open, &request.node, true)?)
+                    {
                         true
                     } else {
                         render_indexed_summary(open, &self.session_id, &request.node, more)?
                     };
-                open.sections.set_after_source_page(
-                    &mut open.transcript,
+                open.view.sections.set_after_source_page(
+                    &mut open.view.transcript,
                     crate::buffer::sections::SectionRequest {
                         view: request.view,
                         sequence: request.sequence,
@@ -1068,7 +1064,7 @@ impl SessionPresentation {
                     },
                     source_advanced,
                 )?;
-                retain_patches(open, Vec::new())?;
+                open.view.apply_projection()?;
                 Ok(json!({}))
             }
             PresentationRequest::Highlight { .. } => {
@@ -1088,8 +1084,8 @@ impl SessionPresentation {
                 view,
                 width,
             } => {
-                let open = OpenPresentation::document_mut(&mut self.open, &document)?;
-                if open.transcript.views.open(view.clone(), width)? {
+                let open = OpenSession::document_mut(&mut self.open, &document)?;
+                if open.view.transcript.views.open(view.clone(), width)? {
                     reflow(
                         open,
                         &self.timeline,
@@ -1098,8 +1094,7 @@ impl SessionPresentation {
                         self.heading_display,
                     )?;
                 }
-                open.sections.register(view.clone());
-                open.input.entry(view).or_insert(InputSequence(0));
+                open.view.register(view);
                 Ok(json!({}))
             }
             PresentationRequest::SelectAgent {
@@ -1113,10 +1108,10 @@ impl SessionPresentation {
                     .as_mut()
                     .context("session presentation is not open")?;
                 ensure!(
-                    open.transcript_id == document,
+                    open.view.transcript_id == document,
                     "transcript document lifetime changed"
                 );
-                if sequence <= open.selection_sequence {
+                if sequence <= open.view.selection_sequence {
                     return Ok(json!({}));
                 }
                 match (run_id.as_deref(), exchange_id.as_deref()) {
@@ -1154,7 +1149,7 @@ impl SessionPresentation {
                     open.saved_agent_scope = previous_saved;
                     return Err(failure);
                 }
-                open.selection_sequence = sequence;
+                open.view.selection_sequence = sequence;
                 Ok(json!({}))
             }
             PresentationRequest::NavigatePrompt { input, previous } => {
@@ -1170,10 +1165,12 @@ impl SessionPresentation {
                     .as_mut()
                     .context("session presentation is not open")?;
                 ensure!(
-                    !open.output.contains_key(&document) && document != open.transcript_id,
+                    !open.view.output.contains_key(&document)
+                        && document != open.view.transcript_id,
                     "tool document identity is already used"
                 );
                 let tool = open
+                    .view
                     .sections
                     .nodes
                     .tool
@@ -1182,7 +1179,7 @@ impl SessionPresentation {
                 let source = tool.complete_snapshot();
                 let output = OutputDocument::new(document.clone(), source)?;
                 let snapshot = output.snapshot();
-                open.output.insert(document, output);
+                open.view.output.insert(document, output);
                 Ok(
                     json!({"snapshot":snapshot,"more":true,"title":format!("Tool output {call_id}")}),
                 )
@@ -1193,6 +1190,7 @@ impl SessionPresentation {
                     .as_mut()
                     .context("session presentation is not open")?;
                 let output = open
+                    .view
                     .output
                     .get_mut(&document)
                     .context("unknown tool output document")?;
@@ -1218,7 +1216,7 @@ impl SessionPresentation {
             PresentationRequest::Snapshot { document } => {
                 let mut snapshot = to_value(self.snapshot(&document)?)?;
                 if let Some(open) = &self.open
-                    && open.transcript_id == document
+                    && open.view.transcript_id == document
                 {
                     snapshot["diff_view"] = to_value(open.diff.view.committed())?;
                 }
@@ -1240,8 +1238,8 @@ impl SessionPresentation {
                 view,
                 width,
             } => {
-                let open = OpenPresentation::document_mut(&mut self.open, &document)?;
-                if open.transcript.views.resize(&view, width)? {
+                let open = OpenSession::document_mut(&mut self.open, &document)?;
+                if open.view.transcript.views.resize(&view, width)? {
                     reflow(
                         open,
                         &self.timeline,
@@ -1253,11 +1251,8 @@ impl SessionPresentation {
                 Ok(json!({"updated":true}))
             }
             PresentationRequest::CloseView { document, view } => {
-                let open = OpenPresentation::document_mut(&mut self.open, &document)?;
-                open.input.remove(&view);
-                open.sections.close(&mut open.transcript, &view);
-                retain_patches(open, Vec::new())?;
-                if open.transcript.views.close(&view) && open.transcript.views.profile().is_some() {
+                let open = OpenSession::document_mut(&mut self.open, &document)?;
+                if open.view.close_view(&view)? {
                     reflow(
                         open,
                         &self.timeline,
@@ -1317,7 +1312,7 @@ impl SessionPresentation {
     pub(crate) fn enable_document_batching(&mut self) {
         self.batch_section_refresh = true;
         if let Some(open) = &mut self.open {
-            open.batch_section_refresh = true;
+            open.view.batch_section_refresh = true;
         }
     }
 
@@ -1351,20 +1346,29 @@ impl SessionPresentation {
         automatic_route: Option<crate::input::InputRoute>,
         steering_exchange: Option<forge_provider_api::ExchangeId>,
     ) -> Result<()> {
-        self.steering_availability = if let Some(exchange) = steering_exchange.filter(|_| !input.suspended) {
-            let candidates = crate::input::interrupt_candidates(
-                Some(&exchange),
-                self.live_exchange(exchange.as_str()),
-                input,
-                &admitted,
-            )?;
-            Some(SteeringAvailability { exchange, candidates })
-        } else {
-            None
-        };
+        self.steering_availability =
+            if let Some(exchange) = steering_exchange.filter(|_| !input.suspended) {
+                let candidates = crate::input::interrupt_candidates(
+                    Some(&exchange),
+                    self.live_exchange(exchange.as_str()),
+                    input,
+                    &admitted,
+                )?;
+                Some(SteeringAvailability {
+                    exchange,
+                    candidates,
+                })
+            } else {
+                None
+            };
         let pending = staging::PendingInputRows::from_input(admitted, input, automatic_route);
         if let Some(open) = self.open.as_mut() {
-            let width = open.transcript.views.profile().unwrap_or(&open.last_width);
+            let width = open
+                .view
+                .transcript
+                .views
+                .profile()
+                .unwrap_or(&open.view.last_width);
             open.staging
                 .replace_pending(pending, &self.timeline, width, &mut open.status)?;
         } else {
@@ -1377,7 +1381,7 @@ impl SessionPresentation {
     fn can_interrupt_steering(
         timeline: &TimelineStream,
         availability: Option<&SteeringAvailability>,
-        open: &OpenPresentation,
+        open: &OpenSession,
     ) -> bool {
         open.agent_scope.is_none()
             && availability.is_some_and(|available| {
@@ -1428,7 +1432,7 @@ impl SessionPresentation {
         let changed = if let Some(open) = self
             .open
             .as_mut()
-            .filter(|open| open.agent_scope.is_none() && open.failure.is_none())
+            .filter(|open| open.agent_scope.is_none() && open.view.failure.is_none())
         {
             open.refresh_indexed_exchange(store, &self.session_id, id, self.heading_display)?
         } else {
@@ -1526,7 +1530,7 @@ impl SessionPresentation {
         let mut document_changed = self.retire_indexed_task_notices(retired_task_notices)?;
         let mut settled = HashSet::new();
         if let Some(open) = self.open.as_mut().filter(|open| {
-            open.history.is_some() && open.agent_scope.is_none() && open.failure.is_none()
+            open.history.is_some() && open.agent_scope.is_none() && open.view.failure.is_none()
         }) {
             let current: HashSet<_> = entry
                 .iter()
@@ -1556,7 +1560,7 @@ impl SessionPresentation {
         let Some(open) = self
             .open
             .as_mut()
-            .filter(|open| open.agent_scope.is_none() && open.failure.is_none())
+            .filter(|open| open.agent_scope.is_none() && open.view.failure.is_none())
         else {
             return Ok(false);
         };
@@ -1694,7 +1698,7 @@ impl SessionPresentation {
         let changed = if let Some(open) = self
             .open
             .as_mut()
-            .filter(|open| open.agent_scope.is_none() && open.failure.is_none())
+            .filter(|open| open.agent_scope.is_none() && open.view.failure.is_none())
         {
             open.refresh_indexed_exchange(store, &self.session_id, id, self.heading_display)?
         } else {
@@ -1713,9 +1717,14 @@ impl SessionPresentation {
     ) -> Result<TimelinePatch> {
         let mut changed = false;
         if let Some(open) = self.open.as_mut().filter(|open| {
-            open.history.is_some() && open.agent_scope.is_none() && open.failure.is_none()
+            open.history.is_some() && open.agent_scope.is_none() && open.view.failure.is_none()
         }) {
-            let width = open.transcript.views.profile().unwrap_or(&open.last_width);
+            let width = open
+                .view
+                .transcript
+                .views
+                .profile()
+                .unwrap_or(&open.view.last_width);
             if let Some(notice) = store.indexed_transcript_compaction(
                 &self.session_id,
                 thread_id,
@@ -1723,7 +1732,7 @@ impl SessionPresentation {
                 width,
             )? {
                 let id = notice.entry.id.clone();
-                let reload = open.sections.expansion(&id) == Some(true)
+                let reload = open.view.sections.expansion(&id) == Some(true)
                     && open
                         .history
                         .as_ref()
@@ -1751,10 +1760,15 @@ impl SessionPresentation {
     ) -> Result<TimelinePatch> {
         let mut changed = false;
         if let Some(open) = self.open.as_mut().filter(|open| {
-            open.history.is_some() && open.agent_scope.is_none() && open.failure.is_none()
+            open.history.is_some() && open.agent_scope.is_none() && open.view.failure.is_none()
         }) {
-            let width = open.transcript.views.profile().unwrap_or(&open.last_width);
-            let detail = super::projection::compaction_detail(compaction);
+            let width = open
+                .view
+                .transcript
+                .views
+                .profile()
+                .unwrap_or(&open.view.last_width);
+            let detail = forge_transcript::compaction::compaction_detail(compaction);
             let detail = detail.as_deref().unwrap_or_default().as_bytes();
             let summary = compaction
                 .result
@@ -1770,7 +1784,7 @@ impl SessionPresentation {
                 heading.order = Some(DisplayOrder(display_at_ms, DisplayKind::Compaction, row_id));
                 let id = heading.entry.id.clone();
                 let reload = has_body
-                    && open.sections.expansion(&id) == Some(true)
+                    && open.view.sections.expansion(&id) == Some(true)
                     && open
                         .history
                         .as_ref()
@@ -1823,7 +1837,7 @@ impl SessionPresentation {
             let mut open = self
                 .open
                 .as_mut()
-                .filter(|open| open.agent_scope.is_none() && open.failure.is_none());
+                .filter(|open| open.agent_scope.is_none() && open.view.failure.is_none());
             for id in exchange_ids {
                 if let Some(open) = open.as_mut()
                     && open
@@ -1867,7 +1881,7 @@ impl SessionPresentation {
             if let Some(open) = self
                 .open
                 .as_mut()
-                .filter(|open| open.agent_scope.is_none() && open.failure.is_none())
+                .filter(|open| open.agent_scope.is_none() && open.view.failure.is_none())
             {
                 changed |= open.refresh_indexed_exchange(
                     store,
@@ -2178,7 +2192,13 @@ impl SessionPresentation {
         status: &SessionPhase,
         status_thoughts: bool,
     ) -> Result<Option<TimelinePatch>> {
-        self.update_exchange_compaction_with_context(source, position, status, status_thoughts, None)
+        self.update_exchange_compaction_with_context(
+            source,
+            position,
+            status,
+            status_thoughts,
+            None,
+        )
     }
 
     pub(crate) fn update_exchange_compaction_with_context(
@@ -2189,9 +2209,13 @@ impl SessionPresentation {
         status_thoughts: bool,
         context: Option<&crate::exchange::metrics::context::ContextChange>,
     ) -> Result<Option<TimelinePatch>> {
-        let patch =
-            self.timeline
-                .update_exchange_compaction_with_context(source, position, status, status_thoughts, context)?;
+        let patch = self.timeline.update_exchange_compaction_with_context(
+            source,
+            position,
+            status,
+            status_thoughts,
+            context,
+        )?;
         if let Some(patch) = &patch {
             self.project_patch(patch);
         }
@@ -2375,9 +2399,9 @@ impl SessionPresentation {
         let (Some(id), Some(open)) = (settled, self.open.as_mut()) else {
             return;
         };
-        if open.history.is_some() && open.agent_scope.is_none() && open.failure.is_none() {
-            let folds = open.sections.expanded_folds(id);
-            open.sections.keep_expansions(&folds);
+        if open.history.is_some() && open.agent_scope.is_none() && open.view.failure.is_none() {
+            let folds = open.view.sections.expanded_folds(id);
+            open.view.sections.keep_expansions(&folds);
         }
     }
 
@@ -2494,10 +2518,10 @@ impl SessionPresentation {
         document.validate()?;
         if let Some(open) = self.open.as_mut() {
             ensure!(
-                open.transcript_id == document,
+                open.view.transcript_id == document,
                 "session presentation is already owned by another document lifetime"
             );
-            if open.transcript.views.open(view.clone(), width)? {
+            if open.view.transcript.views.open(view.clone(), width)? {
                 reflow(
                     open,
                     &self.timeline,
@@ -2507,8 +2531,7 @@ impl SessionPresentation {
                 )?;
                 flush_open_document(open, &self.timeline, &self.session_id, now_ms)?;
             }
-            open.sections.register(view.clone());
-            open.input.entry(view).or_insert(InputSequence(0));
+            open.view.register(view);
             return Ok(PresentationOpen {
                 can_interrupt_steering: Self::can_interrupt_steering(
                     &self.timeline,
@@ -2519,7 +2542,7 @@ impl SessionPresentation {
                 diff_view: open.diff.view.committed(),
                 status: open.status.snapshot(),
                 syntax_pending: syntax_pending(open),
-                transcript: open.sections.document.snapshot()?,
+                transcript: open.view.sections.document.snapshot()?,
                 startup_timing: std::collections::BTreeMap::from([(
                     "reuse_ms",
                     started.elapsed().as_secs_f64() * 1000.0,
@@ -2566,7 +2589,9 @@ impl SessionPresentation {
         });
         for entry in self.timeline.entry_list() {
             if matches!(entry, TimelineEntry::Status { .. }) {
-                status.apply(super::status::StatusProjection::render(entry, &width, now_ms)?)?;
+                status.apply(super::status::StatusProjection::render(
+                    entry, &width, now_ms,
+                )?)?;
                 if entry.active_comparison().is_none() {
                     continue;
                 }
@@ -2642,73 +2667,64 @@ impl SessionPresentation {
                 (order.is_none(), order)
             });
         }
-        let mut transcript = TranscriptDocument::initialize(
+        let transcript = TranscriptDocument::open_projected(
             document.clone(),
             self.session_id.clone(),
             self.timeline.revision(),
             block,
+            view.clone(),
+            width.clone(),
         )?;
-        transcript.views.open(view.clone(), width.clone())?;
         startup_timing.insert(
             "transcript_created_ms",
             started.elapsed().as_secs_f64() * 1000.0,
         );
-        let mut sections =
-            super::sections::SectionProjection::new(&mut transcript, document.clone())?;
-        sections.register(view.clone());
-        sections.nodes.tool = tool;
+        let mut presentation = forge_session_view::presentation::OpenPresentation::new(
+            document,
+            view,
+            width,
+            transcript,
+            display,
+            self.batch_section_refresh,
+        )?;
+        presentation.sections.nodes.tool = tool;
+        presentation.entry = entry;
         startup_timing.insert(
             "sections_created_ms",
             started.elapsed().as_secs_f64() * 1000.0,
         );
-        let snapshot = sections.document.snapshot()?;
+        let snapshot = presentation.sections.document.snapshot()?;
         startup_timing.insert(
             "snapshot_created_ms",
             started.elapsed().as_secs_f64() * 1000.0,
         );
         let syntax_pending = !syntax.is_empty();
-        let mut open = OpenPresentation {
+        let mut open = OpenSession {
             diff: diff_view::TimelineDiffStore::default(),
             status,
-            display,
+            view: presentation,
             unsettled_exchange: unsettled,
             syntax_done: HashSet::new(),
             syntax_in_flight: HashSet::new(),
             syntax_worker: std::sync::Weak::new(),
             excerpts: {
                 let mut cache = super::source_excerpt::ExcerptCache::default();
-                cache.suggestion = suggestion;
+                cache.retain_suggestions(suggestion);
                 cache
             },
             syntax,
             agent_scope: None,
             saved_agent_scope: false,
-            last_width: width,
-            transcript,
-            sections,
-            transcript_id: document,
             history,
-            submission_sequence: 0,
-            selection_sequence: 0,
-            pending_submission: None,
-            accepted_submission: None,
             staging,
-            entry,
             action,
-            output: HashMap::new(),
-            pending: VecDeque::new(),
-            pending_bytes: 0,
             check_runs: self.check_runs.clone(),
-            batch_section_refresh: self.batch_section_refresh,
-            section_refresh_pending: false,
             status_refresh_pending: false,
-            input: HashMap::from([(view, InputSequence(0))]),
-            failure: None,
         };
         open.staging.replace_pending(
             self.pending_input.take(),
             &self.timeline,
-            &open.last_width,
+            &open.view.last_width,
             &mut open.status,
         )?;
         open.refresh_staging(&self.timeline)?;
@@ -2720,7 +2736,7 @@ impl SessionPresentation {
                 &open,
             ),
             exchange_speed: timeline_speed(&self.timeline, None),
-            diff_view: forge_diff::view::DiffViewOptions::default(),
+            diff_view: forge_diff_view::view::DiffViewOptions::default(),
             status: open.status.snapshot(),
             syntax_pending,
             transcript: snapshot,
@@ -2740,7 +2756,7 @@ impl SessionPresentation {
         document: &DocumentId,
         revision: DocumentRevision,
     ) -> Result<PresentationSync<'_>> {
-        let open = OpenPresentation::document_mut(&mut self.open, document)?;
+        let open = OpenSession::document_mut(&mut self.open, document)?;
         open.refresh_saved_history(
             store,
             &self.session_id,
@@ -2754,16 +2770,16 @@ impl SessionPresentation {
     pub(crate) fn refresh_fork_history(&mut self, store: &SqliteStore) -> Result<TimelinePatch> {
         let mut changed = false;
         if let Some(open) = self.open.as_mut().filter(|open| {
-            open.history.is_some() && open.agent_scope.is_none() && open.failure.is_none()
+            open.history.is_some() && open.agent_scope.is_none() && open.view.failure.is_none()
         }) {
-            let previous = open.transcript.document.revision();
+            let previous = open.view.transcript.document.revision();
             open.refresh_saved_history(
                 store,
                 &self.session_id,
                 &self.timeline,
                 self.heading_display,
             )?;
-            changed = previous != open.transcript.document.revision();
+            changed = previous != open.view.transcript.document.revision();
         }
         let patch = self.timeline.indexed_document_change(changed)?;
         self.project_patch(&patch);
@@ -2776,7 +2792,7 @@ impl SessionPresentation {
         document: &DocumentId,
         revision: DocumentRevision,
     ) -> Result<PresentationSync<'_>> {
-        if let Some(failure) = &self.document(document)?.failure {
+        if let Some(failure) = &self.document(document)?.view.failure {
             return Err(super::TranscriptProjectionFailure::new(failure.clone()).into());
         }
         let now_ms = self.clock.now_ms();
@@ -2802,30 +2818,8 @@ impl SessionPresentation {
             .map(|due_ms| due_ms.saturating_sub(now_ms).max(0) as u64);
         self.flush_document()?;
         let open = self.document(document)?;
-        let current = open.sections.document.document.revision();
         let exchange_speed = timeline_speed(&self.timeline, open.agent_scope.as_deref());
-        ensure!(
-            revision <= current,
-            "transcript revision is ahead of its native owner"
-        );
-        let mut cursor = revision;
-        let mut patch = Vec::new();
-        for (candidate, _) in &open.pending {
-            if candidate.next <= cursor {
-                continue;
-            }
-            if candidate.base != cursor {
-                break;
-            }
-            cursor = candidate.next;
-            patch.push(candidate);
-        }
-        let snapshot = if cursor == current {
-            None
-        } else {
-            patch.clear();
-            Some(open.sections.document.snapshot()?)
-        };
+        let (patch, snapshot) = open.view.sync(revision)?;
         Ok(PresentationSync {
             can_interrupt_steering: Self::can_interrupt_steering(
                 &self.timeline,
@@ -2850,14 +2844,14 @@ impl SessionPresentation {
         }
         let token = Arc::new(());
         open.syntax_worker = Arc::downgrade(&token);
-        Some((open.transcript_id.clone(), token))
+        Some((open.view.transcript_id.clone(), token))
     }
 
     /// Reject late results after closing or replacing a presentation, even with the same ID.
     pub(crate) fn owns_syntax(&self, token: &Arc<()>) -> bool {
-        self.open.as_ref().is_some_and(|open| {
-            open.syntax_worker.ptr_eq(&Arc::downgrade(token))
-        })
+        self.open
+            .as_ref()
+            .is_some_and(|open| open.syntax_worker.ptr_eq(&Arc::downgrade(token)))
     }
 
     /// Capture one syntax source while keeping asynchronous work outside the presentation lock.
@@ -2866,7 +2860,7 @@ impl SessionPresentation {
         document: &DocumentId,
     ) -> Result<Option<super::syntax::TranscriptSyntax>> {
         self.flush_document()?;
-        let open = OpenPresentation::document_mut(&mut self.open, document)?;
+        let open = OpenSession::document_mut(&mut self.open, document)?;
         // Prefer targets no earlier capture has taken. A captured target stays unfinished until
         // `apply_syntax` settles it, so a failed analysis is retried by a later request once no
         // untaken work remains, without starving the targets behind it.
@@ -2882,7 +2876,7 @@ impl SessionPresentation {
                         text, syntax: true, ..
                     } if eligible(target)
                         && !open.diff.root.contains_key(target)
-                        && open.sections.expansion(&target.0) == Some(true) =>
+                        && open.view.sections.expansion(&target.0) == Some(true) =>
                     {
                         Some(super::syntax::TranscriptSyntax::Diff(
                             super::syntax::SavedDiffSyntax {
@@ -2917,7 +2911,7 @@ impl SessionPresentation {
         let Some(open) = self
             .open
             .as_mut()
-            .filter(|open| &open.transcript_id == document)
+            .filter(|open| &open.view.transcript_id == document)
         else {
             return Ok(());
         };
@@ -2953,8 +2947,13 @@ impl SessionPresentation {
                     .extend(highlighted.math);
                 matched = true;
             }
-            if matched && let Some(previous) = open.transcript.document.block(&job.block) {
-                let width = open.transcript.views.profile().unwrap_or(&open.last_width);
+            if matched && let Some(previous) = open.view.transcript.document.block(&job.block) {
+                let width = open
+                    .view
+                    .transcript
+                    .views
+                    .profile()
+                    .unwrap_or(&open.view.last_width);
                 let mut replacement = super::projection::reproject_message(
                     previous,
                     &message,
@@ -2965,6 +2964,7 @@ impl SessionPresentation {
                 )?;
                 streaming::set_origin(&mut replacement, current.origin);
                 let owner = open
+                    .view
                     .entry
                     .values_mut()
                     .find(|entry| entry.syntax.contains(&job.target))
@@ -2988,9 +2988,9 @@ impl SessionPresentation {
                 open.syntax_done.remove(&job.target);
                 open.syntax_in_flight.remove(&job.target);
                 if replacement.block != *previous
-                    && let Some(patch) = open.transcript.append(replacement.block)?
+                    && open.view.transcript.append(replacement.block)?.is_some()
                 {
-                    retain_patches(open, vec![patch])?;
+                    open.view.apply_projection()?;
                 }
                 return Ok(());
             }
@@ -3011,13 +3011,14 @@ impl SessionPresentation {
         'apply: {
             let mut edits = Vec::new();
             for syntax in highlighted.block {
-                let Some(index) = open.transcript.document.block_index(&syntax.id) else {
+                let Some(index) = open.view.transcript.document.block_index(&syntax.id) else {
                     break 'apply;
                 };
                 let current = open
+                    .view
                     .transcript
                     .document
-                    .blocks(open.transcript.document.revision(), index..index + 1)?
+                    .blocks(open.view.transcript.document.revision(), index..index + 1)?
                     .next()
                     .context("highlighted block is unavailable")?;
                 if current.text.row_count() != syntax.text.row_count() {
@@ -3040,24 +3041,33 @@ impl SessionPresentation {
                 if replacement == *current {
                     continue;
                 }
-                open.transcript.mark_block_dirty(&syntax.id);
+                open.view.transcript.mark_block_dirty(&syntax.id);
                 edits.push(forge_buffer::sequence::SequenceEdit {
                     range: index..index + 1,
                     block: vec![replacement],
                 });
             }
-            if let Some(patch) = open.transcript.document.edit_many(edits)? {
-                retain_patches(open, vec![patch])?;
+            if open.view.transcript.document.edit_many(edits)?.is_some() {
+                open.view.apply_projection()?;
             }
         }
         open.syntax_in_flight.remove(job.target());
         match job {
             super::syntax::TranscriptSyntax::Markdown(source) => {
                 // A partial suggestion still needs the authored reply to reflow the next page.
-                let partial = open.excerpts.suggestion.contains_key(&source.block)
-                    && open.transcript.document.block(&source.block).is_some_and(|block| {
-                        block.metadata.section.iter().any(|section| section.more && section.id.0 != source.block.0)
-                    });
+                let partial = open.excerpts.has_suggestion(&source.block)
+                    && open
+                        .view
+                        .transcript
+                        .document
+                        .block(&source.block)
+                        .is_some_and(|block| {
+                            block
+                                .metadata
+                                .section
+                                .iter()
+                                .any(|section| section.more && section.id.0 != source.block.0)
+                        });
                 if partial {
                     open.syntax_done.insert(source.target.clone());
                 } else {
@@ -3076,12 +3086,12 @@ impl SessionPresentation {
             .open
             .as_ref()
             .context("session presentation is not open")?;
-        if let Some(output) = open.output.get(document) {
+        if let Some(output) = open.view.output.get(document) {
             Ok(output.snapshot())
         } else if open.status.id() == document {
             Ok(open.status.snapshot())
         } else {
-            self.document(document)?.sections.document.snapshot()
+            self.document(document)?.view.sections.document.snapshot()
         }
     }
 
@@ -3116,6 +3126,7 @@ impl SessionPresentation {
         }
         if let TranscriptAction::SourceLine { url, prefix } = action {
             let block = open
+                .view
                 .sections
                 .document
                 .document
@@ -3139,74 +3150,24 @@ impl SessionPresentation {
         Ok(action)
     }
 
-    fn validate_input(&mut self, input: &DocumentInput) -> Result<&mut OpenPresentation> {
+    fn validate_input(&mut self, input: &DocumentInput) -> Result<&mut OpenSession> {
         self.flush_document()?;
         input.validate()?;
         let open = self
             .open
             .as_mut()
             .context("session presentation is not open")?;
-        ensure!(
-            input.document == open.transcript_id
-                && input.revision <= open.sections.document.document.revision(),
-            "transcript input revision changed"
-        );
-        let sequence = open
-            .input
-            .get_mut(&input.view)
-            .context("unknown transcript view")?;
-        ensure!(
-            input.sequence > *sequence,
-            "stale transcript input sequence"
-        );
-        let block = open
-            .sections
-            .document
-            .document
-            .block(&input.block)
-            .context("transcript input block disappeared")?;
-        // These targets name the same tool, child, or destination across refreshes. A changed
-        // Markdown destination gets a new identity even when its label and position stay put.
-        let stable_target = input.action == "activate"
-            && input.target.as_ref().is_some_and(|target| {
-                let action = open.action.get(target);
-                block.metadata.target.iter().any(|candidate| {
-                    if &candidate.id != target {
-                        return false;
-                    }
-                    match action {
-                        Some(TranscriptAction::SourceLine { .. }) => block
-                            .text
-                            .row(candidate.range.start.row)
-                            .is_some_and(|row| row.is_char_boundary(input.position.column)),
-                        Some(
-                            TranscriptAction::Tool { .. }
-                            | TranscriptAction::Agent { .. }
-                            | TranscriptAction::AgentExchange { .. }
-                            | TranscriptAction::Url { .. },
-                        ) => true,
-                        _ => false,
-                    }
-                })
-            });
-        if input.revision == open.sections.document.document.revision() {
-            let row = block
-                .text
-                .row(input.position.row)
-                .context("transcript input row disappeared")?;
-            ensure!(
-                row.is_char_boundary(input.position.column),
-                "transcript input column changed"
-            );
-            let target = block.target_at(input.position);
-            ensure!(
-                input.target.as_ref() == target,
-                "transcript input target changed"
-            );
-        } else {
-            ensure!(stable_target, "transcript input revision changed");
-        }
-        *sequence = input.sequence;
+        open.view
+            .validate_input(input, |target| match open.action.get(target) {
+                Some(TranscriptAction::SourceLine { .. }) => Activation::SourceLine,
+                Some(
+                    TranscriptAction::Tool { .. }
+                    | TranscriptAction::Agent { .. }
+                    | TranscriptAction::AgentExchange { .. }
+                    | TranscriptAction::Url { .. },
+                ) => Activation::Stable,
+                _ => Activation::CurrentRevision,
+            })?;
         Ok(open)
     }
 
@@ -3216,42 +3177,8 @@ impl SessionPresentation {
         previous: bool,
     ) -> Result<serde_json::Value> {
         let open = self.validate_input(&input)?;
-        let current = open
-            .transcript
-            .document
-            .block_index(&input.block)
-            .context("transcript block disappeared")?;
-        let mut prompt = open
-            .entry
-            .values()
-            .flat_map(|entry| &entry.prompt)
-            .filter_map(|id| {
-                open.transcript
-                    .document
-                    .block_index(id)
-                    .map(|index| (index, id))
-            })
-            .collect::<Vec<_>>();
-        prompt.sort_by_key(|(index, _)| *index);
-        let selected = if previous {
-            prompt
-                .iter()
-                .rev()
-                .find(|(index, _)| *index < current)
-                .or_else(|| prompt.first())
-        } else {
-            prompt
-                .iter()
-                .find(|(index, _)| *index > current)
-                .or_else(|| prompt.last())
-        };
-        Ok(
-            serde_json::json!({"input":input,"anchor":selected.map(|(_, id)| forge_buffer::block::BlockAnchor {
-                block:(*id).clone(),position:forge_buffer::block::TextPosition {row:0,column:0}
-            })}),
-        )
+        open.view.navigate_prompt(input, previous)
     }
-
     pub fn begin_submission(
         &mut self,
         document: &DocumentId,
@@ -3259,19 +3186,8 @@ impl SessionPresentation {
         text: &str,
     ) -> Result<()> {
         ensure!(!text.trim().is_empty(), "prompt requires nonempty text");
-        let open = OpenPresentation::document_mut(&mut self.open, document)?;
-        ensure!(
-            open.pending_submission.is_none(),
-            "prompt submission is already pending"
-        );
-        ensure!(
-            token > open.submission_sequence && token <= forge_buffer::MAX_COUNTER,
-            "prompt submission token is stale or invalid"
-        );
-        open.submission_sequence = token;
-        open.pending_submission = Some(token);
-        open.accepted_submission = None;
-        Ok(())
+        let open = OpenSession::document_mut(&mut self.open, document)?;
+        open.view.begin_submission(token)
     }
 
     pub fn complete_submission(
@@ -3283,17 +3199,7 @@ impl SessionPresentation {
         let Some(open) = self.open.as_mut() else {
             return Ok(None);
         };
-        if &open.transcript_id != document || open.pending_submission != Some(token) {
-            return Ok(None);
-        }
-        open.pending_submission = None;
-        if !admitted {
-            return Ok(None);
-        }
-        open.accepted_submission = Some(token);
-        Ok(Some(
-            serde_json::json!({"document":document,"token":token,"state":"accepted"}),
-        ))
+        open.view.complete_submission(document, token, admitted)
     }
 
     pub fn retract_submission(
@@ -3304,25 +3210,19 @@ impl SessionPresentation {
         let Some(open) = self.open.as_mut() else {
             return Ok(None);
         };
-        if &open.transcript_id != document || open.accepted_submission != Some(token) {
-            return Ok(None);
-        }
-        open.accepted_submission = None;
-        Ok(Some(
-            serde_json::json!({"document":document,"token":token,"state":"retracted"}),
-        ))
+        open.view.retract_submission(document, token)
     }
 
     pub fn close(&mut self, document: &DocumentId) -> Result<()> {
         if let Some(open) = self.open.as_mut()
-            && let Some(output) = open.output.get_mut(document)
+            && let Some(output) = open.view.output.get_mut(document)
         {
             output.close()?;
-            open.output.remove(document);
+            open.view.output.remove(document);
             return Ok(());
         }
-        let open = OpenPresentation::document_mut(&mut self.open, document)?;
-        for output in open.output.values_mut() {
+        let open = OpenSession::document_mut(&mut self.open, document)?;
+        for output in open.view.output.values_mut() {
             output.close()?;
         }
         self.open = None;
@@ -3331,7 +3231,7 @@ impl SessionPresentation {
 
     pub fn close_all(&mut self) -> Result<()> {
         if let Some(open) = &self.open {
-            self.close(&open.transcript_id.clone())?;
+            self.close(&open.view.transcript_id.clone())?;
         }
         Ok(())
     }
@@ -3339,25 +3239,26 @@ impl SessionPresentation {
     pub fn export_tool(
         &mut self,
         document: &DocumentId,
-        trace: std::sync::Arc<crate::trace::TraceStore>,
+        trace: std::sync::Arc<forge_trace::TraceStore>,
         session_id: &str,
     ) -> Result<std::path::PathBuf> {
         self.open
             .as_mut()
             .context("session presentation is not open")?
+            .view
             .output
             .get_mut(document)
             .context("unknown tool output document")?
             .export(trace, session_id)
     }
 
-    fn document(&self, document: &DocumentId) -> Result<&OpenPresentation> {
+    fn document(&self, document: &DocumentId) -> Result<&OpenSession> {
         let open = self
             .open
             .as_ref()
             .context("session presentation is not open")?;
         ensure!(
-            &open.transcript_id == document,
+            &open.view.transcript_id == document,
             "transcript document identity changed"
         );
         Ok(open)
@@ -3375,7 +3276,7 @@ impl SessionPresentation {
         let Some(open) = self.open.as_mut() else {
             return;
         };
-        if open.failure.is_some() {
+        if open.view.failure.is_some() {
             return;
         }
         let staging_changed =
@@ -3454,16 +3355,17 @@ impl SessionPresentation {
                             ..
                         } => open
                             .tool_display(entry_id, exchange_id, call)
-                            .is_some_and(|id| open.sections.nodes.tool.contains_key(&id)),
+                            .is_some_and(|id| open.view.sections.nodes.tool.contains_key(&id)),
                         TimelineOperation::Message { exchange_id, .. }
                         | TimelineOperation::ExchangeUsage { exchange_id, .. }
                         | TimelineOperation::ToolLifecycle { exchange_id, .. } => {
-                            open.transcript.entry_position(exchange_id).is_some()
+                            open.view.transcript.entry_position(exchange_id).is_some()
                         }
-                        TimelineOperation::Replace { entry, .. } => entry
-                            .changed_exchange
-                            .as_deref()
-                            .is_some_and(|owner| open.transcript.entry_position(owner).is_some()),
+                        TimelineOperation::Replace { entry, .. } => {
+                            entry.changed_exchange.as_deref().is_some_and(|owner| {
+                                open.view.transcript.entry_position(owner).is_some()
+                            })
+                        }
                         _ => false,
                     })
                     .collect();
@@ -3504,21 +3406,23 @@ impl SessionPresentation {
             }
             Ok(())
         }) {
-            open.failure = Some(format!("{error:#}"));
-            open.pending.clear();
-            open.pending_bytes = 0;
+            open.view.failure = Some(format!("{error:#}"));
+            open.view.clear_pending();
         }
     }
 }
 
 /// Identify unanalysed sources without inspecting their potentially large bodies.
-fn syntax_pending(open: &OpenPresentation) -> bool {
+fn syntax_pending(open: &OpenSession) -> bool {
     open.action.iter().any(|(target, action)| {
         matches!(action, TranscriptAction::Diff { syntax: true, .. })
             && !open.syntax_done.contains(target)
             && !open.diff.root.contains_key(target)
-            && open.sections.expansion(&target.0) == Some(true)
-    }) || open.syntax.keys().any(|target| !open.syntax_done.contains(target))
+            && open.view.sections.expansion(&target.0) == Some(true)
+    }) || open
+        .syntax
+        .keys()
+        .any(|target| !open.syntax_done.contains(target))
 }
 
 fn entry_presentation(projected: &mut ProjectedEntry) -> EntryPresentation {
@@ -3658,7 +3562,12 @@ pub(crate) fn saved_summary_page(
     let heading = &mut head[heading];
     let body = tail.first_mut().context("saved summary body is missing")?;
     *body = project_indexed_summary(body, text, width, &Default::default())?.block;
-    heading.metadata.node.as_mut().context("saved summary heading has no node")?.more = more;
+    heading
+        .metadata
+        .node
+        .as_mut()
+        .context("saved summary heading has no node")?
+        .more = more;
     for fold in &mut heading.metadata.fold {
         if fold.end.block == body.id {
             fold.end.position.row = body.text.row_count();
@@ -3678,7 +3587,7 @@ fn timeline_speed(timeline: &TimelineStream, agent: Option<&str>) -> Option<Stri
 
 /// Find when a running elapsed label of `source` next shows a new value.
 fn activity_label_due<'source>(
-    open: &OpenPresentation,
+    open: &OpenSession,
     source: impl IntoIterator<Item = &'source TimelineEntry>,
     now_ms: i64,
 ) -> Option<i64> {
@@ -3691,8 +3600,8 @@ fn activity_label_due<'source>(
         super::projection::timing_label_due(
             entry,
             now_ms,
-            &open.sections.nodes.tool,
-            &open.display,
+            &open.view.sections.nodes.tool,
+            &open.view.display,
             |exchange_id| activity_headings(open, &entry_id, exchange_id),
             &mut due,
         );
@@ -3701,7 +3610,7 @@ fn activity_label_due<'source>(
 }
 
 fn activity_headings<'projection>(
-    open: &'projection OpenPresentation,
+    open: &'projection OpenSession,
     entry_id: &str,
     exchange_id: &str,
 ) -> Option<(
@@ -3713,28 +3622,30 @@ fn activity_headings<'projection>(
     } else {
         entry_id
     };
-    open.entry
+    open.view
+        .entry
         .get_key_value(owner)
         .map(|(id, entry)| (id.as_str(), &entry.activity))
 }
 
 fn refresh_activity<'source>(
-    open: &mut OpenPresentation,
+    open: &mut OpenSession,
     source: impl IntoIterator<Item = &'source TimelineEntry>,
     now_ms: i64,
     heading_display: HeadingDisplay,
 ) -> Result<()> {
     let width = open
+        .view
         .transcript
         .views
         .profile()
-        .unwrap_or(&open.last_width)
+        .unwrap_or(&open.view.last_width)
         .clone();
     let mut blocks = Vec::new();
     let mut status = Vec::new();
     for entry in source {
         if open.agent_scope.is_none() && matches!(entry, TimelineEntry::Status { .. }) {
-            if open.batch_section_refresh {
+            if open.view.batch_section_refresh {
                 open.status_refresh_pending = true;
             } else {
                 status.push(super::status::StatusProjection::render(
@@ -3750,19 +3661,13 @@ fn refresh_activity<'source>(
                 now_ms,
                 heading_display,
             },
-            &open.transcript.document,
-            &open.sections.nodes,
-            &open.display,
+            &open.view.transcript.document,
+            &open.view.sections.nodes,
+            &open.view.display,
             |exchange_id| activity_headings(open, &entry_id, exchange_id),
         )?);
     }
-    let mut patches = Vec::new();
-    for block in blocks {
-        if let Some(patch) = open.transcript.append(block)? {
-            patches.push(patch);
-        }
-    }
-    retain_patches(open, patches)?;
+    open.view.apply_activity(blocks)?;
     for update in status {
         open.status.apply(update)?;
     }
@@ -3775,7 +3680,7 @@ enum InlineOutputChange {
 }
 
 fn render_inline_output(
-    open: &mut OpenPresentation,
+    open: &mut OpenSession,
     call_id: &super::identity::DisplayId,
     change: InlineOutputChange,
     limit: usize,
@@ -3787,6 +3692,7 @@ fn render_inline_output(
         InlineOutputChange::Replacement => true,
     };
     let source = open
+        .view
         .sections
         .nodes
         .tool
@@ -3794,6 +3700,7 @@ fn render_inline_output(
         .context("inline tool source is missing")?;
     let heading_id = BlockId(format!("{call_id}:tool"));
     let previous_heading = open
+        .view
         .transcript
         .document
         .block(&heading_id)
@@ -3807,20 +3714,32 @@ fn render_inline_output(
         source.load_check_log();
     }
     let owner = source.owner().to_owned();
-    let width = open.transcript.views.profile().unwrap_or(&open.last_width);
-    let output = super::projection::tool::InlineOutput::new(
-        width, previous_heading, *call_id, source, expanded, limit,
+    let width = open
+        .view
+        .transcript
+        .views
+        .profile()
+        .unwrap_or(&open.view.last_width);
+    let output = forge_transcript::inline::InlineOutput::new(
+        width,
+        previous_heading,
+        *call_id,
+        source,
+        expanded,
+        limit,
     )?;
     let heading = output.heading(now_ms)?;
     let chunks = output.chunks();
     let identity = |chunk| output.identity(chunk);
     let hidden_id = BlockId(format!("{call_id}:hidden"));
     let removed_chunks = open
+        .view
         .transcript
         .document
         .block_index(&hidden_id)
         .context("inline hidden anchor is missing")?
         - open
+            .view
             .transcript
             .document
             .block_index(&identity(0))
@@ -3834,6 +3753,7 @@ fn render_inline_output(
     let mut retired_target = HashSet::new();
     for chunk in first_chunk..removed_chunks {
         let block = open
+            .view
             .transcript
             .document
             .block(&identity(chunk))
@@ -3841,6 +3761,7 @@ fn render_inline_output(
         retired_target.extend(block.metadata.target.iter().map(|target| target.id.clone()));
     }
     let previous_hidden = open
+        .view
         .transcript
         .document
         .block(&hidden_id)
@@ -3880,11 +3801,11 @@ fn render_inline_output(
     changes.push(TranscriptChange::Block {
         block: (hidden).into(),
     });
-    let patches = match open.transcript.tool_layout(changes) {
+    let patches = match open.view.transcript.tool_layout(changes) {
         Ok(patches) => patches,
         Err(failure) => {
             let diagnostic = format!("{failure:#}");
-            open.failure = Some(diagnostic.clone());
+            open.view.failure = Some(diagnostic.clone());
             return Err(super::TranscriptProjectionFailure::new(diagnostic).into());
         }
     };
@@ -3896,6 +3817,7 @@ fn render_inline_output(
             .insert(target.clone(), TranscriptAction::Tool { call_id: *call_id });
     }
     let entry = open
+        .view
         .entry
         .get_mut(&owner)
         .context("inline entry owner is missing")?;
@@ -3905,42 +3827,65 @@ fn render_inline_output(
     entry.target.extend(target);
     let node = format!("{call_id}:tool");
     if expanded {
-        open.sections.nodes.tool_limit.insert(node, limit);
+        open.view.sections.nodes.tool_limit.insert(node, limit);
     } else {
-        open.sections.nodes.tool_limit.remove(&node);
+        open.view.sections.nodes.tool_limit.remove(&node);
     }
     let _ = patches;
     Ok(())
 }
 
 /// Advance a reply's comparison without loading the surrounding exchange or consulting the worktree.
-fn advance_suggestion(open: &mut OpenPresentation, identity: &str) -> Result<bool> {
-    let Some(id) = open.sections.nodes.anchor(identity).cloned() else { return Ok(false) };
-    let Some(previous) = open.transcript.document.block(&id) else { return Ok(false) };
-    let Some(section) = previous.metadata.section.iter()
+fn advance_suggestion(open: &mut OpenSession, identity: &str) -> Result<bool> {
+    let Some(id) = open.view.sections.nodes.anchor(identity).cloned() else {
+        return Ok(false);
+    };
+    let Some(previous) = open.view.transcript.document.block(&id) else {
+        return Ok(false);
+    };
+    let Some(section) = previous
+        .metadata
+        .section
+        .iter()
         .find(|section| section.id.0 == identity && section.more && section.id.0 != id.0)
-    else { return Ok(false) };
-    if !open.excerpts.suggestion.contains_key(&id) {
+    else {
+        return Ok(false);
+    };
+    if !open.excerpts.has_suggestion(&id) {
         return Ok(false);
     }
-    let syntax = open.syntax.get(&TargetId(format!("{}:markdown-syntax", id.0)))
+    let syntax = open
+        .syntax
+        .get(&TargetId(format!("{}:markdown-syntax", id.0)))
         .context("missing suggestion source")?;
-    let message = syntax.message.as_deref().context("missing suggestion reply")?;
-    let width = open.transcript.views.profile().unwrap_or(&open.last_width);
-    let extent = usize::try_from(section.revision)?.checked_add(1).context("suggestion extent overflow")?;
-    let prior = open.excerpts.suggestion_extent.insert(id.clone(), extent);
+    let message = syntax
+        .message
+        .as_deref()
+        .context("missing suggestion reply")?;
+    let width = open
+        .view
+        .transcript
+        .views
+        .profile()
+        .unwrap_or(&open.view.last_width);
+    let prior = open.excerpts.advance_suggestion(&id, section.revision)?;
     let result = super::projection::reproject_message(
-        previous, message, Some(syntax.role), syntax.indent, width, &open.excerpts,
-    ).and_then(|projected| install_indexed_body(open, projected, None));
+        previous,
+        message,
+        Some(syntax.role),
+        syntax.indent,
+        width,
+        &open.excerpts,
+    )
+    .and_then(|projected| install_indexed_body(open, projected, None));
     if let Err(error) = result {
-        open.excerpts.suggestion_extent.insert(id.clone(), prior.unwrap_or(1));
-        open.excerpts.suggestion_stream.lock().unwrap().remove(&id);
+        open.excerpts.restore_suggestion(&id, prior);
         return Err(error);
     }
     Ok(true)
 }
 
-fn render_indexed_text(open: &mut OpenPresentation, identity: &str, more: bool) -> Result<bool> {
+fn render_indexed_text(open: &mut OpenSession, identity: &str, more: bool) -> Result<bool> {
     let id = BlockId(identity.to_owned());
     let Some(history) = open.history.as_mut() else {
         return Ok(false);
@@ -3957,11 +3902,17 @@ fn render_indexed_text(open: &mut OpenPresentation, identity: &str, more: bool) 
         return Ok(false);
     }
     let previous = open
+        .view
         .transcript
         .document
         .block(&id)
         .context("authored body is missing")?;
-    let width = open.transcript.views.profile().unwrap_or(&open.last_width);
+    let width = open
+        .view
+        .transcript
+        .views
+        .profile()
+        .unwrap_or(&open.view.last_width);
     let rendered = project_indexed_text(previous, source, width, &open.excerpts)?;
     install_indexed_body(open, rendered, None)?;
     Ok(true)
@@ -4001,8 +3952,8 @@ fn record_indexed_suggestions(
         else {
             continue;
         };
-        if let Some(target) = forge_buffer::suggestion::SuggestionTarget::resolve(prompt, None) {
-            excerpts.suggestion.insert(block.id.clone(), Arc::new(target));
+        if let Some(target) = forge_markdown::suggestion::SuggestionTarget::resolve(prompt, None) {
+            excerpts.retain_suggestions([(block.id.clone(), Arc::new(target))]);
         }
     }
 }
@@ -4013,7 +3964,7 @@ fn project_indexed_text(
     width: &WidthProfile,
     excerpts: &super::source_excerpt::ExcerptCache,
 ) -> Result<super::projection::ProjectedMessage> {
-    use super::projection::MarkdownRole;
+    use forge_transcript::message::MarkdownRole;
 
     let indent = previous
         .metadata
@@ -4056,7 +4007,7 @@ fn project_indexed_text(
 }
 
 fn render_indexed_summary(
-    open: &mut OpenPresentation,
+    open: &mut OpenSession,
     session_id: &str,
     identity: &str,
     more: bool,
@@ -4073,6 +4024,7 @@ fn render_indexed_summary(
     };
     let heading_id = BlockId(identity.to_owned());
     if open
+        .view
         .transcript
         .document
         .block(&BlockId(format!("{identity}:summary")))
@@ -4105,7 +4057,7 @@ fn render_indexed_summary(
 }
 
 fn install_indexed_summary_page(
-    open: &mut OpenPresentation,
+    open: &mut OpenSession,
     identity: &str,
     mut bytes: Vec<u8>,
     page: DocumentBodyPage,
@@ -4113,15 +4065,22 @@ fn install_indexed_summary_page(
     let heading_id = BlockId(identity.to_owned());
     let summary_id = BlockId(format!("{identity}:summary"));
     let previous = open
+        .view
         .transcript
         .document
         .block(&summary_id)
         .context("retained summary body is missing")?;
     bytes.extend_from_slice(&page.bytes);
     let text = DocumentBodyPage::visible_text(&bytes, page.next_offset.is_some())?;
-    let width = open.transcript.views.profile().unwrap_or(&open.last_width);
+    let width = open
+        .view
+        .transcript
+        .views
+        .profile()
+        .unwrap_or(&open.view.last_width);
     let rendered = project_indexed_summary(previous, text, width, &open.excerpts)?;
     let mut heading = open
+        .view
         .transcript
         .document
         .block(&heading_id)
@@ -4155,13 +4114,22 @@ fn project_indexed_summary(
     width: &WidthProfile,
     excerpts: &super::source_excerpt::ExcerptCache,
 ) -> Result<super::projection::ProjectedMessage> {
-    let indent = previous.metadata.layout.as_ref().map_or(2, |layout| layout.indent);
+    let indent = previous
+        .metadata
+        .layout
+        .as_ref()
+        .map_or(2, |layout| layout.indent);
     super::projection::reproject_message(
-        previous, text, Some(super::projection::MarkdownRole::Detail), indent, width, excerpts,
+        previous,
+        text,
+        Some(forge_transcript::message::MarkdownRole::Detail),
+        indent,
+        width,
+        excerpts,
     )
 }
 
-fn release_indexed_summary(open: &mut OpenPresentation, identity: &str) -> Result<()> {
+fn release_indexed_summary(open: &mut OpenSession, identity: &str) -> Result<()> {
     let Some(history) = open.history.as_mut() else {
         return Ok(());
     };
@@ -4169,6 +4137,7 @@ fn release_indexed_summary(open: &mut OpenPresentation, identity: &str) -> Resul
         return Ok(());
     }
     let heading = open
+        .view
         .transcript
         .document
         .block(&BlockId(identity.to_owned()))
@@ -4181,6 +4150,7 @@ fn release_indexed_summary(open: &mut OpenPresentation, identity: &str) -> Resul
         .context("retained summary heading has no node")?
         .more = true;
     let body = open
+        .view
         .transcript
         .document
         .block(&BlockId(format!("{identity}:summary")))
@@ -4202,12 +4172,13 @@ fn release_indexed_summary(open: &mut OpenPresentation, identity: &str) -> Resul
 }
 
 fn install_indexed_body(
-    open: &mut OpenPresentation,
+    open: &mut OpenSession,
     rendered: super::projection::ProjectedMessage,
     heading: Option<forge_buffer::block::BufferBlock>,
 ) -> Result<()> {
     let id = &rendered.block.id;
     let previous = open
+        .view
         .transcript
         .document
         .block(id)
@@ -4219,10 +4190,12 @@ fn install_indexed_body(
         .map(|target| target.id.clone())
         .collect::<Vec<_>>();
     let owner = open
+        .view
         .transcript
         .block_owner(id)
         .context("indexed body has no entry")?;
     let entry = open
+        .view
         .entry
         .get_mut(owner)
         .context("indexed entry is missing")?;
@@ -4234,7 +4207,7 @@ fn install_indexed_body(
             block: Box::new(block),
         })
         .collect();
-    open.transcript.tool_layout(changes)?;
+    open.view.transcript.tool_layout(changes)?;
     for target in &retired {
         open.action.remove(target);
         entry.target.remove(target);
@@ -4271,7 +4244,7 @@ fn exclude_live_exchanges(timeline: &TimelineStream, page: &mut DocumentPage) {
 }
 
 /// Rewrap only the authored blocks already materialized in the indexed document.
-fn reflow_indexed_markdown(open: &mut OpenPresentation, width: &WidthProfile) -> Result<()> {
+fn reflow_indexed_markdown(open: &mut OpenSession, width: &WidthProfile) -> Result<()> {
     let Some(history) = open.scoped_saved_history() else {
         return Ok(());
     };
@@ -4280,7 +4253,7 @@ fn reflow_indexed_markdown(open: &mut OpenPresentation, width: &WidthProfile) ->
         if matches!(
             body.role,
             DocumentTextRole::Response | DocumentTextRole::Commentary
-        ) && let Some(block) = open.transcript.document.block(id)
+        ) && let Some(block) = open.view.transcript.document.block(id)
         {
             replacement.push(project_indexed_text(block, body, width, &open.excerpts)?);
         }
@@ -4292,7 +4265,7 @@ fn reflow_indexed_markdown(open: &mut OpenPresentation, width: &WidthProfile) ->
 }
 
 fn reflow(
-    open: &mut OpenPresentation,
+    open: &mut OpenSession,
     timeline: &TimelineStream,
     todos: &[forge_provider_api::Todo],
     now_ms: i64,
@@ -4309,7 +4282,7 @@ fn reflow(
                     _ => {
                         let id = entry.id();
                         !history.entries.contains(&id)
-                            && open.transcript.entry_position(&id).is_some()
+                            && open.view.transcript.entry_position(&id).is_some()
                     }
                 })
             })
@@ -4330,12 +4303,13 @@ fn reflow(
             .collect::<Vec<_>>(),
     };
     let width = open
+        .view
         .transcript
         .views
         .profile()
-        .unwrap_or(&open.last_width)
+        .unwrap_or(&open.view.last_width)
         .clone();
-    if width != open.last_width {
+    if width != open.view.last_width {
         reflow_indexed_markdown(open, &width)?;
     }
     let mut projected = Vec::new();
@@ -4344,11 +4318,12 @@ fn reflow(
     let mut blocks = Vec::new();
     if let Some(history) = open.scoped_saved_history() {
         for id in open
+            .view
             .transcript
             .entry_ids()
             .filter(|id| history.entries.contains(*id))
         {
-            let source = open.transcript.source_entry(id)?;
+            let source = open.view.transcript.source_entry(id)?;
             let mut block = source.block.into_iter().cloned().collect::<Vec<_>>();
             for block in &mut block {
                 super::message::prepare(block, &width)?;
@@ -4365,7 +4340,7 @@ fn reflow(
         .any(|entry| entry.block.iter().any(|block| block.text.row_count() > 0));
     for entry in source {
         if let ProjectionSource::Entry(state @ TimelineEntry::Status { .. }) = entry {
-            if !open.batch_section_refresh {
+            if !open.view.batch_section_refresh {
                 status = super::status::StatusProjection::render(state, &width, now_ms)?;
             }
             if state.active_comparison().is_none() {
@@ -4381,14 +4356,14 @@ fn reflow(
                 leading_separator: visible_entry,
                 heading_display,
             },
-            &open.sections.nodes.choice,
-            &open.sections.nodes.tool_limit,
-            &mut open.display,
+            &open.view.sections.nodes.choice,
+            &open.view.sections.nodes.tool_limit,
+            &mut open.view.display,
         )?;
-        if open.entry.contains_key(&entry.entry.id) {
+        if open.view.entry.contains_key(&entry.entry.id) {
             entry.require_workspace_preview()?;
         }
-        open.diff.overlay(&open.transcript, &mut entry)?;
+        open.diff.overlay(&open.view.transcript, &mut entry)?;
         if !unsettled.contains(&entry.entry.id) {
             settle_responses(&mut entry);
         }
@@ -4416,16 +4391,13 @@ fn reflow(
         tool.extend(projection.tool);
         blocks.push(projection.entry);
     }
-    if open.history.is_some() && open.agent_scope.is_none() {
-        blocks.sort_by_key(|entry| {
-            open.transcript
-                .entry_position(&entry.id)
-                .unwrap_or(usize::MAX)
-        });
-    }
-    let patch = open.transcript.replace_scope(blocks, timeline.revision())?;
+    open.view.reflow(
+        blocks,
+        timeline.revision(),
+        open.history.is_some() && open.agent_scope.is_none(),
+    )?;
     for id in preserved {
-        if let Some(previous) = open.entry.remove(&id) {
+        if let Some(previous) = open.view.entry.remove(&id) {
             for target in &previous.target {
                 if let Some(value) = open.action.remove(target) {
                     action.insert(target.clone(), value);
@@ -4435,38 +4407,33 @@ fn reflow(
                 }
             }
             for call in &previous.tool {
-                if let Some(value) = open.sections.nodes.tool.remove(call) {
+                if let Some(value) = open.view.sections.nodes.tool.remove(call) {
                     tool.insert(*call, value);
                 }
             }
             entry.insert(id, previous);
         }
     }
-    for (id, output) in &mut tool {
-        if let Some(mut previous) = open.sections.nodes.tool.remove(id)
-            && previous.retain(output)
-        {
-            *output = previous;
-        }
-    }
     open.syntax_done.clear();
     open.syntax_in_flight.clear();
-    open.entry = entry;
+    open.view.entry = entry;
     open.action = action;
     open.syntax = syntax;
-    open.sections.nodes.tool = tool;
-    let staging_width_changed = open.last_width != width;
-    open.last_width = width;
+    let staging_width_changed = open.view.reflow_tools(tool, width);
     open.unsettled_exchange = unsettled;
-    retain_patches(open, patch)?;
-    if open.batch_section_refresh {
+    open.view.apply_projection()?;
+    if open.view.batch_section_refresh {
         open.status_refresh_pending = true;
     } else if matches!(status, super::status::StatusProjection::Unchanged) {
         open.status.clear()?;
     } else {
         open.status.apply(status)?;
     }
-    let visible_todos = if open.agent_scope.is_none() { todos } else { &[] };
+    let visible_todos = if open.agent_scope.is_none() {
+        todos
+    } else {
+        &[]
+    };
     open.status.set_todos(visible_todos)?;
     if staging_width_changed {
         open.refresh_staging(timeline)?;
@@ -4475,7 +4442,7 @@ fn reflow(
 }
 
 fn apply_projection<'operation>(
-    open: &mut OpenPresentation,
+    open: &mut OpenSession,
     timeline: &TimelineStream,
     patch: &TimelinePatch,
     operations: impl Iterator<Item = &'operation TimelineOperation> + Clone,
@@ -4484,10 +4451,11 @@ fn apply_projection<'operation>(
     heading_display: HeadingDisplay,
 ) -> Result<()> {
     let width = open
+        .view
         .transcript
         .views
         .profile()
-        .unwrap_or(&open.last_width)
+        .unwrap_or(&open.view.last_width)
         .clone();
     let mut projected = Vec::new();
     let mut status = Vec::new();
@@ -4502,11 +4470,11 @@ fn apply_projection<'operation>(
             .iter()
             .filter(|id| !unsettled.contains(id))
         {
-            let Some(entry) = open.entry.get_mut(id) else {
+            let Some(entry) = open.view.entry.get_mut(id) else {
                 continue;
             };
             for response in entry.response.drain(..) {
-                if let Some(previous) = open.transcript.document.block(&response) {
+                if let Some(previous) = open.view.transcript.document.block(&response) {
                     let mut block = previous.clone();
                     super::message::settle(&mut block);
                     changed.push(TranscriptChange::Block {
@@ -4521,24 +4489,45 @@ fn apply_projection<'operation>(
     for operation in operations.clone() {
         let mut rebuild_message = false;
         if let TimelineOperation::Message {
-            index, entry_id, exchange_id, turn, item, block_id, message_kind, layout_changed, append, ..
+            index,
+            entry_id,
+            exchange_id,
+            turn,
+            item,
+            block_id,
+            message_kind,
+            layout_changed,
+            append,
+            ..
         } = operation
             && message_kind.is_assistant_prose()
             && let Some(message) = timeline.projected_message(*index, exchange_id, turn, item)
         {
-            let owner = if open.agent_scope.is_some() { exchange_id } else { entry_id };
+            let owner = if open.agent_scope.is_some() {
+                exchange_id
+            } else {
+                entry_id
+            };
             let id = BlockId(block_id.clone());
-            let stream = open.entry.get(owner).and_then(|entry| entry.streams.get(&id)).copied();
+            let stream = open
+                .view
+                .entry
+                .get(owner)
+                .and_then(|entry| entry.streams.get(&id))
+                .copied();
             if message.state() == crate::turn::MessageState::Streaming {
-                if !*layout_changed && let Some(delta) = append
-                    && let Some(change) = streaming::extend(
-                        open, owner, &id, message.text(), &delta.0, &width,
-                    )?
+                if !*layout_changed
+                    && let Some(delta) = append
+                    && let Some(change) =
+                        streaming::extend(open, owner, &id, message.text(), &delta.0, &width)?
                 {
                     changed.push(change);
                     continue;
                 }
-                if *layout_changed || stream.is_some() || open.transcript.document.block(&id).is_none() {
+                if *layout_changed
+                    || stream.is_some()
+                    || open.view.transcript.document.block(&id).is_none()
+                {
                     starts.push((owner.clone(), id, message.text()));
                 }
             }
@@ -4550,15 +4539,16 @@ fn apply_projection<'operation>(
             changed.push(change);
             continue;
         }
-        if !rebuild_message && let TimelineOperation::Message {
-            index,
-            entry_id,
-            exchange_id,
-            turn,
-            block_id,
-            layout_changed: true,
-            ..
-        } = operation
+        if !rebuild_message
+            && let TimelineOperation::Message {
+                index,
+                entry_id,
+                exchange_id,
+                turn,
+                block_id,
+                layout_changed: true,
+                ..
+            } = operation
             && let Some(exchange) = timeline.projected_exchange(*index, exchange_id)
         {
             if let Some(changes) =
@@ -4597,11 +4587,13 @@ fn apply_projection<'operation>(
                 &entry.id
             };
             if let Some(heading) = open
+                .view
                 .entry
                 .get(owner)
                 .and_then(|presentation| presentation.activity.exchange.get(&exchange.id))
                 && let Some(previous) =
-                    open.transcript
+                    open.view
+                        .transcript
                         .document
                         .block(&forge_buffer::identity::BlockId(format!(
                             "{}:summary",
@@ -4637,15 +4629,9 @@ fn apply_projection<'operation>(
             let retained_owner = owner.as_str() == exchange.id.as_str()
                 || (open.agent_scope.is_none()
                     && timeline.projects_observed_exchange(*index, exchange_id));
-            if let Some(changes) = update_file_change(
-                open,
-                owner,
-                exchange,
-                call,
-                &width,
-                now_ms,
-                heading_display,
-            )? {
+            if let Some(changes) =
+                update_file_change(open, owner, exchange, call, &width, now_ms, heading_display)?
+            {
                 changed.extend(changes);
                 continue;
             }
@@ -4707,11 +4693,13 @@ fn apply_projection<'operation>(
         if let TimelineOperation::AgentWait { index, entry } = operation
             && let Some(exchange) = timeline.projected_exchange(*index, &entry.id)
             && let Some(heading) = open
+                .view
                 .entry
                 .get_mut(&entry.id)
                 .and_then(|presentation| presentation.activity.exchange.get_mut(&entry.id))
             && let Some(previous) =
-                open.transcript
+                open.view
+                    .transcript
                     .document
                     .block(&forge_buffer::identity::BlockId(format!(
                         "{}:summary",
@@ -4732,10 +4720,11 @@ fn apply_projection<'operation>(
         }
         if let TimelineOperation::ClockPaused { index, entry } = operation
             && let Some(exchange) = timeline.projected_exchange(*index, &entry.id)
-            && let Some(presentation) = open.entry.get_mut(&entry.id)
+            && let Some(presentation) = open.view.entry.get_mut(&entry.id)
             && let Some(heading) = presentation.activity.exchange.get_mut(&exchange.id)
             && let Some(previous) =
-                open.transcript
+                open.view
+                    .transcript
                     .document
                     .block(&forge_buffer::identity::BlockId(format!(
                         "{}:summary",
@@ -4811,8 +4800,10 @@ fn apply_projection<'operation>(
                 ..
             } if *message_kind == crate::turn::MessageKind::User
                 || (message_kind.is_assistant_prose()
-                    && (rebuild_message || *layout_changed
+                    && (rebuild_message
+                        || *layout_changed
                         || open
+                            .view
                             .transcript
                             .document
                             .block(&forge_buffer::identity::BlockId(block_id.clone()))
@@ -4829,24 +4820,30 @@ fn apply_projection<'operation>(
             _ => None,
         };
         if let Some((index, source, insert)) = changed_entry {
-            let insert = if let ProjectionSource::Entry(state @ TimelineEntry::Status { id, .. }) = source {
-                if open.batch_section_refresh {
-                    open.status_refresh_pending = true;
-                } else {
-                    status.push(super::status::StatusProjection::render(state, &width, now_ms)?);
-                }
-                let present = open.entry.contains_key(id);
-                if state.active_comparison().is_none() {
-                    if present {
-                        retired_comparison = Some(id.clone());
-                        changed.push(TranscriptChange::Remove { index, id: id.clone() });
+            let insert =
+                if let ProjectionSource::Entry(state @ TimelineEntry::Status { id, .. }) = source {
+                    if open.view.batch_section_refresh {
+                        open.status_refresh_pending = true;
+                    } else {
+                        status.push(super::status::StatusProjection::render(
+                            state, &width, now_ms,
+                        )?);
                     }
-                    continue;
-                }
-                !present
-            } else {
-                insert
-            };
+                    let present = open.view.entry.contains_key(id);
+                    if state.active_comparison().is_none() {
+                        if present {
+                            retired_comparison = Some(id.clone());
+                            changed.push(TranscriptChange::Remove {
+                                index,
+                                id: id.clone(),
+                            });
+                        }
+                        continue;
+                    }
+                    !present
+                } else {
+                    insert
+                };
             let mut entry = project_with_options(
                 source,
                 &width,
@@ -4861,20 +4858,19 @@ fn apply_projection<'operation>(
                                 .is_some_and(|history| !history.entries.is_empty()),
                     heading_display,
                 },
-                &open.sections.nodes.choice,
-                &open.sections.nodes.tool_limit,
-                &mut open.display,
+                &open.view.sections.nodes.choice,
+                &open.view.sections.nodes.tool_limit,
+                &mut open.view.display,
             )?;
-            if open.entry.contains_key(&entry.entry.id) {
+            if open.view.entry.contains_key(&entry.entry.id) {
                 entry.require_workspace_preview()?;
             }
-            open.diff.overlay(&open.transcript, &mut entry)?;
+            open.diff.overlay(&open.view.transcript, &mut entry)?;
             if !open.unsettled_exchange.contains(&entry.entry.id) {
                 settle_responses(&mut entry);
             }
             open.excerpts
-                .suggestion
-                .extend(std::mem::take(&mut entry.suggestion));
+                .retain_suggestions(std::mem::take(&mut entry.suggestion));
             let info = entry_presentation(&mut entry);
             projected.push((
                 entry.entry.id.clone(),
@@ -4913,6 +4909,7 @@ fn apply_projection<'operation>(
                 }
                 let block_id = forge_buffer::identity::BlockId(block_id.clone());
                 let previous = open
+                    .view
                     .transcript
                     .document
                     .block(&block_id)
@@ -4924,6 +4921,7 @@ fn apply_projection<'operation>(
                 };
                 if let Some(append) = append
                     && let Some(tail) = open
+                        .view
                         .entry
                         .get_mut(owner)
                         .and_then(|entry| entry.message_tail.get_mut(&block_id))
@@ -4943,11 +4941,19 @@ fn apply_projection<'operation>(
                 let mut reparsed = None;
                 if let Some(append) = append
                     && let Some(tail) = open
+                        .view
                         .entry
                         .get(owner)
                         .and_then(|entry| entry.message_tail.get(&block_id))
+                    && let Some((suffix, next_tail)) =
+                        tail.reparse(previous, message.text(), &append.0, &width)?
                 {
-                    reparsed = tail.reparse(previous, message.text(), &append.0, &width)?;
+                    let start_row = suffix.start_row;
+                    reparsed = super::projection::message_suffix_block(previous, suffix, &width)?
+                        .map(|mut replacement| {
+                            replacement.message_tail = Some(next_tail);
+                            (replacement, start_row)
+                        });
                 }
                 let (mut replacement, retained_prefix) = if let Some(reparsed) = reparsed {
                     reparsed
@@ -4982,9 +4988,12 @@ fn apply_projection<'operation>(
                 open.syntax.remove(&syntax_target);
                 open.syntax_done.remove(&syntax_target);
                 open.syntax_in_flight.remove(&syntax_target);
-                if let Some(entry) = open.entry.get_mut(owner) {
+                if let Some(entry) = open.view.entry.get_mut(owner) {
                     if let Some(tail) = replacement.message_tail.take() {
-                        entry.message_tail.insert(block_id.clone(), RenderedTail::capture(&replacement.block, &width, tail));
+                        entry.message_tail.insert(
+                            block_id.clone(),
+                            RenderedTail::capture(&replacement.block, &width, tail),
+                        );
                     } else {
                         entry.message_tail.remove(&block_id);
                     }
@@ -5024,14 +5033,15 @@ fn apply_projection<'operation>(
                 let Some(call_id) = open.tool_display(entry_id, exchange_id, call) else {
                     continue;
                 };
-                let Some(source) = open.sections.nodes.tool.get_mut(&call_id) else {
+                let Some(source) = open.view.sections.nodes.tool.get_mut(&call_id) else {
                     continue;
                 };
                 source.replace_committed(output);
                 if !source.group.is_empty() {
                     let node_id = format!("{call_id}:tool");
-                    if open.sections.expansion(&node_id) == Some(true) {
+                    if open.view.sections.expansion(&node_id) == Some(true) {
                         let limit = open
+                            .view
                             .sections
                             .nodes
                             .tool_limit
@@ -5060,15 +5070,16 @@ fn apply_projection<'operation>(
                     continue;
                 };
                 let node_id = format!("{call_id}:tool");
-                let expanded = open.sections.expansion(&node_id) == Some(true);
+                let expanded = open.view.sections.expansion(&node_id) == Some(true);
                 let limit = open
+                    .view
                     .sections
                     .nodes
                     .tool_limit
                     .get(&node_id)
                     .copied()
                     .unwrap_or(super::tool::INITIAL_INLINE_BYTES);
-                let Some(source) = open.sections.nodes.tool.get_mut(&call_id) else {
+                let Some(source) = open.view.sections.nodes.tool.get_mut(&call_id) else {
                     continue;
                 };
                 let old_chunks = if expanded {
@@ -5085,11 +5096,12 @@ fn apply_projection<'operation>(
                 }
                 let block_id = forge_buffer::identity::BlockId(format!("{call_id}:tool"));
                 let previous = open
+                    .view
                     .transcript
                     .document
                     .block(&block_id)
                     .context("streamed tool block is missing")?;
-                let output = super::projection::tool::InlineOutput::new(
+                let output = forge_transcript::inline::InlineOutput::new(
                     &width, previous, call_id, source, expanded, limit,
                 )?;
                 let owner = if open.agent_scope.is_some() {
@@ -5099,7 +5111,9 @@ fn apply_projection<'operation>(
                 };
                 let chunks = output.chunks();
                 if let Some(heading) = output.paging_change()? {
-                    changed.push(TranscriptChange::Block { block: heading.into() });
+                    changed.push(TranscriptChange::Block {
+                        block: heading.into(),
+                    });
                 }
                 let mut block = Vec::new();
                 for chunk in first_chunk..chunks {
@@ -5108,7 +5122,7 @@ fn apply_projection<'operation>(
                         layout.source_indent = 0;
                     }
                     super::layout::materialize(&mut replacement)?;
-                    let previous = open.transcript.document.block(&replacement.id);
+                    let previous = open.view.transcript.document.block(&replacement.id);
                     let new_target =
                         previous.is_none_or(|previous| previous.metadata.target.is_empty());
                     if let Some(previous) = previous {
@@ -5119,7 +5133,7 @@ fn apply_projection<'operation>(
                     for target in &replacement.metadata.target {
                         open.action
                             .insert(target.id.clone(), TranscriptAction::Tool { call_id });
-                        if let Some(entry) = open.entry.get_mut(owner)
+                        if let Some(entry) = open.view.entry.get_mut(owner)
                             && new_target
                         {
                             entry.target.insert(target.id.clone());
@@ -5134,6 +5148,7 @@ fn apply_projection<'operation>(
                 }
                 super::layout::materialize(&mut hidden)?;
                 let previous_hidden = open
+                    .view
                     .transcript
                     .document
                     .block(&hidden_id)
@@ -5145,7 +5160,7 @@ fn apply_projection<'operation>(
                 for target in &hidden.metadata.target {
                     open.action
                         .insert(target.id.clone(), TranscriptAction::Tool { call_id });
-                    if let Some(entry) = open.entry.get_mut(owner)
+                    if let Some(entry) = open.view.entry.get_mut(owner)
                         && new_hidden_target
                     {
                         entry.target.insert(target.id.clone());
@@ -5177,12 +5192,14 @@ fn apply_projection<'operation>(
                 unreachable!("entry changes were projected above")
             }
             TimelineOperation::Remove { index, id } => {
-                if open.batch_section_refresh {
+                if open.view.batch_section_refresh {
                     open.status_refresh_pending |= *id == format!("{}:status", patch.session_id);
                 } else {
                     status.push(super::status::StatusProjection::Remove { source: id.clone() });
                 }
-                if id == &format!("{}:status", patch.session_id) && !open.entry.contains_key(id) {
+                if id == &format!("{}:status", patch.session_id)
+                    && !open.view.entry.contains_key(id)
+                {
                     continue;
                 }
                 changed.push(TranscriptChange::Remove {
@@ -5192,22 +5209,22 @@ fn apply_projection<'operation>(
             }
         }
     }
-    let (changed, removed_history) = if indexed_root {
-        indexed_root_changes(open, timeline, changed)?
+    let changed = if indexed_root {
+        open.history
+            .as_mut()
+            .context("indexed root history is missing")?
+            .merge(&open.view, changed, |id| {
+                let entry = timeline.entry(id)?;
+                Some(LivePosition {
+                    rank: timeline.entry_position(id)?,
+                    order: entry.display_order(),
+                    exchange: matches!(entry, TimelineEntry::Exchange { .. }),
+                })
+            })?
     } else {
-        (changed, Vec::new())
+        changed
     };
-    if let Some(history) = &mut open.history {
-        for id in &removed_history {
-            history.entries.remove(id);
-            history.expanded.remove(id);
-            for block in open.transcript.source_entry(id)?.block {
-                history.text_body.remove(&block.id);
-                history.body.remove(&block.id.0);
-            }
-        }
-    }
-    let patches = open.transcript.apply_event(
+    open.view.transcript.apply_event(
         &patch.session_id,
         patch.base_revision,
         patch.revision,
@@ -5216,7 +5233,7 @@ fn apply_projection<'operation>(
     let mut retained_tool = HashMap::new();
     let mut removed = Vec::new();
     if let Some(id) = &retired_comparison {
-        open.sections.retire_entry(id);
+        open.view.sections.retire_entry(id);
         removed.push(id);
     }
     for operation in operations {
@@ -5229,7 +5246,7 @@ fn apply_projection<'operation>(
             {
                 continue;
             }
-            open.sections.retire_entry(id);
+            open.view.sections.retire_entry(id);
             removed.push(id);
         }
     }
@@ -5237,14 +5254,14 @@ fn apply_projection<'operation>(
         .into_iter()
         .chain(projected.iter().map(|entry| &entry.0))
     {
-        if let Some(previous) = open.entry.remove(id) {
+        if let Some(previous) = open.view.entry.remove(id) {
             for target in previous.target {
                 open.syntax_done.remove(&target);
                 open.syntax_in_flight.remove(&target);
                 open.action.remove(&target);
             }
             for call in previous.tool {
-                if let Some(tool) = open.sections.nodes.tool.remove(&call) {
+                if let Some(tool) = open.view.sections.nodes.tool.remove(&call) {
                     retained_tool.insert(call, tool);
                 }
             }
@@ -5256,7 +5273,7 @@ fn apply_projection<'operation>(
         }
     }
     for (id, entry, action, mut tool, syntax) in projected {
-        if indexed_root && open.transcript.entry_position(&id).is_none() {
+        if indexed_root && open.view.transcript.entry_position(&id).is_none() {
             continue;
         }
         for (call, output) in &mut tool {
@@ -5267,18 +5284,18 @@ fn apply_projection<'operation>(
                 *output = previous;
             }
         }
-        open.entry.insert(id, entry);
+        open.view.entry.insert(id, entry);
         open.action.extend(action);
-        open.sections.nodes.tool.extend(tool);
+        open.view.sections.nodes.tool.extend(tool);
         open.syntax.extend(syntax);
     }
     for (owner, id, text) in starts {
         if let Some(change) = streaming::begin(open, &owner, &id, text, &width)? {
-            open.transcript.tool_layout(vec![change])?;
-            open.transcript.combine_section_changes();
+            open.view.transcript.tool_layout(vec![change])?;
+            open.view.transcript.combine_section_changes();
         }
     }
-    retain_patches(open, patches)?;
+    open.view.apply_projection()?;
     for update in status {
         open.status.apply(update)?;
     }
@@ -5305,106 +5322,9 @@ fn indexed_root_projects(timeline: &TimelineStream, operation: &TimelineOperatio
     )
 }
 
-/// Merge incoming live rows into the same chronology as indexed history.
-fn indexed_root_changes(
-    open: &OpenPresentation,
-    timeline: &TimelineStream,
-    changes: Vec<TranscriptChange>,
-) -> Result<(Vec<TranscriptChange>, Vec<String>)> {
-    let history = open
-        .history
-        .as_ref()
-        .context("indexed root history is missing")?;
-    let read_order = || {
-        open.transcript
-            .entry_ids()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
-    let index_of = |order: Option<&[String]>, id: &str| {
-        order.map_or_else(
-            || open.transcript.entry_position(id),
-            |entries| entries.iter().position(|entry| entry == id),
-        )
-    };
-    let mut order = None;
-    let mut removed_history = HashSet::new();
-    let mut projected = Vec::with_capacity(changes.len());
-    let mut changes = changes.into_iter();
-    while let Some(change) = changes.next() {
-        let change = match change {
-            TranscriptChange::Insert { entry, .. } => {
-                if let Some(index) = index_of(order.as_deref(), &entry.id) {
-                    if history.entries.contains(&entry.id)
-                        && matches!(
-                            timeline.entry(&entry.id),
-                            Some(TimelineEntry::Exchange { .. })
-                        )
-                    {
-                        removed_history.insert(entry.id.clone());
-                    }
-                    projected.push(TranscriptChange::Replace { index, entry });
-                    continue;
-                }
-                let rank = timeline
-                    .entry_position(&entry.id)
-                    .context("new live entry is missing")?;
-                let key = timeline.entry(&entry.id).and_then(TimelineEntry::display_order);
-                let precedes = |existing: &str| {
-                    let previous = open.entry.get(existing).and_then(|entry| entry.order)
-                        .or_else(|| timeline.entry(existing).and_then(TimelineEntry::display_order));
-                    match (previous, key) {
-                        (Some(previous), Some(key)) => previous <= key,
-                        _ => timeline.entry_position(existing).is_none_or(|index| index <= rank),
-                    }
-                };
-                // A single insertion can search the document directly. Only subsequent
-                // changes in the same patch need a working copy of the shifted positions.
-                let position = if order.is_none() && changes.len() == 0 {
-                    open.transcript.insertion_index(precedes)
-                } else {
-                    let entries = order.get_or_insert_with(read_order);
-                    let position = entries.partition_point(|id| precedes(id));
-                    entries.insert(position, entry.id.clone());
-                    position
-                };
-                TranscriptChange::Insert {
-                    index: position,
-                    entry,
-                }
-            }
-            TranscriptChange::Replace { entry, .. } => {
-                let Some(index) = index_of(order.as_deref(), &entry.id) else {
-                    continue;
-                };
-                TranscriptChange::Replace { index, entry }
-            }
-            TranscriptChange::Remove { id, .. } => {
-                let Some(index) = index_of(order.as_deref(), &id) else {
-                    continue;
-                };
-                if history.entries.contains(&id) {
-                    // A reordered live notice keeps its saved display position.
-                    if timeline.entry(&id).is_some() {
-                        continue;
-                    }
-                    removed_history.insert(id.clone());
-                }
-                if changes.len() > 0 {
-                    order.get_or_insert_with(read_order).remove(index);
-                }
-                TranscriptChange::Remove { index, id }
-            }
-            change => change,
-        };
-        projected.push(change);
-    }
-    Ok((projected, removed_history.into_iter().collect()))
-}
-
 /// Verify the empty summary owned by the first activity item of a live observed exchange.
 fn observed_activity_leaf(
-    open: &OpenPresentation,
+    open: &OpenSession,
     owner: &str,
     section: ConversationSection<'_>,
 ) -> Option<(
@@ -5425,6 +5345,7 @@ fn observed_activity_leaf(
     }
     let section_id = section.id();
     if !open
+        .view
         .entry
         .get(owner)?
         .activity
@@ -5433,7 +5354,7 @@ fn observed_activity_leaf(
     {
         return None;
     }
-    let document = &open.transcript.document;
+    let document = &open.view.transcript.document;
     let anchor = BlockId(format!("{section_id}:summary"));
     let position = document.block_index(&anchor)?;
     let heading = document.block(&anchor)?;
@@ -5441,20 +5362,20 @@ fn observed_activity_leaf(
     if !heading.metadata.fold.is_empty()
         || node.kind != NodeKind::Exchange
         || node.lifecycle != NodeLifecycle::Live
-        || open.transcript.block_owner(&anchor) != Some(owner)
+        || open.view.transcript.block_owner(&anchor) != Some(owner)
     {
         return None;
     }
     let mut parent = Some(node.parent.as_ref()?);
     let mut ancestors = Vec::new();
     while let Some(id) = parent {
-        let block_id = open.sections.nodes.anchor(&id.0)?;
+        let block_id = open.view.sections.nodes.anchor(&id.0)?;
         let block = document.block(block_id)?;
         let node = block.metadata.node.as_ref()?;
         let fold = block.metadata.fold.iter().find(|fold| &fold.id == id)?;
         if node.id != *id
-            || open.transcript.block_owner(block_id) != Some(owner)
-            || open.transcript.block_owner(&fold.end.block) != Some(owner)
+            || open.view.transcript.block_owner(block_id) != Some(owner)
+            || open.view.transcript.block_owner(&fold.end.block) != Some(owner)
             || document.block_index(block_id)? >= position
             || document.block_index(&fold.end.block)? < position
             || (fold.end.block == anchor
@@ -5476,7 +5397,7 @@ fn observed_activity_leaf(
 
 /// Materialize the first prose below an already retained observed child summary.
 fn first_observed_activity_message(
-    open: &mut OpenPresentation,
+    open: &mut OpenSession,
     owner: &str,
     exchange: &Exchange,
     address: &crate::provider::TurnAddress,
@@ -5512,7 +5433,7 @@ fn first_observed_activity_message(
     let id = BlockId(block_id.to_owned());
     if nodes.next().is_some()
         || (!commentary && message.delivery() != MessageDelivery::Unknown)
-        || open.transcript.document.block(&id).is_some()
+        || open.view.transcript.document.block(&id).is_some()
     {
         return Ok(None);
     }
@@ -5529,11 +5450,14 @@ fn first_observed_activity_message(
     )?;
     let heading = super::projection::activity_heading_with_child(&previous, &rendered.block)?;
     let entry = open
+        .view
         .entry
         .get_mut(owner)
         .expect("verified observed activity entry");
     if let Some(tail) = rendered.message_tail {
-        entry.message_tail.insert(id, RenderedTail::capture(&rendered.block, width, tail));
+        entry
+            .message_tail
+            .insert(id, RenderedTail::capture(&rendered.block, width, tail));
     }
     entry.target.extend(rendered.action.keys().cloned());
     entry.syntax.extend(rendered.syntax.keys().cloned());
@@ -5549,7 +5473,7 @@ fn first_observed_activity_message(
 
 /// Insert first-visible prose below the section's retained activity heading.
 fn append_activity_message(
-    open: &mut OpenPresentation,
+    open: &mut OpenSession,
     entry_id: &str,
     exchange: &Exchange,
     address: &crate::provider::TurnAddress,
@@ -5596,11 +5520,11 @@ fn append_activity_message(
         return Ok(None);
     }
     let id = BlockId(block_id.to_owned());
-    if open.transcript.document.block(&id).is_some() {
+    if open.view.transcript.document.block(&id).is_some() {
         return Ok(None);
     }
     let section_id = section.id();
-    let Some(entry) = open.entry.get_mut(owner) else {
+    let Some(entry) = open.view.entry.get_mut(owner) else {
         return Ok(None);
     };
     if commentary
@@ -5620,9 +5544,9 @@ fn append_activity_message(
         return Ok(None);
     };
     let summary = BlockId(format!("{section_id}:summary"));
-    let document = &open.transcript.document;
+    let document = &open.view.transcript.document;
     let Some(heading) = document.block(&summary).filter(|heading| {
-        open.transcript.block_owner(&summary) == Some(owner)
+        open.view.transcript.block_owner(&summary) == Some(owner)
             && heading.metadata.transcript_exchange.as_deref() == Some(section_id.as_ref())
             && heading
                 .metadata
@@ -5650,7 +5574,7 @@ fn append_activity_message(
     if end.is_none()
         && (tail.next_order != 0
             || !heading.metadata.fold.is_empty()
-            || !open.transcript.is_entry_tail(owner, &summary))
+            || !open.view.transcript.is_entry_tail(owner, &summary))
     {
         return Ok(None);
     }
@@ -5663,7 +5587,10 @@ fn append_activity_message(
         &open.excerpts,
     )?;
     if let Some(tail) = projected.message_tail {
-        entry.message_tail.insert(id.clone(), RenderedTail::capture(&projected.block, width, tail));
+        entry.message_tail.insert(
+            id.clone(),
+            RenderedTail::capture(&projected.block, width, tail),
+        );
     }
     let change = match end {
         Some(anchor) => TranscriptChange::AppendFoldChild {
@@ -5691,7 +5618,7 @@ fn append_activity_message(
 
 /// Restyle the trailing unclassified leaf when it becomes standalone commentary.
 fn classify_activity_commentary(
-    open: &mut OpenPresentation,
+    open: &mut OpenSession,
     entry_id: &str,
     exchange: &Exchange,
     address: &crate::provider::TurnAddress,
@@ -5736,7 +5663,7 @@ fn classify_activity_commentary(
     let id = BlockId(block_id.to_owned());
     let section_id = section.id();
     let summary = BlockId(format!("{section_id}:summary"));
-    let transcript = &open.transcript;
+    let transcript = &open.view.transcript;
     let Some(previous) = transcript.document.block(&id).filter(|block| {
         block.metadata.fold.is_empty()
             && block
@@ -5783,7 +5710,7 @@ fn classify_activity_commentary(
     {
         return Ok(None);
     }
-    let Some(entry) = open.entry.get_mut(owner) else {
+    let Some(entry) = open.view.entry.get_mut(owner) else {
         return Ok(None);
     };
     if entry.activity_tail.as_ref().is_none_or(|tail| {
@@ -5822,7 +5749,10 @@ fn classify_activity_commentary(
     open.syntax_in_flight.remove(&syntax);
     entry.message_tail.remove(&id);
     if let Some(tail) = projected.message_tail {
-        entry.message_tail.insert(id.clone(), RenderedTail::capture(&projected.block, width, tail));
+        entry.message_tail.insert(
+            id.clone(),
+            RenderedTail::capture(&projected.block, width, tail),
+        );
     }
     entry.target.extend(projected.action.keys().cloned());
     entry.syntax.extend(projected.syntax.keys().cloned());
@@ -5838,7 +5768,7 @@ fn classify_activity_commentary(
 
 /// Publish the first answer in its retained response slot.
 fn append_first_response(
-    open: &mut OpenPresentation,
+    open: &mut OpenSession,
     entry_id: &str,
     exchange: &crate::exchange::Exchange,
     address: &crate::provider::TurnAddress,
@@ -5882,7 +5812,7 @@ fn append_first_response(
     else {
         return Ok(None);
     };
-    let Some(entry) = open.entry.get_mut(owner) else {
+    let Some(entry) = open.view.entry.get_mut(owner) else {
         return Ok(None);
     };
     let Some(tail) = entry.response_tail.as_ref().filter(|tail| {
@@ -5897,13 +5827,13 @@ fn append_first_response(
         .get(section_id.as_ref())
         .is_some_and(|heading| heading.has_clock_sensitive_fold());
     let settlement = if settles_activity {
-        if open.transcript.document.block(&id).is_some()
+        if open.view.transcript.document.block(&id).is_some()
             || !response.pending_check_results.is_empty()
         {
             return Ok(None);
         }
         let Some(settlement) =
-            response_activity_to_settle(&open.transcript, entry, owner, &section_id)?
+            response_activity_to_settle(&open.view.transcript, entry, owner, &section_id)?
         else {
             return Ok(None);
         };
@@ -5911,7 +5841,7 @@ fn append_first_response(
     } else {
         None
     };
-    let promotion = if let Some(previous) = open.transcript.document.block(&id) {
+    let promotion = if let Some(previous) = open.view.transcript.document.block(&id) {
         let Some(activity) = entry
             .activity_tail
             .as_ref()
@@ -5933,6 +5863,7 @@ fn append_first_response(
         }
         let summary = forge_buffer::identity::BlockId(format!("{section_id}:summary"));
         let Some(heading) = open
+            .view
             .transcript
             .activity_heading_before_promotion(owner, &summary, &id, None)?
         else {
@@ -6002,7 +5933,9 @@ fn append_first_response(
         super::message::settle(&mut block);
     }
     if let Some(tail) = projected.message_tail {
-        entry.message_tail.insert(id, RenderedTail::capture(&block, width, tail));
+        entry
+            .message_tail
+            .insert(id, RenderedTail::capture(&block, width, tail));
     }
     entry.target.extend(projected.action.keys().cloned());
     entry.syntax.extend(projected.syntax.keys().cloned());
@@ -6128,7 +6061,7 @@ fn response_activity_to_settle(
 
 /// Refresh a retained foreign prompt without replacing its surrounding exchange.
 fn refresh_observed_user_prompt(
-    open: &OpenPresentation,
+    open: &OpenSession,
     timeline: &TimelineStream,
     operation: &TimelineOperation,
     width: &WidthProfile,
@@ -6158,7 +6091,7 @@ fn refresh_observed_user_prompt(
     };
     let block_id = BlockId(block_id.clone());
     if !timeline.projects_observed_exchange(*index, exchange_id)
-        || open.transcript.block_owner(&block_id) != Some(owner.as_str())
+        || open.view.transcript.block_owner(&block_id) != Some(owner.as_str())
     {
         return Ok(None);
     }
@@ -6168,7 +6101,7 @@ fn refresh_observed_user_prompt(
     else {
         return Ok(None);
     };
-    let Some(previous) = open.transcript.document.block(&block_id) else {
+    let Some(previous) = open.view.transcript.document.block(&block_id) else {
         return Ok(None);
     };
     let Some(layout) = previous.metadata.layout.as_ref().filter(|layout| {
@@ -6198,7 +6131,7 @@ fn refresh_observed_user_prompt(
     }
     // The retained indent includes the prompt's two marker cells and each enclosing margin.
     let mut replacement = super::transcript::TranscriptRenderer::new(
-        super::projection::heading_width(width, previous),
+        forge_transcript::heading::heading_width(width, previous),
     )?
     .prompt(block_id, message.text())?;
     let Some(prompt_layout) = replacement.metadata.layout.as_mut() else {
@@ -6223,7 +6156,7 @@ fn refresh_observed_user_prompt(
 
 /// Reproject an exchange whose timeline update changed its transcript layout.
 fn reproject_exchange<'timeline>(
-    open: &OpenPresentation,
+    open: &OpenSession,
     timeline: &'timeline TimelineStream,
     index: usize,
     entry_id: &str,
@@ -6249,6 +6182,7 @@ fn reproject_exchange<'timeline>(
         )
     };
     let position = open
+        .view
         .transcript
         .entry_position(id)
         .context("changed exchange has no transcript entry")?;
@@ -6257,7 +6191,7 @@ fn reproject_exchange<'timeline>(
 
 /// Refresh a running file change or install its completed diff at the same activity leaf.
 fn update_file_change(
-    open: &mut OpenPresentation,
+    open: &mut OpenSession,
     owner: &str,
     exchange: &Exchange,
     call: &crate::turn::ToolAddress,
@@ -6281,7 +6215,7 @@ fn update_file_change(
     let section_id = section.id();
     let anchor = BlockId(format!("{source}:operation:changes"));
     let summary_id = BlockId(format!("{section_id}:summary"));
-    let transcript = &open.transcript;
+    let transcript = &open.view.transcript;
     let document = &transcript.document;
     let Some(previous) = document.block(&anchor).filter(|block| {
         block.metadata.node.is_none()
@@ -6294,7 +6228,7 @@ fn update_file_change(
         .metadata
         .content_node
         .as_ref()
-        .and_then(|node| open.sections.nodes.anchor(&node.0).cloned())
+        .and_then(|node| open.view.sections.nodes.anchor(&node.0).cloned())
     else {
         return Ok(None);
     };
@@ -6318,7 +6252,7 @@ fn update_file_change(
     {
         return Ok(None);
     }
-    let Some(entry) = open.entry.get_mut(owner) else {
+    let Some(entry) = open.view.entry.get_mut(owner) else {
         return Ok(None);
     };
     let Some(heading) = entry.activity.exchange.get_mut(section_id.as_ref()) else {
@@ -6356,7 +6290,7 @@ fn update_file_change(
             return Ok(None);
         };
         ancestor = if let Some(parent) = &node.parent {
-            let Some(parent) = open.sections.nodes.anchor(&parent.0) else {
+            let Some(parent) = open.view.sections.nodes.anchor(&parent.0) else {
                 return Ok(None);
             };
             Some(parent.clone())
@@ -6413,7 +6347,7 @@ fn update_file_change(
 }
 
 fn refresh_tool_lifecycle(
-    open: &mut OpenPresentation,
+    open: &mut OpenSession,
     owner: &str,
     exchange: &Exchange,
     call: &crate::turn::ToolAddress,
@@ -6427,7 +6361,7 @@ fn refresh_tool_lifecycle(
     let Some(call_id) = open.tool_display(owner, &exchange.id, call) else {
         return Ok(None);
     };
-    let Some(output) = open.sections.nodes.tool.get_mut(&call_id) else {
+    let Some(output) = open.view.sections.nodes.tool.get_mut(&call_id) else {
         return Ok(None);
     };
     let Some((before, _)) = output.header() else {
@@ -6453,7 +6387,7 @@ fn refresh_tool_lifecycle(
         return Ok(None);
     };
     let section_id = section.id();
-    let Some(entry) = open.entry.get_mut(owner) else {
+    let Some(entry) = open.view.entry.get_mut(owner) else {
         return Ok(None);
     };
     let Some(group) = entry.activity.tool_group.get_mut(&output.group) else {
@@ -6462,7 +6396,7 @@ fn refresh_tool_lifecycle(
     let Some(summary) = entry.activity.exchange.get_mut(section_id.as_ref()) else {
         return Ok(None);
     };
-    let document = &open.transcript.document;
+    let document = &open.view.transcript.document;
     let Some(previous_tool) = document.block(&BlockId(format!("{call_id}:tool"))) else {
         return Ok(None);
     };
@@ -6485,7 +6419,8 @@ fn refresh_tool_lifecycle(
         return Ok(None);
     }
     let instant = clock.instant(now_ms);
-    let tool = super::projection::tool::refresh_call(previous_tool, width, after, output, instant)?;
+    let tool =
+        forge_transcript::inline::refresh_call(previous_tool, width, after, output, instant)?;
     let group = group.refresh(previous_group, width, instant)?;
     let summary = summary.refresh(section, previous_summary, width, now_ms, heading_display)?;
     output.heading(after, instant);
@@ -6494,7 +6429,7 @@ fn refresh_tool_lifecycle(
 
 /// Insert an ordinary call after the previous child of an already visible Tools group.
 fn append_visible_tool(
-    open: &mut OpenPresentation,
+    open: &mut OpenSession,
     owner: &str,
     exchange: &Exchange,
     call: &crate::turn::ToolAddress,
@@ -6535,11 +6470,11 @@ fn append_visible_tool(
     let Some(previous_id) = open.tool_display(owner, &exchange.id, &previous) else {
         return Ok(None);
     };
-    let Some(previous_output) = open.sections.nodes.tool.get(&previous_id) else {
+    let Some(previous_output) = open.view.sections.nodes.tool.get(&previous_id) else {
         return Ok(None);
     };
     let group_id = previous_output.group.clone();
-    let document = &open.transcript.document;
+    let document = &open.view.transcript.document;
     let Some(group) = document.block(&BlockId(group_id.clone())) else {
         return Ok(None);
     };
@@ -6547,7 +6482,7 @@ fn append_visible_tool(
         return Ok(None);
     };
     let section_id = section.id();
-    let owns = |id: &BlockId| open.transcript.block_owner(id) == Some(owner);
+    let owns = |id: &BlockId| open.view.transcript.block_owner(id) == Some(owner);
     if !owns(&group.id) || !owns(&previous_tool.id) {
         return Ok(None);
     }
@@ -6586,6 +6521,7 @@ fn append_visible_tool(
     let mut current = group_node;
     while let Some(id) = &current.parent {
         let Some(block) = open
+            .view
             .sections
             .nodes
             .anchor(&id.0)
@@ -6612,7 +6548,7 @@ fn append_visible_tool(
     else {
         return Ok(None);
     };
-    let Some(entry) = open.entry.get_mut(owner) else {
+    let Some(entry) = open.view.entry.get_mut(owner) else {
         return Ok(None);
     };
     let (Some(group_heading), Some(exchange_heading)) = (
@@ -6637,14 +6573,15 @@ fn append_visible_tool(
         previous_tool,
         width,
         now_ms,
-        &mut open.display,
+        &mut open.view.display,
     )?;
     group_heading.append(tool.tool);
     let instant = section.tool_clock().instant(now_ms);
     let group = group_heading.refresh(group, width, instant)?;
     let summary = exchange_heading.refresh(section, summary, width, now_ms, heading_display)?;
     projected.output.own(owner);
-    open.sections
+    open.view
+        .sections
         .nodes
         .tool
         .insert(projected.call, projected.output);
@@ -6669,7 +6606,7 @@ fn append_visible_tool(
 
 /// Activate the current Thought's first Tools group without rerendering its commentary.
 fn begin_commentary_tool_group(
-    open: &mut OpenPresentation,
+    open: &mut OpenSession,
     owner: &str,
     exchange: &Exchange,
     call: &crate::turn::ToolAddress,
@@ -6723,7 +6660,7 @@ fn begin_commentary_tool_group(
     let anchor = BlockId(thought.id().to_owned());
     let section_id = section.id();
     let summary = BlockId(format!("{section_id}:summary"));
-    let transcript = &open.transcript;
+    let transcript = &open.view.transcript;
     let Some(heading) = transcript.document.block(&summary) else {
         return Ok(None);
     };
@@ -6760,7 +6697,7 @@ fn begin_commentary_tool_group(
     {
         return Ok(None);
     }
-    let Some(entry) = open.entry.get_mut(owner) else {
+    let Some(entry) = open.view.entry.get_mut(owner) else {
         return Ok(None);
     };
     if entry.activity_tail.as_ref().is_none_or(|tail| {
@@ -6790,7 +6727,7 @@ fn begin_commentary_tool_group(
         width,
         now_ms,
         heading_display,
-        &mut open.display,
+        &mut open.view.display,
     )?
     else {
         return Ok(None);
@@ -6802,7 +6739,8 @@ fn begin_commentary_tool_group(
         .tool_group
         .insert(projected.group_id, projected.group);
     projected.branch.output.own(owner);
-    open.sections
+    open.view
+        .sections
         .nodes
         .tool
         .insert(projected.branch.call, projected.branch.output);
@@ -6824,7 +6762,7 @@ fn begin_commentary_tool_group(
 
 /// Fill the current section's empty activity tail with its first ordinary running tool.
 fn begin_visible_tool_group(
-    open: &mut OpenPresentation,
+    open: &mut OpenSession,
     owner: &str,
     exchange: &Exchange,
     call: &crate::turn::ToolAddress,
@@ -6864,27 +6802,32 @@ fn begin_visible_tool_group(
     }
     let section_id = section.id();
     let anchor = BlockId(format!("{section_id}:summary"));
-    let (previous, parent) =
-        if nested {
-            let Some((previous, parent)) = observed_activity_leaf(open, owner, section) else {
-                return Ok(None);
-            };
-            (previous, parent)
-        } else {
-            if !open.transcript.is_entry_tail(owner, &anchor) {
-                return Ok(None);
-            }
-            let Some(previous) = open.transcript.document.block(&anchor).filter(|block| {
+    let (previous, parent) = if nested {
+        let Some((previous, parent)) = observed_activity_leaf(open, owner, section) else {
+            return Ok(None);
+        };
+        (previous, parent)
+    } else {
+        if !open.view.transcript.is_entry_tail(owner, &anchor) {
+            return Ok(None);
+        }
+        let Some(previous) = open
+            .view
+            .transcript
+            .document
+            .block(&anchor)
+            .filter(|block| {
                 block.metadata.fold.is_empty()
                     && block.metadata.node.as_ref().is_some_and(|node| {
                         node.kind == NodeKind::Exchange && node.parent.is_none()
                     })
-            }) else {
-                return Ok(None);
-            };
-            (previous.clone(), Vec::new())
+            })
+        else {
+            return Ok(None);
         };
-    let Some(entry) = open.entry.get_mut(owner) else {
+        (previous.clone(), Vec::new())
+    };
+    let Some(entry) = open.view.entry.get_mut(owner) else {
         return Ok(None);
     };
     let Some(mut projected) = super::projection::first_tool_group(
@@ -6895,7 +6838,7 @@ fn begin_visible_tool_group(
         width,
         now_ms,
         heading_display,
-        &mut open.display,
+        &mut open.view.display,
     )?
     else {
         return Ok(None);
@@ -6932,7 +6875,8 @@ fn begin_visible_tool_group(
         .tool_group
         .insert(projected.group_id, projected.group);
     projected.branch.output.own(owner);
-    open.sections
+    open.view
+        .sections
         .nodes
         .tool
         .insert(projected.branch.call, projected.branch.output);
@@ -6956,42 +6900,13 @@ fn begin_visible_tool_group(
     }))
 }
 
-fn retain_patch(open: &mut OpenPresentation, patch: BufferPatch) -> Result<()> {
-    let bytes = crate::limits::serialized_size(&patch)?;
-    while open.pending.len() >= 64 || open.pending_bytes + bytes > MAX_PENDING_BYTES {
-        let Some((_, removed)) = open.pending.pop_front() else {
-            break;
-        };
-        open.pending_bytes -= removed;
-    }
-    if bytes <= MAX_PENDING_BYTES {
-        open.pending_bytes += bytes;
-        open.pending.push_back((patch, bytes));
-    } else {
-        open.pending.clear();
-        open.pending_bytes = 0;
-    }
-    Ok(())
-}
-
-fn retain_patches(open: &mut OpenPresentation, _source_patches: Vec<BufferPatch>) -> Result<()> {
-    if open.batch_section_refresh {
-        open.section_refresh_pending = true;
-        return Ok(());
-    }
-    refresh_sections(open)
-}
-
 fn flush_open_document(
-    open: &mut OpenPresentation,
+    open: &mut OpenSession,
     timeline: &TimelineStream,
     session_id: &str,
     now_ms: i64,
 ) -> Result<()> {
-    if open.section_refresh_pending {
-        open.transcript.combine_section_changes();
-        refresh_sections(open)?;
-    }
+    open.view.flush()?;
     if open.status_refresh_pending {
         let status = open
             .agent_scope
@@ -6999,7 +6914,12 @@ fn flush_open_document(
             .then(|| timeline.entry(&format!("{session_id}:status")))
             .flatten();
         if let Some(entry) = status {
-            let width = open.transcript.views.profile().unwrap_or(&open.last_width);
+            let width = open
+                .view
+                .transcript
+                .views
+                .profile()
+                .unwrap_or(&open.view.last_width);
             let projection = super::status::StatusProjection::render(entry, width, now_ms)?;
             open.status.apply(projection)?;
         } else {
@@ -7010,28 +6930,10 @@ fn flush_open_document(
     Ok(())
 }
 
-fn refresh_sections(open: &mut OpenPresentation) -> Result<()> {
-    open.section_refresh_pending = false;
-    if let Some(failure) = &open.failure {
-        return Err(super::TranscriptProjectionFailure::new(failure.clone()).into());
-    }
-    let patches = match open.sections.refresh(&mut open.transcript) {
-        Ok(patches) => patches,
-        Err(failure) => {
-            let diagnostic = format!("loaded section projection: {failure:#}");
-            open.failure = Some(diagnostic.clone());
-            return Err(super::TranscriptProjectionFailure::new(diagnostic).into());
-        }
-    };
-    for patch in patches {
-        retain_patch(open, patch)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exchange::ExchangeObservation as _;
     use crate::exchange::{ExchangeChange, ToolEdit, fixture};
 
     /// Preserve input meaning separately from queue or steering delivery.
@@ -7079,8 +6981,13 @@ mod tests {
         questions: &crate::question::QuestionSnapshot,
     ) -> Result<()> {
         let rows = staging::PendingInputRows::resolve(queue, steering, paused, questions)?;
-        let open = OpenPresentation::document_mut(&mut owner.open, document)?;
-        let width = open.transcript.views.profile().unwrap_or(&open.last_width);
+        let open = OpenSession::document_mut(&mut owner.open, document)?;
+        let width = open
+            .view
+            .transcript
+            .views
+            .profile()
+            .unwrap_or(&open.view.last_width);
         open.staging
             .replace_pending(rows, &owner.timeline, width, &mut open.status)
     }
@@ -7092,16 +6999,26 @@ mod tests {
 
         let mut owner = SessionPresentation::new("session".into());
         owner.initialize(vec![super::super::projection::tests::delegating_exchange(
-            &["research"], &[None],
+            &["research"],
+            &[None],
         )?])?;
         let document = DocumentId("todo-test".into());
         let view = ViewId("view".into());
         let opened = owner.open(document.clone(), view.clone(), WidthProfile::default())?;
-        let mut todo = Todo { text: "Review".into(), status: TodoStatus::Pending };
+        let mut todo = Todo {
+            text: "Review".into(),
+            status: TodoStatus::Pending,
+        };
         owner.set_todos(std::slice::from_ref(&todo))?;
         let synced = owner.sync(&document, opened.transcript.revision)?;
-        assert_eq!(synced.status.block[0].text.wire_rows(), ["Todos", "○ Review"]);
-        assert_eq!(owner.snapshot(&document)?.revision, opened.transcript.revision);
+        assert_eq!(
+            synced.status.block[0].text.wire_rows(),
+            ["Todos", "○ Review"]
+        );
+        assert_eq!(
+            owner.snapshot(&document)?.revision,
+            opened.transcript.revision
+        );
         let select = |sequence, run_id| PresentationRequest::SelectAgent {
             document: document.clone(),
             sequence,
@@ -7111,17 +7028,38 @@ mod tests {
         owner.dispatch(select(1, Some("child-0".into())))?;
         todo.status = TodoStatus::InProgress;
         owner.set_todos(std::slice::from_ref(&todo))?;
-        assert!(owner.document(&document)?.status.snapshot().block.is_empty());
+        assert!(
+            owner
+                .document(&document)?
+                .status
+                .snapshot()
+                .block
+                .is_empty()
+        );
         owner.dispatch(select(2, None))?;
-        assert_eq!(owner.document(&document)?.status.snapshot().block[0].text.wire_rows(),
-            ["Todos", "◐ Review"]);
+        assert_eq!(
+            owner.document(&document)?.status.snapshot().block[0]
+                .text
+                .wire_rows(),
+            ["Todos", "◐ Review"]
+        );
         owner.close(&document)?;
         todo.status = TodoStatus::Completed;
         owner.set_todos(&[todo])?;
         let reopened = owner.open(document.clone(), view, WidthProfile::default())?;
-        assert_eq!(reopened.status.block[0].text.wire_rows(), ["Todos", "✓ Review"]);
+        assert_eq!(
+            reopened.status.block[0].text.wire_rows(),
+            ["Todos", "✓ Review"]
+        );
         owner.set_todos(&[])?;
-        assert!(owner.document(&document)?.status.snapshot().block.is_empty());
+        assert!(
+            owner
+                .document(&document)?
+                .status
+                .snapshot()
+                .block
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -7139,7 +7077,10 @@ mod tests {
         )?;
         owner.update_live(None, SessionPhase::Idle, false)?;
         owner.sync(&document, opened.transcript.revision)?;
-        assert_eq!(owner.snapshot(&document)?.revision, opened.transcript.revision);
+        assert_eq!(
+            owner.snapshot(&document)?.revision,
+            opened.transcript.revision
+        );
         let working = SessionPhase::Working {
             duration_ms: 0,
             started_at_ms: None,
@@ -7157,11 +7098,24 @@ mod tests {
         owner.update_live(None, working, false)?;
         owner.sync(&document, opened.transcript.revision)?;
         let comparison = owner.snapshot(&document)?;
-        assert!(comparison.block.iter().flat_map(|block| block.text.rows())
-            .any(|row| row.contains("Declaration comparison")));
+        assert!(
+            comparison
+                .block
+                .iter()
+                .flat_map(|block| block.text.rows())
+                .any(|row| row.contains("Declaration comparison"))
+        );
         owner.update_live(None, SessionPhase::Idle, false)?;
         owner.sync(&document, comparison.revision)?;
-        assert_eq!(owner.document(&document)?.transcript.entry_ids().count(), 0);
+        assert_eq!(
+            owner
+                .document(&document)?
+                .view
+                .transcript
+                .entry_ids()
+                .count(),
+            0
+        );
         Ok(())
     }
 
@@ -7183,7 +7137,12 @@ mod tests {
             owner.update_live(Some(*exchange), SessionPhase::Idle, false)?;
         }
         assert_eq!(
-            owner.document(&document)?.transcript.entry_ids().collect::<Vec<_>>(),
+            owner
+                .document(&document)?
+                .view
+                .transcript
+                .entry_ids()
+                .collect::<Vec<_>>(),
             ["12", "2", "10"],
         );
         Ok(())
@@ -7237,6 +7196,7 @@ mod tests {
         assert_eq!(
             owner
                 .document(&document)?
+                .view
                 .transcript
                 .entry_ids()
                 .collect::<Vec<_>>(),
@@ -7256,6 +7216,7 @@ mod tests {
         assert_eq!(
             owner
                 .document(&document)?
+                .view
                 .transcript
                 .entry_ids()
                 .collect::<Vec<_>>(),
@@ -7275,21 +7236,36 @@ mod tests {
         exchange.resume(0)?;
         let address = crate::turn::test_support::address(&exchange, "turn");
         exchange.start_turn(address.clone(), 0)?;
-        let reply = format!("Before.\n\n```suggestion 1-1\n{}```\n\nAfter.", "two\n".repeat(260));
-        exchange.observe_event(&crate::turn::test_support::message(
-            &address, "answer", Some(forge_provider_api::AgentMessageRole::Response), &reply,
-        ), 1)?;
-        exchange.observe_event(&crate::turn::test_support::message_completed(
-            &address, "answer", &reply,
-        ), 2)?;
+        let reply = format!(
+            "Before.\n\n```suggestion 1-1\n{}```\n\nAfter.",
+            "two\n".repeat(260)
+        );
+        exchange.observe_event(
+            &crate::turn::test_support::message(
+                &address,
+                "answer",
+                Some(forge_provider_api::AgentMessageRole::Response),
+                &reply,
+            ),
+            1,
+        )?;
+        exchange.observe_event(
+            &crate::turn::test_support::message_completed(&address, "answer", &reply),
+            2,
+        )?;
         let mut owner = SessionPresentation::new(exchange.session_id.clone());
         owner.update_live(Some(exchange), SessionPhase::Idle, false)?;
         let document = DocumentId("suggestion".into());
         let view = ViewId("suggestion-view".into());
         let width = WidthProfile::default();
-        let mut frame = owner.open(document.clone(), view.clone(), width.clone())?.transcript;
+        let mut frame = owner
+            .open(document.clone(), view.clone(), width.clone())?
+            .transcript;
         for sequence in 1..=3 {
-            let block = frame.block.iter().find(|block| !block.metadata.gutter.is_empty())
+            let block = frame
+                .block
+                .iter()
+                .find(|block| !block.metadata.gutter.is_empty())
                 .context("missing embedded suggestion")?;
             assert_eq!(block.metadata.gutter.len(), (sequence * 128).min(261));
             assert!(block.text.rows().any(|row| row.contains("After.")));
@@ -7301,9 +7277,14 @@ mod tests {
             assert_eq!(section.revision, sequence as u64);
             owner.dispatch(PresentationRequest::Node {
                 request: NodeRequest {
-                    document: document.clone(), view: view.clone(), sequence: sequence as u64,
-                    node: section.id.0.clone(), generation: block.metadata.node.as_ref().unwrap().generation,
-                    action: NodeAction::LoadMore, rows: 40, width: width.clone(),
+                    document: document.clone(),
+                    view: view.clone(),
+                    sequence: sequence as u64,
+                    node: section.id.0.clone(),
+                    generation: block.metadata.node.as_ref().unwrap().generation,
+                    action: NodeAction::LoadMore,
+                    rows: 40,
+                    width: width.clone(),
                 },
             })?;
             let sync = owner.sync(&document, frame.revision)?;
@@ -7337,11 +7318,11 @@ mod tests {
         ])?;
         let open = presentation.document(&document)?;
         assert_eq!(
-            open.transcript.entry_ids().collect::<Vec<_>>(),
+            open.view.transcript.entry_ids().collect::<Vec<_>>(),
             ["second", "third"]
         );
         assert_eq!(
-            open.sections.document.entry_ids().collect::<Vec<_>>(),
+            open.view.sections.document.entry_ids().collect::<Vec<_>>(),
             ["first"]
         );
 
@@ -7350,7 +7331,7 @@ mod tests {
         let revision = sync.patch.last().context("missing section patches")?.next;
         let open = presentation.document(&document)?;
         assert_eq!(
-            open.sections.document.entry_ids().collect::<Vec<_>>(),
+            open.view.sections.document.entry_ids().collect::<Vec<_>>(),
             ["second", "third"]
         );
         assert!(presentation.sync(&document, revision)?.patch.is_empty());
@@ -7419,7 +7400,10 @@ mod tests {
             42,
             Vec::new(),
         )?;
-        owner.update_tool_lifecycle(&exchange, &fixture::lifecycle(second).context("pending tool")?)?;
+        owner.update_tool_lifecycle(
+            &exchange,
+            &fixture::lifecycle(second).context("pending tool")?,
+        )?;
         let message = exchange.observe_provider_evidence(
             &scope,
             &event(
@@ -7432,7 +7416,10 @@ mod tests {
             43,
             Vec::new(),
         )?;
-        owner.update_message(&exchange, &fixture::message(message).context("pending commentary")?)?;
+        owner.update_message(
+            &exchange,
+            &fixture::message(message).context("pending commentary")?,
+        )?;
         assert_eq!(
             owner.snapshot(&document)?.revision,
             opened.transcript.revision
@@ -7498,6 +7485,7 @@ mod tests {
             .context("tool display")?;
         let id = format!("{display}:tool");
         let generation = open
+            .view
             .sections
             .nodes
             .generation(&id)
@@ -7621,6 +7609,7 @@ mod tests {
         assert_eq!(
             owner
                 .document(&document)?
+                .view
                 .transcript
                 .entry_ids()
                 .collect::<Vec<_>>(),
@@ -7635,6 +7624,7 @@ mod tests {
         assert_eq!(
             owner
                 .document(&document)?
+                .view
                 .transcript
                 .entry_ids()
                 .collect::<Vec<_>>(),
@@ -7665,8 +7655,16 @@ mod tests {
         ])?;
 
         let open = owner.document(&document)?;
-        let first = std::ptr::from_ref(&open.pending.front().context("retained patch")?.0);
-        let current = open.sections.document.document.revision();
+        let earlier = opened.transcript.revision;
+        let first = std::ptr::from_ref(
+            *open
+                .view
+                .sync(earlier)?
+                .0
+                .first()
+                .context("retained patch")?,
+        );
+        let current = open.view.sections.document.document.revision();
         let response = owner.sync(&document, opened.transcript.revision)?;
         assert!(response.snapshot.is_none());
         assert!(std::ptr::eq(response.patch[0], first));
@@ -7678,11 +7676,10 @@ mod tests {
             })?;
         assert_eq!(replica.revision, current);
 
-        // Leave the earlier retained patch in place while the caller misses a later revision.
+        // A caller whose patches have been evicted must receive a snapshot.
         let open = owner.open.as_mut().context("open transcript")?;
-        let (_, bytes) = open.pending.pop_back().context("last retained patch")?;
-        open.pending_bytes -= bytes;
-        let earlier = open.pending.front().context("retained prefix")?.0.base;
+
+        open.view.clear_pending();
         let response = owner.sync(&document, earlier)?;
         assert!(response.patch.is_empty());
         assert_eq!(response.snapshot.context("gap snapshot")?.revision, current);
@@ -7801,6 +7798,7 @@ mod tests {
         assert!(
             owner
                 .document(&document)?
+                .view
                 .transcript
                 .document
                 .block(&root_read)
@@ -7834,6 +7832,7 @@ mod tests {
         assert!(
             owner
                 .document(&document)?
+                .view
                 .transcript
                 .document
                 .block(&child_read)
@@ -7868,6 +7867,7 @@ mod tests {
         assert!(
             owner
                 .document(&document)?
+                .view
                 .transcript
                 .document
                 .block(&root_read)
@@ -7954,7 +7954,7 @@ mod tests {
             )?;
             let prompt = BlockId(format!("{}:prompt", source.id));
             let open = owner.open.as_mut().context("open transcript")?;
-            for transcript in [&mut open.transcript, &mut open.sections.document] {
+            for transcript in [&mut open.view.transcript, &mut open.view.sections.document] {
                 let mut block = transcript
                     .document
                     .block(&prompt)
@@ -7965,8 +7965,8 @@ mod tests {
             }
             let prior_group = open
                 .tool_display(&source.id, &source.id, &tool)
-                .map(|id| BlockId(open.sections.nodes.tool[&id].group.clone()))
-                .and_then(|id| open.transcript.document.block(&id).cloned());
+                .map(|id| BlockId(open.view.sections.nodes.tool[&id].group.clone()))
+                .and_then(|id| open.view.transcript.document.block(&id).cloned());
             assert_eq!(prior_group.is_some(), with_tool);
             let mut messages = Vec::new();
             for (id, text) in [
@@ -8010,8 +8010,8 @@ mod tests {
                 messages.push(BlockId(block_id.clone()));
             }
             let open = owner.document(&document)?;
-            assert!(open.failure.is_none(), "{:?}", open.failure);
-            let canonical = open.transcript.source_entry(&source.id)?;
+            assert!(open.view.failure.is_none(), "{:?}", open.view.failure);
+            let canonical = open.view.transcript.source_entry(&source.id)?;
             let expected = project_with_options(
                 ProjectionSource::Exchange(&source),
                 &width,
@@ -8023,7 +8023,7 @@ mod tests {
                 },
                 &HashMap::new(),
                 &HashMap::new(),
-                &mut open.display.clone(),
+                &mut open.view.display.clone(),
             )?;
             assert_eq!(
                 canonical.block.len(),
@@ -8044,7 +8044,7 @@ mod tests {
                     );
                 }
             }
-            let loaded = open.sections.document.source_entry(&source.id)?;
+            let loaded = open.view.sections.document.source_entry(&source.id)?;
             let preview = super::super::sections::preview(expected.entry)?;
             assert_eq!(
                 loaded.block.len(),
@@ -8058,19 +8058,20 @@ mod tests {
                     assert_eq!(actual.metadata.fold, fresh.metadata.fold);
                 }
             }
-            for transcript in [&open.transcript, &open.sections.document] {
+            for transcript in [&open.view.transcript, &open.view.sections.document] {
                 assert_eq!(
                     transcript.document.block(&prompt).unwrap().text.row(0),
                     Some("Retained prompt")
                 );
             }
             if let Some(group) = &prior_group {
-                assert_eq!(open.transcript.document.block(&group.id), Some(group));
+                assert_eq!(open.view.transcript.document.block(&group.id), Some(group));
             }
             let expected_parent = forge_buffer::identity::FoldId(format!("{}:exchange", source.id));
             for id in messages {
                 assert_eq!(
-                    open.transcript
+                    open.view
+                        .transcript
                         .document
                         .block(&id)
                         .and_then(|block| block.metadata.node.as_ref())
@@ -8147,12 +8148,17 @@ mod tests {
             let fold = format!("{}:exchange", source.id);
             let open = presentation.open.as_mut().context("open transcript")?;
             let generation = open
+                .view
                 .sections
                 .nodes
                 .generation(&id.0)
                 .context("unclassified generation")?;
-            assert_eq!(open.sections.nodes.kind(&id.0), Some(NodeKind::Message));
+            assert_eq!(
+                open.view.sections.nodes.kind(&id.0),
+                Some(NodeKind::Message)
+            );
             let previous = open
+                .view
                 .transcript
                 .document
                 .block(&id)
@@ -8165,8 +8171,8 @@ mod tests {
                 .id
                 .clone();
             let old_rows = previous.text.row_count();
-            open.sections.set(
-                &mut open.transcript,
+            open.view.sections.set(
+                &mut open.view.transcript,
                 super::super::sections::SectionRequest {
                     view,
                     sequence: 1,
@@ -8176,12 +8182,12 @@ mod tests {
                     page: None,
                 },
             )?;
-            retain_patches(open, Vec::new())?;
+            open.view.apply_projection()?;
             assert_eq!(
-                open.sections.document.document.block(&id).is_some(),
+                open.view.sections.document.document.block(&id).is_some(),
                 expanded
             );
-            for transcript in [&mut open.transcript, &mut open.sections.document] {
+            for transcript in [&mut open.view.transcript, &mut open.view.sections.document] {
                 let mut block = transcript
                     .document
                     .block(&prompt)
@@ -8203,10 +8209,14 @@ mod tests {
                 .update_message(&source, &classified)?
                 .context("commentary publication")?;
             let open = presentation.document(&document)?;
-            assert!(open.failure.is_none(), "{:?}", open.failure);
-            assert_eq!(open.sections.nodes.generation(&id.0), Some(generation));
-            assert_eq!(open.sections.nodes.kind(&id.0), Some(NodeKind::Thought));
+            assert!(open.view.failure.is_none(), "{:?}", open.view.failure);
+            assert_eq!(open.view.sections.nodes.generation(&id.0), Some(generation));
+            assert_eq!(
+                open.view.sections.nodes.kind(&id.0),
+                Some(NodeKind::Thought)
+            );
             let classified = open
+                .view
                 .transcript
                 .document
                 .block(&id)
@@ -8223,7 +8233,7 @@ mod tests {
                 matches!(open.action.get(after), Some(TranscriptAction::Url { url, .. }) if url == "docs.md")
             );
             assert_eq!(
-                open.sections.document.document.block(&id).is_some(),
+                open.view.sections.document.document.block(&id).is_some(),
                 expanded
             );
             let fresh = project_with_options(
@@ -8236,10 +8246,10 @@ mod tests {
                     heading_display: HeadingDisplay::default(),
                 },
                 &HashMap::new(),
-                &open.sections.nodes.tool_limit,
-                &mut open.display.clone(),
+                &open.view.sections.nodes.tool_limit,
+                &mut open.view.display.clone(),
             )?;
-            let canonical = open.transcript.source_entry(&source.id)?;
+            let canonical = open.view.transcript.source_entry(&source.id)?;
             assert_eq!(canonical.block.len(), fresh.entry.block.len());
             for (actual, expected) in canonical.block.iter().zip(&fresh.entry.block) {
                 assert_eq!(actual.id, expected.id);
@@ -8249,9 +8259,9 @@ mod tests {
             }
             let preview = super::super::sections::preview_with_intent(
                 fresh.entry,
-                &open.sections.nodes.choice,
+                &open.view.sections.nodes.choice,
             )?;
-            let loaded = open.sections.document.source_entry(&source.id)?;
+            let loaded = open.view.sections.document.source_entry(&source.id)?;
             assert_eq!(loaded.block.len(), preview.block.len());
             for (actual, expected) in loaded.block.iter().zip(&preview.block) {
                 assert_eq!(actual.id, expected.id);
@@ -8260,7 +8270,7 @@ mod tests {
                     assert_eq!(actual.metadata.fold, expected.metadata.fold);
                 }
             }
-            for transcript in [&open.transcript, &open.sections.document] {
+            for transcript in [&open.view.transcript, &open.view.sections.document] {
                 assert_eq!(
                     transcript.document.block(&prompt).unwrap().text.row(0),
                     Some("Retained prompt")
@@ -8331,8 +8341,12 @@ mod tests {
             )?;
             owner.open(document.clone(), view.clone(), width.clone())?;
             if remaining {
-                let prior = fixture::message(apply(&mut source, "earlier", start("Earlier unclassified prose."))?)
-                    .context("earlier prose admission")?;
+                let prior = fixture::message(apply(
+                    &mut source,
+                    "earlier",
+                    start("Earlier unclassified prose."),
+                )?)
+                .context("earlier prose admission")?;
                 owner
                     .update_message(&source, &prior)?
                     .context("earlier prose publication")?;
@@ -8355,13 +8369,14 @@ mod tests {
             let fold = format!("{}:exchange", source.id);
             let open = owner.open.as_mut().context("open transcript")?;
             let generation = open
+                .view
                 .sections
                 .nodes
                 .generation(&answer.0)
                 .context("message generation")?;
             if closed {
-                open.sections.set(
-                    &mut open.transcript,
+                open.view.sections.set(
+                    &mut open.view.transcript,
                     super::super::sections::SectionRequest {
                         view,
                         sequence: 1,
@@ -8371,8 +8386,9 @@ mod tests {
                         page: None,
                     },
                 )?;
-                retain_patches(open, Vec::new())?;
+                open.view.apply_projection()?;
                 let loaded_heading = open
+                    .view
                     .sections
                     .document
                     .document
@@ -8385,10 +8401,17 @@ mod tests {
                         .iter()
                         .any(|section| { section.id.0 == fold && !section.open })
                 );
-                assert!(open.transcript.document.block(&answer).is_some());
-                assert!(open.sections.document.document.block(&answer).is_none());
+                assert!(open.view.transcript.document.block(&answer).is_some());
+                assert!(
+                    open.view
+                        .sections
+                        .document
+                        .document
+                        .block(&answer)
+                        .is_none()
+                );
             }
-            for transcript in [&mut open.transcript, &mut open.sections.document] {
+            for transcript in [&mut open.view.transcript, &mut open.view.sections.document] {
                 let mut block = transcript
                     .document
                     .block(&prompt)
@@ -8416,16 +8439,28 @@ mod tests {
                 .update_message(&source, &classification)?
                 .context("promoted response publication")?;
             let open = owner.document(&document)?;
-            assert!(open.failure.is_none(), "{:?}", open.failure);
-            assert_eq!(open.sections.nodes.generation(&answer.0), Some(generation));
-            assert!(open.sections.document.document.block(&answer).is_some());
+            assert!(open.view.failure.is_none(), "{:?}", open.view.failure);
+            assert_eq!(
+                open.view.sections.nodes.generation(&answer.0),
+                Some(generation)
+            );
+            assert!(
+                open.view
+                    .sections
+                    .document
+                    .document
+                    .block(&answer)
+                    .is_some()
+            );
             let activity = open
+                .view
                 .transcript
                 .document
                 .block(&summary)
                 .context("activity heading")?;
             assert_eq!(!activity.metadata.fold.is_empty(), remaining);
             let response = open
+                .view
                 .transcript
                 .document
                 .block(&answer)
@@ -8444,7 +8479,7 @@ mod tests {
                     .iter()
                     .all(|target| open.action.contains_key(&target.id))
             );
-            let canonical = open.transcript.source_entry(&source.id)?;
+            let canonical = open.view.transcript.source_entry(&source.id)?;
             let expected = project_with_options(
                 ProjectionSource::Exchange(&source),
                 &width,
@@ -8456,7 +8491,7 @@ mod tests {
                 },
                 &HashMap::new(),
                 &HashMap::new(),
-                &mut open.display.clone(),
+                &mut open.view.display.clone(),
             )?;
             assert_eq!(canonical.block.len(), expected.entry.block.len());
             for (actual, fresh) in canonical.block.iter().zip(&expected.entry.block) {
@@ -8473,10 +8508,10 @@ mod tests {
                     );
                 }
             }
-            let loaded = open.sections.document.source_entry(&source.id)?;
+            let loaded = open.view.sections.document.source_entry(&source.id)?;
             let preview = super::super::sections::preview_with_intent(
                 expected.entry,
-                &open.sections.nodes.choice,
+                &open.view.sections.nodes.choice,
             )?;
             assert_eq!(loaded.block.len(), preview.block.len());
             for (actual, fresh) in loaded.block.iter().zip(&preview.block) {
@@ -8486,7 +8521,7 @@ mod tests {
                     assert_eq!(actual.metadata.fold, fresh.metadata.fold);
                 }
             }
-            for transcript in [&open.transcript, &open.sections.document] {
+            for transcript in [&open.view.transcript, &open.view.sections.document] {
                 assert_eq!(
                     transcript.document.block(&prompt).unwrap().text.row(0),
                     Some("Retained prompt")
@@ -8541,6 +8576,7 @@ mod tests {
         let heading = BlockId("wrapped-activity:summary".into());
         let summary = owner
             .document(&document)?
+            .view
             .transcript
             .document
             .block(&heading)
@@ -8566,8 +8602,15 @@ mod tests {
         };
         let answer = BlockId(block_id.clone());
         let open = owner.document(&document)?;
-        assert!(open.failure.is_none(), "{:?}", open.failure);
-        assert!(open.sections.document.document.block(&answer).is_some());
+        assert!(open.view.failure.is_none(), "{:?}", open.view.failure);
+        assert!(
+            open.view
+                .sections
+                .document
+                .document
+                .block(&answer)
+                .is_some()
+        );
         let update = apply(
             &mut source,
             ItemEvent::Message {
@@ -8580,8 +8623,9 @@ mod tests {
             .update_message(&source, &update)?
             .context("classified patch")?;
         let open = owner.document(&document)?;
-        assert!(open.failure.is_none(), "{:?}", open.failure);
+        assert!(open.view.failure.is_none(), "{:?}", open.view.failure);
         let summary = open
+            .view
             .transcript
             .document
             .block(&heading)
@@ -8591,6 +8635,7 @@ mod tests {
             Some(&heading)
         );
         let response = open
+            .view
             .sections
             .document
             .document
@@ -8689,8 +8734,9 @@ mod tests {
                 .tool_display(&source.id, &source.id, &call)
                 .context("fixture tool display")?;
             let tool = BlockId(format!("{display}:tool"));
-            let group = BlockId(open.sections.nodes.tool[&display].group.clone());
+            let group = BlockId(open.view.sections.nodes.tool[&display].group.clone());
             let thought = open
+                .view
                 .transcript
                 .document
                 .block(&group)
@@ -8700,11 +8746,11 @@ mod tests {
                 .0
                 .clone();
             assert_eq!(
-                open.sections.nodes.lifecycle(&thought),
+                open.view.sections.nodes.lifecycle(&thought),
                 Some(NodeLifecycle::Live)
             );
-            open.sections.set(
-                &mut open.transcript,
+            open.view.sections.set(
+                &mut open.view.transcript,
                 super::super::sections::SectionRequest {
                     view,
                     sequence: 1,
@@ -8714,8 +8760,9 @@ mod tests {
                     page: None,
                 },
             )?;
-            retain_patches(open, Vec::new())?;
+            open.view.apply_projection()?;
             let text = open
+                .view
                 .transcript
                 .document
                 .block(&tool)
@@ -8726,7 +8773,7 @@ mod tests {
         } else {
             None
         };
-        for transcript in [&mut open.transcript, &mut open.sections.document] {
+        for transcript in [&mut open.view.transcript, &mut open.view.sections.document] {
             let mut block = transcript
                 .document
                 .block(&prompt)
@@ -8755,7 +8802,10 @@ mod tests {
             Vec::new(),
         )?;
         let hidden = owner
-            .update_message(&source, &fixture::message(started).context("started message")?)?
+            .update_message(
+                &source,
+                &fixture::message(started).context("started message")?,
+            )?
             .context("addressed message")?;
         assert!(hidden.is_empty());
         let text = "The first **reply**\n\nIt has more than three display rows.\n\nFinal line.";
@@ -8768,7 +8818,10 @@ mod tests {
             Vec::new(),
         )?;
         let patch = owner
-            .update_message(&source, &fixture::message(appended).context("accepted append")?)?
+            .update_message(
+                &source,
+                &fixture::message(appended).context("accepted append")?,
+            )?
             .context("addressed message")?;
         let [TimelineOperation::Message { block_id, .. }] = patch.operation.as_slice() else {
             anyhow::bail!("expected one first-visible message change");
@@ -8788,12 +8841,13 @@ mod tests {
             &mut Default::default(),
         )?;
         let open = owner.document(&document)?;
-        assert!(open.failure.is_none(), "{:?}", open.failure);
+        assert!(open.view.failure.is_none(), "{:?}", open.view.failure);
         assert_eq!(
-            open.transcript.document.block(&id),
+            open.view.transcript.document.block(&id),
             expected.entry.block.iter().find(|block| block.id == id),
         );
         let block = open
+            .view
             .transcript
             .document
             .block(&id)
@@ -8802,8 +8856,8 @@ mod tests {
             block.metadata.transcript_exchange.as_deref(),
             Some(section_id.as_str())
         );
-        assert!(open.sections.document.document.block(&id).is_some());
-        for transcript in [&open.transcript, &open.sections.document] {
+        assert!(open.view.sections.document.document.block(&id).is_some());
+        for transcript in [&open.view.transcript, &open.view.sections.document] {
             assert_eq!(
                 transcript
                     .document
@@ -8812,11 +8866,13 @@ mod tests {
                 Some("Retained prompt"),
             );
         }
-        let (_, size) = open.pending.back().context("pending response patch")?;
-        assert!(*size > 0);
-        let (patch, _) = open.pending.back().context("pending response patch")?;
+        let revision = open.view.sections.document.document.revision();
+        let (retained, _) = open.view.sync(DocumentRevision(revision.0 - 1))?;
+        let patch = *retained.last().context("pending response patch")?;
+        assert!(!serde_json::to_vec(patch)?.is_empty());
         if let Some((tool, text, thought, group)) = before {
             let current = open
+                .view
                 .transcript
                 .document
                 .block(&tool)
@@ -8827,19 +8883,19 @@ mod tests {
             ));
             for id in [thought, group] {
                 assert_eq!(
-                    open.sections.nodes.lifecycle(&id.0),
+                    open.view.sections.nodes.lifecycle(&id.0),
                     Some(NodeLifecycle::Settled)
                 );
                 assert_eq!(
-                    open.transcript.document.block(&id),
+                    open.view.transcript.document.block(&id),
                     expected.entry.block.iter().find(|block| block.id == id)
                 );
             }
             let preview = super::super::sections::preview_with_intent(
                 expected.entry,
-                &open.sections.nodes.choice,
+                &open.view.sections.nodes.choice,
             )?;
-            let actual = open.sections.document.source_entry(&source.id)?;
+            let actual = open.view.sections.document.source_entry(&source.id)?;
             assert_eq!(actual.block.len(), preview.block.len());
             for (actual, expected) in actual.block.iter().zip(&preview.block) {
                 assert_eq!(actual.id, expected.id);
@@ -8879,13 +8935,14 @@ mod tests {
         let heading = BlockId(format!("{}:summary", source.id));
         let open = owner.open.as_mut().context("open transcript")?;
         let mut block = open
+            .view
             .transcript
             .document
             .block(&prompt)
             .context("prompt")?
             .clone();
         block.text = BufferText::from_rows(["Retained prompt"])?;
-        open.transcript.document.replace_block(block)?;
+        open.view.transcript.document.replace_block(block)?;
 
         let event = ProviderEvent::Turn {
             thread_id: address.thread_id.clone(),
@@ -8928,8 +8985,8 @@ mod tests {
             serde_json::to_value(&source)?
         );
         let open = owner.document(&document)?;
-        assert!(open.failure.is_none());
-        let buffer = &open.transcript.document;
+        assert!(open.view.failure.is_none());
+        let buffer = &open.view.transcript.document;
         assert_eq!(
             buffer.block(&prompt).and_then(|block| block.text.row(0)),
             Some("Retained prompt")
@@ -9039,8 +9096,8 @@ mod tests {
             presentation.update_live(Some(retained), SessionPhase::Idle, false)?;
             presentation.open(document.clone(), view.clone(), width.clone())?;
             let open = presentation.open.as_mut().context("open transcript")?;
-            open.sections.set(
-                &mut open.transcript,
+            open.view.sections.set(
+                &mut open.view.transcript,
                 super::super::sections::SectionRequest {
                     view,
                     sequence: 1,
@@ -9050,8 +9107,8 @@ mod tests {
                     page: None,
                 },
             )?;
-            retain_patches(open, Vec::new())?;
-            for transcript in [&mut open.transcript, &mut open.sections.document] {
+            open.view.apply_projection()?;
+            for transcript in [&mut open.view.transcript, &mut open.view.sections.document] {
                 let mut block = transcript
                     .document
                     .block(&prompt)
@@ -9061,6 +9118,7 @@ mod tests {
                 transcript.document.replace_block(block)?;
             }
             let previous = open
+                .view
                 .transcript
                 .document
                 .block(&thought)
@@ -9075,7 +9133,12 @@ mod tests {
                 .clone();
             assert!(previous.metadata.fold.is_empty());
             assert_eq!(
-                open.sections.document.document.block(&thought).is_some(),
+                open.view
+                    .sections
+                    .document
+                    .document
+                    .block(&thought)
+                    .is_some(),
                 expanded
             );
 
@@ -9101,7 +9164,7 @@ mod tests {
                 .update_tool_lifecycle(&exchange, &update)?
                 .context("first tool timeline")?;
             let open = presentation.document(&document)?;
-            assert!(open.failure.is_none(), "{:?}", open.failure);
+            assert!(open.view.failure.is_none(), "{:?}", open.view.failure);
             let call = ToolAddress {
                 turn: address,
                 item_id: item,
@@ -9109,8 +9172,9 @@ mod tests {
             let display = open
                 .tool_display(&exchange.id, &exchange.id, &call)
                 .context("new tool display")?;
-            assert!(open.sections.nodes.tool.contains_key(&display));
+            assert!(open.view.sections.nodes.tool.contains_key(&display));
             let actual = open
+                .view
                 .transcript
                 .document
                 .block(&thought)
@@ -9123,7 +9187,12 @@ mod tests {
                 matches!(open.action.get(&target), Some(TranscriptAction::Url { url, .. }) if url == "docs.md")
             );
             assert_eq!(
-                open.sections.document.document.block(&thought).is_some(),
+                open.view
+                    .sections
+                    .document
+                    .document
+                    .block(&thought)
+                    .is_some(),
                 expanded
             );
             let fresh = project_with_options(
@@ -9136,10 +9205,10 @@ mod tests {
                     heading_display: HeadingDisplay::default(),
                 },
                 &HashMap::new(),
-                &open.sections.nodes.tool_limit,
-                &mut open.display.clone(),
+                &open.view.sections.nodes.tool_limit,
+                &mut open.view.display.clone(),
             )?;
-            let actual = open.transcript.source_entry(&exchange.id)?;
+            let actual = open.view.transcript.source_entry(&exchange.id)?;
             assert_eq!(actual.block.len(), fresh.entry.block.len());
             for (actual, expected) in actual.block.iter().zip(&fresh.entry.block) {
                 assert_eq!(actual.id, expected.id);
@@ -9153,9 +9222,9 @@ mod tests {
             }
             let preview = super::super::sections::preview_with_intent(
                 fresh.entry,
-                &open.sections.nodes.choice,
+                &open.view.sections.nodes.choice,
             )?;
-            let loaded = open.sections.document.source_entry(&exchange.id)?;
+            let loaded = open.view.sections.document.source_entry(&exchange.id)?;
             assert_eq!(loaded.block.len(), preview.block.len());
             for (actual, expected) in loaded.block.iter().zip(&preview.block) {
                 assert_eq!(actual.id, expected.id);
@@ -9164,7 +9233,7 @@ mod tests {
                     assert_eq!(actual.metadata.fold, expected.metadata.fold);
                 }
             }
-            for transcript in [&open.transcript, &open.sections.document] {
+            for transcript in [&open.view.transcript, &open.view.sections.document] {
                 assert_eq!(
                     transcript.document.block(&prompt).unwrap().text.row(0),
                     Some("Retained prompt")
@@ -9237,7 +9306,7 @@ mod tests {
             owner.open(document.clone(), view.clone(), width.clone())?;
             let prompt = BlockId(format!("{}:prompt", exchange.id));
             let open = owner.open.as_mut().context("open transcript")?;
-            for transcript in [&mut open.transcript, &mut open.sections.document] {
+            for transcript in [&mut open.view.transcript, &mut open.view.sections.document] {
                 let mut retained = transcript
                     .document
                     .block(&prompt)
@@ -9252,8 +9321,8 @@ mod tests {
                 .update_tool_lifecycle(&exchange, &update)?
                 .context("first tool timeline")?;
             let open = owner.open.as_mut().context("open transcript")?;
-            assert!(open.failure.is_none(), "{:?}", open.failure);
-            for transcript in [&open.transcript, &open.sections.document] {
+            assert!(open.view.failure.is_none(), "{:?}", open.view.failure);
+            for transcript in [&open.view.transcript, &open.view.sections.document] {
                 assert_eq!(
                     transcript.document.block(&prompt).unwrap().text.row(0),
                     Some("Retained prompt"),
@@ -9263,23 +9332,25 @@ mod tests {
             let first_id = open
                 .tool_display(&exchange.id, &exchange.id, &first)
                 .context("first tool display")?;
-            let group = open.sections.nodes.tool[&first_id].group.clone();
+            let group = open.view.sections.nodes.tool[&first_id].group.clone();
             assert!(
-                open.transcript
+                open.view
+                    .transcript
                     .document
                     .block(&BlockId(format!("{first_id}:tool")))
                     .is_some()
             );
             assert!(
-                open.sections
+                open.view
+                    .sections
                     .document
                     .document
                     .block(&BlockId(format!("{first_id}:tool")))
                     .is_none()
             );
             if expanded {
-                open.sections.set(
-                    &mut open.transcript,
+                open.view.sections.set(
+                    &mut open.view.transcript,
                     super::super::sections::SectionRequest {
                         view,
                         sequence: 1,
@@ -9296,7 +9367,7 @@ mod tests {
                 .update_tool_lifecycle(&exchange, &update)?
                 .context("tool admission timeline")?;
             let open = owner.document(&document)?;
-            assert!(open.failure.is_none(), "{:?}", open.failure);
+            assert!(open.view.failure.is_none(), "{:?}", open.view.failure);
             let second_id = open
                 .tool_display(&exchange.id, &exchange.id, &second)
                 .context("second tool display")?;
@@ -9311,10 +9382,10 @@ mod tests {
                     heading_display: HeadingDisplay::default(),
                 },
                 &HashMap::new(),
-                &open.sections.nodes.tool_limit,
-                &mut open.display.clone(),
+                &open.view.sections.nodes.tool_limit,
+                &mut open.view.display.clone(),
             )?;
-            let transcript = open.transcript.source_entry(&exchange.id)?;
+            let transcript = open.view.transcript.source_entry(&exchange.id)?;
             assert_eq!(
                 transcript.block.len(),
                 fresh.entry.block.len(),
@@ -9337,9 +9408,9 @@ mod tests {
             }
             let preview = super::super::sections::preview_with_intent(
                 fresh.entry,
-                &open.sections.nodes.choice,
+                &open.view.sections.nodes.choice,
             )?;
-            let loaded = open.sections.document.source_entry(&exchange.id)?;
+            let loaded = open.view.sections.document.source_entry(&exchange.id)?;
             let layout = |blocks: &[&forge_buffer::block::BufferBlock]| {
                 blocks
                     .iter()
@@ -9358,12 +9429,12 @@ mod tests {
                 layout(&preview.block.iter().collect::<Vec<_>>()),
                 "expanded={expanded}"
             );
-            assert!(open.transcript.document.block(&tool).is_some());
+            assert!(open.view.transcript.document.block(&tool).is_some());
             assert_eq!(
-                open.sections.document.document.block(&tool).is_some(),
+                open.view.sections.document.document.block(&tool).is_some(),
                 expanded
             );
-            for transcript in [&open.transcript, &open.sections.document] {
+            for transcript in [&open.view.transcript, &open.view.sections.document] {
                 assert_eq!(
                     transcript.document.block(&prompt).unwrap().text.row(0),
                     Some("Retained prompt")
@@ -9490,14 +9561,15 @@ mod tests {
             let preceding = BlockId(format!("{turn_id}:content:previous-edit:operation:changes"));
             let open = presentation.open.as_mut().context("open transcript")?;
             let original_diff = open
+                .view
                 .transcript
                 .document
                 .block(&preceding)
                 .map(|block| block.text.clone());
             assert_eq!(original_diff.is_some(), has_predecessor);
             if expanded {
-                open.sections.set(
-                    &mut open.transcript,
+                open.view.sections.set(
+                    &mut open.view.transcript,
                     super::super::sections::SectionRequest {
                         view,
                         sequence: 1,
@@ -9507,9 +9579,9 @@ mod tests {
                         page: None,
                     },
                 )?;
-                retain_patches(open, Vec::new())?;
+                open.view.apply_projection()?;
             }
-            for transcript in [&mut open.transcript, &mut open.sections.document] {
+            for transcript in [&mut open.view.transcript, &mut open.view.sections.document] {
                 let mut block = transcript
                     .document
                     .block(&prompt)
@@ -9518,8 +9590,8 @@ mod tests {
                 block.text = BufferText::from_rows(["Retained prompt"])?;
                 transcript.document.replace_block(block)?;
             }
-            let visible = open.sections.document.document.revision();
-            let canonical = open.transcript.document.revision();
+            let visible = open.view.sections.document.document.revision();
+            let canonical = open.view.transcript.document.revision();
             let delta = "provider edit log λ\n";
             let ExchangeChange::Tool(ToolEdit::Append(output)) = apply(
                 &mut exchange,
@@ -9527,7 +9599,8 @@ mod tests {
                     event: ToolItemEvent::Output(TextUpdate::Append(delta.into())),
                 },
                 49,
-            )? else {
+            )?
+            else {
                 anyhow::bail!("expected tool append");
             };
             let patch = presentation
@@ -9555,8 +9628,8 @@ mod tests {
                 .context("retained file change")?;
             assert_eq!(&*tool.output, delta);
             let open = presentation.document(&document)?;
-            assert_eq!(open.transcript.document.revision(), canonical);
-            assert_eq!(open.sections.document.document.revision(), visible);
+            assert_eq!(open.view.transcript.document.revision(), canonical);
+            assert_eq!(open.view.sections.document.document.revision(), visible);
             let ExchangeChange::Tool(ToolEdit::Metadata(update)) = apply(
                 &mut exchange,
                 ItemEvent::Tool {
@@ -9570,7 +9643,8 @@ mod tests {
                     ])),
                 },
                 50,
-            )? else {
+            )?
+            else {
                 anyhow::bail!("expected tool metadata");
             };
             let patch = presentation
@@ -9583,9 +9657,10 @@ mod tests {
                     .any(|operation| matches!(operation, TimelineOperation::ToolLifecycle { .. }))
             );
             let open = presentation.document(&document)?;
-            assert!(open.failure.is_none(), "{:?}", open.failure);
+            assert!(open.view.failure.is_none(), "{:?}", open.view.failure);
             assert!(
-                open.transcript
+                open.view
+                    .transcript
                     .document
                     .block(&operation)
                     .unwrap()
@@ -9594,7 +9669,7 @@ mod tests {
                     .unwrap()
                     .contains("Changing 1 file")
             );
-            for transcript in [&open.transcript, &open.sections.document] {
+            for transcript in [&open.view.transcript, &open.view.sections.document] {
                 assert_eq!(
                     transcript.document.block(&prompt).unwrap().text.row(0),
                     Some("Retained prompt")
@@ -9615,11 +9690,12 @@ mod tests {
                 .update_tool_lifecycle(&exchange, &update)?
                 .context("file-change completion patch")?;
             let open = presentation.document(&document)?;
-            assert!(open.failure.is_none(), "{:?}", open.failure);
+            assert!(open.view.failure.is_none(), "{:?}", open.view.failure);
             assert!(matches!(open.action.get(&TargetId(operation.0.clone())),
                 Some(TranscriptAction::Diff { text, .. }) if text.contains("+new")));
             if let Some(previous) = &original_diff {
                 let actual = &open
+                    .view
                     .transcript
                     .document
                     .block(&preceding)
@@ -9633,7 +9709,12 @@ mod tests {
                     Some(TranscriptAction::Diff { text, .. }) if text.contains("-before")));
             }
             assert_eq!(
-                open.sections.document.document.block(&operation).is_some(),
+                open.view
+                    .sections
+                    .document
+                    .document
+                    .block(&operation)
+                    .is_some(),
                 expanded
             );
             let fresh = project_with_options(
@@ -9646,10 +9727,10 @@ mod tests {
                     heading_display: HeadingDisplay::default(),
                 },
                 &HashMap::new(),
-                &open.sections.nodes.tool_limit,
-                &mut open.display.clone(),
+                &open.view.sections.nodes.tool_limit,
+                &mut open.view.display.clone(),
             )?;
-            let actual = open.transcript.source_entry(&exchange.id)?;
+            let actual = open.view.transcript.source_entry(&exchange.id)?;
             assert_eq!(actual.block.len(), fresh.entry.block.len());
             for (actual, expected) in actual.block.iter().zip(&fresh.entry.block) {
                 assert_eq!(actual.id, expected.id);
@@ -9663,9 +9744,9 @@ mod tests {
             }
             let preview = super::super::sections::preview_with_intent(
                 fresh.entry,
-                &open.sections.nodes.choice,
+                &open.view.sections.nodes.choice,
             )?;
-            let loaded = open.sections.document.source_entry(&exchange.id)?;
+            let loaded = open.view.sections.document.source_entry(&exchange.id)?;
             assert_eq!(loaded.block.len(), preview.block.len());
             for (actual, expected) in loaded.block.iter().zip(&preview.block) {
                 assert_eq!(actual.id, expected.id);
@@ -9674,7 +9755,7 @@ mod tests {
                     assert_eq!(actual.metadata.fold, expected.metadata.fold);
                 }
             }
-            for transcript in [&open.transcript, &open.sections.document] {
+            for transcript in [&open.view.transcript, &open.view.sections.document] {
                 assert_eq!(
                     transcript.document.block(&prompt).unwrap().text.row(0),
                     Some("Retained prompt")
@@ -9750,6 +9831,7 @@ mod tests {
         };
         let open = presentation.open.as_mut().context("open transcript")?;
         let mut retained = open
+            .view
             .transcript
             .document
             .block(&prompt)
@@ -9758,11 +9840,11 @@ mod tests {
         let original = retained.text.row(0).context("visible prompt")?;
         assert!(original.contains("work"));
         retained.text = BufferText::from_rows([original.replace("work", "kept")])?;
-        open.transcript.document.replace_block(retained)?;
+        open.view.transcript.document.replace_block(retained)?;
         let display = open
             .tool_display(&exchange.id, &exchange.id, &call)
             .context("existing tool")?;
-        let group = BlockId(open.sections.nodes.tool[&display].group.clone());
+        let group = BlockId(open.view.sections.nodes.tool[&display].group.clone());
 
         for (event, time) in [
             (
@@ -9781,15 +9863,16 @@ mod tests {
                 55,
             ),
         ] {
-            let update = fixture::lifecycle(apply(&mut exchange, event, time)?)
-                .context("lifecycle")?;
+            let update =
+                fixture::lifecycle(apply(&mut exchange, event, time)?).context("lifecycle")?;
             let patch = presentation
                 .update_tool_lifecycle(&exchange, &update)?
                 .context("timeline patch")?;
             assert!(!patch.is_empty());
             let open = presentation.open.as_ref().context("open transcript")?;
-            assert!(open.failure.is_none(), "{:?}", open.failure);
+            assert!(open.view.failure.is_none(), "{:?}", open.view.failure);
             let kept = open
+                .view
                 .transcript
                 .document
                 .block(&prompt)
@@ -9798,16 +9881,19 @@ mod tests {
         }
         let open = presentation.open.as_ref().context("open transcript")?;
         let tool = open
+            .view
             .transcript
             .document
             .block(&BlockId(format!("{display}:tool")))
             .context("tool row")?;
         let group = open
+            .view
             .transcript
             .document
             .block(&group)
             .context("group row")?;
         let thought = open
+            .view
             .transcript
             .document
             .block(&BlockId(format!("{}:summary", exchange.id)))
@@ -9899,19 +9985,21 @@ mod tests {
             .context("existing tool")?;
         let tool_node = format!("{display}:tool");
         let generation = open
+            .view
             .sections
             .nodes
             .generation(&tool_node)
             .context("projected tool generation")?;
         let prompt = BlockId(format!("{}:prompt", exchange.id));
         let mut retained = open
+            .view
             .transcript
             .document
             .block(&prompt)
             .context("existing prompt")?
             .clone();
         retained.text = BufferText::from_rows(["keep this unrelated block"])?;
-        open.transcript.document.replace_block(retained)?;
+        open.view.transcript.document.replace_block(retained)?;
         presentation.dispatch(PresentationRequest::Node {
             request: NodeRequest {
                 document,
@@ -9929,7 +10017,7 @@ mod tests {
             presentation
                 .open
                 .as_ref()
-                .and_then(|open| open.transcript.document.block(&preview))
+                .and_then(|open| open.view.transcript.document.block(&preview))
                 .is_some_and(|block| block.text.wire_rows().iter().any(|row| row.contains(text)))
         };
         assert!(has_row(&presentation, "old"));
@@ -9968,8 +10056,9 @@ mod tests {
         assert!(has_row(&presentation, "ν replacement"));
         assert!(!has_row(&presentation, "old"));
         let open = presentation.open.as_ref().context("open transcript")?;
-        assert!(open.failure.is_none(), "{:?}", open.failure);
+        assert!(open.view.failure.is_none(), "{:?}", open.view.failure);
         let kept = open
+            .view
             .transcript
             .document
             .block(&prompt)
@@ -9982,7 +10071,8 @@ mod tests {
     async fn timeline_semantic_controls_retain_captured_sources_and_lazy_native_nodes() -> Result<()>
     {
         use super::super::nodes::{NodeAction, NodeRequest};
-        use forge_diff::{engine::DiffEngine, syntax::SourceAnalysis};
+        use forge_diff::engine::DiffEngine;
+        use forge_syntax::syntax::SourceAnalysis;
         let data = tempfile::tempdir()?;
         let workspace = tempfile::tempdir()?;
         let before = "pub fn visible() {\n    previous();\n}\nfn hidden() { old_private(); }\n";
@@ -10174,7 +10264,7 @@ mod tests {
             })?;
             assert_eq!(
                 owner.open.as_ref().unwrap().diff.view.committed(),
-                forge_diff::view::DiffViewOptions::default()
+                forge_diff_view::view::DiffViewOptions::default()
             );
             let resized = owner.snapshot(&document)?;
             assert!(resized.block.iter().any(|block| {
@@ -10481,7 +10571,7 @@ mod tests {
             linked_fence: Default::default(),
             message: None,
             math: Default::default(),
-            role: super::super::projection::MarkdownRole::Response,
+            role: forge_transcript::message::MarkdownRole::Response,
             indent: 2,
             columns: 80,
         };
@@ -10685,13 +10775,14 @@ mod tests {
         let heading = BlockId(format!("{}:summary", exchange.id));
         let open = owner.open.as_mut().context("open transcript")?;
         let mut block = open
+            .view
             .transcript
             .document
             .block(&prompt)
             .context("prompt")?
             .clone();
         block.text = BufferText::from_rows(["Retained prompt"])?;
-        open.transcript.document.replace_block(block)?;
+        open.view.transcript.document.replace_block(block)?;
 
         clock.0.store(5_010, Ordering::Relaxed);
         let previous = exchange.clock;
@@ -10704,8 +10795,8 @@ mod tests {
             [TimelineOperation::ClockPaused { .. }]
         ));
         let open = owner.document(&document)?;
-        assert!(open.failure.is_none());
-        let buffer = &open.transcript.document;
+        assert!(open.view.failure.is_none());
+        let buffer = &open.view.transcript.document;
         assert_eq!(
             buffer
                 .block(&prompt)
@@ -10732,7 +10823,7 @@ mod tests {
             patch.operation.as_slice(),
             [TimelineOperation::ClockPaused { .. }]
         ));
-        let buffer = &owner.document(&document)?.transcript.document;
+        let buffer = &owner.document(&document)?.view.transcript.document;
         assert_eq!(
             buffer.block(&prompt).and_then(|block| block.text.row(0)),
             Some("Retained prompt")
@@ -10872,9 +10963,10 @@ mod tests {
         let summary = BlockId(format!("{}:summary", exchange.id));
         let earlier_tool_block = BlockId(format!("{earlier_tool}:tool"));
         let active_tool_block = BlockId(format!("{active_tool}:tool"));
-        let group = BlockId(open.sections.nodes.tool[&active_tool].group.clone());
-        let row = |open: &OpenPresentation, id: &BlockId| -> Result<String> {
+        let group = BlockId(open.view.sections.nodes.tool[&active_tool].group.clone());
+        let row = |open: &OpenSession, id: &BlockId| -> Result<String> {
             Ok(open
+                .view
                 .transcript
                 .document
                 .block(id)
@@ -10893,13 +10985,14 @@ mod tests {
         let prompt = BlockId(format!("{}:prompt", exchange.id));
         let open = owner.open.as_mut().context("open transcript")?;
         let mut block = open
+            .view
             .transcript
             .document
             .block(&prompt)
             .context("prompt")?
             .clone();
         block.text = BufferText::from_rows(["Retained prompt"])?;
-        open.transcript.document.replace_block(block)?;
+        open.view.transcript.document.replace_block(block)?;
         let scope = follow_up.scope.clone().into();
         let usage = exchange.observe_provider_evidence(
             &scope,
@@ -10937,9 +11030,9 @@ mod tests {
             [TimelineOperation::ExchangeUsage { .. }]
         ));
         let open = owner.document(&document)?;
-        assert!(open.failure.is_none());
+        assert!(open.view.failure.is_none());
         assert_eq!(row(open, &prompt)?, "Retained prompt");
-        let revision = open.sections.document.document.revision();
+        let revision = open.view.sections.document.document.revision();
 
         clock.0.store(3_000, std::sync::atomic::Ordering::Relaxed);
         owner.sync(&document, revision)?;
@@ -10978,7 +11071,7 @@ mod tests {
                 .any(|operation| matches!(operation, TimelineOperation::ToolLifecycle { .. }))
         );
         let open = owner.document(&document)?;
-        assert!(open.failure.is_none(), "{:?}", open.failure);
+        assert!(open.view.failure.is_none(), "{:?}", open.view.failure);
         assert_eq!(row(open, &prompt)?, "Retained prompt");
         assert_eq!(row(open, &earlier_tool_block)?, earlier_tool_row);
         let fresh = project_with_options(
@@ -10990,12 +11083,13 @@ mod tests {
                 leading_separator: false,
                 heading_display: HeadingDisplay::default(),
             },
-            &open.sections.nodes.choice,
-            &open.sections.nodes.tool_limit,
-            &mut open.display.clone(),
+            &open.view.sections.nodes.choice,
+            &open.view.sections.nodes.tool_limit,
+            &mut open.view.display.clone(),
         )?;
         for id in [&summary, &active_tool_block, &group] {
             let actual = open
+                .view
                 .transcript
                 .document
                 .block(id)
@@ -11051,12 +11145,21 @@ mod tests {
             ViewId("elapsed-view".into()),
             WidthProfile::default(),
         )?;
-        assert_eq!(owner.document(&document)?.transcript.entry_ids().count(), 0);
+        assert_eq!(
+            owner
+                .document(&document)?
+                .view
+                .transcript
+                .entry_ids()
+                .count(),
+            0
+        );
         let mut samples = Vec::new();
         for now_ms in [990, 1_010, 2_005, 2_990, 3_000] {
             clock.0.store(now_ms, std::sync::atomic::Ordering::Relaxed);
             let revision = owner
                 .document(&document)?
+                .view
                 .sections
                 .document
                 .document
@@ -11130,6 +11233,7 @@ mod tests {
             clock.0.store(now_ms, std::sync::atomic::Ordering::Relaxed);
             let revision = owner
                 .document(&document)?
+                .view
                 .sections
                 .document
                 .document
@@ -11223,6 +11327,7 @@ mod tests {
             clock.0.store(now_ms, std::sync::atomic::Ordering::Relaxed);
             let revision = owner
                 .document(&document)?
+                .view
                 .sections
                 .document
                 .document
@@ -11277,6 +11382,7 @@ mod tests {
         let status_rows = |owner: &mut SessionPresentation| -> Result<Vec<String>> {
             let revision = owner
                 .document(&document)?
+                .view
                 .sections
                 .document
                 .document
@@ -11599,14 +11705,12 @@ mod tests {
                 transcript.matches(steer).count(),
             ))
         };
-        let staged = |id: &str, text: &str| {
-            StagedInput::Message {
-                id: id.into(),
-                content: StagedContent::Message,
-                text: text.into(),
-                failed: false,
-                failure_notice: None,
-            }
+        let staged = |id: &str, text: &str| StagedInput::Message {
+            id: id.into(),
+            content: StagedContent::Message,
+            text: text.into(),
+            failed: false,
+            failure_notice: None,
         };
 
         set_staging(
@@ -11688,7 +11792,11 @@ mod tests {
         assert!(serde_json::to_value(entry)?.get("accepted_input").is_none());
         assert_eq!(owner.snapshot(&document)?.revision, clean_revision);
         assert_eq!(text(owner.sync(&document, clean_revision)?.status), before);
-        assert!(owner.sync(&document, clean_revision)?.can_interrupt_steering);
+        assert!(
+            owner
+                .sync(&document, clean_revision)?
+                .can_interrupt_steering
+        );
         assert_eq!(
             owner
                 .timeline
@@ -11782,7 +11890,11 @@ mod tests {
             .context("consumed staging row")?;
         assert_eq!(consumed.ids, ["steer"]);
         assert!(consumed.transcript_changed);
-        assert!(!owner.sync(&document, opened.transcript.revision)?.can_interrupt_steering);
+        assert!(
+            !owner
+                .sync(&document, opened.transcript.revision)?
+                .can_interrupt_steering
+        );
         assert!(
             serde_json::to_value(entry)?
                 .get("consumed_inputs")

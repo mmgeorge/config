@@ -1,0 +1,84 @@
+//! Plan documents, captured declarations, validation, scheduling and durable planning evidence.
+
+use forge_protocol::codec;
+use sha2::{Digest, Sha256};
+pub mod analysis;
+pub mod declaration;
+mod submission;
+pub mod submission_trace;
+pub use submission::SubmissionWarnings;
+mod question;
+pub use question::*;
+mod anchor;
+pub use anchor::*;
+mod state_machine;
+pub use state_machine::{PlanEvent, PlanState, PlanTransition};
+pub mod verification;
+pub use verification::*;
+pub mod event;
+pub use event::*;
+pub mod audit;
+pub mod diagnostics;
+pub mod revision;
+pub mod symbols;
+
+pub mod design;
+pub use declaration::{calls, comment_lint, conformance, documentation};
+pub use design::{
+    artifact as design_artifact, document as design_document, flows as design_flows, source_edit,
+    test_selection as design_tests,
+};
+
+pub mod deviation;
+pub mod document;
+
+pub mod edit;
+pub mod graph;
+pub mod implementation_report;
+pub mod references;
+pub mod resolution;
+pub mod resolution_deadline;
+pub mod scheduler;
+
+pub mod validation;
+pub use design::{CapturedSourceChanged, PlanSourceDrift};
+
+pub use audit::{
+    PlanAudit, PlanAuditPathDifference, PlanAuditTask, build_plan_audit, render_plan_audit,
+};
+pub use calls::{CallKind, FunctionBehavior, FunctionBody};
+pub use design::{DeclarationDesign, DeclarationFile, DesignPatchRequest, ParsedDeclarations};
+pub use design_artifact::{PlanArtifact, authored_text as design_artifact_text};
+pub use design_document::DesignWalkthroughComment;
+pub use design_document::{PlanSection, PlanTestScope};
+pub use design_tests::DesignTestChange;
+pub use design_tests::DesignTestFile;
+pub use design_tests::DesignTestSelection;
+pub use design_tests::validate as validate_design_tests;
+pub use deviation::{
+    EffectivePlan, PlanDeviation, PlanDeviationDisposition, PlanDeviationKind,
+    PlanDeviationRequest, build_effective_plan,
+};
+pub use document::*;
+pub use edit::{
+    PatchField, PlanEditRequest, PlanEditResult, PlanFieldPatch, PlanMutation, PlanMutationError,
+    PlanResourceDelete, PlanResourceRename, PlanResourceSet, PlanSemanticRename, apply_plan_edit,
+    apply_plan_mutation,
+};
+pub use graph::{PlanGraph, ResolvedPlanEntity};
+pub use resolution::{
+    PlanResolutionEvidence, PlanResolutionKind, PlanResolutionRecord, PlanTaskSummary,
+    PlanTestSummary, build_plan_resolution,
+};
+pub use scheduler::{
+    PlanScheduler, PlanTaskExecution, PlanTaskOutcome, PlanTaskReport, PlanTaskState,
+    PlanTestResult, PlanTestStatus,
+};
+pub use validation::{
+    PlanValidationError, PlanValidationPhase, PlanViolation, validate_plan_edit,
+    validate_plan_render, validate_plan_submission, validate_workspace_references,
+};
+/// Resolve a stable content digest for immutable plan acceptance.
+pub fn digest(content: &[u8]) -> String {
+    hex::encode(Sha256::digest(content))
+}

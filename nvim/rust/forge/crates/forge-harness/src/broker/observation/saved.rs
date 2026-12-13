@@ -24,6 +24,7 @@ pub(crate) fn handles(method: RuntimeMethod) -> bool {
 
 /// Read committed session data without consulting a controller or starting a provider.
 pub(crate) fn read(
+    providers: forge_provider_api::registry::ProviderCatalog,
     data_root: &Path,
     workspace: Option<&Path>,
     session_id: Option<&str>,
@@ -55,6 +56,7 @@ pub(crate) fn read(
             );
         }
         let reads = SavedReads {
+            providers,
             data_root,
             store: &store,
             session,
@@ -78,7 +80,9 @@ pub(crate) fn read(
                 }
                 let request: DiscussionRead = serde_json::from_value(params)?;
                 Ok(serde_json::to_value(store.thread_exchange_list(
-                    id, live_thread_exchange, request.include_handoff,
+                    id,
+                    live_thread_exchange,
+                    request.include_handoff,
                 )?)?)
             }
             RuntimeMethod::SessionPlanGet => reads.plan(params),
@@ -101,6 +105,7 @@ fn require_empty_parameters(params: &Value) -> Result<()> {
 }
 
 struct SavedReads<'store> {
+    providers: forge_provider_api::registry::ProviderCatalog,
     data_root: &'store Path,
     store: &'store SqliteStore,
     session: HarnessSession,
@@ -169,8 +174,8 @@ impl SavedReads<'_> {
     }
 
     fn provider_capability(&self) -> Result<ProviderCapability> {
-        let id = forge_providers::registry::select(&self.session.provider)?;
-        let mut capability = forge_providers::registry::descriptor(&id)?.capability;
+        let id = self.providers.select(&self.session.provider)?;
+        let mut capability = self.providers.descriptor(&id)?.capability;
         capability.native_fork |= self.session.native_fork;
         Ok(capability)
     }
@@ -226,9 +231,12 @@ impl SavedReads<'_> {
                 .find_map(|turn| turn.errors().last())
                 .map(ToString::to_string)
         });
-        let settings = crate::settings::SettingsStore::read_only(self.data_root)?
-            .get(&session.workspace, &session.id, &session.provider)?;
-        let thought = crate::broker::review_question::answer_thought(
+        let settings = crate::settings::SettingsStore::read_only(self.data_root)?.get(
+            &session.workspace,
+            &session.id,
+            &session.provider,
+        )?;
+        let thought = forge_transcript::discussion::answer_thought(
             &exchange.id,
             settings
                 .desired
@@ -242,7 +250,7 @@ impl SavedReads<'_> {
             "model": model, "model_label": session.model_label.as_ref().filter(|_| model == session.model),
             "effort": session.effort, "service_tier": session.service_tier,
             "thought": thought,
-            "activity": crate::broker::review_question::CommentAnswerActivity::from_exchange(&exchange),
+            "activity": forge_exchange::discussion::CommentAnswerActivity::from_exchange(&exchange),
             "answer": answer, "failure": failure,
         }))
     }
@@ -251,7 +259,9 @@ impl SavedReads<'_> {
     fn plan(&self, params: Value) -> Result<Value> {
         let plan_id = required_text(&params, "plan_id")?;
         if crate::plan::implementation_report::report_exchange(&plan_id).is_some() {
-            let source = self.plan_files()?.capture_report(self.store, &self.session.id, &plan_id)?;
+            let source =
+                self.plan_files()?
+                    .capture_report(self.store, &self.session.id, &plan_id)?;
             return Ok(json!({
                 "id": plan_id, "state": "execution_report", "title": source.document.title,
                 "session_id": self.session.id, "working_path": source.path,
@@ -264,7 +274,8 @@ impl SavedReads<'_> {
         if let Some(revision) = params.get("revision").filter(|value| !value.is_null()) {
             let revision: u32 = serde_json::from_value(revision.clone())?;
             let stranded = plan.state == PlanState::Accepted
-                && !self.store
+                && !self
+                    .store
                     .list_plan_execution(&self.session.id)?
                     .iter()
                     .any(|execution| execution.plan_id == plan.id);
@@ -300,9 +311,7 @@ impl SavedReads<'_> {
         let execution = self.store.list_plan_execution(&session.id)?;
         let mut choices = Vec::new();
         for plan in self.store.list_plan(&session.id)? {
-            if plan.model_revision == 0
-                && !plan_files.authoring_has_draft(&session.id, &plan.id)?
-            {
+            if plan.model_revision == 0 && !plan_files.authoring_has_draft(&session.id, &plan.id)? {
                 continue;
             }
             choices.push(PlanChoice {
@@ -336,11 +345,9 @@ impl SavedReads<'_> {
             revision > 0 && revision <= plan.model_revision,
             "plan revision is unavailable"
         );
-        let document = self.plan_files()?.read_submitted_document(
-            &self.session.id,
-            &plan_id,
-            revision,
-        )?;
+        let document =
+            self.plan_files()?
+                .read_submitted_document(&self.session.id, &plan_id, revision)?;
         let design = document
             .design
             .context("plan has no declaration snapshot")?;

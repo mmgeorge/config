@@ -1,32 +1,5 @@
-use super::ask::plan_question_input_schema;
-use crate::tools::ControlToolDefinition;
 use crate::tools::error::ToolContext;
-use crate::tools::schema::strict_object_input_schema;
-use crate::tools::schema::string_schema;
-use serde_json::json;
-
-pub(super) const NAME: &str = "question_revise";
-
-/// Describe the question_revise tool and its accepted inputs.
-pub(super) fn definition() -> ControlToolDefinition {
-    ControlToolDefinition {
-        name: NAME,
-        description: "Revise a pending question's wording or choices using its existing question_id and revision. \
-                Preserve its waiting behavior and discussion. Do not revise an answered question or invent a new \
-                ID.",
-        input_schema: strict_object_input_schema(
-            vec![
-                ("question_id", string_schema()),
-                ("revision", json!({"type":"integer","minimum":1})),
-                (
-                    "draft",
-                    plan_question_input_schema()["properties"]["questions"]["items"].clone(),
-                ),
-            ],
-            &["question_id", "revision", "draft"],
-        ),
-    }
-}
+pub(super) use forge_tools::questions::REVISE as NAME;
 
 /// Revise question text while retaining its answer-delivery behavior.
 pub(super) async fn execute(

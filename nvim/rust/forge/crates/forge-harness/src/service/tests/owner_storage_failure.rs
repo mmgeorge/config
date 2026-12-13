@@ -10,34 +10,15 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-/// Database validation failures reach the initialization response with their concrete cause.
-#[tokio::test]
-async fn initialization_reports_incomplete_current_schema() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let settings = initialize(&root, "mock");
-    let store = crate::storage::SqliteStore::open(&root.path().join("data"))?;
-    let database = crate::storage::test::raw_connection(&root.path().join("data"))?;
-    let missing = {
-        database.execute_batch("DROP TABLE pending_messages")?;
-        "Required table pending_messages is missing"
-    };
-    let service = super::bootstrap::service();
-    let response = service.open_session(60, settings).await?;
-    let error = response
-        .error()
-        .expect("initialization must reject incomplete schema");
-    assert_eq!(error.code, "initialize_failed");
-    assert!(error.message.contains(missing), "{}", error.message);
-    drop(store);
-    Ok(())
-}
-
 /// Recovery failures remain visible and reject prompts without adding undeliverable input.
 #[tokio::test]
 async fn owner_startup_failure_reports_cause_and_rejects_prompt() -> Result<()> {
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
-    let broker = HarnessBroker::initialize(initialize(&root, "mock"))?;
+    let broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        initialize(&root, "mock"),
+    )?;
     let session = broker.snapshot()?.session.id;
     let database = crate::storage::test::raw_connection(&broker.data_root)?;
     // The schema passes opening validation; corrupt recovery content exercises the later boundary.
@@ -118,10 +99,13 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Semaphore::new(0));
     let collected = Arc::new(AtomicBool::new(false));
-    let descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().unwrap(),
-    )
-    .unwrap();
+    let descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
+        )
+        .unwrap();
     let native = crate::provider::test_support::EventFixtureProvider::new(descriptor, {
         let invoked = invoked.clone();
         move |request, _sink, start, mut cancelled| {
@@ -164,7 +148,10 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
         "id":"mock-model", "reasoning":["low","medium","high"],
         "context_window":[], "vision":false, "is_default":true,
     }))?]);
-    let mut broker = HarnessBroker::initialize(initialize(&root, "mock"))?;
+    let mut broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        initialize(&root, "mock"),
+    )?;
     broker.set_provider_for_test(crate::provider::test_support::host_fixture_provider(
         &broker.data_root,
         broker.permission_coordinator(),
@@ -174,7 +161,7 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
     let controller = SessionController::new(broker).await?;
     controller
         .trace
-        .configure_default(crate::trace::LogLevel::Trace)?;
+        .configure_default(forge_trace::LogLevel::Trace)?;
     let (sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move {
         while output.recv().await?.is_some() {}

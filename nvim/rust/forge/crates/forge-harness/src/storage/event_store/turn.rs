@@ -1,50 +1,19 @@
-use anyhow::{Context, Result, ensure};
-use forge_provider_api::{CheckpointId, CompletedTurn, TurnAddress, turn::TurnOutcome};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
+use anyhow::{Result, ensure};
+use forge_provider_api::{CompletedTurn, TurnAddress, turn::TurnOutcome};
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{
     exchange::Exchange,
-    provider::{ScopeOwner, ThreadOwner},
     storage::{SqliteStore, history_turn_metadata::SettledTurnMetadata},
     turn::{TurnMetadataChange, TurnMetadataEdit, TurnState},
 };
 
-use super::{
-    admission::row_id,
-    notice::{self, NoticeOwner, StatusNotice},
+use super::notice::{self, NoticeOwner, StatusNotice};
+use forge_harness_storage::turn::metadata::write_metadata;
+
+pub(super) use forge_harness_storage::turn::{
+    InterruptionCause, TurnFinish, TurnOwner, addressed_owner, record,
 };
-
-pub(super) mod record;
-
-/// Describe why the owner observed an interrupted execution.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum InterruptionCause {
-    /// Recovery could establish no terminal evidence after losing the executing owner.
-    OwnerLost,
-    /// The executing owner accepted an explicit stop.
-    Stopped,
-}
-
-/// Retain terminal evidence independent of later item output and exchange closure.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct TurnFinish {
-    pub(super) outcome: TurnOutcome,
-    pub(super) checkpoint_id: Option<CheckpointId>,
-    pub(super) observed_duration_ms: Option<u64>,
-    pub(super) reported_duration_ms: Option<u64>,
-    pub(super) cause: Option<InterruptionCause>,
-}
-
-/// Address one local turn within its exact owning exchange.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct TurnOwner<'turn> {
-    pub(super) session_id: &'turn str,
-    pub(super) exchange_id: &'turn str,
-    pub(super) turn_id: &'turn str,
-}
-
 impl SqliteStore {
     /// Append the accepted metadata edit under the exact executing or finished request.
     pub(in crate::storage) fn save_event_turn_metadata(
@@ -61,7 +30,7 @@ impl SqliteStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = crate::provider::retry::now_ms();
-        owner.write_metadata(&transaction, edit, now)?;
+        write_metadata(owner, &transaction, edit, now)?;
         transaction.commit()?;
         Ok(())
     }
@@ -97,7 +66,7 @@ impl SqliteStore {
             elapsed_ms: finish.observed_duration_ms.unwrap_or_default(),
             change,
         };
-        owner.write_metadata(&transaction, &edit, now_ms)?;
+        write_metadata(owner, &transaction, &edit, now_ms)?;
         transaction.commit()?;
         Ok(SettledTurnMetadata::Committed {
             exchange_id: owner.exchange_id.to_owned(),
@@ -159,173 +128,37 @@ impl SqliteStore {
     }
 }
 
-pub(super) fn addressed_owner<'turn>(
-    session_id: &'turn str,
-    address: &'turn TurnAddress,
-) -> Result<TurnOwner<'turn>> {
-    let scope = &address.scope;
-    let owner = ThreadOwner::root(session_id);
-    ensure!(
-        scope.owner() == owner
-            && address.thread_id == owner.thread_id()
-            && address.turn_id == scope.turn_id,
-        "turn does not belong to the addressed session runtime"
-    );
-    Ok(TurnOwner {
-        session_id,
-        exchange_id: scope.exchange_id.as_str(),
-        turn_id: scope.turn_id.as_str(),
-    })
-}
+/// Save a provider stop-reason notice under the committed native turn.
+pub(super) fn retain_terminal_notice(
+    owner: TurnOwner<'_>,
+    connection: &Connection,
+    occurred_at_ms: i64,
+    finish: &TurnFinish,
+) -> Result<()> {
+    use forge_provider_api::turn::TurnCompletionReason;
 
-/// Derive the renderer turn key from acknowledged turns under the addressed exchange.
-pub(super) fn presentation_id(connection: &Connection, owner: TurnOwner<'_>) -> Result<String> {
-    let exchange_id = row_id(owner.exchange_id)?;
-    let turn_id = row_id(owner.turn_id)?;
-    let ordinal: Option<i64> = connection
-        .query_row(
-            "SELECT (SELECT count(*) FROM turn AS admitted
-                 WHERE admitted.exchange_id = turn.exchange_id
-                   AND admitted.id <= turn.id AND admitted.started_at_ms IS NOT NULL)
-         FROM turn JOIN exchange ON exchange.id = turn.exchange_id
-         WHERE turn.exchange_id = ?1 AND turn.id = ?2 AND exchange.session_id = ?3
-           AND turn.started_at_ms IS NOT NULL",
-            params![exchange_id, turn_id, owner.session_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let ordinal = ordinal.context("tool turn has no acknowledged start")?;
-    Ok(format!("{}:turn:{ordinal}", owner.exchange_id))
-}
-
-impl TurnOwner<'_> {
-    fn write_metadata(
-        self,
-        connection: &Connection,
-        edit: &TurnMetadataEdit,
-        now_ms: i64,
-    ) -> Result<()> {
-        let turn_id = row_id(self.turn_id)?;
-        let exchange_id = row_id(self.exchange_id)?;
-        let finished = matches!(edit.state, TurnState::Finished { .. });
-        match &edit.change {
-            TurnMetadataChange::Model { previous, model } => {
-                let changed = connection.execute(
-                    "UPDATE turn SET model_id = ?3, resolved_model_json = ?4
-                     WHERE id = ?1 AND exchange_id = ?2 AND resolved_model_json IS ?5
-                       AND (finished_at_ms IS NOT NULL) = ?6",
-                    params![
-                        turn_id,
-                        exchange_id,
-                        model.model_id.as_str(),
-                        serde_json::to_string(model)?,
-                        previous.as_ref().map(serde_json::to_string).transpose()?,
-                        finished,
-                    ],
-                )?;
-                ensure!(changed == 1, "model changed its retained predecessor");
-            }
-            TurnMetadataChange::Diagnostic { position, error } => {
-                let started_at_ms: Option<i64> = connection.query_row(
-                    "UPDATE turn SET diagnostics_json = json_insert(diagnostics_json, '$[#]', json(?3))
-                     WHERE id = ?1 AND exchange_id = ?2 AND json_array_length(diagnostics_json) = ?4
-                       AND (finished_at_ms IS NOT NULL) = ?5 RETURNING started_at_ms",
-                    params![
-                        turn_id,
-                        exchange_id,
-                        serde_json::to_string(error)?,
-                        i64::try_from(*position)?,
-                        finished,
-                    ],
-                    |row| row.get(0),
-                ).optional()?.context("diagnostic changed its retained predecessor")?;
-                if started_at_ms.is_some() {
-                    notice::record_turn_status_row(
-                        connection,
-                        NoticeOwner::invocation(self.session_id, self.exchange_id, self.turn_id)?,
-                        &format!("turn:{turn_id}:diagnostic:{position}"),
-                        now_ms,
-                        StatusNotice::TurnDiagnostic,
-                        &format!("Provider turn error: {error}"),
-                    )?;
-                }
-            }
+    let TurnOutcome::Completed { stop_reason } = finish.outcome else {
+        return Ok(());
+    };
+    let Some(heading) = crate::buffer::projection::turn_stop_notice(stop_reason) else {
+        return Ok(());
+    };
+    let kind = match stop_reason {
+        TurnCompletionReason::Refusal => StatusNotice::TurnRefused,
+        TurnCompletionReason::TokenLimit => StatusNotice::TurnTokenLimit,
+        TurnCompletionReason::RequestLimit => StatusNotice::TurnRequestLimit,
+        TurnCompletionReason::Normal => {
+            unreachable!("normal completion has no terminal notice")
         }
-        Ok(())
-    }
-
-    pub(super) fn retained_finish(self, connection: &Connection) -> Result<Option<TurnFinish>> {
-        Ok(record::retained_finish(connection, self)?.map(|(_, finish)| finish))
-    }
-
-    pub(super) fn native_started_at(self, connection: &Connection) -> Result<Option<i64>> {
-        Ok(connection
-            .query_row(
-                "SELECT started_at_ms FROM turn WHERE id = ?1 AND exchange_id = ?2",
-                params![row_id(self.turn_id)?, row_id(self.exchange_id)?],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .optional()?
-            .flatten())
-    }
-
-    fn acknowledged_id(self, connection: &Connection) -> Result<Option<String>> {
-        self.native_started_at(connection)?
-            .map(|_| presentation_id(connection, self))
-            .transpose()
-    }
-
-    pub(super) fn metadata(
-        self,
-        connection: &Connection,
-    ) -> Result<(
-        Option<forge_provider_api::ResolvedModel>,
-        Vec<forge_provider_api::ProviderFailure>,
-    )> {
-        let row = connection.query_row(
-            "SELECT resolved_model_json, diagnostics_json FROM turn WHERE id = ?1 AND exchange_id = ?2",
-            params![row_id(self.turn_id)?, row_id(self.exchange_id)?],
-            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
-        ).optional()?.context("turn metadata has no admitted owner")?;
-        let (model, diagnostics) = row;
-        Ok((
-            model.as_deref().map(serde_json::from_str).transpose()?,
-            serde_json::from_str(&diagnostics)?,
-        ))
-    }
-
-    /// Save a provider stop-reason notice under the committed native turn.
-    pub(super) fn retain_terminal_notice(
-        self,
-        connection: &Connection,
-        occurred_at_ms: i64,
-        finish: &TurnFinish,
-    ) -> Result<()> {
-        use forge_provider_api::turn::TurnCompletionReason;
-
-        let TurnOutcome::Completed { stop_reason } = finish.outcome else {
-            return Ok(());
-        };
-        let Some(heading) = crate::buffer::projection::turn_stop_notice(stop_reason) else {
-            return Ok(());
-        };
-        let kind = match stop_reason {
-            TurnCompletionReason::Refusal => StatusNotice::TurnRefused,
-            TurnCompletionReason::TokenLimit => StatusNotice::TurnTokenLimit,
-            TurnCompletionReason::RequestLimit => StatusNotice::TurnRequestLimit,
-            TurnCompletionReason::Normal => {
-                unreachable!("normal completion has no terminal notice")
-            }
-        };
-        notice::record_turn_status_row(
-            connection,
-            NoticeOwner::invocation(self.session_id, self.exchange_id, self.turn_id)?,
-            &format!("turn:{}:outcome", self.turn_id),
-            occurred_at_ms,
-            kind,
-            heading,
-        )
-    }
+    };
+    notice::record_turn_status_row(
+        connection,
+        NoticeOwner::invocation(owner.session_id, owner.exchange_id, owner.turn_id)?,
+        &format!("turn:{}:outcome", owner.turn_id),
+        occurred_at_ms,
+        kind,
+        heading,
+    )
 }
 
 #[cfg(test)]

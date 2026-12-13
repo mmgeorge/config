@@ -1,9 +1,7 @@
 use serde_json::Value;
 
-use super::{
-    InputMessage, InputSnapshot, InputUpdate,
-    message::{ContentUndo, DeliveryUndo},
-};
+use super::{InputMessage, InputSnapshot, InputUpdate};
+use forge_exchange::input::{ContentUndo, DeliveryUndo};
 
 /// Stage addressed input changes under the queue lock until the journal commits.
 pub(super) struct QueueMutation<'queue> {

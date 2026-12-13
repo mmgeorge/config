@@ -13,8 +13,10 @@ async fn independent_child_keeps_its_assignment_when_native_scope_uses_its_prima
     let (observed, scope) = tokio::sync::oneshot::channel();
     let observed = std::sync::Mutex::new(Some(observed));
     let native = crate::provider::test_support::EventFixtureProvider::new(
-        forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().unwrap(),
+        forge_provider_fixtures::catalog().descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
         )?,
         move |request, _writer, start, _cancel| {
             observed
@@ -96,8 +98,10 @@ async fn committed_child_file_change_survives_native_error() -> Result<()> {
     let retained = slot.clone();
     let changed_path = path.clone();
     let native = crate::provider::test_support::EventFixtureProvider::new(
-        forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().unwrap(),
+        forge_provider_fixtures::catalog().descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
         )?,
         move |request, _writer, start, _cancel| {
             let slot = retained.clone();
@@ -198,7 +202,7 @@ struct RuntimeFixture {
 #[derive(Clone)]
 struct RuntimeServices {
     coordinator: Arc<crate::agent::AgentCoordinator>,
-    trace: Arc<crate::trace::TraceStore>,
+    trace: Arc<forge_trace::TraceStore>,
     submission_store: Arc<SubmissionStore>,
     permission: Arc<crate::provider::approval::PermissionCoordinator>,
 }
@@ -206,7 +210,7 @@ struct RuntimeServices {
 impl RuntimeServices {
     /// Open the services a broker would own for the session rooted at `directory`.
     fn open(directory: &std::path::Path) -> Result<Self> {
-        let trace = Arc::new(crate::trace::TraceStore::open(directory)?);
+        let trace = Arc::new(crate::trace::open(directory)?);
         Ok(Self {
             coordinator: crate::agent::AgentCoordinator::new("session".into()),
             submission_store: SubmissionStore::open(directory, trace.clone())?,
@@ -248,6 +252,7 @@ impl RuntimeFixture {
         let coordinator = services.coordinator.clone();
         let trace = services.trace.clone();
         let provider = Arc::new(Provider::new(
+            forge_provider_fixtures::catalog(),
             native.registration(),
             services.permission.clone(),
             trace.clone(),
@@ -373,8 +378,10 @@ fn held_provider(
     release: Arc<tokio::sync::Notify>,
 ) -> Result<Arc<crate::provider::test_support::EventFixtureProvider>> {
     Ok(crate::provider::test_support::EventFixtureProvider::new(
-        forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().unwrap(),
+        forge_provider_fixtures::catalog().descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
         )?,
         move |request, _writer, start, _cancel| {
             let started = started.clone();
@@ -491,8 +498,10 @@ async fn child_dispatch_ignores_root_write_scope_changes() -> Result<()> {
     let (observed, configuration) = tokio::sync::oneshot::channel();
     let observed = std::sync::Mutex::new(Some(observed));
     let native = crate::provider::test_support::EventFixtureProvider::new(
-        forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().unwrap(),
+        forge_provider_fixtures::catalog().descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
         )?,
         move |request, _writer, start, _cancel| {
             if let Some(observed) = observed.lock().unwrap().take() {
@@ -526,7 +535,9 @@ async fn child_dispatch_ignores_root_write_scope_changes() -> Result<()> {
         crate::session::WriteScope::Workspace
     );
     assert_eq!(configuration.approval, ApprovalMode::Allow);
-    completion(&coordinator)?.0.map_err(|error| error.context("child turn succeeds"))?;
+    completion(&coordinator)?
+        .0
+        .map_err(|error| error.context("child turn succeeds"))?;
     Ok(())
 }
 

@@ -1,18 +1,5 @@
-use crate::tools::ControlToolDefinition;
 use crate::tools::error::ToolContext;
-use crate::tools::schema::strict_object_input_schema;
-use crate::tools::schema::string_schema;
-
-pub(super) const NAME: &str = "plan_status";
-
-/// Describe the plan_status tool and its accepted inputs.
-pub(super) fn definition() -> ControlToolDefinition {
-    ControlToolDefinition {
-        name: NAME,
-        description: "Show the plan ID, editable directory, and proposal inventory. Supply plan_id.",
-        input_schema: strict_object_input_schema(vec![("plan_id", string_schema())], &["plan_id"]),
-    }
-}
+pub(super) use forge_tools::plan::STATUS as NAME;
 
 /// Execute plan_status within the current turn authority.
 pub(super) async fn execute(

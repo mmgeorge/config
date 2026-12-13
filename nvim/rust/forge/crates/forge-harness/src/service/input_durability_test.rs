@@ -244,10 +244,13 @@ async fn steering_claim_and_acceptance_remain_on_the_active_exchange() -> Result
 async fn detached_recovery_delivers_completed_check_on_next_exchange() -> Result<()> {
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
-    let broker = HarnessBroker::initialize(serde_json::from_value(json!({
-        "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"check-results",
-        "provider":{"kind":"mock","command":[]},
-    }))?)?;
+    let broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        serde_json::from_value(json!({
+            "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"check-results",
+            "provider":{"kind":"mock","command":[]},
+        }))?,
+    )?;
     let session_record = broker.snapshot()?.session;
     let session = session_record.id.clone();
     let mut exchange = crate::storage::test::running_exchange("check-owner");
@@ -391,10 +394,13 @@ fn retain_completed_check_fixture(
 async fn detached_recovery_collects_check_results_in_order() -> Result<()> {
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
-    let broker = HarnessBroker::initialize(serde_json::from_value(json!({
-        "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"check-replay",
-        "provider":{"kind":"mock","command":[]},
-    }))?)?;
+    let broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        serde_json::from_value(json!({
+            "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"check-replay",
+            "provider":{"kind":"mock","command":[]},
+        }))?,
+    )?;
     let session = broker.snapshot()?.session;
     let mut exchange = crate::storage::test::running_exchange("check-owner");
     exchange.session_id = session.id.clone();
@@ -558,7 +564,7 @@ async fn receipt_test_controller_with_session(
     root: &std::path::Path,
     session: &str,
 ) -> Result<Arc<SessionController>> {
-    SessionController::new(HarnessBroker::initialize(serde_json::from_value(json!({
+    SessionController::new(HarnessBroker::initialize(forge_provider_fixtures::catalog(), serde_json::from_value(json!({
         "workspace":root,"data_root":root.join("data"),"client_id":"check-results","session_id":session,
         "provider":{"kind":"mock","command":[]},
     }))?)?).await
@@ -1016,7 +1022,7 @@ impl SteeringReceiptFixture {
             let session = controller.observer.session_id();
             let mut exchange = crate::storage::test::running_exchange("steering-owner");
             exchange.session_id = session.to_owned();
-            exchange.agent_id = crate::session::HarnessSession::primary_agent_id(session);
+            exchange.agent_id = forge_thread_identity::primary_agent_id(session);
             let scope = seed_indexed_steering_turn(controller, &mut store, &mut exchange).await?;
             let status = crate::session::state_machine::SessionPhase::Working {
                 duration_ms: 0,
@@ -1466,10 +1472,13 @@ fn retain_admitted_fixture_native_turn_start(
 async fn closing_owner_keeps_queued_settings_after_catalog_returns() -> Result<()> {
     use crate::input::InputDelivery;
     let root = tempfile::tempdir()?;
-    let descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().context("fixture provider missing")?,
-    )
-    .context("fixture descriptor missing")?;
+    let descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .context("fixture provider missing")?,
+        )
+        .context("fixture descriptor missing")?;
     let queried = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let native = crate::provider::test_support::EventFixtureProvider::new(
@@ -1496,10 +1505,13 @@ async fn closing_owner_keeps_queued_settings_after_catalog_returns() -> Result<(
         }
     });
     let provider = crate::provider::test_support::ProviderTestSession::from_native(native)?;
-    let mut broker = HarnessBroker::initialize(serde_json::from_value(json!({
-        "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"closing-settings",
-        "provider":{"kind":"mock","command":[]},
-    }))?)?;
+    let mut broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        serde_json::from_value(json!({
+            "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"closing-settings",
+            "provider":{"kind":"mock","command":[]},
+        }))?,
+    )?;
     broker.set_provider_for_test(provider.provider_handle());
     let initial_model = broker.snapshot()?.session.model;
     let controller = SessionController::new(broker).await?;
@@ -1628,10 +1640,13 @@ fn queued_offer_input(
 
 /// Create the real session owner without starting input dispatch or a live native process.
 async fn receipt_test_controller(root: &std::path::Path) -> Result<Arc<SessionController>> {
-    SessionController::new(HarnessBroker::initialize(serde_json::from_value(json!({
-        "workspace":root,"data_root":root.join("data"),"client_id":"owner-receipts",
-        "provider":{"kind":"mock","command":[]},
-    }))?)?)
+    SessionController::new(HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        serde_json::from_value(json!({
+            "workspace":root,"data_root":root.join("data"),"client_id":"owner-receipts",
+            "provider":{"kind":"mock","command":[]},
+        }))?,
+    )?)
     .await
 }
 
@@ -1643,7 +1658,11 @@ async fn controller_reopens_with_recall_and_an_empty_user_queue() -> Result<()> 
         "workspace":fixture.path(), "data_root":fixture.path().join("data"),
         "client_id":"input-durability", "provider":{"kind":"mock","command":[]},
     }))?;
-    let controller = SessionController::new(HarnessBroker::initialize(initialize.clone())?).await?;
+    let controller = SessionController::new(HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        initialize.clone(),
+    )?)
+    .await?;
     let session_id = controller.observer.session_id().to_owned();
     let (sink, mut output) = forge_protocol::outbound::channel();
     let source = fixture.path().join("資料.txt");
@@ -1679,7 +1698,11 @@ async fn controller_reopens_with_recall_and_an_empty_user_queue() -> Result<()> 
     std::fs::remove_file(&source)?;
     let mut reopened = initialize;
     reopened.session_id = Some(session_id);
-    let controller = SessionController::new(HarnessBroker::initialize(reopened)?).await?;
+    let controller = SessionController::new(HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        reopened,
+    )?)
+    .await?;
     let restored = controller.coordinator.submissions.snapshot()?;
     assert!(restored.messages.is_empty());
     let reader = crate::storage::HistoryReader::current(&controller.data_root)?;
@@ -1702,7 +1725,11 @@ async fn live_queue_claim_preparation_gap_reuses_one_attempt() -> Result<()> {
         "workspace":fixture.path(), "data_root":fixture.path().join("data"),
         "client_id":"input-gap", "provider":{"kind":"mock","command":[]},
     }))?;
-    let controller = SessionController::new(HarnessBroker::initialize(initialize.clone())?).await?;
+    let controller = SessionController::new(HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        initialize.clone(),
+    )?)
+    .await?;
     controller.coordinator.submissions.apply(serde_json::from_value(json!({
         "id":"submit-gap", "action":{"kind":"submit","message":{"id":"gap","text":"once","intent":"queue"}}
     }))?)?;
@@ -1716,14 +1743,16 @@ async fn live_queue_claim_preparation_gap_reuses_one_attempt() -> Result<()> {
     let prepared = journal.prepare_input(
         &catalog,
         crate::provider::ProviderInput::from_user_text("once"),
-        forge_providers::registry::nonselectable_id()
+        forge_provider_fixtures::catalog()
+            .nonselectable_id()
             .expect("registry supplies a nonselectable fixture identity"),
         Some("gap".into()),
     )?;
     let again = journal.prepare_input(
         &catalog,
         crate::provider::ProviderInput::from_user_text("once"),
-        forge_providers::registry::nonselectable_id()
+        forge_provider_fixtures::catalog()
+            .nonselectable_id()
             .expect("registry supplies a nonselectable fixture identity"),
         Some("gap".into()),
     )?;
@@ -1731,7 +1760,8 @@ async fn live_queue_claim_preparation_gap_reuses_one_attempt() -> Result<()> {
     let edited = journal.prepare_input(
         &catalog,
         crate::provider::ProviderInput::from_user_text("edited"),
-        forge_providers::registry::nonselectable_id()
+        forge_provider_fixtures::catalog()
+            .nonselectable_id()
             .expect("registry supplies a nonselectable fixture identity"),
         Some("gap".into()),
     )?;
@@ -1744,7 +1774,8 @@ async fn live_queue_claim_preparation_gap_reuses_one_attempt() -> Result<()> {
         journal
             .pending(
                 &edited.record()?.request,
-                forge_providers::registry::nonselectable_id()
+                forge_provider_fixtures::catalog()
+                    .nonselectable_id()
                     .expect("registry supplies a nonselectable fixture identity"),
                 None
             )?
@@ -1770,12 +1801,14 @@ impl DelegatingSession {
     async fn start(client_id: &str) -> Result<Self> {
         let root = tempfile::tempdir()?;
         crate::checks::configure_fixture(root.path());
-        let controller =
-            SessionController::new(HarnessBroker::initialize(serde_json::from_value(json!({
+        let controller = SessionController::new(HarnessBroker::initialize(
+            forge_provider_fixtures::catalog(),
+            serde_json::from_value(json!({
                 "workspace":root.path(),"data_root":root.path().join("data"),"client_id":client_id,
                 "provider":{"kind":"mock","command":[]},
-            }))?)?)
-            .await?;
+            }))?,
+        )?)
+        .await?;
         let session = controller.observer.session_id().to_owned();
         controller.agent_coordinator.set_enabled(true);
         let (sink, mut output) = forge_protocol::outbound::channel();

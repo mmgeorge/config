@@ -145,9 +145,12 @@ mod tests {
                 turn_id: address.turn_id.clone(),
                 event: TurnEvent::Started(TurnStarted::new(10)),
             };
-            let start = crate::exchange::fixture::start(exchange, &address.scope.clone().into(),
-                    &evidence)?
-                .context("fixture native start")?;
+            let start = crate::exchange::fixture::start(
+                exchange,
+                &address.scope.clone().into(),
+                &evidence,
+            )?
+            .context("fixture native start")?;
             assert!(store.save_native_turn_start(exchange, &start, &[])?);
         }
         Ok(())
@@ -163,8 +166,13 @@ mod tests {
             let crate::provider::events::HarnessEvent::Native { event, .. } = message else {
                 unreachable!("fixture carries native message evidence");
             };
-            let update = crate::exchange::fixture::message(exchange
-                .observe_provider_evidence(&address.scope.clone().into(), &event, 11, Vec::new())?).context("fixture message admission")?;
+            let update = crate::exchange::fixture::message(exchange.observe_provider_evidence(
+                &address.scope.clone().into(),
+                &event,
+                11,
+                Vec::new(),
+            )?)
+            .context("fixture message admission")?;
             let transaction = store.connection_mut().transaction()?;
             super::super::event_store::commit_message(&transaction, exchange, 11, &update)?;
             transaction.commit()?;
@@ -194,13 +202,14 @@ mod tests {
                 let crate::provider::events::HarnessEvent::Native { event, .. } = native else {
                     unreachable!("fixture carries native tool evidence");
                 };
-                let lifecycle = crate::exchange::fixture::lifecycle(exchange
-                    .observe_provider_evidence(
+                let lifecycle =
+                    crate::exchange::fixture::lifecycle(exchange.observe_provider_evidence(
                         &address.scope.clone().into(),
                         &event,
                         12,
                         Vec::new(),
-                    )?).context("fixture tool lifecycle")?;
+                    )?)
+                    .context("fixture tool lifecycle")?;
                 if lifecycle.updates_existing_tool() {
                     store.save_tool_lifecycle(exchange, &lifecycle)?;
                 } else {
@@ -258,7 +267,7 @@ mod tests {
             store.save_session(&super::super::test::session("other", "D:/work"))?;
             let mut other = super::super::test::running_exchange("2");
             other.session_id = "other".into();
-            other.agent_id = crate::session::HarnessSession::primary_agent_id(&other.session_id);
+            other.agent_id = forge_thread_identity::primary_agent_id(&other.session_id);
             let other_address = crate::storage::test::indexed_turn_address(&other, "2");
             start_fixture_turn(&mut store, &mut other, &other_address)?;
             other_thread.thread_id = other_address.thread_id.as_str().into();

@@ -87,6 +87,7 @@ impl SqliteStore {
                     let diagnostic = tool_outcome::timed_out(exchange, call)
                         .map_or(diagnostic, tool_outcome::timeout_line);
                     ToolOwner {
+                        display: super::super::tool::DISPLAY,
                         turn: TurnOwner {
                             session_id,
                             exchange_id: &exchange.id,
@@ -111,26 +112,6 @@ impl SqliteStore {
             },
         )
     }
-}
-
-/// Read structured terminal approval decisions for the addressed saved exchange.
-pub(super) fn read_approval_decisions(
-    connection: &rusqlite::Connection,
-    exchange_id: i64,
-) -> Result<Vec<PermissionApprovalEvent>> {
-    use super::super::{notice::StatusNotice, state_code::StateCode};
-
-    let mut statement = connection.prepare_cached(
-        "SELECT detail_json FROM notice WHERE exchange_id = ?1 AND kind = ?2
-           AND retired_at_ms IS NULL ORDER BY display_at_ms, id",
-    )?;
-    statement
-        .query_map(
-            rusqlite::params![exchange_id, StateCode(StatusNotice::ApprovalDecision)],
-            |row| row.get::<_, String>(0),
-        )?
-        .map(|detail| Ok(crate::codec::from_str(&detail?)?))
-        .collect()
 }
 
 fn approval_owner<'exchange, 'scope>(

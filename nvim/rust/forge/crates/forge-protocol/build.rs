@@ -1,12 +1,11 @@
 use serde::Deserialize;
 use std::{collections::BTreeMap, error::Error, fmt::Write, fs, path::PathBuf};
 
-use forge_method_policy as method_policy;
+use forge_rpc_policy as method_policy;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Contract {
-    version: u32,
     node: NodeContract,
     session: BTreeMap<String, Event>,
     provider: BTreeMap<String, Event>,
@@ -66,7 +65,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Err("node vocabulary must contain nonempty names".into());
         }
     }
-    let mut generated = format!("const CONTRACT_VERSION: u32 = {};\n", contract.version);
+    let mut generated = String::new();
     writeln!(
         generated,
         "/// Request event names generated from the shared transport contract."
@@ -104,7 +103,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 return Err(format!("owner method requires a session ID: {name}").into());
             }
             method_policy::Ownership::Required
-        } else if matches!(name.as_str(), "session.initialize" | "session.resume" | "session.new") {
+        } else if matches!(
+            name.as_str(),
+            "session.initialize" | "session.resume" | "session.new"
+        ) {
             method_policy::Ownership::Acquire
         } else {
             method_policy::Ownership::None
@@ -115,7 +117,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         writeln!(
             generated,
             "({name:?}, crate::method_policy::MethodPolicy {{ session_context: crate::method_policy::SessionContext::{:?}, ownership: crate::method_policy::Ownership::{:?}, readiness: crate::method_policy::Readiness::{:?}, admission: crate::method_policy::Admission::{:?}, recovery: crate::method_policy::Recovery::{:?} }}),",
-            policy.session_context, policy.ownership, policy.readiness, policy.admission, policy.recovery
+            policy.session_context,
+            policy.ownership,
+            policy.readiness,
+            policy.admission,
+            policy.recovery
         )?;
     }
     writeln!(generated, "];")?;

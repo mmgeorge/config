@@ -25,7 +25,7 @@ async fn main() -> Result<()> {
         store.save_session(&serde_json::from_value::<HarnessSession>(
             serde_json::json!({
                 "id": session,
-                "primary_agent_id": HarnessSession::primary_agent_id(session),
+                "primary_agent_id": forge_thread_identity::primary_agent_id(session),
                 "name": "Checkpoint latency",
                 "workspace": workspace,
                 "provider": "benchmark",

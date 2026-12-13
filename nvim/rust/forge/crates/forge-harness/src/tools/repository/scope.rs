@@ -6,13 +6,13 @@ use std::sync::{
 
 use anyhow::{Context, Result, ensure};
 use forge_diff::engine::{DiffEngine, DiffRequest};
-use forge_diff::source::{Representation, SourcePair, SourceVersion};
-use forge_diff::workers::WorkPriority;
 use forge_git::RepositoryPath;
 use forge_git::content::{ContentRequest, ContentResult, ContentSource, WorktreeConversion};
 use forge_git::repository::RepositoryState;
 use forge_git::snapshot::{ChangeKind, HeadState, PathRecord, PathState};
 use forge_git::store::RepositoryStore;
+use forge_syntax::source::{Representation, SourcePair, SourceVersion};
+use forge_syntax::workers::WorkPriority;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -58,23 +58,7 @@ impl Drop for RepositoryToolLease {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Inspection {
-    #[serde(default)]
-    offset: usize,
-    #[serde(default)]
-    side: DiffSide,
-    path_hex: Option<String>,
-}
-
-#[derive(Clone, Copy, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum DiffSide {
-    Staged,
-    #[default]
-    Unstaged,
-}
+use forge_tools::repository::{DiffSide, Inspection};
 
 impl RepositoryToolScope {
     pub(crate) fn open(

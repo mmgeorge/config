@@ -1,7 +1,7 @@
-use std::sync::Arc;
-use anyhow::{Context, Result, ensure};
 use super::*;
 use crate::provider::submission::SubmissionStore;
+use anyhow::{Context, Result, ensure};
+use std::sync::Arc;
 
 /// Create a configured user draft in queue order.
 fn queued_operation(id: &str) -> InputOperation {
@@ -41,7 +41,7 @@ fn attached_operation(root: &std::path::Path, id: &str) -> Result<InputOperation
 /// Create the session and its live provider send registry.
 fn submission_store(root: &std::path::Path) -> Result<Arc<SubmissionStore>> {
     fixture_session(root, "session")?;
-    SubmissionStore::open(root, Arc::new(crate::trace::TraceStore::open(root)?))
+    SubmissionStore::open(root, Arc::new(crate::trace::open(root)?))
 }
 
 fn fixture_session(root: &std::path::Path, id: &str) -> Result<crate::storage::SqliteStore> {
@@ -83,7 +83,7 @@ fn request_fixture_turn(
     let mut exchange =
         crate::storage::test::running_exchange(&format!("exchange:{}", submission.id()));
     exchange.session_id = session.into();
-    exchange.agent_id = crate::session::HarnessSession::primary_agent_id(session);
+    exchange.agent_id = forge_thread_identity::primary_agent_id(session);
     exchange.ordinal = store.next_exchange_ordinal(session)?;
     exchange.input_message_id = Some(message.id.clone());
     exchange.prompt = message.text.clone();
@@ -92,7 +92,7 @@ fn request_fixture_turn(
     store
         .admit_provider_scope(
             &submission.record()?.request,
-            forge_providers::registry::default_id().as_str(),
+            forge_provider_fixtures::catalog().default_id().as_str(),
             exchange.id.into(),
             message.prompt_id(),
             40,
@@ -316,7 +316,7 @@ fn stop_removes_a_task_input_the_provider_had_not_accepted() -> Result<()> {
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
         &request,
-        forge_providers::registry::default_id(),
+        forge_provider_fixtures::catalog().default_id(),
         crate::provider::submission::SubmissionPolicy::Editable(
             crate::exchange::command::InputId::new(id.as_str())?,
         ),
@@ -354,7 +354,7 @@ fn stop_requeues_a_claimed_prompt_whose_receipt_was_retired_unsent() -> Result<(
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
         &request,
-        forge_providers::registry::default_id(),
+        forge_provider_fixtures::catalog().default_id(),
         crate::provider::submission::SubmissionPolicy::Editable(
             crate::exchange::command::InputId::new("unsent")?,
         ),
@@ -401,7 +401,7 @@ fn send_in_flight(
     request.input = crate::provider::ProviderInput::from_message(&message);
     let submission = submissions.prepare_input_request(
         &request,
-        forge_providers::registry::default_id(),
+        forge_provider_fixtures::catalog().default_id(),
         crate::provider::submission::SubmissionPolicy::Editable(
             crate::exchange::command::InputId::new(id)?,
         ),
@@ -568,8 +568,7 @@ fn queue_owner_restores_confirmed_status_changes_with_context_and_attachments() 
 
     let root = tempfile::tempdir()?;
     let submissions = submission_store(root.path())?;
-    let open_queue =
-        || SessionInputQueue::open(root.path(), "session", &submissions, root.path());
+    let open_queue = || SessionInputQueue::open(root.path(), "session", &submissions, root.path());
     let queue = open_queue()?;
     let mut operation = attached_operation(root.path(), "change")?;
     let InputAction::Submit { message } = &mut operation.action else {
@@ -610,7 +609,10 @@ fn queue_owner_restores_confirmed_status_changes_with_context_and_attachments() 
         id: "remove-change".into(),
         control_revision: snapshot.control_revision,
         after_control: None,
-        action: InputAction::Remove { id: restored.id.clone(), revision: restored.revision },
+        action: InputAction::Remove {
+            id: restored.id.clone(),
+            revision: restored.revision,
+        },
     };
     queue.apply(remove)?;
     drop(queue);

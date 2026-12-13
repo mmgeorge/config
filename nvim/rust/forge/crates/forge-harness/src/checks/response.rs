@@ -1,40 +1,24 @@
 use super::{CheckRun, CheckState, CommandCheck};
+use crate::session::ShellCommand;
 use anyhow::{Context, Result, ensure};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use forge_checks::OutputStream;
+use forge_checks::request::{DetailCursor, DetailRequest, ResultCollection, ResultPageCursor};
 use serde_json::{Value, json};
 
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct DetailCursor {
-    pub command_index: usize,
-    pub offset: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<ResultPageCursor>,
+/// Resolve a cursor against the retained adapter result.
+trait ResultPages: Sized + 'static {
+    fn collections(result: &super::adapter::AdapterResult) -> &'static [Self];
+    fn count(self, result: &super::adapter::AdapterResult) -> Result<usize>;
+    fn page(
+        self,
+        result: &super::adapter::AdapterResult,
+        start: usize,
+        end: usize,
+    ) -> Result<Value>;
+    fn field(self) -> &'static str;
 }
 
-/// Bind structured pagination to the immutable command and collection it traverses.
-#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ResultPageCursor {
-    run_id: String,
-    command_id: String,
-    collection: ResultCollection,
-}
-
-/// Identify a typed result collection without interpreting adapter-owned identifiers.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ResultCollection {
-    Cases,
-    NotFound,
-    Diagnostics,
-    Targets,
-    Artifacts,
-    Files,
-}
-
-impl ResultCollection {
+impl ResultPages for ResultCollection {
     /// Get the ordered collections belonging to this command's category contract.
     fn collections(result: &super::adapter::AdapterResult) -> &'static [Self] {
         match result {
@@ -120,29 +104,6 @@ impl ResultCollection {
             Self::Artifacts => "artifacts",
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum OutputStream {
-    Stdout,
-    Stderr,
-    #[default]
-    Combined,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct DetailRequest {
-    pub run_id: String,
-    #[serde(default)]
-    pub cursor: DetailCursor,
-    #[serde(default)]
-    pub stream: OutputStream,
-    #[serde(default)]
-    pub results: bool,
-    #[serde(default)]
-    pub case: Option<super::adapter::TestItemId>,
 }
 
 pub(super) fn summary(run: &CheckRun) -> Value {
@@ -307,10 +268,7 @@ pub(super) fn detail(run: &CheckRun, request: &DetailRequest) -> Result<Value> {
         Ok((text, end as u64, end < bytes.len()))
     };
     let page = match case_output {
-        Some(case) => case
-            .output
-            .as_deref()
-            .map(|output| read_page(output.as_bytes())),
+        Some(case) => case.output().map(|output| read_page(output.as_bytes())),
         None => command.live_output.read(request.stream, read_page),
     };
     let unavailable = page.is_none();

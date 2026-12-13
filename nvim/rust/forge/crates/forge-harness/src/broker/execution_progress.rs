@@ -46,7 +46,7 @@ impl PlanProgressJob {
                 .design
                 .as_ref()
                 .context("execution requires a semantic design")?;
-            let progress = crate::plan::execution::SemanticProgress::scan(design, &scan_workspace)?;
+            let progress = crate::plan::execution::scan_progress(design, &scan_workspace)?;
             Ok((
                 progress,
                 scan_files.read_working_document(&scan_session, &scan_execution.plan_id)?,
@@ -83,7 +83,8 @@ impl HarnessBroker {
         &self,
         _interaction: &Exchange,
     ) -> Result<Option<PlanProgressJob>> {
-        let Some(plan_execution::ExecutionCapture { permit, record }) = self.capture_execution()? else {
+        let Some(plan_execution::ExecutionCapture { permit, record }) = self.capture_execution()?
+        else {
             return Ok(None);
         };
         Ok(Some(PlanProgressJob {

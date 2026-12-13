@@ -133,10 +133,12 @@ impl HarnessBroker {
                 .presentation
                 .lock()
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
-            presentation.set_heading_display(crate::buffer::projection::HeadingDisplay::from_settings(
-                snapshot.show_token_usage,
-                snapshot.show_context_growth,
-            ))?;
+            presentation.set_heading_display(
+                forge_transcript::heading::HeadingDisplay::from_settings(
+                    snapshot.show_token_usage,
+                    snapshot.show_context_growth,
+                ),
+            )?;
             presentation.set_status_thoughts(
                 self.observer
                     .status_thoughts
@@ -500,8 +502,6 @@ impl HarnessBroker {
                     || self
                         .require_settled_resident_descendants(&exchange)
                         .is_err();
-                if !defer_close {
-                }
                 exchange.commit_stop(self.clock.now_ms(), |stopped, edits| {
                     check_runner.commit_exchange_stop(&exchange_id, &inbox, || {
                         self.store.save_event_stopped_exchange(

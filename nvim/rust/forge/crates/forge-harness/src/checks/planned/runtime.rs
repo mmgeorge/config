@@ -23,7 +23,7 @@ pub(in crate::checks) async fn resolve_run(
     inputs: &DiscoveryInputs,
     cancelled: &CheckCancellation,
     external: Option<&tokio::sync::watch::Receiver<bool>>,
-    process_owner: &std::sync::Arc<dyn forge_shell::process::ProcessOwner>,
+    process_owner: &std::sync::Arc<dyn forge_process::process::ProcessOwner>,
 ) -> Result<()> {
     let expected = run.context.snapshot.clone();
     let current = ConfigSnapshot::load(&supervisor.workspace)?;
@@ -38,8 +38,13 @@ pub(in crate::checks) async fn resolve_run(
         .context("planned inventory missing")?
         .test_scopes()
         .clone();
-    let captured =
-        super::inputs::ResolutionInputs::capture(supervisor, run, inputs.clone(), scopes)?;
+    let captured = super::inputs::ResolutionInputs::capture(
+        &supervisor.session_id,
+        &supervisor.workspace,
+        run,
+        inputs.clone(),
+        scopes,
+    )?;
     let participants: Vec<String> = captured
         .participants()
         .into_iter()
@@ -189,7 +194,7 @@ async fn discover_owned(
     deadline: CheckDeadline,
     cancelled: &CheckCancellation,
     external: Option<&tokio::sync::watch::Receiver<bool>>,
-    process_owner: &std::sync::Arc<dyn forge_shell::process::ProcessOwner>,
+    process_owner: &std::sync::Arc<dyn forge_process::process::ProcessOwner>,
 ) -> OwnedDiscovery {
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let operation = crate::checks::discovery::discover(
@@ -239,13 +244,16 @@ pub(in crate::checks) fn validate_inputs(
     run: &mut PreparedCheckRun,
     inputs: &DiscoveryInputs,
 ) -> Result<()> {
-    let validation = inputs.validate(supervisor).and_then(|()| {
+    let validation = crate::checks::discovery::validate(inputs, supervisor).and_then(|()| {
         if let Some(inputs) = run
             .planned_tests
             .as_ref()
             .and_then(super::PlannedTestExecution::inputs)
         {
-            inputs.validate_live(supervisor, &run.context)?;
+            crate::checks::discovery::validate(
+                inputs.validated_discovery(&run.context)?,
+                supervisor,
+            )?;
         }
         Ok(())
     });

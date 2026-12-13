@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 use forge_provider_api::InvocationScope;
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::TransactionBehavior;
 
 use crate::{
     exchange::{Exchange, HistoryDisposition},
@@ -38,14 +38,13 @@ impl SqliteStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let inserted = notice::record_task_acceptance_row(&transaction, turn_id, event)?;
-        let matched = transaction.execute(
-            "UPDATE notice SET retired_at_ms = CASE WHEN ?3 THEN display_at_ms ELSE NULL END
-             WHERE session_id = ?1 AND item_id = ?2
-               AND (?4 OR (retired_at_ms IS NOT NULL) = ?3)",
-            params![exchange.session_id, event.id, review_only, inserted],
+        let inserted = notice::record_task_acceptance_row(
+            &transaction,
+            &exchange.session_id,
+            review_only,
+            turn_id,
+            event,
         )?;
-        ensure!(matched == 1, "task entry retry changed its presentation");
         transaction.commit()?;
         Ok(inserted)
     }

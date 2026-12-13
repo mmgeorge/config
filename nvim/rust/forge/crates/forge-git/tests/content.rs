@@ -2,7 +2,6 @@ use forge_git::test_support as support;
 
 use std::fs;
 
-use forge_diff::source::Representation;
 use forge_git::{
     RepositoryPath,
     content::{
@@ -11,6 +10,7 @@ use forge_git::{
     },
     store::RepositoryStore,
 };
+use forge_syntax::source::Representation;
 use support::{commit_index, init_repository, resolve_revision, set_config, stage, stage_conflict};
 
 /// Resolve both pointer sides and pointer-only worktrees while leaving canonical Git reads intact.

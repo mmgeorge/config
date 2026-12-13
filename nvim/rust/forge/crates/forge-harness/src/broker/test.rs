@@ -17,10 +17,11 @@ pub(super) use test_support::{planning_question_broker, repository};
 /// Install an in-process adapter for a registered identity before opening any of its sessions.
 pub(crate) fn install_root_provider_fixture(
     runtime: &BrokerRuntime,
-    registration: forge_providers::registry::RegisteredProvider,
+    registration: forge_provider_api::registry::RegisteredProvider,
 ) {
     let id = registration.descriptor().kind.clone();
     let provider = Arc::new(Provider::new(
+        forge_provider_fixtures::catalog(),
         registration,
         runtime.permission_coordinator.clone(),
         runtime.trace.clone(),
@@ -112,6 +113,7 @@ fn indexed_owner_refreshes_loaded_task_notices_without_replaying_old_rows() -> R
     drop(original);
 
     let mut broker = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
         InitializeRequest {
             background: false,
             provider_launch_by_provider: Default::default(),
@@ -300,13 +302,16 @@ fn provider_retry_remains_resident_and_publishes_only_its_status() -> Result<()>
     {
         use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
 
-        let start = crate::exchange::fixture::start(&mut exchange, &address.scope.clone().into(),
-                &ProviderEvent::Turn {
-                    thread_id: address.thread_id.clone(),
-                    turn_id: address.turn_id.clone(),
-                    event: TurnEvent::Started(TurnStarted::new(30)),
-                })?
-            .context("missing retry fixture turn start")?;
+        let start = crate::exchange::fixture::start(
+            &mut exchange,
+            &address.scope.clone().into(),
+            &ProviderEvent::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                event: TurnEvent::Started(TurnStarted::new(30)),
+            },
+        )?
+        .context("missing retry fixture turn start")?;
         assert!(
             broker
                 .store
@@ -403,15 +408,21 @@ fn queued_exchange_does_not_hide_active_status() -> Result<()> {
 async fn command_rejections_retain_tool_reasons_without_notifications() -> Result<()> {
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
-    let mut broker = HarnessBroker::initialize(serde_json::from_value(json!({
-        "workspace":root.path(),"data_root":root.path().join("data"),
-        "client_id":"command-rejections","provider":{"kind":"mock","command":[]},
-    }))?)?;
+    let mut broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        serde_json::from_value(json!({
+            "workspace":root.path(),"data_root":root.path().join("data"),
+            "client_id":"command-rejections","provider":{"kind":"mock","command":[]},
+        }))?,
+    )?;
     broker.session.approval_mode = ApprovalMode::Deny;
-    let descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().unwrap(),
-    )
-    .unwrap();
+    let descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
+        )
+        .unwrap();
     let native = crate::provider::test_support::EventFixtureProvider::new(
         descriptor,
         |request, sink, start, _cancelled| async move {
@@ -446,7 +457,9 @@ async fn command_rejections_retain_tool_reasons_without_notifications() -> Resul
                         &request.scope,
                         PermissionRequest {
                             id: format!("permission-{index}"),
-                            provider: forge_providers::registry::nonselectable_id().unwrap(),
+                            provider: forge_provider_fixtures::catalog()
+                                .nonselectable_id()
+                                .unwrap(),
                             subject: PermissionSubject::Tool(item_id.clone()),
                             reason: None,
                             target_list: vec![PermissionTarget::Command {
@@ -485,6 +498,7 @@ async fn command_rejections_retain_tool_reasons_without_notifications() -> Resul
         },
     );
     broker.provider = Arc::new(crate::provider::Provider::new(
+        forge_provider_fixtures::catalog(),
         native.registration(),
         broker.permission_coordinator.clone(),
         broker.trace.clone(),
@@ -642,7 +656,8 @@ async fn prebaseline_failure_settles_while_shared_git_admission_remains_held() -
             broker.provider_request(ProviderInput::from_user_text(prompt), PromptMode::Chat)?;
         let pending = broker.submission_store.pending(
             &query,
-            forge_providers::registry::nonselectable_id()
+            forge_provider_fixtures::catalog()
+                .nonselectable_id()
                 .expect("registry supplies a nonselectable fixture identity"),
             None,
         )?;
@@ -674,7 +689,7 @@ async fn native_abort_completion_rewinds_before_pending_checkpoint_finalization(
         let (provider, signals) = cleanup_retry_provider(&broker, visible_output, false);
         broker.provider = provider.clone();
         broker.capability.native_turn_rollback = true;
-        broker.trace.configure(crate::trace::LogLevel::Trace)?;
+        broker.trace.configure(forge_trace::LogLevel::Trace)?;
         let execution_registry = broker.execution_registry();
         let repositories = Arc::clone(&broker.repositories);
         let handle = repositories
@@ -931,7 +946,8 @@ async fn checkpoint_timeout_reports_prompt_not_sent() -> Result<()> {
     let waiting = Arc::new(tokio::sync::Notify::new());
     let fixture = crate::provider::test_support::EventFixtureProvider::new(
         crate::provider::ProviderDescriptor {
-            kind: forge_providers::registry::nonselectable_id()
+            kind: forge_provider_fixtures::catalog()
+                .nonselectable_id()
                 .expect("registry supplies a nonselectable fixture identity"),
             label: "Checkpoint timeout fixture".into(),
             capability: crate::provider::test_support::fixture_capability(),
@@ -997,7 +1013,8 @@ async fn checkpoint_timeout_reports_prompt_not_sent() -> Result<()> {
     let query = broker.provider_request(ProviderInput::from_user_text(prompt), PromptMode::Chat)?;
     let pending = broker.submission_store.pending(
         &query,
-        forge_providers::registry::nonselectable_id()
+        forge_provider_fixtures::catalog()
+            .nonselectable_id()
             .expect("registry supplies a nonselectable fixture identity"),
         None,
     )?;
@@ -1088,7 +1105,8 @@ fn delegating_root_fixture() -> (
     Arc<crate::provider::test_support::EventFixtureProvider>,
 ) {
     let descriptor = crate::provider::ProviderDescriptor {
-        kind: forge_providers::registry::nonselectable_id()
+        kind: forge_provider_fixtures::catalog()
+            .nonselectable_id()
             .expect("registry supplies a nonselectable fixture identity"),
         label: "Normalized mock".into(),
         capability: crate::provider::test_support::fixture_capability(),
@@ -1180,7 +1198,7 @@ async fn model_child_completes_through_the_active_root_lane_and_continues_the_sa
     broker.agent_coordinator.set_enabled(true);
     // Child result delivery belongs to the exchange owner, including the continuation.
     let session_id = broker.session.id.clone();
-    crate::service::tests::settle_fixture_prompt(broker, "Root request").await?;
+    crate::broker::test::test_support::settle_fixture_prompt(broker, "Root request").await?;
     let history = crate::storage::SqliteStore::read_only(data.path())?;
     assert_eq!(turn.load(Ordering::Acquire), 2);
     let exchange = history.list_exchange(&session_id)?;
@@ -1228,15 +1246,19 @@ async fn yolo_toggles_sandbox_in_direct_and_admitted_transitions_mock() -> Resul
 async fn assert_yolo_transitions(provider: &str) -> Result<()> {
     let repository = repository();
     let data = tempfile::tempdir()?;
-    let registration =
-        forge_providers::registry::resolve(&forge_providers::registry::select(provider)?)?;
+    let registration = forge_provider_fixtures::catalog()
+        .resolve(&forge_provider_fixtures::catalog().select(provider)?)?;
     let sandbox_supported = registration.capability.supports_sandbox();
     let request = serde_json::from_value(json!({
         "data_root": data.path(), "workspace": repository.path(), "client_id": "yolo-fixture",
         "provider": {"kind": registration.id, "command": registration.command},
         "model": "mock-model", "effort": "low",
     }))?;
-    let mut broker = HarnessBroker::initialize_with_clock(request, Box::new(FixedClock(100)))?;
+    let mut broker = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
+        request,
+        Box::new(FixedClock(100)),
+    )?;
     let fixture = crate::provider::test_support::EventFixtureProvider::new(
         crate::provider::ProviderDescriptor {
             kind: registration.id,
@@ -1333,6 +1355,7 @@ fn workflow_fixture_bridge(
     native: std::sync::Arc<crate::provider::test_support::EventFixtureProvider>,
 ) -> Arc<Provider> {
     Arc::new(Provider::new(
+        forge_provider_fixtures::catalog(),
         native.registration(),
         broker.permission_coordinator.clone(),
         broker.trace.clone(),
@@ -1355,7 +1378,7 @@ pub(super) fn completed_interaction(
         check_owner: None,
         input_message_id: None,
         provider_retry: None,
-        agent_id: HarnessSession::primary_agent_id(session_id),
+        agent_id: forge_thread_identity::primary_agent_id(session_id),
         id: id.into(),
         session_id: session_id.into(),
         ordinal: 1,
@@ -1401,7 +1424,9 @@ fn saturating_provider(
     paragraph_pace: Option<Arc<Notify>>,
 ) -> Arc<Provider> {
     let descriptor = forge_provider_api::ProviderDescriptor {
-        kind: forge_providers::registry::nonselectable_id().expect("fixture identity is available"),
+        kind: forge_provider_fixtures::catalog()
+            .nonselectable_id()
+            .expect("fixture identity is available"),
         label: "Event delivery fixture".into(),
         capability: Default::default(),
     };
@@ -1553,6 +1578,7 @@ async fn event_saturation_cancels_pending_and_completed_provider_turns() {
         let repository = repository();
         let data = tempfile::tempdir().unwrap();
         let mut broker = HarnessBroker::initialize_with_clock(
+            forge_provider_fixtures::catalog(),
             InitializeRequest {
                 background: false,
                 provider_launch_by_provider: Default::default(),
@@ -1562,7 +1588,8 @@ async fn event_saturation_cancels_pending_and_completed_provider_turns() {
                 workspace: repository.path().to_string_lossy().into_owned(),
                 client_id: "saturation-test".into(),
                 provider: ProviderLaunch {
-                    kind: forge_providers::registry::nonselectable_id()
+                    kind: forge_provider_fixtures::catalog()
+                        .nonselectable_id()
                         .expect("registry supplies a nonselectable fixture identity"),
                     command: vec!["mock".into()],
                 },
@@ -1613,6 +1640,7 @@ fn burst_broker(
     cancelled: Arc<AtomicBool>,
 ) -> HarnessBroker {
     let mut broker = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
         InitializeRequest {
             background: false,
             provider_launch_by_provider: Default::default(),
@@ -1622,7 +1650,8 @@ fn burst_broker(
             workspace: repository.path().to_string_lossy().into_owned(),
             client_id: "burst-test".into(),
             provider: ProviderLaunch {
-                kind: forge_providers::registry::nonselectable_id()
+                kind: forge_provider_fixtures::catalog()
+                    .nonselectable_id()
                     .expect("registry supplies a nonselectable fixture identity"),
                 command: vec!["mock".into()],
             },
@@ -2048,7 +2077,9 @@ fn cleanup_retry_provider(
     fail_first_cleanup: bool,
 ) -> (Arc<Provider>, Arc<CleanupSignals>) {
     let descriptor = forge_provider_api::ProviderDescriptor {
-        kind: forge_providers::registry::nonselectable_id().expect("fixture identity is available"),
+        kind: forge_provider_fixtures::catalog()
+            .nonselectable_id()
+            .expect("fixture identity is available"),
         label: "Cleanup lifecycle fixture".into(),
         capability: crate::provider::ProviderCapability {
             native_turn_rollback: true,
@@ -2218,7 +2249,8 @@ async fn conversation_rollback_is_unsupported_without_native_rewind() -> Result<
 
 fn failing_provider_fixture(broker: &HarnessBroker, workspace: PathBuf) -> Arc<Provider> {
     let descriptor = crate::provider::ProviderDescriptor {
-        kind: forge_providers::registry::nonselectable_id()
+        kind: forge_provider_fixtures::catalog()
+            .nonselectable_id()
             .expect("registry supplies a nonselectable fixture identity"),
         label: "Normalized failure fixture".into(),
         capability: crate::provider::test_support::fixture_capability(),
@@ -2420,7 +2452,9 @@ fn shared_version(text: &str) -> Option<u64> {
 
 fn plan_fixture_provider(broker: &HarnessBroker, behavior: PlanFixtureBehavior) -> Arc<Provider> {
     let descriptor = forge_provider_api::ProviderDescriptor {
-        kind: forge_providers::registry::nonselectable_id().expect("fixture identity is available"),
+        kind: forge_provider_fixtures::catalog()
+            .nonselectable_id()
+            .expect("fixture identity is available"),
         label: "Plan workflow fixture".into(),
         capability: Default::default(),
     };
@@ -2494,7 +2528,9 @@ fn plan_fixture_provider(broker: &HarnessBroker, behavior: PlanFixtureBehavior) 
 fn nested_write_provider(broker: &HarnessBroker, workspace: &Path) -> Arc<Provider> {
     let workspace = workspace.to_owned();
     let descriptor = forge_provider_api::ProviderDescriptor {
-        kind: forge_providers::registry::nonselectable_id().expect("fixture identity is available"),
+        kind: forge_provider_fixtures::catalog()
+            .nonselectable_id()
+            .expect("fixture identity is available"),
         label: "Nested write fixture".into(),
         capability: Default::default(),
     };
@@ -2798,7 +2834,8 @@ async fn dispatch_pending_task_input(
 
 fn mutable_question_fixture() -> Arc<crate::provider::test_support::EventFixtureProvider> {
     let descriptor = crate::provider::ProviderDescriptor {
-        kind: forge_providers::registry::nonselectable_id()
+        kind: forge_provider_fixtures::catalog()
+            .nonselectable_id()
             .expect("registry supplies a nonselectable fixture identity"),
         label: "Normalized question fixture".into(),
         capability: crate::provider::test_support::fixture_capability(),
@@ -2864,6 +2901,7 @@ fn mutable_question_broker(repository: &Path, data_root: &Path) -> HarnessBroker
     let mut broker = planning_question_broker(repository, data_root, false);
     let native = mutable_question_fixture();
     broker.provider = Arc::new(crate::provider::Provider::new(
+        forge_provider_fixtures::catalog(),
         native.registration(),
         broker.permission_coordinator.clone(),
         broker.trace.clone(),
@@ -2981,29 +3019,32 @@ fn open_indexed_historical_fixture(
     if let Some((address, message_id)) = turn {
         *address = crate::storage::test::allocate_fixture_turn(store, exchange, 1)?;
         let scope = address.scope.clone().into();
-        let start = crate::exchange::fixture::start(exchange, &scope,
-                &ProviderEvent::Turn {
-                    thread_id: address.thread_id.clone(),
-                    turn_id: address.turn_id.clone(),
-                    event: TurnEvent::Started(TurnStarted::new(1)),
-                })?
-            .context("fixture native turn start")?;
+        let start = crate::exchange::fixture::start(
+            exchange,
+            &scope,
+            &ProviderEvent::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                event: TurnEvent::Started(TurnStarted::new(1)),
+            },
+        )?
+        .context("fixture native turn start")?;
         assert!(store.save_native_turn_start(exchange, &start, &[])?);
-        let admitted = crate::exchange::fixture::message(exchange
-            .observe_provider_evidence(
-                &scope,
-                &ProviderEvent::Item {
-                    thread_id: address.thread_id.clone(),
-                    turn_id: address.turn_id.clone(),
-                    item_id: ItemId::new(message_id)?,
-                    event: ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                        text: "Retained transcript text".to_owned().into(),
-                        classification: MessageClassification::Unclassified,
-                    })),
-                },
-                1,
-                Vec::new(),
-            )?).context("fixture native message admission")?;
+        let admitted = crate::exchange::fixture::message(exchange.observe_provider_evidence(
+            &scope,
+            &ProviderEvent::Item {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                item_id: ItemId::new(message_id)?,
+                event: ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
+                    text: "Retained transcript text".to_owned().into(),
+                    classification: MessageClassification::Unclassified,
+                })),
+            },
+            1,
+            Vec::new(),
+        )?)
+        .context("fixture native message admission")?;
         assert!(store.save_addressed_item_admission(exchange, Some(&admitted), None)?);
     }
     Ok(())
@@ -3024,7 +3065,11 @@ fn complete_indexed_fixture_message(
         unreachable!("fixture completion is native");
     };
     let completion = exchange.observe_provider_evidence(scope, event, 1, Vec::new())?;
-    assert!(store.save_addressed_message_lifecycle(exchange, crate::exchange::fixture::message(completion).as_ref())?);
+    assert!(crate::storage::test::save_addressed_message_lifecycle(
+        store,
+        exchange,
+        crate::exchange::fixture::message(completion).as_ref()
+    )?);
     Ok(())
 }
 
@@ -3248,8 +3293,8 @@ async fn historical_read_rows_patch_only_the_original_turn_without_hydration() -
 #[test]
 fn tool_output_stays_resident_until_settlement() -> Result<()> {
     use forge_provider_api::{
-        InspectableArguments, ItemEvent, ItemId, ItemStart,
-        TextUpdate, ToolDescriptor, ToolItemEvent,
+        InspectableArguments, ItemEvent, ItemId, ItemStart, TextUpdate, ToolDescriptor,
+        ToolItemEvent,
     };
 
     let workspace = tempfile::tempdir()?;
@@ -3504,7 +3549,8 @@ fn idle_provider_warning_does_not_hydrate_its_invocation() -> Result<()> {
 #[test]
 fn provider_error_message_preserves_diagnostic_scope_and_fallback() {
     use forge_provider_api::{
-        ProviderFailure, ProviderFailureKind, ProviderOperation, ThreadEvent, TurnEvent, WarningScope,
+        ProviderFailure, ProviderFailureKind, ProviderOperation, ThreadEvent, TurnEvent,
+        WarningScope,
     };
 
     let exchange = completed_interaction("diagnostic-owner", "diagnostic-session", Vec::new());
@@ -3572,7 +3618,7 @@ async fn late_usage_diagnostics_and_completion_update_the_original_exchange() ->
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
     broker.clock = Arc::new(FixedClock(10));
     broker.session.purpose = crate::session::SessionPurpose::InlineDiscussion;
-    broker.trace.configure(crate::trace::LogLevel::Info)?;
+    broker.trace.configure(forge_trace::LogLevel::Info)?;
 
     let mut settled = completed_interaction("usage-owner", &broker.session.id, Vec::new());
     let mut address = crate::turn::test_support::address(&settled, "usage-turn");
@@ -3663,7 +3709,7 @@ async fn late_usage_diagnostics_and_completion_update_the_original_exchange() ->
         .filter(|record| record["event"] == "discussion.model_usage")
         .collect();
     assert_eq!(cache_records.len(), 1, "replayed usage must not log twice");
-    let inspected = crate::trace::inspection_record(cache_records[0]);
+    let inspected = forge_trace::inspection_record(cache_records[0]);
     let payload = &inspected["payload"];
     assert_eq!(payload["exchange_id"], settled.id);
     assert_eq!(payload["turn_id"], address.turn_id.as_str());
@@ -3791,7 +3837,10 @@ async fn historical_tool_lifecycle_keeps_original_owner_without_output() -> Resu
                 2,
                 Vec::new(),
             )?;
-            if !matches!(observed, crate::exchange::ExchangeChange::Tool(crate::exchange::ToolEdit::Append(_))) {
+            if !matches!(
+                observed,
+                crate::exchange::ExchangeChange::Tool(crate::exchange::ToolEdit::Append(_))
+            ) {
                 let lifecycle = crate::exchange::fixture::lifecycle(observed)
                     .context("background tool lifecycle")?;
                 if lifecycle.updates_existing_tool() {
@@ -4155,10 +4204,13 @@ async fn historical_tool_lifecycle_keeps_original_owner_without_output() -> Resu
 async fn auto_compaction_requires_fresh_usage_and_runs_once_per_turn() -> Result<()> {
     let repository = repository();
     let data = tempfile::tempdir()?;
-    let mut broker = HarnessBroker::initialize(serde_json::from_value(json!({
-        "data_root":data.path(),"workspace":repository.path(),"client_id":"automatic-compaction",
-        "provider":{"kind":"mock","command":[]},"model":"mock-model","effort":"low"
-    }))?)?;
+    let mut broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        serde_json::from_value(json!({
+            "data_root":data.path(),"workspace":repository.path(),"client_id":"automatic-compaction",
+            "provider":{"kind":"mock","command":[]},"model":"mock-model","effort":"low"
+        }))?,
+    )?;
     let records = |broker: &HarnessBroker| -> Result<Vec<(String, bool, i64)>> {
         let connection = crate::storage::test::raw_connection(data.path())?;
         let mut statement = connection.prepare(
@@ -4271,7 +4323,8 @@ fn explicit_session_initialization_validates_before_leasing_and_resumes_exact_id
         workspace: workspace.path().to_string_lossy().into_owned(),
         client_id: "source-client".into(),
         provider: ProviderLaunch {
-            kind: forge_providers::registry::nonselectable_id()
+            kind: forge_provider_fixtures::catalog()
+                .nonselectable_id()
                 .expect("registry supplies a nonselectable fixture identity"),
             command: vec!["mock".into()],
         },
@@ -4281,22 +4334,34 @@ fn explicit_session_initialization_validates_before_leasing_and_resumes_exact_id
         new_session_name: Some("source".into()),
         goal_max_turns: 20,
     };
-    let mut source =
-        HarnessBroker::initialize_with_clock(request.clone(), Box::new(FixedClock(100))).unwrap();
+    let mut source = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
+        request.clone(),
+        Box::new(FixedClock(100)),
+    )
+    .unwrap();
     source.release_lease().unwrap();
     request.client_id = "destination-client".into();
     request.new_session_name = Some(String::new());
-    let newest =
-        HarnessBroker::initialize_with_clock(request.clone(), Box::new(FixedClock(110))).unwrap();
+    let newest = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
+        request.clone(),
+        Box::new(FixedClock(110)),
+    )
+    .unwrap();
     assert_ne!(source.session.id, newest.session.id);
     request.new_session_name = None;
     request.session_id = Some(source.session.id.clone());
 
     let mut incompatible = request.clone();
     incompatible.workspace = other_workspace.path().to_string_lossy().into_owned();
-    let failure = HarnessBroker::initialize_with_clock(incompatible, Box::new(FixedClock(120)))
-        .err()
-        .unwrap();
+    let failure = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
+        incompatible,
+        Box::new(FixedClock(120)),
+    )
+    .err()
+    .unwrap();
     assert!(failure.to_string().contains("different workspace"));
     assert!(
         source
@@ -4309,9 +4374,12 @@ fn explicit_session_initialization_validates_before_leasing_and_resumes_exact_id
     );
 
     let mut incompatible = request.clone();
-    let alternative = forge_providers::registry::alternate_id(&request.provider.kind)
+    let alternative = forge_provider_fixtures::catalog()
+        .alternate_id(&request.provider.kind)
         .expect("alternate registered provider");
-    let registration = forge_providers::registry::resolve(&alternative).unwrap();
+    let registration = forge_provider_fixtures::catalog()
+        .resolve(&alternative)
+        .unwrap();
     incompatible.provider = ProviderLaunch {
         kind: alternative,
         command: registration
@@ -4320,8 +4388,12 @@ fn explicit_session_initialization_validates_before_leasing_and_resumes_exact_id
             .map(|part| (*part).to_owned())
             .collect(),
     };
-    let selected =
-        HarnessBroker::initialize_with_clock(incompatible, Box::new(FixedClock(130))).unwrap();
+    let selected = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
+        incompatible,
+        Box::new(FixedClock(130)),
+    )
+    .unwrap();
     assert_eq!(selected.session.provider, source.session.provider);
     assert_eq!(selected.session.id, source.session.id);
     drop(selected);
@@ -4335,7 +4407,12 @@ fn explicit_session_initialization_validates_before_leasing_and_resumes_exact_id
             .is_none()
     );
     request.workspace = format!("{}//./", request.workspace);
-    let resumed = HarnessBroker::initialize_with_clock(request, Box::new(FixedClock(140))).unwrap();
+    let resumed = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
+        request,
+        Box::new(FixedClock(140)),
+    )
+    .unwrap();
     assert_eq!(resumed.session.id, source.session.id);
     assert_eq!(resumed.session.name, "source");
     assert_eq!(resumed.session.approval_mode, ApprovalMode::Ask);
@@ -4355,7 +4432,8 @@ async fn forks_a_live_session_without_taking_its_lease() {
         workspace: repository.path().to_string_lossy().into_owned(),
         client_id: client_id.into(),
         provider: ProviderLaunch {
-            kind: forge_providers::registry::nonselectable_id()
+            kind: forge_provider_fixtures::catalog()
+                .nonselectable_id()
                 .expect("registry supplies a nonselectable fixture identity"),
             command: vec!["mock".into()],
         },
@@ -4368,6 +4446,7 @@ async fn forks_a_live_session_without_taking_its_lease() {
 
     let source_request = initialize("source-client", None);
     let runtime = BrokerRuntime::initialize(
+        forge_provider_fixtures::catalog(),
         &source_request,
         crate::workspace::resolve(repository.path()).unwrap(),
         Arc::new(forge_git::store::RepositoryStore::default()),
@@ -4404,6 +4483,7 @@ async fn forks_a_live_session_without_taking_its_lease() {
     source.save_session().unwrap();
 
     let conflict = match HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
         initialize("fork-client", None),
         Box::new(FixedClock(110)),
     ) {
@@ -4416,6 +4496,7 @@ async fn forks_a_live_session_without_taking_its_lease() {
     assert_eq!(conflict.session_id, source_session_id);
 
     let fork_controller = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
         initialize("fork-client", Some(String::new())),
         Box::new(FixedClock(110)),
     )
@@ -4544,8 +4625,14 @@ async fn assert_indexed_live_session_fork(
     assert!(!inherited.is_empty());
     let source_blocks = blocks(&source.store, &source_id)?;
     assert_eq!(
-        inherited.iter().map(|block| (&block.id, &block.text)).collect::<Vec<_>>(),
-        source_blocks.iter().map(|block| (&block.id, &block.text)).collect::<Vec<_>>()
+        inherited
+            .iter()
+            .map(|block| (&block.id, &block.text))
+            .collect::<Vec<_>>(),
+        source_blocks
+            .iter()
+            .map(|block| (&block.id, &block.text))
+            .collect::<Vec<_>>()
     );
 
     let failed_preparation = prepare(&source_id, None)?;
@@ -4662,6 +4749,7 @@ async fn session_preview_preserves_structured_history() {
     let repository = repository();
     let data = tempfile::tempdir().unwrap();
     let mut broker = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
         InitializeRequest {
             background: false,
             provider_launch_by_provider: Default::default(),
@@ -4671,7 +4759,8 @@ async fn session_preview_preserves_structured_history() {
             workspace: repository.path().to_string_lossy().into_owned(),
             client_id: "preview-client".into(),
             provider: ProviderLaunch {
-                kind: forge_providers::registry::nonselectable_id()
+                kind: forge_provider_fixtures::catalog()
+                    .nonselectable_id()
                     .expect("registry supplies a nonselectable fixture identity"),
                 command: vec!["mock".into()],
             },
@@ -4793,7 +4882,8 @@ async fn session_preview_shows_an_unowned_running_exchange_as_interrupted() {
         workspace: repository.path().to_string_lossy().into_owned(),
         client_id: client.into(),
         provider: ProviderLaunch {
-            kind: forge_providers::registry::nonselectable_id()
+            kind: forge_provider_fixtures::catalog()
+                .nonselectable_id()
                 .expect("registry supplies a nonselectable fixture identity"),
             command: vec!["mock".into()],
         },
@@ -4804,6 +4894,7 @@ async fn session_preview_shows_an_unowned_running_exchange_as_interrupted() {
         goal_max_turns: 20,
     };
     let mut killed = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
         initialize("killed-client"),
         Box::new(AdvancingClock(std::sync::atomic::AtomicI64::new(100))),
     )
@@ -4840,14 +4931,17 @@ async fn session_preview_shows_an_unowned_running_exchange_as_interrupted() {
         let address =
             crate::storage::test::allocate_fixture_turn(&killed.store, &exchange, 50).unwrap();
         let turn_id = address.scope.turn_id.as_str().parse::<i64>().unwrap();
-        let start = crate::exchange::fixture::start(&mut exchange, &address.scope.clone().into(),
-                &ProviderEvent::Turn {
-                    thread_id: address.thread_id,
-                    turn_id: address.turn_id,
-                    event: TurnEvent::Started(TurnStarted::new(60)),
-                })
-            .unwrap()
-            .unwrap();
+        let start = crate::exchange::fixture::start(
+            &mut exchange,
+            &address.scope.clone().into(),
+            &ProviderEvent::Turn {
+                thread_id: address.thread_id,
+                turn_id: address.turn_id,
+                event: TurnEvent::Started(TurnStarted::new(60)),
+            },
+        )
+        .unwrap()
+        .unwrap();
         exchange.metrics.observed_elapsed_ms = 4_000;
         assert!(
             killed
@@ -4865,6 +4959,7 @@ async fn session_preview_shows_an_unowned_running_exchange_as_interrupted() {
     }
     let killed_session = killed.session.id.clone();
     let mut reader = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
         initialize("reader-client"),
         Box::new(AdvancingClock(std::sync::atomic::AtomicI64::new(200))),
     )
@@ -4911,7 +5006,7 @@ async fn session_preview_shows_an_unowned_running_exchange_as_interrupted() {
 fn preference_provider() -> anyhow::Result<crate::provider::test_support::ProviderTestSession> {
     use forge_provider_api::{ProviderFailureKind, ProviderOperation};
     let descriptor = forge_provider_api::ProviderDescriptor {
-        kind: forge_providers::registry::default_id(),
+        kind: forge_provider_fixtures::catalog().default_id(),
         label: "Preference fixture".into(),
         capability: crate::provider::test_support::fixture_capability(),
     };
@@ -4988,6 +5083,7 @@ async fn carries_preferences_into_a_new_session_and_mode_into_a_resume() {
     let repository = repository();
     let data = tempfile::tempdir().unwrap();
     let mut broker = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
         InitializeRequest {
             background: false,
             provider_launch_by_provider: Default::default(),
@@ -5111,6 +5207,7 @@ async fn carries_preferences_into_a_new_session_and_mode_into_a_resume() {
     assert_eq!(session["approval_mode"], "ask");
     drop(broker);
     let mut broker = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
         InitializeRequest {
             background: false,
             provider_launch_by_provider: Default::default(),
@@ -5178,6 +5275,7 @@ async fn carries_preferences_into_a_new_session_and_mode_into_a_resume() {
 
     let resumed_session_id = session["id"].as_str().expect("new session id").to_owned();
     let restarted = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
         InitializeRequest {
             background: false,
             provider_launch_by_provider: Default::default(),
@@ -5241,6 +5339,7 @@ async fn resumes_latest_repository_session_after_broker_restart() {
     let repository = repository();
     let data = tempfile::tempdir().unwrap();
     let mut broker = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
         InitializeRequest {
             background: false,
             provider_launch_by_provider: Default::default(),
@@ -5250,7 +5349,8 @@ async fn resumes_latest_repository_session_after_broker_restart() {
             workspace: repository.path().to_string_lossy().into_owned(),
             client_id: "first-client".into(),
             provider: ProviderLaunch {
-                kind: forge_providers::registry::nonselectable_id()
+                kind: forge_provider_fixtures::catalog()
+                    .nonselectable_id()
                     .expect("registry supplies a nonselectable fixture identity"),
                 command: vec!["mock".into()],
             },
@@ -5283,14 +5383,17 @@ async fn resumes_latest_repository_session_after_broker_restart() {
     let address =
         crate::storage::test::allocate_fixture_turn(&broker.store, &exchange, 100).unwrap();
     let child_assignment = {
-        let start = crate::exchange::fixture::start(&mut exchange, &address.scope.clone().into(),
-                &ProviderEvent::Turn {
-                    thread_id: address.thread_id,
-                    turn_id: address.turn_id,
-                    event: TurnEvent::Started(TurnStarted::new(100)),
-                })
-            .unwrap()
-            .unwrap();
+        let start = crate::exchange::fixture::start(
+            &mut exchange,
+            &address.scope.clone().into(),
+            &ProviderEvent::Turn {
+                thread_id: address.thread_id,
+                turn_id: address.turn_id,
+                event: TurnEvent::Started(TurnStarted::new(100)),
+            },
+        )
+        .unwrap()
+        .unwrap();
         assert!(
             broker
                 .store
@@ -5318,6 +5421,7 @@ async fn resumes_latest_repository_session_after_broker_restart() {
     drop(broker);
 
     let restarted = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
         InitializeRequest {
             background: false,
             provider_launch_by_provider: Default::default(),
@@ -5327,7 +5431,8 @@ async fn resumes_latest_repository_session_after_broker_restart() {
             workspace: repository.path().to_string_lossy().into_owned(),
             client_id: "second-client".into(),
             provider: ProviderLaunch {
-                kind: forge_providers::registry::nonselectable_id()
+                kind: forge_provider_fixtures::catalog()
+                    .nonselectable_id()
                     .expect("registry supplies a nonselectable fixture identity"),
                 command: vec!["mock".into()],
             },
@@ -5399,6 +5504,7 @@ async fn pauses_an_active_goal_after_a_provider_failure() {
     let repository = git_repository();
     let data = tempfile::tempdir().unwrap();
     let mut broker = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
         InitializeRequest {
             background: false,
             provider_launch_by_provider: Default::default(),
@@ -5408,7 +5514,8 @@ async fn pauses_an_active_goal_after_a_provider_failure() {
             workspace: repository.path().to_string_lossy().into_owned(),
             client_id: "failure-test".into(),
             provider: ProviderLaunch {
-                kind: forge_providers::registry::nonselectable_id()
+                kind: forge_provider_fixtures::catalog()
+                    .nonselectable_id()
                     .expect("registry supplies a nonselectable fixture identity"),
                 command: vec!["mock".into()],
             },
@@ -5453,6 +5560,7 @@ async fn non_git_exchanges_save_reported_changes_without_initializing_repository
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let mut broker = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
         InitializeRequest {
             background: false,
             provider_launch_by_provider: Default::default(),
@@ -5462,7 +5570,8 @@ async fn non_git_exchanges_save_reported_changes_without_initializing_repository
             workspace: workspace.path().to_string_lossy().into_owned(),
             client_id: "reported-edits-test".into(),
             provider: ProviderLaunch {
-                kind: forge_providers::registry::nonselectable_id()
+                kind: forge_provider_fixtures::catalog()
+                    .nonselectable_id()
                     .expect("registry supplies a nonselectable fixture identity"),
                 command: vec!["mock".into()],
             },
@@ -5511,6 +5620,7 @@ async fn provider_and_command_changes_use_separate_diff_sources() {
     std::fs::write(repository.path().join(".git/info/exclude"), "target/\n").unwrap();
     let data = tempfile::tempdir().unwrap();
     let mut broker = HarnessBroker::initialize_with_clock(
+        forge_provider_fixtures::catalog(),
         InitializeRequest {
             background: false,
             provider_launch_by_provider: Default::default(),
@@ -5520,7 +5630,8 @@ async fn provider_and_command_changes_use_separate_diff_sources() {
             workspace: repository.path().to_string_lossy().into_owned(),
             client_id: "interaction-diff-test".into(),
             provider: ProviderLaunch {
-                kind: forge_providers::registry::nonselectable_id()
+                kind: forge_provider_fixtures::catalog()
+                    .nonselectable_id()
                     .expect("registry supplies a nonselectable fixture identity"),
                 command: vec!["mock".into()],
             },
@@ -5665,7 +5776,7 @@ async fn reopened_file_change_diff(broker: &HarnessBroker) -> String {
             &request,
             broker.data_root.clone(),
             broker.diff.clone(),
-            forge_diff::syntax::SourceAnalysis::new(broker.diff.analysis_pool()),
+            forge_syntax::syntax::SourceAnalysis::new(broker.diff.analysis_pool()),
             broker.repositories.clone(),
         )
         .await
@@ -5688,10 +5799,13 @@ async fn reopened_file_change_diff(broker: &HarnessBroker) -> String {
 async fn broker_refuses_review_edits_outside_the_task_command_owner() -> Result<()> {
     let repository = repository();
     let data = tempfile::tempdir()?;
-    let mut broker = HarnessBroker::initialize(serde_json::from_value(json!({
-        "data_root":data.path(),"workspace":repository.path(),"client_id":"review-edit-owner",
-        "provider":{"kind":"mock","command":[]},"model":"mock-model","effort":"low"
-    }))?)?;
+    let mut broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        serde_json::from_value(json!({
+            "data_root":data.path(),"workspace":repository.path(),"client_id":"review-edit-owner",
+            "provider":{"kind":"mock","command":[]},"model":"mock-model","effort":"low"
+        }))?,
+    )?;
     for (id, method) in [
         (1, "session.active.plan.entity.rename"),
         (2, "session.active.plan.test.delete"),

@@ -1,12 +1,10 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use forge_diff::{
-    cache::{AnalysisKey, AnalysisStore},
-    engine::reservation_bytes,
-    raw::{compute_counts, compute_hunks},
-    source::{Representation, SourcePair, SourceVersion},
-};
+use forge_diff::cache::{AnalysisKey, AnalysisStore};
+use forge_diff::engine::reservation_bytes;
+use forge_diff::raw::{compute_counts, compute_hunks};
+use forge_syntax::source::{Representation, SourcePair, SourceVersion};
 
 use super::count_cache::{
     CountEntry, CountInput, CountStamp, LineStatsCache, MAX_COUNT_BYTES, MAX_COUNT_ENTRIES,

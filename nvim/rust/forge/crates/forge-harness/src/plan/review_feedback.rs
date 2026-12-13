@@ -11,30 +11,16 @@ struct FeedbackFile {
     comment: BTreeMap<usize, BTreeSet<(bool, u32)>>,
 }
 
-impl super::ReviewDiffExcerpt {
-    /// Format captured comparison evidence without mixing in the reviewer's message.
-    pub(super) fn evidence(&self) -> String {
-        let mut text = format!("Selection: {}\n{}", self.caption, self.excerpt.join("\n"));
-        if let Some(quote) = &self.quote {
-            text.push_str(&format!("\nSelected discussion text:\n{quote}"));
-        }
-        text
-    }
-
-    /// Keep the original comparison beside revision feedback even if its anchor disappears.
-    pub(super) fn feedback(&self, body: &str) -> String {
-        format!("{}\n\nReviewer comment:\n{body}", self.evidence())
-    }
-}
-
 /// Prepare one feedback body under the planner's workspace and selected skill definitions.
 pub(crate) fn prepare_body(
+    providers: forge_provider_api::registry::ProviderCatalog,
     data_root: &std::path::Path,
     session: &crate::session::HarnessSession,
     body: &str,
     attachments: Vec<crate::attachment::AttachmentSelection>,
 ) -> Result<String> {
     let mut text = crate::skill::expand_text_prompt(
+        providers,
         data_root,
         &session.workspace,
         &session.id,
@@ -56,6 +42,7 @@ pub(crate) fn prepare_body(
 
 /// Resolve each planner draft before adding thread context or selected source excerpts.
 pub(crate) fn prepare_annotations(
+    providers: forge_provider_api::registry::ProviderCatalog,
     data_root: &std::path::Path,
     session: &crate::session::HarnessSession,
     rendered: &super::RenderedPlan,
@@ -63,6 +50,7 @@ pub(crate) fn prepare_annotations(
 ) -> Result<Vec<PlanAnnotation>> {
     for annotation in &mut annotations {
         annotation.body = prepare_body(
+            providers,
             data_root,
             session,
             &annotation.body,

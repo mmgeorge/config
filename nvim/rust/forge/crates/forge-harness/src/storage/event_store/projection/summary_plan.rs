@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::storage::{database::HistoryConnection, objects::ObjectStore};
+use crate::storage::database::HistoryConnection;
 
 use super::super::{artifact::record::ArtifactId, notice};
 use super::display;
@@ -63,10 +63,14 @@ impl IndexedPlanPatch {
     }
 
     /// Read the selected patch from its saved artifact.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "read a saved plan artifact outside the live session"
+    )]
     pub(crate) fn load(&self, history_root: &Path) -> Result<String> {
         let connection = HistoryConnection::read_only(history_root)?;
         let snapshot = connection.unchecked_transaction()?;
-        let objects = ObjectStore::open(history_root)?;
+        let objects = crate::storage::objects::open(history_root)?;
         let notice = display::visible_notice(&snapshot, &self.viewing_session_id, self.notice_id)?
             .context("saved Plan notice is outside the visible transcript")?;
         ensure!(

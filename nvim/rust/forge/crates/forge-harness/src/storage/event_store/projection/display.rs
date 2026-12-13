@@ -10,19 +10,26 @@ use anyhow::{Context, Result, ensure};
 use forge_buffer::identity::{BlockId, FoldId};
 use forge_buffer::node::{NodeDisplay, NodeKind, NodeLifecycle, NodeState};
 use forge_buffer::width::WidthProfile;
-use forge_provider_api::{ServiceTier, usage::TokenUsage};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use forge_harness_storage::projection::exchange::{self as records, Opening, SavedAgentResult};
+pub(in crate::storage::event_store) use forge_harness_storage::projection::open::SavedResponse;
+use forge_provider_api::usage::TokenUsage;
+use forge_transcript::agent::{AgentModel, AgentResult};
+pub(super) use records::saved_agents;
+use rusqlite::Connection;
 
 use crate::buffer::identity::DisplayRegistry;
 use crate::buffer::projection::{
-    self, HeadingDisplay, ProjectedEntry, ProjectionSource, SettledCheckHeading, HeadingMeasurements,
-    ToolTally, TranscriptAction, retained_row_action,
-    retained_saved_question_action, settled_exchange_heading,
+    self, ProjectedEntry, ProjectionSource, TranscriptAction, retained_row_action,
+    retained_saved_question_action,
 };
-use crate::buffer::transcript::TranscriptRenderer;
-use crate::exchange::{ExchangeState, TaskStart};
+use crate::exchange::ExchangeState;
 use crate::storage::objects::ObjectStore;
-use crate::task::TaskKind;
+use forge_harness_storage::projection::{self as persisted, InheritedRow, TextPrefixBatch};
+use forge_transcript::checks::SettledCheckHeading;
+use forge_transcript::heading::{
+    HeadingDisplay, HeadingMeasurements, ToolTally, settled_exchange_heading,
+};
+use forge_transcript::transcript::TranscriptRenderer;
 
 use super::super::{
     activity::{self, Activity, DisplayKind, DisplayOrder},
@@ -34,7 +41,6 @@ use super::super::{
     fork_lineage,
     notice::{self, Notice, NoticeKind, PlanNotice, StatusNotice},
     question::display::{self as saved_question, SavedQuestion, SavedQuestionDetails},
-    state_code::{OpeningKind, StateCode},
 };
 use super::{
     Body, DocumentBodyPage, DocumentTextBody, DocumentTextRole, deferred_block,
@@ -48,30 +54,10 @@ mod question_render;
 
 pub(super) use open::unfinished_preview;
 
-const OPENING_COLUMNS: &str = "
-    owner.session_id, owner.opened_at_ms, owner.opening_kind, owner.opening_input_id,
-           owner.opening_task_kind, owner.opening_task_title, owner.opening_stream_id,
-           owner.state, owner.close_diagnostic, question.question_set_id,
-           CASE WHEN question.id IS NOT NULL THEN (
-               SELECT count(DISTINCT answer.question_id)
-               FROM question_message AS answer
-               WHERE answer.exchange_id = owner.id AND answer.kind = 2
-           ) END AS answered_count,
-           EXISTS(SELECT 1 FROM exchange AS child
-                  WHERE child.assigning_exchange_id = owner.id
-                    AND child.history_disposition = 0 AND child.retracted_at_ms IS NULL
-                    AND child.state IN (3, 4, 5, 6)) AS has_agents";
-const VISIBLE_OPENINGS: &str = "
-    LEFT JOIN question ON question.id = owner.opening_question_id
-    WHERE owner.session_id = ?1 AND owner.history_disposition = 0
-      AND owner.retracted_at_ms IS NULL";
-
 struct TextRange<'stream> {
     stream_id: &'stream str,
     byte_end: u64,
 }
-
-type TextPrefixBatch<'source> = HashMap<(&'source str, u64), Arc<[u8]>>;
 
 #[derive(Clone, Copy)]
 enum TextRead<'source> {
@@ -105,14 +91,6 @@ impl TextRead<'_> {
             access_label: None,
         })
     }
-}
-
-#[derive(Debug)]
-enum Opening {
-    Prompt { input_id: Option<String> },
-    AnsweredQuestions { set_id: String, count: u64 },
-    TaskStarted(TaskStart),
-    TaskContinuation { reason: String },
 }
 
 /// Width-independent display facts for one local exchange.
@@ -152,34 +130,6 @@ pub(in crate::storage::event_store) struct OpenExchangeSummary {
     pub(in crate::storage::event_store) thinking_has_detail: bool,
     /// Display measurements through the selected turn.
     pub(in crate::storage::event_store) measurements: HeadingMeasurements,
-}
-
-/// Pin a visible response in a partial exchange at a turn boundary.
-#[derive(Debug)]
-pub(in crate::storage::event_store) struct SavedResponse {
-    pub(in crate::storage::event_store) stream_id: String,
-    pub(in crate::storage::event_store) text_end_byte: u64,
-    pub(in crate::storage::event_store) at_ms: i64,
-}
-
-#[derive(Debug, serde::Serialize)]
-pub(super) struct SavedAgentResult {
-    exchange_id: i64,
-    session_id: String,
-    name: String,
-    profile: String,
-    model_id: String,
-    service_tier: ServiceTier,
-    state: ExchangeState,
-    elapsed_ms: Option<u64>,
-    provider_changed_file_count: Option<u64>,
-    tool_count: u64,
-    tool_success_count: u64,
-    tool_denial_count: u64,
-    tool_duration_ms: Option<u64>,
-    usage: TokenUsage,
-    output_tokens: Option<u64>,
-    estimated_model_active_ms: u64,
 }
 
 #[derive(Default)]
@@ -228,6 +178,24 @@ enum ThoughtRowKind {
 }
 
 impl SavedExchange {
+    fn closed_record(record: records::ClosedExchange) -> Self {
+        Self::from_opening(record.opening, DisplaySummary::Closed(record.summary))
+    }
+
+    fn from_opening(record: records::OpeningRecord, summary: DisplaySummary) -> Self {
+        Self {
+            session_id: record.session_id,
+            opened_at_ms: record.opened_at_ms,
+            opening: record.opening,
+            opening_stream_id: record.opening_stream_id,
+            has_agents: record.has_agents,
+            failure: record.failure,
+            summary,
+            notices: Vec::new(),
+            questions: Vec::new(),
+        }
+    }
+
     fn display_order(&self) -> DisplayOrder {
         DisplayOrder(self.opened_at_ms, DisplayKind::Exchange, self.id())
     }
@@ -304,31 +272,21 @@ pub(in crate::storage::event_store) fn capture_open_exchange(
     exchange_id: i64,
     summary: OpenExchangeSummary,
 ) -> Result<Option<SavedExchange>> {
-    let sql = format!(
-        "SELECT {OPENING_COLUMNS} FROM exchange AS owner {VISIBLE_OPENINGS}
-         AND owner.id = ?2 AND owner.closed_at_ms IS NULL"
-    );
-    let mut statement = connection.prepare_cached(&sql)?;
-    let mut rows = statement.query(params![session_id, exchange_id])?;
-    let Some(row) = rows.next()? else {
+    let Some(opening) = records::visible_opening(
+        connection,
+        session_id,
+        exchange_id,
+        summary.exchange_id,
+        summary.state,
+    )?
+    else {
         return Ok(None);
     };
-    let StateCode(state): StateCode<ExchangeState> = row.get("state")?;
-    ensure!(
-        summary.exchange_id == exchange_id && summary.state == state,
-        "open exchange summary differs from its owning row"
-    );
-    Ok(Some(SavedExchange {
-        session_id: session_id.to_owned(),
-        opened_at_ms: row.get("opened_at_ms")?,
-        opening: read_opening(row)?,
-        opening_stream_id: row.get("opening_stream_id")?,
-        has_agents: row.get("has_agents")?,
-        failure: None,
-        summary: DisplaySummary::Open(Box::new(summary)),
-        notices: notice::current_for_exchanges(connection, &[exchange_id])?,
-        questions: saved_question::list(connection, &[exchange_id])?,
-    }))
+    let mut exchange =
+        SavedExchange::from_opening(opening, DisplaySummary::Open(Box::new(summary)));
+    exchange.notices = notice::current_for_exchanges(connection, &[exchange_id])?;
+    exchange.questions = saved_question::list(connection, &[exchange_id])?;
+    Ok(Some(exchange))
 }
 
 /// Project all exchanges selected by the session and its fork lineage.
@@ -341,27 +299,10 @@ pub(super) fn collapsed_exchanges(
     width: &WidthProfile,
     heading_display: HeadingDisplay,
 ) -> Result<Vec<(DisplayOrder, ProjectedEntry)>> {
-    let sql = format!(
-        "WITH visible(id) AS (
-             SELECT id FROM exchange
-             WHERE session_id = ?1 AND history_disposition = 0 AND retracted_at_ms IS NULL
-             UNION ALL
-             SELECT value FROM json_each(?2)
-         )
-         SELECT {OPENING_COLUMNS}, saved.*, owner.state AS exchange_outcome,
-                owner.baseline_checkpoint_id AS file_checkpoint_before_id,
-                owner.closing_checkpoint_id AS file_checkpoint_after_id
-         FROM visible JOIN exchange AS owner ON owner.id = visible.id
-         JOIN exchange_summary AS saved ON saved.exchange_id = owner.id
-         LEFT JOIN question ON question.id = owner.opening_question_id"
-    );
-    let inherited_json = serde_json::to_string(inherited_ids)?;
-    let mut statement = connection.prepare_cached(&sql)?;
-    let mut rows = statement.query(params![session_id, inherited_json])?;
-    let mut exchanges = Vec::new();
-    while let Some(row) = rows.next()? {
-        exchanges.push(read_exchange(row)?);
-    }
+    let mut exchanges = records::collapsed_exchanges(connection, session_id, inherited_ids)?
+        .into_iter()
+        .map(SavedExchange::closed_record)
+        .collect::<Vec<_>>();
     let flagged = exchanges
         .iter()
         .filter_map(|exchange| {
@@ -423,48 +364,7 @@ fn read_text_prefixes<'source>(
             }
         }
     }
-    if ranges.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let page_bytes = crate::buffer::sections::PAGE_BYTES;
-    let mut prefixes = vec![Vec::new(); ranges.len()];
-    let mut statement = connection.prepare_cached(
-        "WITH requested AS (
-             SELECT CAST(key AS INTEGER) AS request_id,
-                    json_extract(value, '$[0]') AS body_id,
-                    json_extract(value, '$[1]') AS byte_end,
-                    json_extract(value, '$[2]') AS is_opening
-             FROM json_each(?1)
-         )
-         SELECT request_id,
-                substr(CAST(coalesce(opening.opening_text, response.body) AS BLOB),
-                    1, min(byte_end, ?2)),
-                length(CAST(coalesce(opening.opening_text, response.body) AS BLOB))
-         FROM requested
-         LEFT JOIN exchange AS opening ON requested.is_opening
-             AND opening.opening_stream_id = requested.body_id AND opening.opening_text IS NOT NULL
-         LEFT JOIN exchange_text AS response ON NOT requested.is_opening
-             AND response.stream_id = requested.body_id AND response.body IS NOT NULL",
-    )?;
-    let mut rows = statement.query(params![serde_json::to_string(&ranges)?, page_bytes])?;
-    while let Some(row) = rows.next()? {
-        let request: usize = row.get(0)?;
-        let extent = row.get::<_, Option<u64>>(2)?.unwrap_or_default();
-        let (body_id, end, _) = ranges[request];
-        ensure!(end <= extent, "saved body {body_id} is incomplete");
-        prefixes[request] = row.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default();
-    }
-    for ((stream, end, _), prefix) in ranges.iter().zip(&prefixes) {
-        ensure!(
-            prefix.len() == usize::try_from(*end)?.min(page_bytes),
-            "saved text prefix for {stream} is incomplete"
-        );
-    }
-    Ok(ranges
-        .into_iter()
-        .map(|(body_id, end, _)| (body_id, end))
-        .zip(prefixes.into_iter().map(Arc::from))
-        .collect())
+    persisted::text_prefixes(connection, ranges, crate::buffer::sections::PAGE_BYTES)
 }
 
 /// Project one visible exchange from the same saved fields as the history list.
@@ -476,7 +376,8 @@ pub(super) fn collapsed_exchange(
     heading_display: HeadingDisplay,
 ) -> Result<Option<ProjectedEntry>> {
     let inherited_ids = fork_lineage::inherited_exchange_ids(connection, session_id)?;
-    let Some(exchange) = saved_exchange(connection, session_id, exchange_id, &inherited_ids)? else {
+    let Some(exchange) = saved_exchange(connection, session_id, exchange_id, &inherited_ids)?
+    else {
         return Ok(None);
     };
     let mut entry = render_exchange_with_sections(
@@ -488,12 +389,7 @@ pub(super) fn collapsed_exchange(
         TextRead::Preview,
         session_id,
     )?;
-    if has_preceding_entry(
-        connection,
-        session_id,
-        &inherited_ids,
-        &exchange,
-    )? {
+    if has_preceding_entry(connection, session_id, &inherited_ids, &exchange)? {
         super::prepend_exchange_separator(width, &mut entry)?;
     }
     Ok(Some(entry))
@@ -506,35 +402,11 @@ pub(in crate::storage::event_store) fn saved_exchange(
     exchange_id: i64,
     inherited_ids: &[i64],
 ) -> Result<Option<SavedExchange>> {
-    let inherited = inherited_ids.contains(&exchange_id);
-    let sql = if inherited {
-        format!(
-            "SELECT {OPENING_COLUMNS}, saved.*, owner.state AS exchange_outcome,
-                    owner.baseline_checkpoint_id AS file_checkpoint_before_id,
-                    owner.closing_checkpoint_id AS file_checkpoint_after_id FROM exchange AS owner
-             JOIN exchange_summary AS saved ON saved.exchange_id = owner.id
-             LEFT JOIN question ON question.id = owner.opening_question_id
-             WHERE owner.id = ?1"
-        )
-    } else {
-        format!(
-            "SELECT {OPENING_COLUMNS}, saved.*, owner.state AS exchange_outcome,
-                    owner.baseline_checkpoint_id AS file_checkpoint_before_id,
-                    owner.closing_checkpoint_id AS file_checkpoint_after_id FROM exchange AS owner
-             JOIN exchange_summary AS saved ON saved.exchange_id = owner.id
-             {VISIBLE_OPENINGS} AND owner.id = ?2"
-        )
-    };
-    let mut statement = connection.prepare_cached(&sql)?;
-    let mut rows = if inherited {
-        statement.query([exchange_id])?
-    } else {
-        statement.query(params![session_id, exchange_id])?
-    };
-    let Some(row) = rows.next()? else {
+    let Some(record) = records::saved_exchange(connection, session_id, exchange_id, inherited_ids)?
+    else {
         return Ok(None);
     };
-    let mut exchange = read_exchange(row)?;
+    let mut exchange = SavedExchange::closed_record(record);
     if exchange
         .closed()
         .is_some_and(|summary| summary.timeline_has_notices)
@@ -613,24 +485,12 @@ pub(super) fn has_preceding_entry(
     inherited_ids: &[i64],
     exchange: &SavedExchange,
 ) -> Result<bool> {
-    let opening = exchange.display_order();
-    Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM exchange
-                       WHERE session_id = ?1 AND (opened_at_ms, id) < (?2, ?3)
-                         AND history_disposition = 0 AND retracted_at_ms IS NULL)
-             OR EXISTS(SELECT 1 FROM exchange
-                       WHERE id IN (SELECT value FROM json_each(?4))
-                         AND (opened_at_ms, id) < (?2, ?3))
-             OR EXISTS(SELECT 1 FROM notice
-                       WHERE session_id = ?1 AND exchange_id IS NULL
-                         AND display_at_ms < ?2 AND kind NOT IN (0, 1, 2, 18, 19, 20)
-                         AND retired_at_ms IS NULL)
-             OR EXISTS(SELECT 1 FROM compaction
-                       WHERE session_id = ?1 AND exchange_id IS NULL
-                         AND display_at_ms < ?2 AND visible = 1 AND state IN (1, 2, 3))",
-        params![session_id, opening.0, opening.2, serde_json::to_string(inherited_ids)?],
-        |row| row.get(0),
-    )?)
+    persisted::has_preceding_entry(
+        connection,
+        session_id,
+        inherited_ids,
+        exchange.display_order(),
+    )
 }
 
 /// Render selected saved folds from the exchange's own rows.
@@ -669,11 +529,12 @@ pub(super) fn expanded_saved_exchange(
     };
     // A nested address needs the shape of Thought before it can load its own data.
     // Only opening Thought itself displays the prefixes of its authored rows.
-    let thought_text = if detail_scope.is_some_and(|block| block.0 != format!("{exchange_id}:summary")) {
-        TextRead::AddressOnly
-    } else {
-        TextRead::Preview
-    };
+    let thought_text =
+        if detail_scope.is_some_and(|block| block.0 != format!("{exchange_id}:summary")) {
+            TextRead::AddressOnly
+        } else {
+            TextRead::Preview
+        };
     let sections =
         render_expanded_sections(&reader, &view, &exchange, folds, live_checks, thought_text)?;
     let mut entry = render_exchange_with_sections(
@@ -682,7 +543,11 @@ pub(super) fn expanded_saved_exchange(
         &exchange,
         heading_display,
         sections,
-        if detail_scope.is_some() { TextRead::AddressOnly } else { TextRead::Preview },
+        if detail_scope.is_some() {
+            TextRead::AddressOnly
+        } else {
+            TextRead::Preview
+        },
         session_id,
     )?;
     if has_preceding_entry(connection, session_id, &inherited_ids, &exchange)? {
@@ -739,12 +604,7 @@ fn render_expanded_sections(
     }
     if exchange.has_agents && folds.contains(&FoldId(format!("{key}:agents"))) {
         let agents = saved_agents(connection, exchange_id)?;
-        sections.agents = Some(render_agent_results(
-            width,
-            &key,
-            &agents,
-            heading_display,
-        )?);
+        sections.agents = Some(render_agent_results(width, &key, &agents, heading_display)?);
     }
     let questions = render_question_groups(connection, width, exchange, folds)?;
     if folds.contains(&FoldId(format!("{key}:exchange"))) && exchange.has_thought() {
@@ -768,7 +628,13 @@ fn render_expanded_sections(
         let mut entries = Vec::new();
         for row in &rows {
             let projected = activity_render::render(
-                connection, root, &exchange.session_id, &key, width, row, thought_text,
+                connection,
+                root,
+                &exchange.session_id,
+                &key,
+                width,
+                row,
+                thought_text,
             )?;
             let kind = if matches!(row.activity, Activity::Tool(_)) {
                 ThoughtRowKind::Tool
@@ -1008,10 +874,10 @@ pub(super) fn body_page(
     {
         let mut notice = visible_notice(connection, session_id, notice_id)?;
         if notice.is_none()
-            && let Some(exchange_id) = inherited_row_exchange(
+            && let Some(exchange_id) = persisted::inherited_row_exchange(
                 connection,
                 session_id,
-                "SELECT exchange_id FROM notice WHERE id = ?1",
+                InheritedRow::Notice,
                 notice_id,
             )?
         {
@@ -1063,10 +929,10 @@ pub(super) fn body_page(
         let mut compaction =
             activity::visible_local_compaction_by_id(connection, session_id, compaction_id)?;
         if compaction.is_none()
-            && let Some(exchange_id) = inherited_row_exchange(
+            && let Some(exchange_id) = persisted::inherited_row_exchange(
                 connection,
                 session_id,
-                "SELECT exchange_id FROM compaction WHERE id = ?1",
+                InheritedRow::Compaction,
                 compaction_id,
             )?
         {
@@ -1120,16 +986,7 @@ pub(in crate::storage::event_store) fn saved_question_set(
     exchange_id: i64,
     set_id: &str,
 ) -> Result<Vec<(SavedQuestion, SavedQuestionDetails)>> {
-    let local = connection
-        .query_row(
-            "SELECT target.question_set_id FROM exchange AS owner
-         LEFT JOIN question AS target ON target.id = owner.opening_question_id
-         WHERE owner.id = ?1 AND owner.session_id = ?2
-           AND owner.history_disposition = 0 AND owner.retracted_at_ms IS NULL",
-            params![exchange_id, viewing_session],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()?;
+    let local = persisted::opening_question(connection, viewing_session, exchange_id)?;
     if let Some(opening_set) = local {
         let answer_opening = (opening_set.as_deref() == Some(set_id)).then_some(exchange_id);
         return saved_question::list(connection, &[exchange_id])?
@@ -1298,54 +1155,6 @@ fn exchange_notices(connection: &Connection, flagged: &[i64]) -> Result<HashMap<
     Ok(by_exchange)
 }
 
-fn read_exchange(row: &Row<'_>) -> Result<SavedExchange> {
-    let summary = CompletedExchangeSummary::read(row)?;
-    let StateCode(state): StateCode<ExchangeState> = row.get("state")?;
-    ensure!(
-        state == summary.exchange_outcome.state(),
-        "exchange {} and its saved outcome disagree",
-        summary.exchange_id
-    );
-    Ok(SavedExchange {
-        session_id: row.get("session_id")?,
-        opened_at_ms: row.get("opened_at_ms")?,
-        opening: read_opening(row)?,
-        opening_stream_id: row.get("opening_stream_id")?,
-        has_agents: row.get("has_agents")?,
-        failure: if state == ExchangeState::Failed {
-            row.get("close_diagnostic")?
-        } else {
-            None
-        },
-        summary: DisplaySummary::Closed(Box::new(summary)),
-        notices: Vec::new(),
-        questions: Vec::new(),
-    })
-}
-
-fn read_opening(row: &Row<'_>) -> Result<Opening> {
-    let StateCode(opening): StateCode<OpeningKind> = row.get("opening_kind")?;
-    Ok(match opening {
-        OpeningKind::User => match row.get::<_, Option<String>>("question_set_id")? {
-            Some(set_id) => Opening::AnsweredQuestions {
-                set_id,
-                count: u64::try_from(row.get::<_, i64>("answered_count")?)?,
-            },
-            None => Opening::Prompt {
-                input_id: row.get("opening_input_id")?,
-            },
-        },
-        OpeningKind::Delegated => Opening::Prompt { input_id: None },
-        OpeningKind::TaskStarted => Opening::TaskStarted(TaskStart {
-            kind: row.get::<_, StateCode<TaskKind>>("opening_task_kind")?.0,
-            title: row.get("opening_task_title")?,
-        }),
-        OpeningKind::TaskContinuation => Opening::TaskContinuation {
-            reason: row.get("opening_task_title")?,
-        },
-    })
-}
-
 fn text_range(stream_id: Option<&str>, byte_end: Option<u64>) -> Result<Option<TextRange<'_>>> {
     match (stream_id, byte_end) {
         (Some(stream_id), Some(byte_end)) => Ok(Some(TextRange {
@@ -1406,7 +1215,8 @@ fn render_exchange_with_sections(
         );
     }
     if let Some(diagnostic) = &exchange.failure {
-        let mut block = renderer.literal(BlockId(format!("{id}:results:failure")), diagnostic, 2)?;
+        let mut block =
+            renderer.literal(BlockId(format!("{id}:results:failure")), diagnostic, 2)?;
         block.metadata.transcript_exchange = Some(id.clone());
         entry.retain_rows([ProjectedEntry::retained_block(block, width, false)?]);
     }
@@ -1497,35 +1307,15 @@ fn retain_inherited_navigation(entry: &mut ProjectedEntry) {
     }
 }
 
-fn inherited_row_exchange(
-    connection: &Connection,
-    session_id: &str,
-    owner_query: &str,
-    row_id: i64,
-) -> Result<Option<i64>> {
-    let owner = connection
-        .prepare_cached(owner_query)?
-        .query_row([row_id], |row| row.get::<_, Option<i64>>(0))
-        .optional()?
-        .flatten();
-    let Some(exchange_id) = owner else {
-        return Ok(None);
-    };
-    let inherited_ids = fork_lineage::inherited_exchange_ids(connection, session_id)?;
-    Ok(inherited_ids.contains(&exchange_id).then_some(exchange_id))
-}
-
 /// Find a notice inside an exchange whose visibility the caller already validated.
 pub(super) fn exchange_notice(
     connection: &Connection,
     exchange_id: i64,
     notice_id: i64,
 ) -> Result<Option<Notice>> {
-    Ok(
-        notice::current_for_exchanges(connection, &[exchange_id])?
-            .into_iter()
-            .find(|notice| notice.id == notice_id),
-    )
+    Ok(notice::current_for_exchanges(connection, &[exchange_id])?
+        .into_iter()
+        .find(|notice| notice.id == notice_id))
 }
 
 /// Find a settled compaction inside an exchange whose visibility the caller already validated.
@@ -1659,54 +1449,6 @@ fn render_sections(
     Ok(rows)
 }
 
-pub(super) fn saved_agents(connection: &Connection, exchange_id: i64) -> Result<Vec<SavedAgentResult>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT child.id, child.session_id, child.state, session.name, subagent.profile,
-                subagent.model_id, subagent.service_tier, saved.exchange_elapsed_ms,
-                saved.file_provider_changed_count, saved.tool_count, saved.tool_success_count,
-                saved.tool_denial_count, saved.tool_duration_ms, saved.token_input_count,
-                saved.token_cached_input_count, saved.response_token_output_count,
-                saved.token_output_count, saved.estimated_model_active_ms
-         FROM exchange AS child JOIN session ON session.id = child.session_id
-         JOIN subagent ON subagent.session_id = child.session_id
-         LEFT JOIN exchange_summary AS saved ON saved.exchange_id = child.id
-         WHERE child.assigning_exchange_id = ?1 AND child.history_disposition = 0
-           AND child.retracted_at_ms IS NULL
-         ORDER BY child.opened_at_ms, child.id",
-    )?;
-    Ok(statement
-        .query_map([exchange_id], |row| {
-            Ok(SavedAgentResult {
-                exchange_id: row.get("id")?,
-                session_id: row.get("session_id")?,
-                name: row.get("name")?,
-                profile: row.get("profile")?,
-                model_id: row.get("model_id")?,
-                service_tier: row.get::<_, StateCode<ServiceTier>>("service_tier")?.0,
-                state: row.get::<_, StateCode<ExchangeState>>("state")?.0,
-                elapsed_ms: row.get("exchange_elapsed_ms")?,
-                provider_changed_file_count: row.get("file_provider_changed_count")?,
-                tool_count: row.get::<_, Option<u64>>("tool_count")?.unwrap_or_default(),
-                tool_success_count: row
-                    .get::<_, Option<u64>>("tool_success_count")?
-                    .unwrap_or_default(),
-                tool_denial_count: row
-                    .get::<_, Option<u64>>("tool_denial_count")?
-                    .unwrap_or_default(),
-                tool_duration_ms: row.get("tool_duration_ms")?,
-                usage: TokenUsage {
-                    input: row.get("token_input_count")?,
-                    cached_input: row.get("token_cached_input_count")?,
-                    output: row.get("token_output_count")?,
-                    reasoning: None,
-                },
-                output_tokens: row.get("response_token_output_count")?,
-                estimated_model_active_ms: row.get::<_, Option<u64>>("estimated_model_active_ms")?.unwrap_or_default(),
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
 fn render_agent_results(
     width: &WidthProfile,
     exchange_id: &str,
@@ -1730,19 +1472,21 @@ fn render_agent_results(
             context_before: None,
             context_after: None,
         };
-        let mut prefix = projection::agent_result_prefix(agent.state, measurements.elapsed_ms);
-        let name = if agent.name.is_empty() { &agent.profile } else { &agent.name };
-        prefix.push_str(&format!(" · {name} · {}", agent.model_id));
-        match agent.service_tier {
-            ServiceTier::Standard => {}
-            ServiceTier::Fast => prefix.push_str(" · Fast"),
-            ServiceTier::Ultrafast => prefix.push_str(" · Ultrafast"),
+        let label = AgentResult {
+            state: agent.state,
+            name: if agent.name.is_empty() {
+                &agent.profile
+            } else {
+                &agent.name
+            },
+            model: Some(AgentModel::Saved {
+                model: &agent.model_id,
+                tier: agent.service_tier,
+            }),
+            changed_files: agent.provider_changed_file_count,
+            error: None,
         }
-        let files = agent.provider_changed_file_count.map_or(
-            projection::HeadingFiles::None,
-            |changed| projection::HeadingFiles::Agent { changed },
-        );
-        let label = projection::compose_heading(prefix, &measurements, files, heading_display, None).text;
+        .label(&measurements, heading_display);
         let id = BlockId(format!("{exchange_id}:agents:{}", agent.exchange_id));
         let mut block = renderer.literal(id, &label, 2)?;
         block.metadata.transcript_exchange = Some(exchange_id.to_owned());
@@ -1848,7 +1592,9 @@ pub(in crate::storage::event_store) fn render_notice(
                 *artifact_id,
             ),
         }),
-        NoticeKind::ImplementationReport(_) => exchange_id.map(crate::plan::implementation_report::review_action),
+        NoticeKind::ImplementationReport(_) => {
+            exchange_id.map(crate::plan::implementation_report::review_action)
+        }
         NoticeKind::Status(_) => None,
     };
     if let Some(action) = action {

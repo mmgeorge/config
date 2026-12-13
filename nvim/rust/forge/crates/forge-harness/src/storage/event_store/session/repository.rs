@@ -1,5 +1,7 @@
+use crate::storage::event_store::session::SessionProjection as _;
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use forge_harness_storage::session::metadata;
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{
     exchange::rollback::ForkCheckpoints,
@@ -66,15 +68,17 @@ impl SqliteStore {
         self.read_snapshot(|| {
             let counts = super::super::plan::record::counts(&self.connection)?;
             let mut sessions = session::list(&self.connection, workspace.as_deref())?;
-            sessions.retain(|row| matches!(&row.parent,
-                SessionParent::Conversation | SessionParent::Fork(_) | SessionParent::Aside(_)
-                    | SessionParent::InlineDiscussion(_)));
+            sessions.retain(|row| {
+                matches!(
+                    &row.parent,
+                    SessionParent::Conversation
+                        | SessionParent::Fork(_)
+                        | SessionParent::Aside(_)
+                        | SessionParent::InlineDiscussion(_)
+                )
+            });
             sessions.sort_by_key(|row| std::cmp::Reverse(row.created_at_ms));
-            let mut conversation_query = self.connection.prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM exchange
-                               WHERE session_id = ?1 AND history_disposition = 0 AND retracted_at_ms IS NULL),
-                  (SELECT max(closed_at_ms) FROM exchange WHERE session_id = ?1)",
-            )?;
+            let mut conversation_query = metadata::ConversationActivity::prepare(&self.connection)?;
             sessions
                 .into_iter()
                 .filter_map(|row| {
@@ -96,7 +100,7 @@ impl SqliteStore {
                         .get(&row.id)
                         .map(|owner| owner.client_id.clone());
                     let (has_conversation, last_exchange_closed_at_ms): (bool, Option<i64>) =
-                        conversation_query.query_row([&row.id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                        conversation_query.get(&row.id)?;
                     let has_conversation = match &row.fork {
                         Some(fork) => {
                             has_conversation
@@ -108,7 +112,8 @@ impl SqliteStore {
                         None => has_conversation,
                     };
                     Ok(ListedSession {
-                        last_activity_at_ms: last_exchange_closed_at_ms.unwrap_or(row.created_at_ms),
+                        last_activity_at_ms: last_exchange_closed_at_ms
+                            .unwrap_or(row.created_at_ms),
                         artifact_count: counts.get(&row.id).copied().unwrap_or_default(),
                         has_conversation,
                         pinned: pins.contains(&row.id),
@@ -160,16 +165,7 @@ impl SqliteStore {
                 "Undo removed this checkpoint from the source conversation",
             ));
         }
-        let owner = self
-            .connection
-            .prepare_cached(
-                "SELECT provider, provider_thread_id IS NOT NULL FROM session
-                 WHERE id = ?1 AND deleted = 0",
-            )?
-            .query_row([id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
-            })
-            .optional()?;
+        let owner = metadata::provider_binding(&self.connection, id)?;
         Ok(match owner {
             None => {
                 ForkCheckpoints::Unavailable("The session that owns this exchange is unavailable")
@@ -177,9 +173,9 @@ impl SqliteStore {
             Some((kind, _)) if kind != provider => {
                 ForkCheckpoints::Unavailable("This exchange uses a different provider")
             }
-            Some((_, false)) => {
-                ForkCheckpoints::Unavailable("The selected turn has no recorded provider checkpoint")
-            }
+            Some((_, false)) => ForkCheckpoints::Unavailable(
+                "The selected turn has no recorded provider checkpoint",
+            ),
             Some((_, true)) => ForkCheckpoints::Available {
                 newest_compaction_ms: if capability.conversation_rewind_stops_at_compaction {
                     fork::newest_compaction(&self.connection, id)?
@@ -192,41 +188,17 @@ impl SqliteStore {
 
     /// Detect a completed native fork that inherited a provider turn.
     pub(crate) fn event_session_inherited_history(&self, id: &str) -> Result<bool> {
-        Ok(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM session JOIN fork ON fork.session_id = session.id
-                WHERE session.id = ?1 AND session.deleted = 0 AND fork.state = ?2)",
-            rusqlite::params![
-                id,
-                super::super::state_code::StateCode(record::ForkState::ReadyCopied)
-            ],
-            |row| row.get(0),
-        )?)
+        metadata::inherited_history(&self.connection, id)
     }
 
     /// Load the active task without decoding unrelated session metadata.
     pub(in crate::storage) fn event_session_task_load(&self, id: &str) -> Result<Option<Task>> {
-        let payload: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT task FROM session WHERE id = ?1 AND deleted = 0",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .context("task session is unavailable")?;
-        payload
-            .map(|value| serde_json::from_str(&value).context("decode session task"))
-            .transpose()
+        forge_harness_storage::session::task(&self.connection, id)
     }
 
     /// List tombstones for restart cleanup in stable identity order.
     pub(in crate::storage) fn event_session_tombstones(&self) -> Result<Vec<String>> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT id FROM session WHERE deleted = 1 ORDER BY id")?;
-        Ok(statement
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
+        metadata::tombstones(&self.connection)
     }
 
     /// Acquire the runtime lock before opening its committed metadata and observations.
@@ -422,17 +394,7 @@ impl SqliteStore {
         if let Some(failure) = self.history_write_failure(id) {
             return Err(failure.into());
         }
-        let updated = self.connection.execute(
-            "UPDATE session SET settings = json_set(settings, '$.applied.resolved_model', ?2),
-                                updated_at_ms = max(updated_at_ms, ?3)
-             WHERE id = ?1 AND deleted = 0 AND configuration_operation_json IS NULL",
-            params![id, model, now_ms],
-        )?;
-        ensure!(
-            updated == 1,
-            "session {id} is unavailable or requires configuration recovery"
-        );
-        Ok(())
+        metadata::save_resolved_model(&self.connection, id, model, now_ms)
     }
 
     /// Commit the native capabilities confirmed by the session's provider.
@@ -446,25 +408,7 @@ impl SqliteStore {
         self.session_owner(id, client_id)?;
         self.connection.writer(&self.data_root)?.commit_borrowed(
             crate::storage::writer::WriteScope::Session(id.to_owned()),
-            |transaction| {
-                transaction
-                    .query_row(
-                        "UPDATE session SET settings = json_set(settings,
-                         '$.applied.native_fork', json(?2), '$.applied.native_compact', json(?3)),
-                         updated_at_ms = max(updated_at_ms, ?4)
-                     WHERE id = ?1 AND deleted = 0 AND configuration_operation_json IS NULL
-                     RETURNING name, updated_at_ms",
-                        params![
-                            id,
-                            capability.native_fork.to_string(),
-                            capability.native_compact.to_string(),
-                            now_ms
-                        ],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?
-                    .context("session is unavailable or requires configuration recovery")
-            },
+            |transaction| metadata::save_native_capabilities(transaction, id, capability, now_ms),
         )
     }
 
@@ -482,18 +426,13 @@ impl SqliteStore {
         self.connection.writer(&self.data_root)?.commit_borrowed(
             crate::storage::writer::WriteScope::Session(id.to_owned()),
             |transaction| {
-                transaction
-                    .query_row(
-                        "UPDATE session SET settings = json_set(settings,
-                         '$.applied.provider_label', ?2, '$.applied.approval_timeout', json(?3)),
-                         updated_at_ms = max(updated_at_ms, ?4)
-                     WHERE id = ?1 AND deleted = 0 AND configuration_operation_json IS NULL
-                     RETURNING name, updated_at_ms",
-                        params![id, provider_label, approval_timeout, now_ms],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?
-                    .context("session is unavailable or requires configuration recovery")
+                metadata::save_completion(
+                    transaction,
+                    id,
+                    provider_label,
+                    &approval_timeout,
+                    now_ms,
+                )
             },
         )
     }
@@ -510,17 +449,7 @@ impl SqliteStore {
         if let Some(failure) = self.history_write_failure(id) {
             return Err(failure.into());
         }
-        let changed = self.connection.execute(
-            "UPDATE session SET provider_thread_id = ?2, updated_at_ms = max(updated_at_ms, ?3)
-             WHERE id = ?1 AND deleted = 0 AND configuration_operation_json IS NULL
-               AND (provider_thread_id IS NULL OR provider_thread_id = ?2)",
-            params![id, native.as_str(), now_ms],
-        )?;
-        ensure!(
-            changed == 1,
-            "session {id} is unavailable or has a different native conversation"
-        );
-        Ok(())
+        metadata::bind_initial(&self.connection, id, native, now_ms)
     }
 
     /// Commit configuration and its replay intent under live owner authority.
@@ -541,6 +470,10 @@ impl SqliteStore {
     }
 
     /// Replay cross-store settings using a writable settings attachment opened after owner admission.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "recovery uses one history connection for SettingsStore replay and the subsequent intent acknowledgement"
+    )]
     pub(in crate::storage) fn event_session_recover_configuration(
         &self,
         id: &str,
@@ -550,10 +483,8 @@ impl SqliteStore {
         if configuration::pending_intent(&self.connection, id)?.is_none() {
             return Ok(false);
         }
-        let mut connection = crate::storage::database::HistoryConnection::open_attaching(
-            &self.data_root,
-            crate::storage::preferences::attach_writable,
-        )?;
+        let mut connection =
+            crate::storage::database::HistoryConnection::open_settings_writer(&self.data_root)?;
         configuration::recover_effect(&mut connection, &self.data_root, id)
     }
 
@@ -571,12 +502,7 @@ impl SqliteStore {
         workspace: &str,
     ) -> Result<std::collections::HashSet<String>> {
         let workspace = canonical_workspace(workspace);
-        let mut statement = self
-            .connection
-            .prepare_cached("SELECT name FROM session WHERE workspace_path = ?1 AND deleted = 0")?;
-        Ok(statement
-            .query_map([workspace], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
+        metadata::fork_names(&self.connection, &workspace)
     }
 
     /// Admit a child from the current committed source boundary.
@@ -598,15 +524,7 @@ impl SqliteStore {
             // The durable half of "completely idle"; the service checks the live queue and permit.
             // Native forks copy a finished turn's checkpoint, so running child agents never
             // block them; only a continuation needs the whole source to be idle.
-            let has_managed_work: bool = transaction.query_row(
-                "SELECT EXISTS (
-                     SELECT 1 FROM exchange AS parent
-                     JOIN exchange AS child ON child.assigning_exchange_id = parent.id
-                     WHERE parent.session_id = ?1 AND child.state IN (0, 1, 2)
-                 )",
-                [source_id],
-                |row| row.get(0),
-            )?;
+            let has_managed_work = metadata::has_managed_work(&transaction, source_id)?;
             ensure!(
                 !has_managed_work,
                 "cannot fork to another provider while child agents are running; wait for them to finish or interrupt them"
@@ -667,7 +585,11 @@ impl SqliteStore {
         let row = fork::admit(&transaction, source_id, child, boundary)?;
         if let ForkCreation::InlineDiscussion { reservation, .. } = creation {
             crate::storage::thread::reserve(
-                &transaction, &row.id, &reservation.scope, &reservation.anchor, &reservation.opening_input_id,
+                &transaction,
+                &row.id,
+                &reservation.scope,
+                &reservation.anchor,
+                &reservation.opening_input_id,
             )?;
         }
         if row.fork.as_ref().is_some_and(|fork| {
@@ -780,7 +702,7 @@ fn admit_session(transaction: &Connection, view: &HarnessSession) -> Result<()> 
     let mut row = SessionRow::from_session(view, None);
     row.workspace_path = canonical_workspace(&view.workspace);
     ensure!(
-        view.primary_agent_id == HarnessSession::primary_agent_id(&view.id),
+        view.primary_agent_id == forge_thread_identity::primary_agent_id(&view.id),
         "session primary agent identity does not belong to this session"
     );
     ensure!(
@@ -796,7 +718,7 @@ fn save_owned(connection: &Connection, row: &SessionRow, view: &HarnessSession) 
     ensure!(
         view.provider == row.provider
             && canonical_workspace(&view.workspace) == row.workspace_path
-            && view.primary_agent_id == HarnessSession::primary_agent_id(&view.id),
+            && view.primary_agent_id == forge_thread_identity::primary_agent_id(&view.id),
         "session identity or workspace changed"
     );
     session::set_settings(

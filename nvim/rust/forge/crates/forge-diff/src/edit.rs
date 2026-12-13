@@ -6,12 +6,10 @@ use std::{
     ops::Range,
 };
 
-use crate::{
-    raw::{RawDiff, RawHunk, RawHunkId, compute_hunks},
-    semantic_view::{DeclarationInventory, SourceComparison},
-    source::{SourceError, SourcePair, SourceSide, SourceVersion},
-    view::DiffVisibility,
-};
+use crate::raw::{RawDiff, RawHunk, RawHunkId, compute_hunks};
+use crate::semantic_view::{DeclarationInventory, SourceComparison};
+use crate::visibility::DiffVisibility;
+use forge_syntax::source::{SourceError, SourcePair, SourceSide, SourceVersion};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EditDirection {
@@ -800,10 +798,8 @@ impl AppliedEdit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        raw::compute_hunks,
-        source::{Representation, SourcePair},
-    };
+    use crate::raw::compute_hunks;
+    use forge_syntax::source::{Representation, SourcePair};
 
     fn comparison(before: &str, after: &str) -> RawDiff {
         compute_hunks(SourcePair {

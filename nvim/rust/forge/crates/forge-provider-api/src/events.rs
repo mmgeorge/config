@@ -163,13 +163,18 @@ impl<'a> QueueEnvelope<'a> {
     /// Bind the explanation to the exact observation that supplied it.
     fn new(observation: &'a BoundProviderEvent) -> Self {
         let failure_message = match &observation.event {
-            ProviderEvent::Thread { event: crate::ThreadEvent::Error { message, .. }, .. }
-            | ProviderEvent::Turn { event: crate::TurnEvent::Error { message, .. }, .. } => {
-                message.as_deref()
+            ProviderEvent::Thread {
+                event: crate::ThreadEvent::Error { message, .. },
+                ..
             }
-            ProviderEvent::Turn { event: crate::TurnEvent::Completed(completed), .. } => {
-                completed.result().failure_message()
-            }
+            | ProviderEvent::Turn {
+                event: crate::TurnEvent::Error { message, .. },
+                ..
+            } => message.as_deref(),
+            ProviderEvent::Turn {
+                event: crate::TurnEvent::Completed(completed),
+                ..
+            } => completed.result().failure_message(),
             ProviderEvent::Provider { .. }
             | ProviderEvent::Thread { .. }
             | ProviderEvent::Turn { .. }
@@ -229,13 +234,23 @@ fn decode_envelope(mut value: serde_json::Value) -> Result<BoundProviderEvent, E
     let mut envelope: BoundProviderEvent =
         serde_json::from_value(value).map_err(EventDeliveryError::transport)?;
     if let Some(message) = message {
-        let text: String = serde_json::from_value(message).map_err(EventDeliveryError::transport)?;
+        let text: String =
+            serde_json::from_value(message).map_err(EventDeliveryError::transport)?;
         match &mut envelope.event {
-            ProviderEvent::Thread { event: crate::ThreadEvent::Error { message, .. }, .. }
-            | ProviderEvent::Turn { event: crate::TurnEvent::Error { message, .. }, .. } => {
+            ProviderEvent::Thread {
+                event: crate::ThreadEvent::Error { message, .. },
+                ..
+            }
+            | ProviderEvent::Turn {
+                event: crate::TurnEvent::Error { message, .. },
+                ..
+            } => {
                 *message = Some(text);
             }
-            ProviderEvent::Turn { event: crate::TurnEvent::Completed(completed), .. } => {
+            ProviderEvent::Turn {
+                event: crate::TurnEvent::Completed(completed),
+                ..
+            } => {
                 completed.set_failure_message(text);
             }
             ProviderEvent::Provider { .. }
@@ -498,7 +513,11 @@ impl ProviderEventSink {
 
     /// Fence connection-owned observation loss independently of any active turn or diagnostic capacity.
     pub async fn unavailable(&self, failure: crate::ProviderFailure, message: Option<&str>) {
-        self.fence_unavailable(failure, crate::ObservationFailure::LifecycleUnavailable, message);
+        self.fence_unavailable(
+            failure,
+            crate::ObservationFailure::LifecycleUnavailable,
+            message,
+        );
     }
 
     /// Fence connection-owned observation loss with its known cause, so the first
@@ -1028,16 +1047,18 @@ impl ProviderEventSink {
     /// Publish a bounded envelope synchronously while preserving the same sequence protocol.
     fn send_immediate(&self, event: ProviderEvent) -> Result<(), EventDeliveryError> {
         let event = self.envelope(event)?;
-        self.sender.send(&QueueEnvelope::new(&event)).map_err(|error| {
-            // A full outbound queue loses this event. `queue` maps `WouldBlock` to the
-            // receiver's `Empty`, which readers treat as an idle stream, so the
-            // producer classifies exhausted capacity as observation overflow.
-            if error.kind() == io::ErrorKind::WouldBlock {
-                EventDeliveryError::Observation(crate::lifecycle::ObservationFailure::Overflow)
-            } else {
-                EventDeliveryError::queue(error)
-            }
-        })?;
+        self.sender
+            .send(QueueEnvelope::new(&event))
+            .map_err(|error| {
+                // A full outbound queue loses this event. `queue` maps `WouldBlock` to the
+                // receiver's `Empty`, which readers treat as an idle stream, so the
+                // producer classifies exhausted capacity as observation overflow.
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    EventDeliveryError::Observation(crate::lifecycle::ObservationFailure::Overflow)
+                } else {
+                    EventDeliveryError::queue(error)
+                }
+            })?;
         self.published
             .store(event.sequence.get(), std::sync::atomic::Ordering::Release);
         Ok(())
@@ -1964,14 +1985,16 @@ mod tests {
                 message: Some("thread marker".into()),
             },
         })?;
-        writer.send_wait(AdapterActivity::Turn {
-            thread_id: address.thread_id.clone(),
-            turn_id: address.turn_id.clone(),
-            event: crate::TurnMetadataEvent::Error {
-                error,
-                message: Some("turn marker".into()),
-            },
-        }).await?;
+        writer
+            .send_wait(AdapterActivity::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                event: crate::TurnMetadataEvent::Error {
+                    error,
+                    message: Some("turn marker".into()),
+                },
+            })
+            .await?;
         let thread = stream.recv().await?.unwrap();
         let turn = stream.recv().await?.unwrap();
         for event in [&thread, &turn] {
@@ -1997,14 +2020,19 @@ mod tests {
         )?;
         let category = RetryCategory::TemporaryTransport;
         let fallback = RetryableFailure::new(address.clone(), &result, category)?;
-        assert_eq!(fallback.to_string(), "provider failure is retryable (TemporaryTransport)");
+        assert_eq!(
+            fallback.to_string(),
+            "provider failure is retryable (TemporaryTransport)"
+        );
         let message = "  terminal Ω\nsecond line  ";
         let live = result.clone().with_failure_message(Some(message.into()));
         let retry = RetryableFailure::new(address, &live, category)?;
         assert_eq!(retry.to_string(), message);
         publisher.completed(live, 3).await?;
-        let ProviderEvent::Turn { event: TurnEvent::Completed(completed), .. } =
-            stream.recv().await?.unwrap().event
+        let ProviderEvent::Turn {
+            event: TurnEvent::Completed(completed),
+            ..
+        } = stream.recv().await?.unwrap().event
         else {
             anyhow::bail!("expected a failed completion");
         };
@@ -2012,16 +2040,17 @@ mod tests {
         let failure = retained.result().failure_error().unwrap();
         assert_eq!(failure.message(), Some(message));
         assert_eq!(failure.primary_failure(), Some(&error));
-        let alternative = crate::CompletedTurn::new(
-            result.with_failure_message(Some("different".into())),
-            3,
-        );
+        let alternative =
+            crate::CompletedTurn::new(result.with_failure_message(Some("different".into())), 3);
         assert_eq!(completed, alternative);
         let bytes = serde_json::to_vec(&completed)?;
         assert_eq!(bytes, serde_json::to_vec(&alternative)?);
         let saved: crate::CompletedTurn = serde_json::from_slice(&bytes)?;
         assert_eq!(saved.result().failure_message(), None);
-        assert_eq!(saved.result().failure_error().unwrap().primary_failure(), Some(&error));
+        assert_eq!(
+            saved.result().failure_error().unwrap().primary_failure(),
+            Some(&error)
+        );
         Ok(())
     }
 
@@ -2030,13 +2059,17 @@ mod tests {
     fn provider_error_message_requires_failed_outcome_and_nonblank_text() {
         use crate::turn::{TurnCompletionReason, TurnOutcome};
         for outcome in [
-            TurnOutcome::Completed { stop_reason: TurnCompletionReason::Normal },
+            TurnOutcome::Completed {
+                stop_reason: TurnCompletionReason::Normal,
+            },
             TurnOutcome::Interrupted,
             TurnOutcome::uncertain_failure(),
         ] {
             let result = crate::TurnResult::new(outcome, 1, None, vec![], vec![], None).unwrap();
             for message in [None, Some(""), Some(" \n "), Some("explanation")] {
-                let live = result.clone().with_failure_message(message.map(str::to_owned));
+                let live = result
+                    .clone()
+                    .with_failure_message(message.map(str::to_owned));
                 let failed = matches!(outcome, TurnOutcome::Failed { .. });
                 assert_eq!(live.failure_error().is_some(), failed);
                 let expected = if failed && message == Some("explanation") {

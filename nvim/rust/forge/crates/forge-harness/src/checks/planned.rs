@@ -1,13 +1,7 @@
 //! Resolve authored plan tests through captured adapter inventories.
 
-mod execution;
-mod inputs;
-mod inventory;
-mod resolution;
 mod runtime;
-mod submission;
 
-pub use execution::PlannedTestExecution;
-pub(super) use inventory::PlannedInventory;
+pub use forge_exchange::checks::planned::PlannedTestExecution;
+pub(super) use forge_exchange::checks::planned::{PlannedInventory, inputs};
 pub(super) use runtime::{finish_run, resolve_run, validate_inputs};
-pub use submission::SubmissionWarnings;

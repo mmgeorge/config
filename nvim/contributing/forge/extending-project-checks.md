@@ -47,17 +47,21 @@ any test runs. Every builtin test adapter must implement this exact selection.
 
 ## Source map
 
-Host paths are relative to `nvim/rust/forge/crates/forge-harness/src/`.
+Paths start in each crate's `src/` directory under `nvim/rust/forge/crates/`.
 
-| Boundary | Source |
-| --- | --- |
-| Check schema and validation | `checks/spec.rs`, `checks/config.rs` |
-| Typed values and context sources | `checks/inputs.rs` |
-| Triggers and selection | `checks/applicability.rs`, `checks/selection.rs` |
-| Literal argv substitution | `checks/invocation.rs` |
-| Adapter contracts and catalog | `checks/adapter/` |
-| Discovery ownership and snapshot validation | `checks/discovery.rs`, `checks/owner.rs` |
-| Admission, execution, and retained category results | `checks/supervisor.rs` |
-| Automatic repair notifications | `checks/automatic.rs` |
-| History and UI delivery | `checks/publication.rs` |
-| Catalog and previews | `checks/tools.rs`, `checks/preview.rs` |
+| Boundary | Crate | Source |
+| --- | --- | --- |
+| Check schema, definitions and options | `forge-checks` | `spec.rs`, `config.rs`, `explicit.rs`, `adapter.rs`, `targets.rs` |
+| Typed values and literal argv substitution | `forge-checks` | `inputs.rs`, `invocation.rs` |
+| Triggers, selection and preview rules | `forge-checks` | `applicability.rs`, `selection.rs`, `preview.rs` |
+| Adapter contracts and catalog | `forge-check-adapters` | `contract.rs`, `interface.rs`, `catalog.rs`, `events/` |
+| Process collection and inactivity tracking | `forge-check-adapters` | `process.rs`, `watchdog.rs` |
+| Live byte capture and check tool request types | `forge-checks` | `output.rs`, `request.rs` |
+| Discovery ownership and snapshot validation | `forge-harness` | `checks/discovery.rs`, `checks/owner.rs`, `checks/effective.rs` |
+| Admission, execution, and retained category results | `forge-harness` | `checks/supervisor.rs`, `checks/explicit/execute.rs` |
+| Automatic repair, history and UI delivery | `forge-harness` | `checks/automatic.rs`, `checks/publication.rs` |
+| Catalog and plan inputs | `forge-harness` | `checks/tools.rs`, `checks/preview.rs` |
+
+Refresh nextest recordings with `nu .forge/checks/record-nextest.nu` and review
+the fixtures under `forge-check-adapters/src/rust_nextest/fixtures/`. The
+`vitest_progress` test loads the bundled reporter from the same crate.

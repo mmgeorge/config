@@ -65,9 +65,9 @@ pub(crate) struct RoutedRequestEnvelope {
     #[serde(skip)]
     pub(crate) generation_lease: Option<crate::runtime::commit_message::GenerationLease>,
     #[serde(skip)]
-    pub(crate) harness_owner: Option<forge_harness::service::PreparedOwner>,
+    pub(crate) harness_owner: Option<forge_harness_service::PreparedOwner>,
     #[serde(skip)]
-    pub(crate) harness_question: Option<forge_harness::service::PreparedQuestionRequest>,
+    pub(crate) harness_question: Option<forge_harness_service::PreparedQuestionRequest>,
     #[serde(default)]
     pub(crate) session_id: Option<String>,
     #[serde(flatten)]
@@ -307,7 +307,7 @@ impl ConnectionHost {
             response = Response::success(
                 initialize_id,
                 json!({
-                    "protocol_version": forge_protocol::WIRE_VERSION,
+                    "protocol_version": crate::WIRE_VERSION,
                     "git_config_cache": cache,
                 }),
             )?;
@@ -372,7 +372,7 @@ impl ConnectionHost {
                 task.abort();
             }
             drop(sink);
-            let maintenance_root = self.runtime.harness.initialized_data_root().await;
+            let maintenance_root = self.runtime.harness.sessions.initialized_data_root().await;
             let settled = self.runtime.editor_disconnected(Some(&log)).await;
             self.requests.abort_all();
             settled?;
@@ -804,13 +804,13 @@ fn handshake_response(envelope: RoutedRequestEnvelope, router: &HostRouter) -> R
         .params
         .get("protocol_version")
         .and_then(Value::as_u64)
-        != Some(u64::from(forge_protocol::WIRE_VERSION))
+        != Some(u64::from(crate::WIRE_VERSION))
     {
         return Ok(Response::failure_with_data(
             request.id,
             "protocol_mismatch",
             "Forge client and host wire versions differ. Rebuild Forge and restart the client.",
-            json!({"expected_version":forge_protocol::WIRE_VERSION}),
+            json!({"expected_version":crate::WIRE_VERSION}),
         ));
     }
     if let Err(error) = router.configure(&request.params) {
@@ -822,12 +822,14 @@ fn handshake_response(envelope: RoutedRequestEnvelope, router: &HostRouter) -> R
     }
     Ok(Response::success(
         request.id,
-        json!({"protocol_version":forge_protocol::WIRE_VERSION}),
+        json!({"protocol_version":crate::WIRE_VERSION}),
     )?)
 }
 
 fn request_failure_response(request_id: u64, error: &anyhow::Error) -> Response {
-    if let Some(response) = forge_harness::service::session_lease_conflict_response(request_id, error) {
+    if let Some(response) =
+        forge_harness_service::session_lease_conflict_response(request_id, error)
+    {
         return response;
     }
     let code = if error.is::<forge_harness::buffer::TranscriptProjectionFailure>() {
@@ -1020,17 +1022,14 @@ mod tests {
         let mut replies = tokio::io::BufReader::new(editor_frames).lines();
         let initialize = json!({
             "id": 1, "method": "host.initialize",
-            "params": { "protocol_version": forge_protocol::WIRE_VERSION },
+            "params": { "protocol_version": crate::WIRE_VERSION },
         });
         editor_requests
             .write_all(format!("{initialize}\n").as_bytes())
             .await?;
         let handshake: Value =
             serde_json::from_str(&replies.next_line().await?.context("handshake")?)?;
-        assert_eq!(
-            handshake["result"]["protocol_version"],
-            forge_protocol::WIRE_VERSION
-        );
+        assert_eq!(handshake["result"]["protocol_version"], crate::WIRE_VERSION);
 
         let preview = json!({
             "id": 2, "method": "markdown.preview",
@@ -1077,7 +1076,7 @@ mod tests {
         let mut replies = tokio::io::BufReader::new(editor_frames).lines();
         let initialize = json!({
             "id": 1, "method": "host.initialize",
-            "params": { "protocol_version": forge_protocol::WIRE_VERSION },
+            "params": { "protocol_version": crate::WIRE_VERSION },
         });
         editor_requests
             .write_all(format!("{initialize}\n").as_bytes())
@@ -1130,7 +1129,7 @@ mod tests {
         let connection = tokio::spawn(async move { host.run(host_input, host_output).await });
         let mut requests = format!(
             "{}\n",
-            json!({"id":1,"method":"host.initialize","params":{"protocol_version":forge_protocol::WIRE_VERSION}})
+            json!({"id":1,"method":"host.initialize","params":{"protocol_version":crate::WIRE_VERSION}})
         );
         for _ in 0..rejected {
             requests.push_str("not a request\n");
@@ -1198,7 +1197,7 @@ mod tests {
             .write_all(
                 format!(
                     "{}\n{}\n",
-                    json!({"id":1,"method":"host.initialize","params":{"protocol_version":forge_protocol::WIRE_VERSION}}),
+                    json!({"id":1,"method":"host.initialize","params":{"protocol_version":crate::WIRE_VERSION}}),
                     json!({"id":2,"method":"host.shutdown","params":{}}),
                 )
                 .as_bytes(),

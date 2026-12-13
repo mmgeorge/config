@@ -226,44 +226,8 @@ impl ToolTimeout {
     }
 }
 
-/// Retain which invocation exceeded its deadline after the watchdog that observed it is gone.
-///
-/// Providers report a stopped invocation as interrupted, which says nothing about why it stopped,
-/// so the exchange keeps this record to mark the tool failed and to show the reason in its
-/// transcript.
-#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
-pub struct ToolTimeoutRecord {
-    pub thread_id: forge_provider_api::ThreadId,
-    pub turn_id: forge_provider_api::TurnId,
-    pub item_id: forge_provider_api::ItemId,
-    pub title: String,
-    pub timeout_ms: u64,
-    pub observed_at_ms: i64,
-}
-
-impl ToolTimeoutRecord {
-    /// Name the configured duration the invocation exceeded, such as `10m` or `1m 30s`.
-    pub fn timeout_label(&self) -> String {
-        timeout_label(Duration::from_millis(self.timeout_ms))
-    }
-}
-
-/// Format a configured timeout in the whole units `/config` accepts.
-fn timeout_label(duration: Duration) -> String {
-    let seconds = duration.as_secs();
-    let (hours, minutes, seconds) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
-    let label = [(hours, "h"), (minutes, "m"), (seconds, "s")]
-        .into_iter()
-        .filter(|(amount, _)| *amount > 0)
-        .map(|(amount, unit)| format!("{amount}{unit}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    if label.is_empty() {
-        format!("{}ms", duration.as_millis())
-    } else {
-        label
-    }
-}
+pub use forge_exchange::ToolTimeoutRecord;
+use forge_exchange::timeout_label;
 
 impl ToolWatchdog {
     /// Stop admitting callbacks racing with a write-scope restart.

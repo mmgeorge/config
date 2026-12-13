@@ -38,7 +38,7 @@ pub(crate) struct HarnessInspectionScope {
     active: AtomicBool,
     authority: std::sync::RwLock<Option<crate::tools::TaskAuthority>>,
     pages: Mutex<HashMap<String, InspectionPage>>,
-    trace: Arc<crate::trace::TraceStore>,
+    trace: Arc<forge_trace::TraceStore>,
     enabled: bool,
 }
 
@@ -67,24 +67,7 @@ impl Drop for InspectionLease {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Inspection {
-    session_id: Option<String>,
-    repository_id: Option<String>,
-    workspace: Option<String>,
-    query: Option<String>,
-    search_in: Option<Vec<String>>,
-    exchange_id: Option<String>,
-    tool_call_id: Option<String>,
-    turn_id: Option<String>,
-    fields: Option<Vec<String>>,
-    cursor: Option<String>,
-    limit: Option<NonZeroUsize>,
-    from_ms: Option<i64>,
-    to_ms: Option<i64>,
-    events: Option<Vec<String>>,
-}
+use forge_tools::session::Inspection;
 
 impl HarnessInspectionScope {
     pub(crate) fn open(
@@ -93,7 +76,7 @@ impl HarnessInspectionScope {
         permission_path: String,
         policy: Arc<CompiledPermissionDocument>,
         cancelled: Arc<AtomicBool>,
-        trace: Arc<crate::trace::TraceStore>,
+        trace: Arc<forge_trace::TraceStore>,
     ) -> Result<(Arc<Self>, InspectionLease)> {
         let enabled = Self::session_tools_enabled(&session, &data_root)?;
         let scope = Arc::new(Self {

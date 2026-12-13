@@ -9,30 +9,8 @@ use tokio::sync::Notify;
 use super::OwnerObservation;
 use crate::provider::HarnessEvent;
 
-/// Distinguish explicitly collected owners from a native observation failure.
-#[derive(Clone, Debug)]
-pub(crate) enum ObservationEnd {
-    Collected {
-        reason: super::OwnerCloseReason,
-    },
-    Lost {
-        failure: forge_provider_api::lifecycle::ObservationFailure,
-    },
-}
-
-/// Capture an actual source boundary that may release a deferred configuration intent.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum NativeAvailabilityReceipt {
-    TurnCollected {
-        binding_id: forge_provider_api::BindingId,
-        sequence: forge_provider_api::EventSequence,
-    },
-    AgentEnded {
-        binding_id: forge_provider_api::BindingId,
-        sequence: forge_provider_api::EventSequence,
-    },
-    BindingRetired(forge_provider_api::BindingId),
-}
+use forge_provider_bridge::inbox::{InboxReceipts, inbox_poisoned};
+pub(crate) use forge_provider_bridge::inbox::{NativeAvailabilityReceipt, ObservationEnd};
 
 /// Route tool observations by exchange rather than by invocation.
 ///
@@ -66,11 +44,7 @@ pub(crate) struct SessionObservationInbox {
     unclaimed_ready: Notify,
     closed: Arc<AtomicBool>,
     monitor_closed: Arc<Notify>,
-    failure_reported: AtomicBool,
-    failure: Mutex<Option<forge_provider_api::lifecycle::ObservationFailure>>,
-    collected: Mutex<Option<super::OwnerCloseReason>>,
-    retired_binding: Mutex<Option<forge_provider_api::BindingId>>,
-    availability: Mutex<Option<NativeAvailabilityReceipt>>,
+    receipts: InboxReceipts,
     watchdogs: Mutex<HashMap<WatchdogKey, Vec<Weak<crate::provider::tool_timeout::ToolWatchdog>>>>,
     /// The watchdog of the exchange whose foreground most recently registered, if any.
     retained_watchdog: Mutex<Option<Arc<crate::provider::tool_timeout::ToolWatchdog>>>,
@@ -96,60 +70,25 @@ impl SessionObservationInbox {
         if !self.is_closed() {
             return None;
         }
-        if let Some(failure) = self
-            .failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        {
-            return Some(ObservationEnd::Lost { failure });
-        }
-        self.collected
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .map(|reason| ObservationEnd::Collected { reason })
+        self.receipts.end()
     }
 
-    /// Get the last accepted native availability boundary, without treating it as collection proof.
+    /// Get the last accepted native availability boundary.
     pub(crate) fn configuration_availability(&self) -> Option<NativeAvailabilityReceipt> {
-        self.availability
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.receipts.configuration_availability()
     }
 
-    /// Retain only an actual closed binding generation without changing the original observation cause.
+    /// Retain only an actual closed binding generation.
     pub(crate) fn record_retired_binding(
         &self,
         binding: forge_provider_api::BindingId,
     ) -> Result<()> {
-        let mut retired = self
-            .retired_binding
-            .lock()
-            .map_err(|_| inbox_poisoned("retired binding receipt lock poisoned"))?;
-        if retired
-            .as_ref()
-            .is_some_and(|previous| previous != &binding)
-        {
-            return Err(ProviderError::Observation(
-                forge_provider_api::lifecycle::ObservationFailure::ownership_conflict(),
-            ));
-        }
-        *self
-            .availability
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(NativeAvailabilityReceipt::BindingRetired(binding.clone()));
-        *retired = Some(binding);
-        Ok(())
+        self.receipts.record_retired_binding(binding)
     }
 
     /// Publish collected resource ownership without inventing native execution completion.
     pub(crate) fn close_collected(&self, reason: super::OwnerCloseReason) {
-        *self
-            .collected
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason);
+        self.receipts.collected(reason);
         self.close();
     }
     /// Close observation only after the native owner has stopped publishing.
@@ -175,148 +114,50 @@ impl SessionObservationInbox {
 
     /// Retain the first terminal failure until preceding events drain.
     pub(crate) fn fail(&self, failure: forge_provider_api::lifecycle::ObservationFailure) {
-        let mut current = self
-            .failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        current.get_or_insert(failure);
-        drop(current);
+        self.receipts.fail(failure);
         self.ready.notify_waiters();
     }
 
     /// Queue a complete event before notifying either idle or active broker delivery.
     pub(crate) fn push(&self, event: HarnessEvent) -> Result<()> {
-        self.observe_tools(&event)?;
-        let mut pending = self
-            .pending
-            .lock()
-            .map_err(|_| inbox_poisoned("session event inbox poisoned"))?;
-        if self.is_closed() {
-            return Err(inbox_poisoned("session observation generation is closed"));
-        }
-        // An output delta that continues the last queued one takes no new slot, so a burst of
-        // deltas cannot overflow the inbox while the owner is busy.
-        let observation = OwnerObservation::Event(event);
-        if pending
-            .back_mut()
-            .is_some_and(|last| last.coalesce_output(&observation))
-        {
-            drop(pending);
-            self.ready.notify_one();
-            self.notify_unclaimed();
-            return Ok(());
-        }
-        if pending.len() == forge_protocol::MAX_PENDING_FRAMES {
-            return Err(crate::provider::ProviderError::Observation(
-                forge_provider_api::lifecycle::ObservationFailure::Overflow,
-            ));
-        }
-        let availability = match &observation {
-            OwnerObservation::Event(HarnessEvent::Native { source, event, .. }) => match event
-                .as_ref()
-            {
-                forge_provider_api::ProviderEvent::Turn {
-                    event: forge_provider_api::TurnEvent::Completed(_),
-                    ..
-                } => Some(NativeAvailabilityReceipt::TurnCollected {
-                    binding_id: source.binding_id.clone(),
-                    sequence: source.sequence,
-                }),
-                forge_provider_api::ProviderEvent::Agent {
-                    event:
-                        forge_provider_api::agent::AgentEvent::Lifecycle {
-                            event: forge_provider_api::agent::AgentLifecycleEvent::Finished { .. },
-                        },
-                    ..
-                } => Some(NativeAvailabilityReceipt::AgentEnded {
-                    binding_id: source.binding_id.clone(),
-                    sequence: source.sequence,
-                }),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(availability) = availability {
-            *self
-                .availability
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(availability);
-        }
-        pending.push_back(observation);
-        drop(pending);
-        self.ready.notify_one();
-        self.notify_unclaimed();
-        Ok(())
+        self.push_observation(OwnerObservation::Event(event))
     }
 
-    /// Preserve events and actual input receipts in one ordered owner queue.
+    /// Preserve events and committed input receipts in one ordered owner queue.
     pub(crate) fn push_observation(&self, observation: OwnerObservation) -> Result<()> {
-        match observation {
-            OwnerObservation::Event(event) => self.push(event),
-            OwnerObservation::HostFileChange {
-                binding_id,
-                scope,
-                change,
-            } => {
-                if scope != change.scope {
+        match &observation {
+            OwnerObservation::Event(event) => self.observe_tools(event)?,
+            OwnerObservation::HostFileChange { scope, change, .. } => {
+                if scope != &change.scope {
                     return Err(ProviderError::Observation(
                         forge_provider_api::ObservationFailure::ownership_conflict(),
                     ));
                 }
-                let mut pending = self
-                    .pending
-                    .lock()
-                    .map_err(|_| inbox_poisoned("session event inbox poisoned"))?;
-                if self.is_closed() {
-                    return Err(inbox_poisoned("session observation generation is closed"));
-                }
-                if pending.len() == forge_protocol::MAX_PENDING_FRAMES {
-                    return Err(ProviderError::Observation(
-                        forge_provider_api::ObservationFailure::Overflow,
-                    ));
-                }
-                pending.push_back(OwnerObservation::HostFileChange {
-                    binding_id,
-                    scope,
-                    change,
-                });
-                drop(pending);
-                self.ready.notify_one();
-                self.notify_unclaimed();
-                Ok(())
             }
-            OwnerObservation::InputAcceptance {
-                scope,
-                receipt,
-                presentation,
-            } => self.push_acceptance(scope, receipt, presentation),
+            OwnerObservation::InputAcceptance { .. } => {}
         }
-    }
-
-    /// Retain a committed input receipt without publishing a native or host event.
-    pub(crate) fn push_acceptance(
-        &self,
-        scope: crate::provider::InvocationScope,
-        receipt: Arc<crate::provider::submission::Submission>,
-        presentation: super::InputPresentation,
-    ) -> Result<()> {
-        let mut pending = self
-            .pending
-            .lock()
-            .map_err(|_| inbox_poisoned("session event inbox poisoned"))?;
+        let mut pending = self.pending.lock().map_err(|_| inbox_poisoned())?;
         if self.is_closed() {
-            return Err(inbox_poisoned("session observation generation is closed"));
+            return Err(inbox_poisoned());
         }
-        if pending.len() == forge_protocol::MAX_PENDING_FRAMES {
-            return Err(ProviderError::Observation(
-                forge_provider_api::lifecycle::ObservationFailure::Overflow,
-            ));
+        // A continuation of the last queued output delta needs no additional slot.
+        if !pending
+            .back_mut()
+            .is_some_and(|last| last.coalesce_output(&observation))
+        {
+            if pending.len() == forge_protocol::MAX_PENDING_FRAMES {
+                return Err(ProviderError::Observation(
+                    forge_provider_api::lifecycle::ObservationFailure::Overflow,
+                ));
+            }
+            if let OwnerObservation::Event(HarnessEvent::Native { source, event, .. }) =
+                &observation
+            {
+                self.receipts
+                    .accept(&source.binding_id, source.sequence, event);
+            }
+            pending.push_back(observation);
         }
-        pending.push_back(OwnerObservation::InputAcceptance {
-            scope,
-            receipt,
-            presentation,
-        });
         drop(pending);
         self.ready.notify_one();
         self.notify_unclaimed();
@@ -329,7 +170,7 @@ impl SessionObservationInbox {
             let watchdogs: Vec<_> = self
                 .watchdogs
                 .lock()
-                .map_err(|_| inbox_poisoned("tool watchdog registry poisoned"))?
+                .map_err(|_| inbox_poisoned())?
                 .get(&WatchdogKey::of(scope))
                 .into_iter()
                 .flatten()
@@ -355,7 +196,7 @@ impl SessionObservationInbox {
         Ok(self
             .watchdogs
             .lock()
-            .map_err(|_| inbox_poisoned("tool watchdog registry poisoned"))?
+            .map_err(|_| inbox_poisoned())?
             .get(&WatchdogKey::of(scope))
             .and_then(|watchdogs| watchdogs.iter().rev().find_map(Weak::upgrade)))
     }
@@ -375,11 +216,8 @@ impl SessionObservationInbox {
         let mut current = self
             .retained_watchdog
             .lock()
-            .map_err(|_| inbox_poisoned("retained watchdog lock poisoned"))?;
-        let mut watchdogs = self
-            .watchdogs
-            .lock()
-            .map_err(|_| inbox_poisoned("tool watchdog registry poisoned"))?;
+            .map_err(|_| inbox_poisoned())?;
+        let mut watchdogs = self.watchdogs.lock().map_err(|_| inbox_poisoned())?;
         for retained in watchdogs.values_mut() {
             retained.retain(|watchdog| watchdog.strong_count() > 0);
         }
@@ -428,12 +266,9 @@ impl SessionObservationInbox {
         watchdog: Arc<crate::provider::tool_timeout::ToolWatchdog>,
         provider: Arc<crate::provider::Provider>,
     ) -> Result<()> {
-        let mut tasks = self
-            .background_tasks
-            .lock()
-            .map_err(|_| inbox_poisoned("background watchdog task registry poisoned"))?;
+        let mut tasks = self.background_tasks.lock().map_err(|_| inbox_poisoned())?;
         if self.is_closed() {
-            return Err(inbox_poisoned("session observation generation is closed"));
+            return Err(inbox_poisoned());
         }
         while let Some(result) = tasks.try_join_next() {
             if let Err(error) = result
@@ -540,9 +375,7 @@ impl SessionObservationInbox {
         loop {
             let result = std::future::poll_fn(|context| match self.background_tasks.lock() {
                 Ok(mut tasks) => tasks.poll_join_next(context).map(Ok),
-                Err(_) => std::task::Poll::Ready(Err(inbox_poisoned(
-                    "background watchdog task registry poisoned",
-                ))),
+                Err(_) => std::task::Poll::Ready(Err(inbox_poisoned())),
             })
             .await?;
             let Some(result) = result else {
@@ -560,7 +393,7 @@ impl SessionObservationInbox {
         let failure = self
             .watchdog_failure
             .lock()
-            .map_err(|_| inbox_poisoned("background watchdog failure lock poisoned"))?
+            .map_err(|_| inbox_poisoned())?
             .clone();
         if let Some(failure) = failure {
             return Err(crate::provider::ProviderError::Cleanup(failure));
@@ -574,10 +407,8 @@ impl SessionObservationInbox {
         error: crate::provider::ProviderError,
     ) -> Arc<forge_provider_api::error::ObservationCleanup> {
         let observation = self
-            .failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .receipts
+            .failure()
             .unwrap_or(forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable);
         let mut failure = self
             .watchdog_failure
@@ -608,23 +439,12 @@ impl SessionObservationInbox {
             return Ok(Vec::new());
         }
         let events: Vec<_> = {
-            let mut pending = self
-                .pending
-                .lock()
-                .map_err(|_| inbox_poisoned("session event inbox poisoned"))?;
+            let mut pending = self.pending.lock().map_err(|_| inbox_poisoned())?;
             let count = limit.min(pending.len());
             pending.drain(..count).collect()
         };
-        if events.is_empty()
-            && self.is_closed()
-            && let Some(failure) = self
-                .failure
-                .lock()
-                .map_err(|_| inbox_poisoned("session observation failure poisoned"))?
-                .clone()
-        {
-            self.failure_reported.store(true, Ordering::Release);
-            return Err(crate::provider::ProviderError::Observation(failure));
+        if events.is_empty() && self.is_closed() {
+            self.receipts.report_failure()?;
         }
         Ok(events)
     }
@@ -634,14 +454,10 @@ impl SessionObservationInbox {
         let empty = self
             .pending
             .lock()
-            .map_err(|_| inbox_poisoned("session event inbox poisoned"))?
+            .map_err(|_| inbox_poisoned())?
             .is_empty();
-        let failed = self
-            .failure
-            .lock()
-            .map_err(|_| inbox_poisoned("session observation failure poisoned"))?
-            .is_some();
-        Ok(self.is_closed() && empty && (!failed || self.failure_reported.load(Ordering::Acquire)))
+        let settled = self.receipts.failure_settled()?;
+        Ok(self.is_closed() && empty && settled)
     }
 
     /// Check for work before the idle collector waits for broker ownership.
@@ -649,15 +465,9 @@ impl SessionObservationInbox {
         let pending = !self
             .pending
             .lock()
-            .map_err(|_| inbox_poisoned("session event inbox poisoned"))?
+            .map_err(|_| inbox_poisoned())?
             .is_empty();
-        Ok(pending
-            || (self.is_closed()
-                && self
-                    .failure
-                    .lock()
-                    .map_err(|_| inbox_poisoned("session observation failure poisoned"))?
-                    .is_some()))
+        Ok(pending || (self.is_closed() && self.receipts.failed()?))
     }
 
     /// Make a live foreground the inbox's only consumer until the returned claim drops.
@@ -720,7 +530,7 @@ impl SessionObservationInbox {
         if !self
             .pending
             .lock()
-            .map_err(|_| inbox_poisoned("session event inbox poisoned"))?
+            .map_err(|_| inbox_poisoned())?
             .is_empty()
         {
             return Ok(());
@@ -774,14 +584,6 @@ impl crate::provider::events::EventObserver for SessionObservationInbox {
         self.observe_tools(event)
             .map_err(forge_provider_api::events::EventDeliveryError::transport)
     }
-}
-
-/// Preserve typed inbox synchronization failures at the engine boundary.
-fn inbox_poisoned(_component: &'static str) -> ProviderError {
-    ProviderError::failure(
-        forge_provider_api::error::ProviderOperation::TurnStart,
-        forge_provider_api::ProviderFailureKind::Runtime,
-    )
 }
 
 #[cfg(test)]
@@ -867,7 +669,7 @@ mod tests {
                 history.save_allocated_exchange_opening(&mut exchange, None, None)?;
                 test::allocate_fixture_turn(&history, &exchange, 1)?.scope
             };
-            let trace = Arc::new(crate::trace::TraceStore::open(directory.path())?);
+            let trace = Arc::new(crate::trace::open(directory.path())?);
             let store = crate::provider::submission::SubmissionStore::open(
                 directory.path(),
                 trace.clone(),
@@ -876,7 +678,8 @@ mod tests {
             let entered = started.clone();
             let native = crate::provider::test_support::EventFixtureProvider::new(
                 forge_provider_api::ProviderDescriptor {
-                    kind: forge_providers::registry::nonselectable_id()
+                    kind: forge_provider_fixtures::catalog()
+                        .nonselectable_id()
                         .expect("registry supplies fixture identity"),
                     label: "Watchdog collection fixture".into(),
                     capability: Default::default(),

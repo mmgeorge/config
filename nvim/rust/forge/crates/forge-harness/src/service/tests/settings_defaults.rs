@@ -12,31 +12,41 @@ fn provider_features_are_validated_and_frozen_until_restart() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let mut settings = SettingsStore::open(fixture.path())?;
     let (_, startup) = settings.provider_features()?;
+    let providers = forge_provider_fixtures::catalog();
     let save = super::super::settings_defaults::save;
     let patch = json!({"features":{"async_compaction":true}});
-    assert!(save(&mut settings, 0, "copilot", &patch).is_err());
-    assert!(save(&mut settings, 0, "codex", &json!({"features":{"goals":true}})).is_err());
-    save(&mut settings, 0, "codex", &patch)?;
+    assert!(save(providers, &mut settings, 0, "copilot", &patch).is_err());
+    assert!(
+        save(
+            providers,
+            &mut settings,
+            0,
+            "codex",
+            &json!({"features":{"goals":true}})
+        )
+        .is_err()
+    );
+    save(providers, &mut settings, 0, "codex", &patch)?;
     assert_eq!(settings.get("", "", "codex")?.provider_revision, None);
     let (revision, saved) = settings.provider_features()?;
     assert_eq!(revision, 1);
     let mut launch = crate::provider::ProviderLaunch {
-        kind: forge_providers::registry::select("codex")?,
+        kind: forge_provider_fixtures::catalog().select("codex")?,
         command: vec!["custom".into(), "app-server".into()],
     };
     let mut original = launch.clone();
-    startup.apply(&mut original);
-    saved.apply(&mut launch);
+    startup.apply(providers, &mut original);
+    saved.apply(providers, &mut launch);
     assert_eq!(original.command[2], "--disable");
     assert_eq!(
         launch.command,
         ["custom", "app-server", "--enable", "async_compaction"]
     );
-    let rows = saved.rows(&startup);
+    let rows = saved.rows(providers, &startup);
     let mut pending = rows.iter().filter(|row| row["saved"] != row["running"]);
     assert_eq!(pending.next().unwrap()["feature"]["id"], "async_compaction");
     assert!(pending.next().is_none());
-    let restarted = saved.rows(&saved);
+    let restarted = saved.rows(providers, &saved);
     assert!(restarted.iter().all(|row| row["saved"] == row["running"]));
     Ok(())
 }
@@ -162,6 +172,7 @@ async fn global_defaults_do_not_create_or_modify_sessions() -> Result<()> {
     assert_eq!(after.session.effort, before.effort);
     assert_eq!(serde_json::to_value(after.subagent_limit)?, 12);
     let next = crate::broker::prepare_new_session(
+        forge_provider_fixtures::catalog(),
         std::path::Path::new(&registry.initialize.data_root),
         "service-test",
         "mock",
@@ -196,8 +207,8 @@ async fn unsupported_live_resource_edits_preserve_settings() -> Result<()> {
         .to_owned();
     let registry = service.registry().await?;
     let controller = registry.resolve(&session_id).await?;
-    let provider_id = forge_providers::registry::select("antigravity")?;
-    let descriptor = forge_providers::registry::descriptor(&provider_id)?;
+    let provider_id = forge_provider_fixtures::catalog().select("antigravity")?;
+    let descriptor = forge_provider_fixtures::catalog().descriptor(&provider_id)?;
     let opening = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let finish_open = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let native = crate::provider::test_support::EventFixtureProvider::new(
@@ -228,6 +239,7 @@ async fn unsupported_live_resource_edits_preserve_settings() -> Result<()> {
         Ok(())
     });
     let provider = std::sync::Arc::new(crate::provider::Provider::new(
+        forge_provider_fixtures::catalog(),
         native.registration(),
         controller.permission.clone(),
         controller.trace.clone(),
@@ -416,10 +428,13 @@ async fn permissions_fixture(
     tokio::task::JoinHandle<Result<()>>,
 )> {
     crate::checks::configure_fixture(root.path());
-    let descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().unwrap(),
-    )
-    .unwrap();
+    let descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
+        )
+        .unwrap();
     let native = crate::provider::test_support::EventFixtureProvider::new(
         descriptor,
         |_request, _sink, _start, _cancelled| async move {
@@ -461,10 +476,13 @@ async fn execute(
 async fn session_open_does_not_wait_for_a_slow_model_list() -> Result<()> {
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
-    let descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().unwrap(),
-    )
-    .unwrap();
+    let descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
+        )
+        .unwrap();
     let (answer, answered) = tokio::sync::watch::channel(false);
     let native = crate::provider::test_support::EventFixtureProvider::new(
         descriptor,
@@ -494,7 +512,8 @@ async fn session_open_does_not_wait_for_a_slow_model_list() -> Result<()> {
         "mock",
         &json!({"effort":"xhigh"}),
     )?;
-    let mut broker = crate::broker::HarnessBroker::initialize(request)?;
+    let mut broker =
+        crate::broker::HarnessBroker::initialize(forge_provider_fixtures::catalog(), request)?;
     let provider = crate::provider::test_support::host_fixture_provider(
         &broker.data_root,
         broker.permission_coordinator(),
@@ -564,6 +583,7 @@ async fn session_thinking_choice_stays_with_its_workspace() -> Result<()> {
         );
         let new_session = || {
             crate::broker::prepare_new_session(
+                forge_provider_fixtures::catalog(),
                 &controller.data_root,
                 "service-test",
                 &session.provider,
@@ -605,7 +625,13 @@ async fn config_write_scope_after_yolo_shows_the_session_scope() -> Result<()> {
     let (controller, provider, sink, reader) = permissions_fixture(&root).await?;
     let scenario = async {
         let yolo = json!({"action":"permission","change":{"kind":"enable_yolo"}});
-        execute(&controller, &sink, "session.active.command.apply", yolo.clone()).await?;
+        execute(
+            &controller,
+            &sink,
+            "session.active.command.apply",
+            yolo.clone(),
+        )
+        .await?;
         execute(&controller, &sink, "session.active.command.apply", yolo).await?;
         let mut access = serde_json::to_value(controller.observer.snapshot()?.session.access)?;
         access["write_access"] = json!("workspace");

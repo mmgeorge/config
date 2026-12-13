@@ -1,0 +1,226 @@
+use forge_buffer::{
+    identity::{DocumentId, InputSequence, ViewId},
+    input::DocumentInput,
+    width::WidthProfile,
+};
+use forge_github::{
+    metadata::RepositoryUsers,
+    model::{GithubRepositoryId, IssueDetail},
+    notification::{
+        GithubNotificationRemote, NotificationDetail, NotificationDetailRequest, NotificationPage,
+        NotificationReadRequest, decode_detail, decode_page,
+    },
+    pull_request::{
+        PullRequestMutation, PullRequestMutationOutcome, PullRequestState, PullRequestTarget,
+    },
+    recovery::RecoveryPhase,
+    remote::{
+        GithubRemote, IssueDetailRequest, IssuePage, IssuePageRequest, RemoteActor, RemoteFailure,
+        RemoteFailureKind,
+    },
+    review_mutation::{
+        GithubReviewWriteRemote, ReviewMutation, ReviewMutationOutcome, ReviewMutationRequest,
+    },
+    service::GithubService,
+};
+use forge_github_notifications::notification::NotificationDocumentService;
+use std::{
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+type Response<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Default)]
+struct Remote {
+    writes: AtomicUsize,
+}
+
+impl GithubNotificationRemote for Remote {
+    fn notification_page(
+        &self,
+        request: NotificationReadRequest,
+    ) -> Response<'_, Result<NotificationPage, RemoteFailure>> {
+        Box::pin(async move {
+            assert_eq!(request.hostname, "github.com");
+            assert_eq!(request.cursor, None);
+            Ok(decode_page(br#"[{
+                "id":"9007199254740993","repository":{"full_name":"owner/repo"},
+                "subject":{"type":"Issue","title":"Review this change","url":"https://api.github.com/repos/owner/repo/issues/7"},
+                "unread":true,"reason":"mention","updated_at":"2026-09-07T00:00:00Z"
+            }]"#, &request).unwrap())
+        })
+    }
+
+    fn notification_detail(
+        &self,
+        request: NotificationDetailRequest,
+    ) -> Response<'_, Result<NotificationDetail, RemoteFailure>> {
+        Box::pin(async move {
+            assert_eq!(request.endpoint().unwrap(), "repos/owner/repo/issues/7");
+            Ok(decode_detail(br#"{"body":"Issue description","comments":2}"#, &request).unwrap())
+        })
+    }
+}
+
+impl GithubReviewWriteRemote for Remote {
+    fn validate_review_write(
+        &self,
+        request: ReviewMutationRequest,
+    ) -> Response<'_, Result<(), RemoteFailure>> {
+        Box::pin(async move {
+            request.validate().unwrap();
+            Ok(())
+        })
+    }
+
+    fn mutate_review(&self, request: ReviewMutationRequest) -> Response<'_, ReviewMutationOutcome> {
+        Box::pin(async move {
+            assert_eq!(request.resource.number, 9_007_199_254_740_993);
+            assert!(matches!(request.mutation, ReviewMutation::NotificationRead));
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            ReviewMutationOutcome::OutcomeUnknown(RemoteFailure {
+                kind: RemoteFailureKind::Transport,
+                message: "connection lost after dispatch".into(),
+            })
+        })
+    }
+
+    fn read_review_write_result(
+        &self,
+        _: ReviewMutationRequest,
+        _: u64,
+    ) -> Response<'_, Result<serde_json::Value, RemoteFailure>> {
+        unreachable!()
+    }
+}
+
+impl GithubRemote for Remote {
+    fn read_actor(
+        &self,
+        _: GithubRepositoryId,
+    ) -> Response<'_, Result<RemoteActor, RemoteFailure>> {
+        Box::pin(async {
+            Ok(RemoteActor {
+                login: "actor".into(),
+                node_id: "ACTOR".into(),
+            })
+        })
+    }
+
+    fn read_pull_request(
+        &self,
+        _: PullRequestTarget,
+        _: bool,
+    ) -> Response<'_, Result<PullRequestState, RemoteFailure>> {
+        unreachable!()
+    }
+
+    fn mutate_pull_request(
+        &self,
+        _: PullRequestTarget,
+        _: PullRequestMutation,
+    ) -> Response<'_, PullRequestMutationOutcome> {
+        unreachable!()
+    }
+
+    fn read_repository_users(
+        &self,
+        _: GithubRepositoryId,
+    ) -> Response<'_, Result<RepositoryUsers, RemoteFailure>> {
+        unreachable!()
+    }
+
+    fn read_issues(&self, _: IssuePageRequest) -> Response<'_, Result<IssuePage, RemoteFailure>> {
+        unreachable!()
+    }
+
+    fn read_issue_detail(
+        &self,
+        _: IssueDetailRequest,
+    ) -> Response<'_, Result<IssueDetail, RemoteFailure>> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn notification_actions_reject_stale_input_and_keep_uncertain_read_receipts() {
+    let directory = tempfile::tempdir().unwrap();
+    let github = GithubService::default();
+    github
+        .configure_recovery(directory.path().join("forge/recovery/github/v1"))
+        .unwrap();
+    let service = NotificationDocumentService::new(github);
+    let remote = Arc::new(Remote::default());
+    let document = DocumentId("notifications".into());
+    let view = ViewId("inbox".into());
+    let opened = service
+        .open(
+            document.clone(),
+            directory.path().into(),
+            "github.com".into(),
+            remote.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(!opened.more);
+    opened.snapshot.validate().unwrap();
+    service
+        .view(&document, view.clone(), WidthProfile::default())
+        .unwrap();
+    let snapshot = service.snapshot(&document).unwrap();
+    let header = snapshot
+        .block
+        .iter()
+        .find(|block| block.id.0 == "notification:9007199254740993")
+        .unwrap();
+    let target = &header.metadata.target[0];
+    let mut input = DocumentInput {
+        document: document.clone(),
+        revision: snapshot.revision,
+        view,
+        sequence: InputSequence(1),
+        action: "open".into(),
+        block: header.id.clone(),
+        position: target.range.start,
+        target: Some(target.id.clone()),
+    };
+    let effect = service.act(input.clone()).await.unwrap().effect.unwrap();
+    assert_eq!(effect.input, input);
+    assert_eq!(effect.number, Some(7));
+    assert!(service.act(input.clone()).await.is_err());
+
+    input.action = "expand".into();
+    input.sequence = InputSequence(2);
+    let expanded = service.act(input.clone()).await.unwrap().patch.unwrap();
+    assert!(
+        service
+            .snapshot(&document)
+            .unwrap()
+            .block
+            .iter()
+            .any(|block| block.text.row(0) == Some("  Issue description"))
+    );
+    input.action = "save".into();
+    input.sequence = InputSequence(3);
+    assert!(service.act(input.clone()).await.is_err());
+    assert_eq!(remote.writes.load(Ordering::SeqCst), 0);
+    input.revision = expanded.next;
+    let saved = service.act(input.clone()).await.unwrap();
+    assert!(saved.patch.is_some());
+    assert!(matches!(
+        saved.recovery.as_ref().unwrap().state,
+        RecoveryPhase::OutcomeUnknown { .. }
+    ));
+    assert_eq!(
+        serde_json::to_value(saved).unwrap()["recovery"]["resource"]["number"],
+        "9007199254740993"
+    );
+    assert_eq!(remote.writes.load(Ordering::SeqCst), 1);
+    assert!(service.close_collected(&document).await);
+    assert!(service.snapshot(&document).is_err());
+    assert!(service.act(input).await.is_err());
+}

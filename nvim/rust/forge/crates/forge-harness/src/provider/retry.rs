@@ -1,13 +1,4 @@
-/// Host retry schedule for one admitted provider request.
-#[derive(Clone, Debug, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
-pub struct ProviderRetry {
-    /// One-based retry number, excluding the initial attempt.
-    pub attempt: usize,
-    /// Maximum retries for this request.
-    pub max_attempts: usize,
-    /// Deadline for the delay, absent once the retry is running.
-    pub retry_at_ms: Option<i64>,
-}
+pub use forge_exchange::ProviderRetry;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -16,7 +7,7 @@ use serde_json::{Value, json};
 use super::{
     HarnessEventSink, HostEvent, ProviderCompletion, ProviderRequest, RetryEvent, TurnAddress,
 };
-use crate::trace::TraceStore;
+use forge_trace::TraceStore;
 
 const RETRY_DELAY_SECONDS: [u64; 5] = [1, 5, 30, 60, 300];
 
@@ -562,7 +553,8 @@ mod tests {
 
     fn descriptor() -> forge_provider_api::ProviderDescriptor {
         forge_provider_api::ProviderDescriptor {
-            kind: forge_providers::registry::nonselectable_id()
+            kind: forge_provider_fixtures::catalog()
+                .nonselectable_id()
                 .expect("registry supplies a fixture identity"),
             label: "Generic fixture".into(),
             capability: Default::default(),
@@ -733,7 +725,8 @@ mod tests {
             store.save_allocated_exchange_opening(&mut exchange, None, None)?;
             store.admit_provider_scope(
                 &request,
-                forge_providers::registry::nonselectable_id()
+                forge_provider_fixtures::catalog()
+                    .nonselectable_id()
                     .expect("fixture provider is available")
                     .as_str(),
                 exchange.id.into(),
@@ -768,7 +761,7 @@ mod tests {
     async fn provider_cancellation_reaches_broker_without_another_retry() -> Result<()> {
         for failure_count in [0, 1] {
             let directory = Arc::new(tempfile::tempdir()?);
-            let trace = std::sync::Arc::new(TraceStore::open(directory.path())?);
+            let trace = std::sync::Arc::new(crate::trace::open(directory.path())?);
             let submission_store =
                 super::super::submission::SubmissionStore::open(directory.path(), trace.clone())?;
             let (native, log) = provider(failure_count, Ending::Cancelled);
@@ -828,7 +821,7 @@ mod tests {
     async fn provider_error_message_retry_recovers_or_reports_last_attempt() -> Result<()> {
         for failure_count in [1, 6] {
             let directory = Arc::new(tempfile::tempdir()?);
-            let trace = Arc::new(TraceStore::open(directory.path())?);
+            let trace = Arc::new(crate::trace::open(directory.path())?);
             let submission_store =
                 super::super::submission::SubmissionStore::open(directory.path(), trace.clone())?;
             let (native, log) = provider(failure_count, Ending::Completed);
@@ -852,10 +845,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cancellation_during_delay_never_dispatches_another_attempt() -> Result<()> {
         let directory = Arc::new(tempfile::tempdir()?);
-        let trace = std::sync::Arc::new(TraceStore::open(directory.path())?);
+        let trace = std::sync::Arc::new(crate::trace::open(directory.path())?);
         let submission_store =
             super::super::submission::SubmissionStore::open(directory.path(), trace.clone())?;
-        trace.configure(crate::trace::LogLevel::Trace)?;
+        trace.configure(forge_trace::LogLevel::Trace)?;
         let (native, log) = provider(6, Ending::Completed);
         let (provider, scope) = fixture_session(native, directory)?;
         let (sink, mut stream) = crate::provider::events::channel(scope);

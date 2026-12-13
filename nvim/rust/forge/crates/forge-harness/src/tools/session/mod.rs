@@ -6,10 +6,10 @@ mod list;
 mod log;
 mod logs;
 mod page;
-mod schema;
 mod search;
 mod status;
 mod tool;
 
-pub(in crate::tools) use catalog::{TOOLSET, definitions, execute, is_tool, record};
+pub(in crate::tools) use catalog::{execute, record};
+pub(crate) use forge_tools::session::is_tool;
 pub(crate) use inspection::{HarnessInspectionScope, InspectionLease};

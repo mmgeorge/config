@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, ensure};
 use forge_provider_api::{InvocationScope, SubmissionId};
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 
 use crate::{
     exchange::{Exchange, PreparedInput},
@@ -17,7 +17,7 @@ use crate::{
     },
 };
 
-use super::admission::row_id;
+use forge_harness_storage::{steering, turn::TurnOwner};
 
 /// Retain a positively accepted user steer or a rejected steer sent by its successor turn.
 ///
@@ -245,32 +245,20 @@ fn retain_row(
     consumption_observed: bool,
     display_at_ms: i64,
 ) -> Result<()> {
-    let changed = connection.execute(
-        "INSERT INTO steer (session_id, exchange_id, turn_id, prompt_id, input_id, submission_id, display_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT (exchange_id, input_id) DO UPDATE
-             SET display_at_ms = CASE WHEN ?8 THEN excluded.display_at_ms ELSE steer.display_at_ms END,
-                 submission_id = COALESCE(steer.submission_id, excluded.submission_id)
-         WHERE steer.session_id = excluded.session_id AND steer.turn_id = excluded.turn_id
-           AND steer.prompt_id = excluded.prompt_id
-           AND (steer.submission_id IS NULL OR excluded.submission_id IS NULL
-                OR steer.submission_id = excluded.submission_id)",
-        params![
-            scope.owner().session_id().as_str(),
-            row_id(scope.exchange_id.as_str())?,
-            row_id(scope.turn_id.as_str())?,
-            prompt.get(),
-            input_id,
-            submission_id,
-            display_at_ms,
-            consumption_observed,
-        ],
-    )?;
-    ensure!(
-        changed == 1,
-        "steering acceptance conflicts with its original occurrence"
-    );
-    Ok(())
+    let owner = scope.owner();
+    steering::retain_row(
+        connection,
+        TurnOwner {
+            session_id: owner.session_id().as_str(),
+            exchange_id: scope.exchange_id.as_str(),
+            turn_id: scope.turn_id.as_str(),
+        },
+        prompt,
+        input_id,
+        submission_id,
+        consumption_observed,
+        display_at_ms,
+    )
 }
 
 #[cfg(test)]

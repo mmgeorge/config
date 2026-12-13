@@ -135,8 +135,10 @@ fn prepare_attachments(
             }
             let result = crate::attachment::InputAttachment::select(&workspace, &path).and_then(
                 |attachment| {
-                    attachment
-                        .prepare(forge_provider_api::input::ImageAttachmentDelivery::SourcePath)
+                    crate::attachment::prepare(
+                        &attachment,
+                        forge_provider_api::input::ImageAttachmentDelivery::SourcePath,
+                    )
                 },
             );
             if let Err(error) = result {

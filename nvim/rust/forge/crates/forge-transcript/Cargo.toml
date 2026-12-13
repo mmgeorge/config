@@ -1,0 +1,26 @@
+[package]
+name = "forge-transcript"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+forge-buffer = { workspace = true }
+forge-checks = { workspace = true }
+forge-diff = { workspace = true }
+forge-exchange = { workspace = true }
+forge-markdown = { workspace = true }
+forge-provider-api = { workspace = true }
+forge-shell = { workspace = true }
+forge-syntax = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+strip-ansi-escapes = { workspace = true }
+tree-sitter = { workspace = true }
+
+[dev-dependencies]
+forge-exchange = { workspace = true, features = ["test-fixtures"] }
+forge-plan = { workspace = true }
+forge-protocol-fixtures = { workspace = true }

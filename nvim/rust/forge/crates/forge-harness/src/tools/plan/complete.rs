@@ -1,27 +1,5 @@
-use crate::tools::ControlToolDefinition;
 use crate::tools::error::ToolContext;
-use crate::tools::schema::strict_object_input_schema;
-use crate::tools::schema::string_schema;
-
-pub(super) const NAME: &str = "plan_complete";
-
-/// Describe the accepted plan's completion request.
-pub(super) fn definition() -> ControlToolDefinition {
-    ControlToolDefinition {
-        name: NAME,
-        description: "Submit the required implementation.md execution report. Call with no arguments first. If Harness returns plan deviations, fix them or retry with explanations grouping the current IDs by reason. End the turn after success.",
-        input_schema: strict_object_input_schema(
-            vec![("explanations", serde_json::json!({
-                "type": "array",
-                "items": strict_object_input_schema(vec![
-                    ("ids", serde_json::json!({"type":"array","items":string_schema(),"minItems":1})),
-                    ("reason", string_schema()),
-                ], &["ids", "reason"])
-            }))],
-            &[],
-        ),
-    }
-}
+pub(super) use forge_tools::plan::COMPLETE as NAME;
 
 /// Execute plan_complete within the current turn authority.
 pub(super) async fn execute(
@@ -36,7 +14,10 @@ pub(super) async fn execute(
         .execution
         .as_ref()
         .context("plan completion requires an active Implement task")?;
-    let path = runtime.context.plan_authoring.as_ref()
+    let path = runtime
+        .context
+        .plan_authoring
+        .as_ref()
         .and_then(|scope| scope.report_directory())
         .context("the execution has no report directory")?
         .join("implementation.md");
@@ -46,15 +27,21 @@ pub(super) async fn execute(
             path: path.display().to_string(),
         }],
         "Read the implementation report",
-    ).await?;
+    )
+    .await?;
     let markdown = String::from_utf8(
         crate::plan::review_source::read_source(&path)
             .with_context(|| format!("Write the required report at {}", path.display()))?,
-    ).map_err(anyhow::Error::from).context("implementation.md must be UTF-8")?;
+    )
+    .map_err(anyhow::Error::from)
+    .context("implementation.md must be UTF-8")?;
     crate::tools::error::ensure!(!markdown.trim().is_empty(), "implementation.md is empty");
-    let explanations = invocation.arguments.get("explanations")
+    let explanations = invocation
+        .arguments
+        .get("explanations")
         .map(|value| serde_json::from_value(value.clone()))
-        .transpose()?.unwrap_or_default();
+        .transpose()?
+        .unwrap_or_default();
     let scope = runtime
         .context
         .question_invocation

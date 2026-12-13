@@ -13,6 +13,7 @@ test-fixtures = []
 anyhow = { workspace = true }
 dunce = { workspace = true }
 forge-diff = { workspace = true }
+forge-syntax = { workspace = true }
 gix = { workspace = true, features = ["sha1", "sha256", "parallel", "attributes", "status", "revision"] }
 process-wrap = { workspace = true, features = ["tokio1", "job-object", "process-group", "kill-on-drop", "creation-flags"] }
 serde = { workspace = true, features = ["derive"] }

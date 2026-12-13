@@ -48,8 +48,9 @@ struct Preferences {
 
 /// Keep Commit preferences editable for every registered provider; Background needs a durable runner.
 fn validate_provider(provider: &str, purpose: Purpose) -> Result<()> {
-    let kind = forge_providers::registry::select(provider)?;
-    let integration = forge_providers::registry::resolve(&kind)?
+    let kind = forge_providers::catalog().select(provider)?;
+    let integration = forge_providers::catalog()
+        .resolve(&kind)?
         .capability
         .integration;
     ensure!(
@@ -127,7 +128,8 @@ fn apply(request: SettingsRequest) -> Result<Value> {
         settings.models.extend(saved.models);
     }
     if settings.provider.is_none() {
-        settings.provider = forge_providers::registry::background_default_id()
+        settings.provider = forge_providers::catalog()
+            .background_default_id()
             .map(|provider| provider.as_str().to_owned());
     }
     Ok(json!({"revision": snapshot.revision, "settings": settings}))

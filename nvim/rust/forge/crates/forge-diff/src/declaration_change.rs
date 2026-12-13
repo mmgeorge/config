@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::raw::LineAnchor;
-use crate::source::SourceError;
-use crate::syntax::{
-    LanguageCapability, SourceDeclaration, SourceDeclarationRole, SyntaxError, ParsedSource,
+use forge_syntax::source::SourceError;
+use forge_syntax::syntax::{
+    LanguageCapability, ParsedSource, SourceDeclaration, SourceDeclarationRole, SyntaxError,
 };
-use crate::workers::{WorkBudget, WorkStop};
+use forge_syntax::workers::{WorkBudget, WorkStop};
 
 /// Borrowed declaration identity and zero-based, end-exclusive presentation extent.
 /// Identities include lexical ownership and exclude occurrence ordinals.

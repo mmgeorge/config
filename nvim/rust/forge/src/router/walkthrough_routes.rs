@@ -72,12 +72,12 @@ enum WalkthroughRequest {
 #[derive(Serialize)]
 struct WalkthroughSource {
     #[serde(flatten)]
-    source: forge_status::source_document::SourceOpen,
+    source: forge_source_view::source_document::SourceOpen,
     annotation: forge_buffer::patch::BufferSnapshot,
     source_row: usize,
     stale: bool,
     review: bool,
-    review_diff_view: Option<forge_diff::view::DiffViewOptions>,
+    review_diff_view: Option<forge_diff_view::view::DiffViewOptions>,
 }
 
 pub(super) async fn route(host: &ForgeRuntime, params: Value) -> Result<Value> {

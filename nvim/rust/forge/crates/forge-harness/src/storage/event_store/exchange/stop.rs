@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, ensure};
+use forge_harness_storage::exchange::lifecycle::retract_rows;
 use forge_provider_api::turn::TurnOutcome;
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 
 use crate::{
     broker::{Clock, SystemClock},
-    exchange::{Exchange, ExchangeOutcome, ExchangeState, HistoryDisposition, StopSettlement},
+    exchange::{Exchange, ExchangeOutcome, ExchangeState, StopSettlement},
     storage::{
         ExchangeCloseIntent, SqliteStore,
         writer::{HistoryTransaction, HistoryWriter},
@@ -155,35 +156,6 @@ fn remove_stopped_inputs(
     for id in ids {
         transaction.remove_pending(&exchange.session_id, &id)?;
     }
-    Ok(())
-}
-
-fn retract_rows(connection: &Connection, exchange: &Exchange, now_ms: i64) -> Result<()> {
-    use super::super::state_code::StateCode;
-
-    let id = row_id(&exchange.id)?;
-    let updated = connection.execute(
-        "UPDATE exchange
-         SET retracted_at_ms = COALESCE(retracted_at_ms, ?3),
-             state = CASE WHEN state IN (?5, ?6) THEN ?7 ELSE state END,
-             close_cause = CASE WHEN state IN (?5, ?6) THEN 'stopped' ELSE close_cause END,
-             closed_at_ms = COALESCE(closed_at_ms, ?3), close_intent_json = NULL
-         WHERE session_id = ?1 AND id = ?2 AND history_disposition = ?4",
-        params![
-            exchange.session_id,
-            id,
-            now_ms,
-            StateCode(HistoryDisposition::Current),
-            StateCode(ExchangeState::Queued),
-            StateCode(ExchangeState::Running),
-            StateCode(ExchangeState::Cancelled),
-        ],
-    )?;
-    ensure!(
-        updated == 1,
-        "the resident exchange is no longer retractable"
-    );
-    connection.execute("DELETE FROM exchange_summary WHERE exchange_id = ?1", [id])?;
     Ok(())
 }
 
@@ -415,7 +387,7 @@ mod tests {
             let transaction = store.connection.transaction()?;
             let prompt_id = authored_insert(
                 &transaction,
-                &exchange.session_id.as_str().into(),
+                &exchange.session_id,
                 root.path(),
                 &PromptDraft {
                     text: exchange.prompt.clone(),

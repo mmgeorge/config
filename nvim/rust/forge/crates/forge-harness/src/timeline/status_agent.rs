@@ -166,7 +166,7 @@ pub(super) fn snapshot(
         model_label: run
             .selection
             .as_ref()
-            .map(crate::buffer::projection::agent_model_label),
+            .map(forge_transcript::agent::agent_model_label),
         starting: exchange.state() == ExchangeState::Queued,
         clock: exchange.clock,
         tool_timing: exchange.metrics.tool_timing(),

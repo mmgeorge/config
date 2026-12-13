@@ -207,17 +207,7 @@ mod test {
     }
 }
 
-/// Identifies the workflow independently of its permission boundary.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskKind {
-    /// Creates a reviewable design.
-    Plan,
-    /// Implements an accepted design through its verification gates.
-    Implement,
-    /// Continues toward an explicit objective.
-    Goal,
-}
+pub use forge_exchange::task::TaskKind;
 
 #[cfg(test)]
 mod integration_test;

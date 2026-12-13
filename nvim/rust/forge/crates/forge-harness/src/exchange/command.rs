@@ -3,8 +3,8 @@
 mod compaction;
 mod continuation;
 pub(crate) use continuation::{
-    ExchangeContinuationSelection, QuestionContinuationSelection, QuestionWorkflow,
-    WorkflowContinuationRequest, WorkflowContinuationTarget,
+    ExchangeContinuationAuthority, ExchangeContinuationSelection, QuestionContinuationSelection,
+    QuestionWorkflow, WorkflowContinuationRequest, WorkflowContinuationTarget,
 };
 mod execution;
 pub(crate) use execution::{PlanExecutionSelection, PlanQuestionSetSelection};
@@ -43,72 +43,16 @@ use crate::input::{
     InputAction, InputEdit, InputIntent, InputMessage, InputOperation, InputPurpose, InputRejection,
 };
 
-macro_rules! identity {
-    ($name:ident, $description:literal) => {
-        #[doc = $description]
-        #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-        #[serde(try_from = "String", into = "String")]
-        pub(crate) struct $name(String);
+pub(crate) use forge_exchange::input::{
+    ApprovalQuestionSetId, CommandId, ContextCompactionId, InputEditId, InputId,
+    InputSubmissionTarget, PlanId,
+};
 
-        impl $name {
-            /// Create an identity after rejecting empty input at the boundary.
-            pub(crate) fn new(value: impl Into<String>) -> Result<Self, CommandDecodeError> {
-                let value = value.into();
-                if value.trim().is_empty() {
-                    return Err(CommandDecodeError::EmptyIdentity);
-                }
-                Ok(Self(value))
-            }
-
-            /// Get the original opaque identity for transport or persistence.
-            pub(crate) fn as_str(&self) -> &str {
-                &self.0
-            }
-        }
-
-        impl TryFrom<String> for $name {
-            type Error = CommandDecodeError;
-            /// Validate identifiers loaded from a journal or transport.
-            fn try_from(value: String) -> Result<Self, Self::Error> {
-                Self::new(value)
-            }
-        }
-
-        impl From<$name> for String {
-            /// Encode an already validated identity without changing its spelling.
-            fn from(value: $name) -> Self {
-                value.0
-            }
-        }
-    };
+impl From<forge_exchange::input::EmptyIdentity> for CommandDecodeError {
+    fn from(_: forge_exchange::input::EmptyIdentity) -> Self {
+        Self::EmptyIdentity
+    }
 }
-
-identity!(
-    CommandId,
-    "Identify one immutable caller intent within a live session owner."
-);
-identity!(
-    PlanId,
-    "Identify one saved plan independently of task, session, or native provider identities."
-);
-identity!(
-    InputId,
-    "Identify one session input independently of its command or provider submission."
-);
-identity!(
-    InputEditId,
-    "Identify the edit reservation required to commit or abandon input changes."
-);
-
-identity!(
-    ApprovalQuestionSetId,
-    "Identify the exact committed approval question set independently of its plan source."
-);
-
-identity!(
-    ContextCompactionId,
-    "Identify a host compaction attempt independently of its native observations."
-);
 
 /// Admit a caller intent to the session FIFO; completion does not await an answer.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -381,47 +325,6 @@ impl QueuedModelSettings {
         }
         fields.into()
     }
-}
-
-/// Select editor input intent without granting caller-controlled input purpose or delivery.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "owner", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum InputSubmissionTarget {
-    /// Ordinary conversation input; the owner selects its current delivery context.
-    #[default]
-    Conversation,
-    /// Submit a Status diff request without granting authority to its captured context.
-    StatusDiff {
-        action: forge_provider_api::forge::StatusDiffAction,
-        context: Box<forge_provider_api::forge::StatusDiffContext>,
-    },
-    /// Clarify one independent question at its observed content revision.
-    Question {
-        question_id: crate::question::QuestionId,
-        revision: std::num::NonZeroU64,
-    },
-    /// Clarify one exchange-owned legacy question set.
-    Interaction {
-        id: crate::provider::ExchangeId,
-        set_id: ApprovalQuestionSetId,
-        revision: std::num::NonZeroU32,
-        question_id: crate::question::QuestionId,
-    },
-    /// Clarify one planning question without approving its plan.
-    Plan {
-        id: PlanId,
-        set_id: ApprovalQuestionSetId,
-        revision: std::num::NonZeroU32,
-        question_id: crate::question::QuestionId,
-    },
-    /// Clarify one review decision without implicitly executing its plan.
-    #[serde(alias = "plan_acceptance")]
-    PlanReview {
-        id: PlanId,
-        set_id: ApprovalQuestionSetId,
-        revision: std::num::NonZeroU32,
-        question_id: crate::question::QuestionId,
-    },
 }
 
 /// Retain caller content without accepting forged provider delivery metadata.

@@ -33,10 +33,13 @@ async fn write_after_edit(during_turn: bool) -> Result<()> {
     let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let release = gate.clone();
     let native = EventFixtureProvider::new(
-        forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().unwrap(),
-        )
-        .unwrap(),
+        forge_provider_fixtures::catalog()
+            .descriptor(
+                &forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .unwrap(),
+            )
+            .unwrap(),
         move |request, _sink, start, _cancelled| {
             let started = started.clone();
             let gate = gate.clone();
@@ -146,10 +149,13 @@ async fn unrelated_denial_from_another_writer_keeps_control_tools_working() -> R
     let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let release = gate.clone();
     let native = EventFixtureProvider::new(
-        forge_providers::registry::descriptor(
-            &forge_providers::registry::nonselectable_id().unwrap(),
-        )
-        .unwrap(),
+        forge_provider_fixtures::catalog()
+            .descriptor(
+                &forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .unwrap(),
+            )
+            .unwrap(),
         move |request, _sink, start, _cancelled| {
             let started = started.clone();
             let gate = gate.clone();
@@ -220,8 +226,7 @@ async fn unrelated_denial_from_another_writer_keeps_control_tools_working() -> R
     let before = executor.execute(list_checks()).await;
     assert!(before.is_ok(), "{:#}", before.err().unwrap());
 
-    let mut other_writer =
-        crate::permissions::store::PermissionStore::load(&path, root.path())?;
+    let mut other_writer = crate::permissions::store::PermissionStore::load(&path, root.path())?;
     other_writer.set_rule_list(&[(
         crate::permissions::document::CATEGORY_BASH.into(),
         "git checkout".into(),

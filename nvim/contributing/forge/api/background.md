@@ -22,7 +22,7 @@ Read or operate on a persisted background conversation.
 - **Input:** workspace, data_root, optional session_id/presentation, and optional auto_compaction with expected_revision.
 - **Result and effects:** Returns the background snapshot, presentation result, or settings update.
 - **Boundary:** Reading a background timeline does not require opening an interactive Harness session.
-- **Inspected source:** [`BackgroundManager::timeline`](../../../rust/forge/crates/forge-harness/src/background/manager.rs).
+- **Inspected source:** [`BackgroundManager::timeline`](../../../rust/forge/crates/forge-harness/src/generation/manager.rs).
 
 **Transport:** Session ID forbidden. Readiness: `host`. Admission: `ordinary`. Recovery: `none`.
 

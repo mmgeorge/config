@@ -6,7 +6,7 @@ use std::{
     sync::Mutex,
 };
 
-use forge_shell::{
+use forge_process::{
     containment::ProcessContainment, process::ProcessOwner, process_tree::ProcessIdentity,
 };
 
@@ -63,7 +63,7 @@ impl ProcessScope {
                 // An adapter-managed runtime has no containment, so its captured tree is all
                 // that reaches the commands it started. Copilot's runtime ends its command
                 // wrappers and leaves their commands running.
-                None => forge_shell::process_tree::terminate_tree(&process.members)?,
+                None => forge_process::process_tree::terminate_tree(&process.members)?,
             }
             if let Some(cause) = &process.unlisted {
                 return Err(io::Error::other(format!(
@@ -97,8 +97,10 @@ impl ProcessScope {
                     None => Ok(process.runtime.into_iter().collect()),
                 };
                 match roots.and_then(|members| {
-                    let table = forge_shell::process_tree::snapshot()?;
-                    Ok(forge_shell::process_tree::with_descendants(&table, members))
+                    let table = forge_process::process_tree::snapshot()?;
+                    Ok(forge_process::process_tree::with_descendants(
+                        &table, members,
+                    ))
                 }) {
                     Ok(members) => process.members = members,
                     Err(error) => process.unlisted = Some(error.to_string()),
@@ -208,7 +210,7 @@ impl ProcessOwner for ProcessScope {
             ));
         }
         // A runtime that already exited has no tree to find.
-        let Some(runtime) = forge_shell::process_tree::identity(process_id)? else {
+        let Some(runtime) = forge_process::process_tree::identity(process_id)? else {
             return Ok(());
         };
         process.runtime = Some(runtime);

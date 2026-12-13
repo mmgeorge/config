@@ -1,0 +1,14 @@
+[package]
+name = "forge-stream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+hex = { workspace = true }
+serde = { workspace = true, features = ["derive", "rc"] }
+sha2-stream = { package = "sha2", version = "0.11.2" }
+
+[dev-dependencies]
+serde_json = { workspace = true }

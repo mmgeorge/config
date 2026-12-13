@@ -1,4 +1,5 @@
 use super::*;
+use crate::exchange::command::ExchangeContinuationAuthority as _;
 use crate::exchange::command::{CommandFailure, ExecuteCommandError, TaskCommandFailure};
 use crate::task::command::SessionCommand;
 
@@ -633,7 +634,9 @@ fn capture_continuation(
 fn is_plan_edit_method(method: &str) -> bool {
     matches!(
         method,
-        "session.active.plan.entity.rename" | "session.active.plan.test.delete" | "session.active.plan.check.update"
+        "session.active.plan.entity.rename"
+            | "session.active.plan.test.delete"
+            | "session.active.plan.check.update"
     )
 }
 

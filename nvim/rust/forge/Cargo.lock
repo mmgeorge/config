@@ -1063,15 +1063,24 @@ dependencies = [
  "clap",
  "forge-buffer",
  "forge-diff",
+ "forge-diff-view",
  "forge-git",
+ "forge-git-status",
  "forge-github",
+ "forge-github-issues",
+ "forge-github-notifications",
+ "forge-github-review",
  "forge-harness",
+ "forge-harness-service",
+ "forge-markdown",
  "forge-protocol",
+ "forge-protocol-fixtures",
  "forge-providers",
- "forge-recorded-fixtures",
- "forge-review",
- "forge-status",
- "forge-text",
+ "forge-source-view",
+ "forge-spelling",
+ "forge-syntax",
+ "forge-trace",
+ "forge-walkthrough",
  "merman",
  "serde",
  "serde_json",
@@ -1086,7 +1095,6 @@ dependencies = [
 name = "forge-buffer"
 version = "0.1.0"
 dependencies = [
- "pulldown-cmark",
  "serde",
  "serde_json",
  "tokio",
@@ -1095,12 +1103,755 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-check-adapters"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "dunce",
+ "forge-checks",
+ "forge-process",
+ "futures-util",
+ "nextest-metadata",
+ "regex",
+ "schemars 1.2.2",
+ "semver",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "tree-sitter",
+ "tree-sitter-rust",
+ "uuid",
+]
+
+[[package]]
+name = "forge-checkpoint"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dunce",
+ "forge-diff",
+ "forge-git",
+ "forge-syntax",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "windows",
+]
+
+[[package]]
+name = "forge-checks"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dunce",
+ "forge-protocol",
+ "forge-stream",
+ "glob",
+ "hex",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "forge-diff"
 version = "0.1.0"
 dependencies = [
- "cc",
- "forge-buffer",
+ "forge-diff",
+ "forge-syntax",
  "gix-imara-diff",
+ "memchr",
+ "serde",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "forge-diff-view"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "forge-buffer",
+ "forge-diff",
+ "forge-markdown",
+ "forge-syntax",
+ "memchr",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
+name = "forge-exchange"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dunce",
+ "forge-checkpoint",
+ "forge-checks",
+ "forge-diff",
+ "forge-permissions",
+ "forge-plan",
+ "forge-protocol",
+ "forge-provider-api",
+ "forge-provider-runtime",
+ "forge-shell",
+ "forge-stream",
+ "forge-thread-identity",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "stacker",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "forge-git"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dunce",
+ "forge-diff",
+ "forge-git",
+ "forge-syntax",
+ "gix",
+ "libc",
+ "process-wrap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "windows",
+]
+
+[[package]]
+name = "forge-git-status"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "forge-buffer",
+ "forge-diff",
+ "forge-diff-view",
+ "forge-git",
+ "forge-protocol-fixtures",
+ "forge-syntax",
+ "gix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "forge-github"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "forge-git",
+ "redb",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "forge-github-issues"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "forge-buffer",
+ "forge-github",
+ "forge-markdown",
+ "forge-syntax",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "forge-github-notifications"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "forge-buffer",
+ "forge-github",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "forge-github-review"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "forge-buffer",
+ "forge-diff",
+ "forge-diff-view",
+ "forge-git",
+ "forge-github",
+ "forge-markdown",
+ "forge-protocol-fixtures",
+ "forge-syntax",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "forge-harness"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "dunce",
+ "forge-buffer",
+ "forge-check-adapters",
+ "forge-checkpoint",
+ "forge-checks",
+ "forge-diff",
+ "forge-diff-view",
+ "forge-exchange",
+ "forge-git",
+ "forge-harness-storage",
+ "forge-markdown",
+ "forge-permissions",
+ "forge-plan",
+ "forge-plan-review",
+ "forge-process",
+ "forge-protocol",
+ "forge-protocol-fixtures",
+ "forge-provider-api",
+ "forge-provider-bridge",
+ "forge-provider-fixtures",
+ "forge-provider-runtime",
+ "forge-session-view",
+ "forge-shell",
+ "forge-syntax",
+ "forge-thread-identity",
+ "forge-tools",
+ "forge-trace",
+ "forge-transcript",
+ "futures-util",
+ "hex",
+ "process-wrap",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.10.9",
+ "sha2 0.11.2",
+ "similar",
+ "stacker",
+ "strip-ansi-escapes",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "uuid",
+ "windows",
+]
+
+[[package]]
+name = "forge-harness-service"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "forge-buffer",
+ "forge-checks",
+ "forge-diff",
+ "forge-git",
+ "forge-harness",
+ "forge-harness-storage",
+ "forge-plan",
+ "forge-protocol",
+ "forge-provider-api",
+ "forge-provider-fixtures",
+ "forge-syntax",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "forge-harness-storage"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dunce",
+ "forge-checkpoint",
+ "forge-checks",
+ "forge-exchange",
+ "forge-git",
+ "forge-plan",
+ "forge-protocol",
+ "forge-protocol-fixtures",
+ "forge-provider-api",
+ "forge-thread-identity",
+ "hex",
+ "junction",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "forge-markdown"
+version = "0.1.0"
+dependencies = [
+ "forge-buffer",
+ "pulldown-cmark",
+ "serde",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "forge-permissions"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dunce",
+ "forge-provider-api",
+ "forge-shell",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "forge-plan"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "forge-checks",
+ "forge-diff",
+ "forge-protocol",
+ "forge-syntax",
+ "hex",
+ "once_cell",
+ "pulldown-cmark",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "spdx",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "uuid",
+]
+
+[[package]]
+name = "forge-plan-review"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "forge-buffer",
+ "forge-checks",
+ "forge-diff",
+ "forge-diff-view",
+ "forge-markdown",
+ "forge-plan",
+ "forge-protocol",
+ "forge-syntax",
+ "serde",
+ "serde_json",
+ "similar",
+ "tokio",
+ "toml",
+ "uuid",
+]
+
+[[package]]
+name = "forge-process"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "process-wrap",
+ "tempfile",
+ "tokio",
+ "windows",
+]
+
+[[package]]
+name = "forge-protocol"
+version = "0.1.0"
+dependencies = [
+ "forge-rpc-policy",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "serde_stacker",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "forge-protocol-fixtures"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "forge-provider-antigravity"
+version = "0.1.0"
+dependencies = [
+ "agent-client-protocol",
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "dunce",
+ "forge-process",
+ "forge-provider-antigravity-definition",
+ "forge-provider-api",
+ "forge-provider-runtime",
+ "forge-shell",
+ "futures-util",
+ "hex",
+ "process-wrap",
+ "semver",
+ "serde",
+ "serde_json",
+ "similar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "windows",
+]
+
+[[package]]
+name = "forge-provider-antigravity-definition"
+version = "0.1.0"
+dependencies = [
+ "forge-provider-api",
+]
+
+[[package]]
+name = "forge-provider-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "forge-process",
+ "forge-protocol",
+ "forge-shell",
+ "semver",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "forge-provider-bridge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "forge-provider-api",
+ "forge-thread-identity",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "forge-provider-claude"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "forge-process",
+ "forge-provider-api",
+ "forge-provider-claude-definition",
+ "forge-provider-runtime",
+ "forge-test-support",
+ "process-wrap",
+ "semver",
+ "serde",
+ "serde_json",
+ "similar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "forge-provider-claude-definition"
+version = "0.1.0"
+dependencies = [
+ "forge-provider-api",
+]
+
+[[package]]
+name = "forge-provider-codex"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "forge-process",
+ "forge-protocol",
+ "forge-provider-api",
+ "forge-provider-codex-definition",
+ "forge-provider-runtime",
+ "forge-shell",
+ "forge-test-support",
+ "futures-util",
+ "hex",
+ "process-wrap",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "shlex",
+ "strip-ansi-escapes",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "forge-provider-codex-definition"
+version = "0.1.0"
+dependencies = [
+ "forge-provider-api",
+]
+
+[[package]]
+name = "forge-provider-copilot"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "dunce",
+ "forge-diff",
+ "forge-process",
+ "forge-protocol",
+ "forge-provider-api",
+ "forge-provider-copilot-definition",
+ "forge-provider-runtime",
+ "futures-util",
+ "github-copilot-sdk",
+ "hex",
+ "junction",
+ "libc",
+ "process-wrap",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "strip-ansi-escapes",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "windows",
+]
+
+[[package]]
+name = "forge-provider-copilot-definition"
+version = "0.1.0"
+dependencies = [
+ "forge-provider-api",
+]
+
+[[package]]
+name = "forge-provider-fixtures"
+version = "0.1.0"
+dependencies = [
+ "forge-provider-antigravity-definition",
+ "forge-provider-api",
+ "forge-provider-claude-definition",
+ "forge-provider-codex-definition",
+ "forge-provider-copilot-definition",
+ "forge-provider-mock",
+]
+
+[[package]]
+name = "forge-provider-mock"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "forge-provider-api",
+ "forge-provider-runtime",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "forge-provider-runtime"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "dunce",
+ "forge-provider-api",
+ "forge-shell",
+ "forge-test-support",
+ "futures-util",
+ "junction",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "forge-providers"
+version = "0.1.0"
+dependencies = [
+ "forge-provider-antigravity",
+ "forge-provider-api",
+ "forge-provider-claude",
+ "forge-provider-codex",
+ "forge-provider-copilot",
+ "forge-provider-fixtures",
+ "forge-provider-mock",
+ "tempfile",
+]
+
+[[package]]
+name = "forge-rpc-policy"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "forge-session-view"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "forge-buffer",
+ "forge-checks",
+ "forge-diff-view",
+ "forge-exchange",
+ "forge-markdown",
+ "forge-syntax",
+ "forge-trace",
+ "forge-transcript",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "forge-shell"
+version = "0.1.0"
+dependencies = [
+ "forge-process",
+ "serde",
+ "serde_json",
+ "shlex",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tree-sitter",
+ "tree-sitter-bash",
+ "tree-sitter-nu",
+ "tree-sitter-powershell",
+ "tree-sitter-zsh",
+]
+
+[[package]]
+name = "forge-source-view"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "forge-buffer",
+ "forge-diff",
+ "forge-diff-view",
+ "forge-git",
+ "forge-protocol-fixtures",
+ "forge-syntax",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "forge-spelling"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "symspell_rs",
+ "thiserror",
+ "tokio",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "forge-stream"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+]
+
+[[package]]
+name = "forge-syntax"
+version = "0.1.0"
+dependencies = [
+ "cc",
  "jsonc-parser",
  "memchr",
  "once_cell",
@@ -1138,244 +1889,93 @@ dependencies = [
 ]
 
 [[package]]
-name = "forge-git"
+name = "forge-test-support"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "dunce",
- "forge-diff",
- "forge-git",
- "gix",
- "libc",
- "process-wrap",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "windows",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
-name = "forge-github"
+name = "forge-thread-identity"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "forge-git",
- "redb",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "forge-harness"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "dunce",
- "forge-buffer",
- "forge-diff",
- "forge-git",
- "forge-protocol",
  "forge-provider-api",
- "forge-providers",
- "forge-recorded-fixtures",
- "forge-shell",
- "futures-util",
- "glob",
- "hex",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "forge-tools"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "forge-checks",
+ "forge-protocol-fixtures",
+ "forge-provider-api",
  "jsonschema",
- "junction",
- "nextest-metadata",
- "once_cell",
- "process-wrap",
- "pulldown-cmark",
- "regex",
- "reqwest",
- "rusqlite",
  "schemars 1.2.2",
- "semver",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "serde_stacker",
- "serde_yaml_ng",
- "sha2 0.10.9",
- "sha2 0.11.2",
- "shlex",
- "similar",
- "spdx",
- "stacker",
- "strip-ansi-escapes",
- "syn 2.0.119",
- "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "forge-trace"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dunce",
+ "hex",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_stacker",
+ "tempfile",
  "tokio",
- "tokio-tungstenite",
- "tokio-util",
- "toml",
  "tracing",
  "tracing-subscriber",
- "tree-sitter",
- "tree-sitter-rust",
- "uuid",
- "windows",
-]
-
-[[package]]
-name = "forge-method-policy"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "forge-protocol"
-version = "0.1.0"
-dependencies = [
- "forge-method-policy",
- "schemars 1.2.2",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "forge-provider-api"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "forge-protocol",
- "forge-shell",
- "futures-util",
- "semver",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
  "uuid",
 ]
 
 [[package]]
-name = "forge-providers"
+name = "forge-transcript"
 version = "0.1.0"
 dependencies = [
- "agent-client-protocol",
  "anyhow",
- "async-trait",
- "base64 0.22.1",
- "dunce",
+ "forge-buffer",
+ "forge-checks",
  "forge-diff",
- "forge-protocol",
+ "forge-exchange",
+ "forge-markdown",
+ "forge-plan",
+ "forge-protocol-fixtures",
  "forge-provider-api",
  "forge-shell",
- "futures-util",
- "github-copilot-sdk",
- "hex",
- "junction",
- "libc",
- "process-wrap",
- "semver",
+ "forge-syntax",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "shlex",
- "similar",
  "strip-ansi-escapes",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-tungstenite",
- "tokio-util",
- "toml",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "windows",
-]
-
-[[package]]
-name = "forge-recorded-fixtures"
-version = "0.1.0"
-dependencies = [
- "serde_json",
-]
-
-[[package]]
-name = "forge-review"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "forge-buffer",
- "forge-diff",
- "forge-git",
- "forge-github",
- "forge-recorded-fixtures",
- "hex",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "forge-shell"
-version = "0.1.0"
-dependencies = [
- "libc",
- "process-wrap",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
  "tree-sitter",
- "tree-sitter-bash",
- "tree-sitter-nu",
- "tree-sitter-powershell",
- "tree-sitter-zsh",
- "windows",
 ]
 
 [[package]]
-name = "forge-status"
+name = "forge-walkthrough"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
  "forge-buffer",
  "forge-diff",
+ "forge-diff-view",
  "forge-git",
- "forge-recorded-fixtures",
- "gix",
+ "forge-markdown",
+ "forge-syntax",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "tempfile",
  "tokio",
- "uuid",
-]
-
-[[package]]
-name = "forge-text"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "symspell_rs",
- "thiserror",
- "tokio",
- "unicode-segmentation",
 ]
 
 [[package]]

@@ -3,7 +3,7 @@ mod agent_message;
 
 pub(crate) mod configuration;
 mod current;
-pub mod database;
+pub use forge_harness_storage::database;
 mod event_store;
 pub(crate) use event_store::authored_prompt::PromptId;
 pub(crate) use event_store::authored_prompt::insert as authored_insert;
@@ -27,7 +27,7 @@ mod history_host_effect;
 mod history_input;
 mod history_message;
 mod history_order;
-pub(crate) use history_order::{CommittedReadRows, ReadEvidence, RetainedRead};
+pub(crate) use history_order::{CommittedReadRows, RetainedRead};
 mod history_terminal;
 pub(crate) use history_terminal::SettledTerminal;
 mod history_turn_metadata;
@@ -37,24 +37,23 @@ mod history_usage;
 pub(crate) use history_usage::SettledUsage;
 pub(crate) use history_usage::{ReportedTokenAmount, TokenAmount};
 pub(crate) mod inspection;
-pub(crate) mod layout;
+pub(crate) use forge_harness_storage::layout;
 pub(crate) mod lifecycle;
-pub(crate) mod model_jumplist;
-pub(crate) mod model_pin;
+pub(crate) use forge_harness_storage::{model_jumplist, model_pin};
 pub mod objects;
 mod ownership;
 pub(crate) mod preferences;
 mod question;
-mod reader;
 pub(crate) use ownership::{DescendantObligation, DescendantUnsettled};
-pub(crate) use reader::HistoryReader;
+pub(crate) type HistoryReader =
+    forge_harness_storage::reader::HistoryReader<writer::SessionHistory>;
 mod recovery;
 pub(crate) use recovery::ExchangeCloseIntent;
 pub mod state;
-pub(crate) mod thread;
 mod task;
 mod terminal;
-pub(crate) use state::{bootstrap_lock, exclusive_file_lock};
+pub(crate) mod thread;
+pub(crate) use state::exclusive_file_lock;
 pub(crate) use task::{
     ForegroundCloseCheckpoint, ImplementationReportHistory, PlanAmendmentHistory,
     PlanArtifactGuard, PlanSubmissionHistory, TaskEffects,
@@ -76,14 +75,14 @@ use crate::plan::{PlanExecutionRecord, PlanLifecycleRecord, PlanRecord};
 use crate::session::{HarnessPreference, HarnessSession, SessionStore};
 use crate::timeline::SessionEventRecord;
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::de::DeserializeOwned;
+#[cfg(test)]
+use rusqlite::params;
+use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
-const PREFERENCE_FORMAT_VERSION: u32 = 44;
-const OBJECT_RECLAMATION_PENDING: &str = "object-reclamation.pending";
+use forge_harness_storage::retention::sweep::OBJECT_RECLAMATION_PENDING;
 
 /// Parent state already held by the live owner when a child settles.
 pub(crate) struct ResidentAssignmentParent {
@@ -306,6 +305,10 @@ impl SqliteStore {
         Ok(owner)
     }
     /// Open current history, replacing an incompatible database without migrating sessions.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the session store owns the admitted database handle for its lifetime"
+    )]
     pub fn open(data_root: &Path) -> Result<Self> {
         fs::create_dir_all(data_root)
             .with_context(|| format!("create Harness data directory {}", data_root.display()))?;
@@ -314,6 +317,10 @@ impl SqliteStore {
     }
 
     /// Open initialized storage without schema writes.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the session store owns the admitted database handle for its lifetime"
+    )]
     pub fn read_only(data_root: &Path) -> Result<Self> {
         let connection = database::HistoryConnection::read_only(data_root)?;
         Self::from_history(data_root, connection)
@@ -326,7 +333,7 @@ impl SqliteStore {
             current_exchange: Default::default(),
             session_lock: Default::default(),
             data_root: data_root.to_owned(),
-            objects: objects::ObjectStore::open(data_root)?,
+            objects: crate::storage::objects::open(data_root)?,
         })
     }
 
@@ -336,22 +343,7 @@ impl SqliteStore {
         workspace: &str,
         provider: &str,
     ) -> Result<Option<HarnessPreference>> {
-        let payload: Option<serde_json::Value> = self.load_payload(
-            "SELECT payload FROM preferences.preference_record WHERE workspace = ?1 AND backend = ?2",
-            params![workspace, provider],
-        )?;
-        let Some(payload) = payload else {
-            return Ok(None);
-        };
-        anyhow::ensure!(
-            payload["format_version"] == PREFERENCE_FORMAT_VERSION,
-            "unsupported saved workspace preference format"
-        );
-        let preference = payload
-            .get("preference")
-            .filter(|preference| preference.is_object())
-            .context("saved workspace preference is not an object")?;
-        Ok(Some(serde_json::from_value(preference.clone())?))
+        preferences::load_preference(&self.connection, workspace, provider)
     }
 
     /// Persist the last model controls selected for one provider and workspace.
@@ -361,14 +353,7 @@ impl SqliteStore {
         provider: &str,
         preference: &HarnessPreference,
     ) -> Result<()> {
-        // History handles attach settings read-only, so the record commits through its own
-        // settings connection rather than inside a history transaction.
-        preferences::open(&self.data_root)?.execute(
-            "INSERT INTO preference_record(workspace, backend, payload) VALUES(?1, ?2, ?3) \
-             ON CONFLICT(workspace, backend) DO UPDATE SET payload=excluded.payload",
-            params![workspace, provider, encode(&serde_json::json!({"format_version":PREFERENCE_FORMAT_VERSION,"preference":preference}))?],
-        )?;
-        Ok(())
+        preferences::save_preference(&self.data_root, workspace, provider, preference)
     }
 
     /// Acquires durable session ownership while holding its process lock.
@@ -407,15 +392,10 @@ impl SqliteStore {
             return Err(failure.into());
         }
         anyhow::ensure!(
-            exchange.agent_id == HarnessSession::primary_agent_id(&exchange.session_id),
+            exchange.agent_id == forge_thread_identity::primary_agent_id(&exchange.session_id),
             "native completion has no committed exchange owner"
         );
         Ok(())
-    }
-
-    /// Report whether this handle is outside any transaction, so another reader may reuse it.
-    fn is_idle(&self) -> bool {
-        self.connection.unordered().is_autocommit()
     }
 
     /// Borrow the store's SQLite connection.
@@ -438,7 +418,7 @@ impl SqliteStore {
             exchange.is_waiting(),
             "steering transfer lost its parked exchange"
         );
-        { self.transfer_event_exchange_inputs(exchange, transfer) }
+        self.transfer_event_exchange_inputs(exchange, transfer)
     }
 
     /// Commit a child identity, causal delegation, exchange, and task before dispatch.
@@ -479,8 +459,7 @@ impl SqliteStore {
         );
         anyhow::ensure!(
             !agent.is_primary()
-                && parent.agent_id
-                    == crate::session::HarnessSession::primary_agent_id(&parent.session_id),
+                && parent.agent_id == forge_thread_identity::primary_agent_id(&parent.session_id),
             "only the root can delegate child work"
         );
         if let Some(failure) = self.history_write_failure(&parent.session_id) {
@@ -522,7 +501,7 @@ impl SqliteStore {
         for (task, exchange) in outcomes {
             let owns_exchange = {
                 exchange.session_id == agent.id
-                    && exchange.agent_id == HarnessSession::primary_agent_id(&agent.id)
+                    && exchange.agent_id == forge_thread_identity::primary_agent_id(&agent.id)
             };
             anyhow::ensure!(
                 agent.session_id == task.session_id
@@ -687,26 +666,11 @@ impl SqliteStore {
     /// Read the start time of the latest running session-level compaction.
     pub(crate) fn latest_session_compaction_start(&self, session_id: &str) -> Result<Option<i64>> {
         let owner = crate::provider::ThreadOwner::root(session_id);
-        {
-            Ok(self
-                .connection
-                .query_row(
-                    "SELECT CASE WHEN state = ?3 THEN COALESCE(started_at_ms, display_at_ms) END
-                     FROM compaction WHERE session_id = ?1 AND exchange_id IS NULL
-                       AND provider_thread_id = ?2
-                     ORDER BY display_at_ms DESC, id DESC LIMIT 1",
-                    params![
-                        session_id,
-                        owner.thread_id().as_str(),
-                        event_store::state_code::StateCode(
-                            crate::provider::CompactionState::Running
-                        ),
-                    ],
-                    |row| row.get::<_, Option<i64>>(0),
-                )
-                .optional()?
-                .flatten())
-        }
+        forge_harness_storage::compaction::latest_start(
+            &self.connection,
+            session_id,
+            owner.thread_id().as_str(),
+        )
     }
 
     /// Read only the waiting question fields used by an execution snapshot.
@@ -719,12 +683,7 @@ impl SqliteStore {
 
     /// Confirm an approval's exchange belongs to the primary session timeline.
     pub(crate) fn is_root_exchange(&self, session_id: &str, exchange_id: &str) -> Result<bool> {
-        Ok(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM exchange WHERE id = ?1 AND session_id = ?2
-                    AND retracted_at_ms IS NULL)",
-            params![exchange_id, session_id],
-            |row| row.get(0),
-        )?)
+        forge_harness_storage::exchange::is_root_exchange(&self.connection, session_id, exchange_id)
     }
 
     /// Load one accepted-plan execution by stable identifier.
@@ -885,14 +844,7 @@ impl SqliteStore {
     /// Load exchanges in admission order for one child agent.
     pub fn list_agent_exchange(&self, run_id: &str) -> Result<Vec<Exchange>> {
         self.read_snapshot(|| {
-            let mut query = self.connection.prepare_cached(
-                "SELECT id FROM exchange WHERE session_id = ?1
-                     AND assigning_exchange_id IS NOT NULL AND retracted_at_ms IS NULL
-                     ORDER BY opened_at_ms, id",
-            )?;
-            let ids = query
-                .query_map([run_id], |row| event_store::admission::read_id(row, 0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let ids = forge_harness_storage::exchange::assigned_ids(&self.connection, run_id)?;
             ids.into_iter()
                 .map(|id| {
                     self.load_event_exchange(&id)?
@@ -900,18 +852,6 @@ impl SqliteStore {
                 })
                 .collect()
         })
-    }
-
-    fn load_payload<T: DeserializeOwned, P: rusqlite::Params>(
-        &self,
-        sql: &str,
-        params: P,
-    ) -> Result<Option<T>> {
-        let payload: Option<String> = self
-            .connection
-            .query_row(sql, params, |row| row.get(0))
-            .optional()?;
-        payload.map(|value| decode(&value)).transpose()
     }
 }
 
@@ -934,17 +874,41 @@ impl SessionStore for SqliteStore {
     }
 }
 
-fn encode<T: Serialize>(value: &T) -> Result<String> {
-    crate::codec::to_string(value).context("encode Harness storage payload")
-}
-
-fn decode<T: DeserializeOwned>(value: &str) -> Result<T> {
-    crate::codec::from_str(value).context("decode Harness storage payload")
-}
-
 #[cfg(test)]
 pub(crate) mod test {
+    pub(crate) const SCHEMA: &str = include_str!("../../../forge-harness-storage/src/schema.sql");
+
     use super::*;
+
+    /// Commit lifecycle evidence for an admitted item whose turn header stays intact.
+    pub(crate) fn save_addressed_message_lifecycle(
+        store: &mut SqliteStore,
+        exchange: &Exchange,
+        update: Option<&crate::exchange::MessageUpdate>,
+    ) -> Result<bool> {
+        let Some(update) = update else {
+            return Ok(false);
+        };
+        if update.durable_predecessor().is_none() {
+            return Ok(false);
+        }
+        let (address, item) = update.address();
+        let turn = exchange
+            .turn_by_address(address)
+            .context("accepted message lifecycle has no turn")?;
+        let message = turn
+            .provider_message(item)
+            .context("accepted message lifecycle has no item")?;
+        if message.kind() == crate::turn::MessageKind::User {
+            return Ok(false);
+        }
+        if message.state() == crate::turn::MessageState::Streaming {
+            return Ok(true);
+        }
+
+        store.event_save_message(exchange, update)?;
+        Ok(true)
+    }
 
     /// Set up connection-local witnesses without changing the committed schema.
     pub(crate) fn execute_fixture_sql(store: &SqliteStore, sql: &str) -> rusqlite::Result<()> {
@@ -971,7 +935,8 @@ pub(crate) mod test {
             forked: false,
             profile: profile.to_owned(),
             instructions: "Inspect the workspace.".into(),
-            provider: forge_providers::registry::nonselectable_id()
+            provider: forge_provider_fixtures::catalog()
+                .nonselectable_id()
                 .context("fixture provider is available")?,
             model: "mock".into(),
             reasoning_effort: "low".into(),
@@ -1041,13 +1006,16 @@ pub(crate) mod test {
         use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
 
         seed_event_turn_request(store, &address.scope, now)?;
-        let start = crate::exchange::fixture::start(exchange, &address.scope.clone().into(),
-                &ProviderEvent::Turn {
-                    thread_id: address.thread_id.clone(),
-                    turn_id: address.turn_id.clone(),
-                    event: TurnEvent::Started(TurnStarted::new(now)),
-                })?
-            .context("checkpoint turn did not begin")?;
+        let start = crate::exchange::fixture::start(
+            exchange,
+            &address.scope.clone().into(),
+            &ProviderEvent::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                event: TurnEvent::Started(TurnStarted::new(now)),
+            },
+        )?
+        .context("checkpoint turn did not begin")?;
         assert!(store.save_native_turn_start(exchange, &start, &[])?);
         Ok(())
     }
@@ -1123,7 +1091,11 @@ pub(crate) mod test {
             ("cancelled", "older", crate::plan::PlanState::Cancelled),
             ("rejected", "older", crate::plan::PlanState::Rejected),
             ("draft", "older", crate::plan::PlanState::Generating),
-            ("hidden-plan", "background", crate::plan::PlanState::Accepted),
+            (
+                "hidden-plan",
+                "background",
+                crate::plan::PlanState::Accepted,
+            ),
         ] {
             store.connection.execute(
                 "INSERT INTO plan (id, session_id, title, state, draft_revision)
@@ -1225,7 +1197,7 @@ pub(crate) mod test {
             git_checkpoints_disabled: false,
             purpose: crate::session::SessionPurpose::Conversation,
             id: id.into(),
-            primary_agent_id: HarnessSession::primary_agent_id(id),
+            primary_agent_id: forge_thread_identity::primary_agent_id(id),
             name: id.into(),
             workspace: workspace.into(),
             provider: "fixture-beta".into(),
@@ -1274,8 +1246,13 @@ pub(crate) mod test {
             let crate::provider::HarnessEvent::Native { scope, event, .. } = &message else {
                 unreachable!("fixture message is native");
             };
-            let observed = crate::exchange::fixture::message(exchange
-                .observe_provider_evidence(scope, event, 31, Vec::new())?).context("opening message was not accepted")?;
+            let observed = crate::exchange::fixture::message(exchange.observe_provider_evidence(
+                scope,
+                event,
+                31,
+                Vec::new(),
+            )?)
+            .context("opening message was not accepted")?;
             assert!(store.save_addressed_item_admission(&exchange, Some(&observed), None)?);
             let completed =
                 crate::turn::test_support::message_completed(&address, "prior", "durable text");
@@ -1283,9 +1260,11 @@ pub(crate) mod test {
                 unreachable!("fixture completion is native");
             };
             let completion = exchange.observe_provider_evidence(scope, event, 31, Vec::new())?;
-            assert!(
-                store.save_addressed_message_lifecycle(&exchange, crate::exchange::fixture::message(completion).as_ref())?
-            );
+            assert!(save_addressed_message_lifecycle(
+                &mut store,
+                &exchange,
+                crate::exchange::fixture::message(completion).as_ref()
+            )?);
         }
         let mut checkpoint = CheckpointRecord {
             id: "initial".into(),
@@ -1348,51 +1327,5 @@ pub(crate) mod test {
         Ok(())
     }
 
-    /// Create a running exchange owned by the primary agent of session `session`.
-    pub(crate) fn running_exchange(id: &str) -> Exchange {
-        Exchange {
-            finalization_error: None,
-            collection: None,
-            cancellation_requested: false,
-            stop_unrecorded_provider_work: false,
-            check_owner: None,
-            input_message_id: None,
-            provider_retry: None,
-            agent_id: "session:agent:primary".into(),
-            id: id.into(),
-            session_id: "session".into(),
-            ordinal: 1,
-            prompt: "work".into(),
-            opening: crate::exchange::ExchangeOpening::user_text("work".into()),
-            opening_access_label: None,
-            approval_mode: None,
-            phase: crate::exchange::ExchangePhase::Running,
-            checkpoint_before: None,
-            checkpoint_after: None,
-            attributed_diff_text: None,
-            checkpoint_diff_text: None,
-            attributed_matches_checkpoint: false,
-            provider_checkpoint_id: None,
-            approval_resolution: Vec::new(),
-            tool_timeout: Vec::new(),
-            host_file_changes: Vec::new(),
-            check_setup: None,
-            turn: Vec::new(),
-            turn_by_invocation: Default::default(),
-            created_at_ms: 10,
-            entry: Default::default(),
-            tool_counter: Default::default(),
-            content_index: Default::default(),
-            node_list: Default::default(),
-            metrics: crate::exchange::ExchangeMetrics::default(),
-            comment: Vec::new(),
-            closed_input_consumption: Vec::new(),
-
-            question: crate::exchange::ExchangeQuestion::None,
-            clock: crate::exchange::ExchangeClock::Running {
-                elapsed_ms: 20,
-                started_at_ms: 30,
-            },
-        }
-    }
+    pub(crate) use forge_exchange::test_support::running_exchange;
 }

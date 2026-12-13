@@ -1,34 +1,3 @@
-use crate::tools::ControlToolDefinition;
-
-/// List the checks tools in presentation order.
-pub(in crate::tools) fn definitions() -> Vec<ControlToolDefinition> {
-    vec![
-        super::definition_list::definition(),
-        super::definition_details::definition(),
-        super::definition_edit::definition(),
-        super::run::definition(),
-        super::status::definition(),
-        super::list::definition(),
-        super::detail::definition(),
-        super::cancel::definition(),
-    ]
-}
-
-/// Identify a tool owned by the checks family.
-pub(in crate::tools) fn is_tool(name: &str) -> bool {
-    [
-        super::definition_list::NAME,
-        super::definition_details::NAME,
-        super::definition_edit::NAME,
-        super::run::NAME,
-        super::status::NAME,
-        super::list::NAME,
-        super::detail::NAME,
-        super::cancel::NAME,
-    ]
-    .contains(&name)
-}
-
 /// Dispatch an accepted checks call to its owning tool.
 pub(in crate::tools) async fn execute(
     runtime: &mut crate::tools::runtime::ControlToolRuntime,

@@ -1,27 +1,22 @@
 mod changes;
-pub(crate) mod check_display;
-pub mod document;
+pub(crate) use forge_buffer::check_display;
 mod duration;
-mod failure;
-pub mod identity;
 mod layout;
-mod message;
-mod nodes;
-pub mod output;
+pub(crate) use forge_transcript::message;
+#[cfg(test)]
+mod message_tests;
+pub(crate) use forge_transcript::nodes;
 pub mod projection;
 mod question;
 pub mod session;
 mod source_excerpt;
 mod status;
 mod syntax;
-pub mod tool;
+pub use forge_transcript::tool;
 pub(crate) mod tool_outcome;
-pub mod transcript;
+pub use forge_transcript::transcript;
 
-pub use failure::TranscriptProjectionFailure;
-pub use syntax::markdown_code_decorate;
-pub(crate) use syntax::{MarkdownCodeSource, markdown_code_apply};
-
-pub(crate) mod sections;
+pub use forge_diff_view::code::markdown_code_decorate;
+pub use forge_session_view::{TranscriptProjectionFailure, document, identity, output, sections};
 
 pub(crate) mod saved_diff;

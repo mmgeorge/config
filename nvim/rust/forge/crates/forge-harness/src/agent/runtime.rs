@@ -16,7 +16,7 @@ pub struct AgentRuntime {
     /// Applies the root session's deadline to each child tool and shell invocation.
     pub(crate) tool_timeout: crate::session::InputTimeout,
     /// Shared diagnostics for provider retry attempts and cancellation.
-    pub(crate) trace: Arc<crate::trace::TraceStore>,
+    pub(crate) trace: Arc<forge_trace::TraceStore>,
     /// Persistent submission journal shared by the child execution owner.
     pub(crate) submission_store: Arc<crate::provider::submission::SubmissionStore>,
     /// Shares timeout feedback without crossing child conversation ownership.

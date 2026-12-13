@@ -85,7 +85,7 @@ fn commit_configuration(
                     .load_session(services.observer.session_id())
                     .map_err(ConfigurationCommitError::Session)?
                     .ok_or(ConfigurationCommitError::MissingSession)?;
-                let configuration = crate::checks::ConfigSnapshot::load_effective(
+                let configuration = crate::checks::load_effective(
                     std::path::Path::new(&session.workspace),
                     &services.root,
                 )

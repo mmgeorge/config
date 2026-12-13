@@ -1,97 +1,58 @@
-use anyhow::{Result, bail};
-use serde::Serialize;
+use super::PlanRecord;
+use anyhow::Result;
+pub use forge_plan::PlanEvent;
 
-use super::{PlanRecord, PlanState};
-
-/// Represents one legal transition applied to a plan's review lifecycle.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanEvent {
-    /// Admits generation after the setup exchange publishes valid project checks.
-    ChecksConfigured,
-    QuestionAsked,
-    FeedbackConsumed,
-    PlanSubmitted,
-    ChangesRequested,
-    Accepted,
-    Cancelled,
-    RetryRequested,
-    TransitionFailed,
-    /// A revision ended without a submission; review resumes at the last submitted revision.
-    RevisionAbandoned,
-}
-
-/// Coordinates deterministic plan lifecycle transitions for the broker.
+/// Apply validated lifecycle changes to the broker's plan record.
 pub struct PlanStateMachine;
 
 impl PlanStateMachine {
-    /// Apply one lifecycle event while enforcing the plan's legal transition graph.
     pub fn apply(plan: &mut PlanRecord, event: PlanEvent, now_ms: i64) -> Result<()> {
-        let next_state = match (plan.state, event) {
-            (PlanState::ConfiguringChecks, PlanEvent::ChecksConfigured) => PlanState::Generating,
-            (
-                PlanState::Generating | PlanState::Revising | PlanState::AwaitingInput,
-                PlanEvent::QuestionAsked,
-            ) => PlanState::AwaitingInput,
-            (PlanState::AwaitingInput, PlanEvent::FeedbackConsumed) => {
-                if plan.model_revision > 0 {
-                    PlanState::Revising
-                } else {
-                    PlanState::Generating
-                }
-            }
-            (
-                PlanState::Generating | PlanState::Revising | PlanState::AwaitingReview,
-                PlanEvent::PlanSubmitted,
-            ) => PlanState::AwaitingReview,
-            (PlanState::AwaitingReview, PlanEvent::ChangesRequested) => PlanState::Revising,
-            (PlanState::Revising, PlanEvent::RevisionAbandoned)
-                if plan.model_revision > 0 && plan.review_digest.is_some() =>
-            {
-                PlanState::AwaitingReview
-            }
-            (PlanState::AwaitingReview, PlanEvent::Accepted) => PlanState::Accepted,
-            (PlanState::Failed, PlanEvent::RetryRequested) => {
-                if plan.model_revision > 0 {
-                    PlanState::Revising
-                } else {
-                    PlanState::Generating
-                }
-            }
-            (
-                PlanState::ConfiguringChecks
-                | PlanState::Generating
-                | PlanState::AwaitingInput
-                | PlanState::AwaitingReview
-                | PlanState::Revising,
-                PlanEvent::Cancelled,
-            ) => PlanState::Cancelled,
-            (PlanState::Failed, PlanEvent::Cancelled) => PlanState::Cancelled,
-            (
-                PlanState::ConfiguringChecks
-                | PlanState::Generating
-                | PlanState::AwaitingInput
-                | PlanState::AwaitingReview
-                | PlanState::Revising,
-                PlanEvent::TransitionFailed,
-            ) => PlanState::Failed,
-            (state, event) => {
-                bail!("invalid plan transition: {state:?} + {event:?}");
-            }
-        };
-        plan.state = next_state;
-        if matches!(
-            event,
-            PlanEvent::FeedbackConsumed
-                | PlanEvent::PlanSubmitted
-                | PlanEvent::Accepted
-                | PlanEvent::Cancelled
-                | PlanEvent::TransitionFailed
-                | PlanEvent::RevisionAbandoned
-        ) {
+        let transition =
+            plan.state
+                .transition(event, plan.model_revision, plan.review_digest.as_deref())?;
+        plan.state = transition.next_state;
+        if transition.clear_elicitation {
             plan.elicitation = None;
         }
         plan.updated_at_ms = now_ms;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::{PlanElicitation, PlanFileStore, PlanQuestion, PlanQuestionSet, PlanState};
+
+    #[test]
+    fn rejected_event_leaves_the_clock_and_pending_question_unchanged() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        crate::checks::configure_fixture(directory.path());
+        let files = PlanFileStore::new(directory.path().join("storage"), directory.path())?;
+        let mut plan = files
+            .prepare_entry("session", "Choose a name".into(), None, 1)?
+            .record;
+        let pending = PlanElicitation::new(PlanQuestionSet {
+            id: "naming".into(),
+            questions: vec![PlanQuestion {
+                id: "name".into(),
+                header: "Name".into(),
+                question: "What name should the project use?".into(),
+                options: Vec::new(),
+                allow_freeform: true,
+            }],
+        });
+        plan.elicitation = Some(pending.clone());
+        PlanStateMachine::apply(&mut plan, PlanEvent::QuestionAsked, 2)?;
+        assert!(PlanStateMachine::apply(&mut plan, PlanEvent::Accepted, 3).is_err());
+        assert_eq!(plan.state, PlanState::AwaitingInput);
+        assert_eq!(plan.updated_at_ms, 2);
+        assert_eq!(plan.elicitation.as_ref(), Some(&pending));
+
+        PlanStateMachine::apply(&mut plan, PlanEvent::FeedbackConsumed, 4)?;
+        assert_eq!(plan.state, PlanState::Generating);
+        assert_eq!(plan.updated_at_ms, 4);
+        assert!(plan.elicitation.is_none());
         Ok(())
     }
 }

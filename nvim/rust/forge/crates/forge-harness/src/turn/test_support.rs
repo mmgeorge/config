@@ -1,35 +1,19 @@
-use super::*;
-use crate::provider::ScopeOwner;
-use crate::{
-    exchange::Exchange,
-    provider::{InvocationScope, ProviderEvent, ThreadOwner, TurnAddress},
-};
-use anyhow::Result;
-use forge_provider_api::{
-    AgentMessageRole, AgentMessageStart, ItemCompletion, ItemEvent, ItemId, ItemStart,
-    MessageClassification, ToolCompletion, ToolItemEvent,
-};
-use serde::{Deserialize, Serialize};
+use super::TurnOutcome;
+use crate::provider::HarnessEvent;
+use forge_exchange::turn::test_support::{self as native, NativeEvent};
+use forge_provider_api::{AgentMessageRole, ItemEvent, TurnAddress};
 
-/// Create a fixture address with distinct checked normalized identities.
-pub(crate) fn address(exchange: &Exchange, turn_id: &str) -> TurnAddress {
-    let scope = InvocationScope {
-        thread_id: forge_provider_api::ThreadId::from(
-            ThreadOwner::new(
-                exchange.session_id.clone().into(),
-                forge_provider_api::agent::AgentId::new(exchange.agent_id.clone()).unwrap(),
-            )
-            .expect("fixture owner is registered"),
-        ),
-        exchange_id: exchange.id.clone().into(),
-        turn_id: forge_provider_api::TurnId::new(format!("{}:invocation:{turn_id}", exchange.id))
-            .unwrap(),
-    };
-    TurnAddress {
-        thread_id: scope.owner().thread_id(),
-        turn_id: scope.turn_id().unwrap(),
-        scope,
-    }
+pub(crate) use native::{address, tool, tool_updates};
+
+fn observation(event: NativeEvent) -> HarnessEvent {
+    crate::provider::test_support::native_event(event.scope, event.event)
+}
+
+pub(crate) fn turn_event(
+    address: &TurnAddress,
+    event: forge_provider_api::TurnEvent,
+) -> HarnessEvent {
+    observation(native::turn_event(address, event))
 }
 
 /// Collect one real retained terminal fixture and preserve its original host scope.
@@ -37,279 +21,41 @@ pub(crate) fn completed_event(
     address: &TurnAddress,
     outcome: TurnOutcome,
     completed_at_ms: i64,
-) -> crate::provider::events::HarnessEvent {
+) -> HarnessEvent {
     let result =
         forge_provider_api::TurnResult::new(outcome, completed_at_ms, None, vec![], vec![], None)
             .unwrap();
     let completed =
         crate::provider::test_support::completed_turn(address.scope.clone(), result).unwrap();
-    crate::provider::test_support::native_event(
-        crate::provider::EventScope::Invocation {
-            invocation: address.scope.clone(),
-        },
-        ProviderEvent::Turn {
-            thread_id: address.thread_id.clone(),
-            turn_id: address.turn_id.clone(),
-            event: forge_provider_api::TurnEvent::Completed(completed),
-        },
-    )
+    turn_event(address, forge_provider_api::TurnEvent::Completed(completed))
 }
 
-/// Preserve original ownership for a native item fixture.
 pub(crate) fn item_event(
     address: &TurnAddress,
     id: impl Into<String>,
     event: ItemEvent,
-) -> crate::provider::events::HarnessEvent {
-    crate::provider::test_support::native_event(
-        crate::provider::EventScope::Invocation {
-            invocation: address.scope.clone(),
-        },
-        ProviderEvent::Item {
-            thread_id: address.thread_id.clone(),
-            turn_id: address.turn_id.clone(),
-            item_id: ItemId::new(id).unwrap(),
-            event,
-        },
-    )
+) -> HarnessEvent {
+    observation(native::item_event(address, id, event))
 }
 
-/// Start an explicitly identified native reasoning representation.
 pub(crate) fn reasoning(
     address: &TurnAddress,
     id: impl Into<String>,
     kind: forge_provider_api::ReasoningKind,
     text: impl Into<String>,
-) -> crate::provider::events::HarnessEvent {
-    item_event(
-        address,
-        id,
-        ItemEvent::Started(ItemStart::Reasoning(forge_provider_api::ReasoningStart {
-            text: text.into(),
-            kind,
-        })),
-    )
+) -> HarnessEvent {
+    observation(native::reasoning(address, id, kind, text))
 }
-/// Admit a real typed assistant item under its original turn.
+
 pub(crate) fn message(
     turn: &TurnAddress,
     id: impl Into<String>,
     role: Option<AgentMessageRole>,
     text: impl Into<String>,
-) -> crate::provider::events::HarnessEvent {
-    crate::provider::test_support::native_event(
-        crate::provider::EventScope::Invocation {
-            invocation: turn.scope.clone(),
-        },
-        ProviderEvent::Item {
-            thread_id: turn.thread_id.clone(),
-            turn_id: turn.turn_id.clone(),
-            item_id: ItemId::new(id).unwrap(),
-            event: ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                text: std::sync::Arc::new(text.into()),
-                classification: role.map_or(
-                    MessageClassification::Unclassified,
-                    MessageClassification::Known,
-                ),
-            })),
-        },
-    )
+) -> HarnessEvent {
+    observation(native::message(turn, id, role, text))
 }
 
-/// Complete an admitted assistant message with authoritative final text.
-pub(crate) fn message_completed(
-    turn: &TurnAddress,
-    id: &str,
-    text: &str,
-) -> crate::provider::events::HarnessEvent {
-    crate::provider::test_support::native_event(
-        crate::provider::EventScope::Invocation {
-            invocation: turn.scope.clone(),
-        },
-        ProviderEvent::Item {
-            thread_id: turn.thread_id.clone(),
-            turn_id: turn.turn_id.clone(),
-            item_id: ItemId::new(id).unwrap(),
-            event: ItemEvent::Completed(forge_provider_api::ItemCompletion::AgentMessage(
-                forge_provider_api::MessageCompletion {
-                    text: text.to_owned().into(),
-                    outcome: forge_provider_api::MessageOutcome::Completed,
-                },
-            )),
-        },
-    )
-}
-
-/// Observe an admitted typed tool item followed by its ordered activity.
-pub(crate) fn tool(
-    exchange: &mut Exchange,
-    turn: &TurnAddress,
-    id: &str,
-    start: ItemStart,
-    events: impl IntoIterator<Item = ItemEvent>,
-    now_ms: i64,
-) -> Result<()> {
-    let item_id = ItemId::new(id)?;
-    for event in std::iter::once(ItemEvent::Started(start)).chain(events) {
-        exchange.observe_event(
-            &crate::provider::test_support::native_event(
-                crate::provider::EventScope::Invocation {
-                    invocation: turn.scope.clone(),
-                },
-                ProviderEvent::Item {
-                    thread_id: turn.thread_id.clone(),
-                    turn_id: turn.turn_id.clone(),
-                    item_id: item_id.clone(),
-                    event,
-                },
-            ),
-            now_ms,
-        )?;
-    }
-    Ok(())
-}
-
-/// Create typed fixture activity with a completion matching the admitted item family.
-pub(crate) fn tool_updates(
-    start: &ItemStart,
-    status: crate::provider::ToolStatus,
-    output: Option<String>,
-    changes: crate::provider::ProviderChangeSet,
-) -> Vec<ItemEvent> {
-    use crate::provider::{ToolOutcome, ToolStatus};
-    let mut events = Vec::new();
-    if status == ToolStatus::Running {
-        events.push(ItemEvent::Tool {
-            event: ToolItemEvent::ExecutionStarted,
-        });
-    }
-    if let Some(output) = output {
-        events.push(ItemEvent::Tool {
-            event: ToolItemEvent::Output(forge_provider_api::TextUpdate::Replace(output)),
-        });
-    }
-    if !changes.is_empty() {
-        events.push(ItemEvent::Tool {
-            event: ToolItemEvent::Changes(changes),
-        });
-    }
-    let outcome = match status {
-        ToolStatus::Running => return events,
-        ToolStatus::Succeeded => ToolOutcome::Succeeded,
-        ToolStatus::Failed => ToolOutcome::Failed {
-            diagnostic: crate::provider::ToolDiagnostic {
-                kind: forge_provider_api::ProviderFailureKind::Unknown,
-                message: forge_provider_api::SanitizedMessage::new("Tool execution failed")
-                    .unwrap(),
-            },
-        },
-        ToolStatus::Denied => ToolOutcome::Denied {
-            reason: forge_provider_api::SanitizedMessage::new("Tool execution denied").unwrap(),
-        },
-        ToolStatus::Cancelled => ToolOutcome::Cancelled,
-        ToolStatus::Interrupted => ToolOutcome::Interrupted,
-    };
-    let completion = ToolCompletion {
-        outcome,
-        descriptor: None,
-        output: None,
-        changes: Default::default(),
-    };
-    let completion = match start {
-        ItemStart::CommandExecution(_) => ItemCompletion::CommandExecution(completion),
-        ItemStart::FileChange(_) => ItemCompletion::FileChange(completion),
-        ItemStart::ToolCall(_) => ItemCompletion::ToolCall(completion),
-        ItemStart::UserMessage(_) | ItemStart::AgentMessage(_) | ItemStart::Reasoning(_) => {
-            panic!("tool fixture requires a tool item start")
-        }
-    };
-    events.push(ItemEvent::Completed(completion));
-    events
-}
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct TestTurn {
-    exchange: Exchange,
-}
-
-impl TestTurn {
-    pub(crate) fn new(id: String, address: TurnAddress, now_ms: i64) -> Self {
-        let mut exchange: Exchange = serde_json::from_value(serde_json::json!({
-            "id":address.scope.exchange_id, "session_id":address.scope.owner().session_id(),
-            "agent_id":address.scope.owner().agent_id(), "ordinal":1,
-            "prompt":"Work", "state":"running", "created_at_ms":now_ms,
-            "attributed_matches_checkpoint":false, "node_list":[]
-        }))
-        .unwrap();
-        // Production exchanges start their active clock at admission; tool timers read it.
-        exchange.clock.resume(now_ms);
-        exchange.turn.push(Turn::new(id, address, now_ms));
-        exchange.index_turns();
-        Self { exchange }
-    }
-
-    /// Apply a native item fixture through the same reducer as production observations.
-    pub(crate) fn record_tool(&mut self, id: &str, event: &ItemEvent, now_ms: i64) -> Result<()> {
-        let address = self.exchange.turn[0].provider().clone();
-        self.exchange.observe_event(
-            &crate::provider::test_support::native_event(
-                crate::provider::EventScope::Invocation {
-                    invocation: address.scope.clone(),
-                },
-                ProviderEvent::Item {
-                    thread_id: address.thread_id,
-                    turn_id: address.turn_id,
-                    item_id: ItemId::new(id)?,
-                    event: event.clone(),
-                },
-            ),
-            now_ms,
-        )?;
-        Ok(())
-    }
-
-    pub(crate) fn record_usage(
-        &mut self,
-        report: forge_provider_api::TurnUsageReport,
-        now_ms: i64,
-    ) -> Result<()> {
-        let address = self.exchange.turn[0].provider().clone();
-        self.exchange.observe_event(
-            &crate::provider::test_support::native_event(
-                crate::provider::EventScope::Invocation {
-                    invocation: address.scope,
-                },
-                ProviderEvent::Turn {
-                    thread_id: address.thread_id,
-                    turn_id: address.turn_id,
-                    event: forge_provider_api::TurnEvent::Usage(report),
-                },
-            ),
-            now_ms,
-        )?;
-        Ok(())
-    }
-
-    pub(crate) fn finish(&mut self, outcome: TurnOutcome, now_ms: i64) -> Result<()> {
-        self.exchange.turn[0].finish(outcome, now_ms)?;
-        self.exchange.settle_tools(now_ms);
-        Ok(())
-    }
-
-    pub(crate) fn into_exchange(self) -> Exchange {
-        self.exchange
-    }
-}
-
-impl std::ops::Deref for TestTurn {
-    type Target = Turn;
-    fn deref(&self) -> &Turn {
-        &self.exchange.turn[0]
-    }
-}
-
-impl std::ops::DerefMut for TestTurn {
-    fn deref_mut(&mut self) -> &mut Turn {
-        &mut self.exchange.turn[0]
-    }
+pub(crate) fn message_completed(turn: &TurnAddress, id: &str, text: &str) -> HarnessEvent {
+    observation(native::message_completed(turn, id, text))
 }

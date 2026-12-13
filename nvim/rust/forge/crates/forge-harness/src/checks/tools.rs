@@ -1,3 +1,4 @@
+use super::CheckOverrides;
 use super::{CHECK_CONFIG_PATH, CheckSupervisor, ConfigSnapshot, RunRequest};
 use crate::provider::ScopeOwner;
 use crate::storage::preferences::WorkspaceExclusion;
@@ -6,7 +7,7 @@ use crate::{
     session::{ApprovalMode, CheckShell},
 };
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -18,38 +19,9 @@ use std::{
     },
 };
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, schemars::JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-/// Retains user-selected check states independently of the project configuration.
-pub(crate) struct CheckOverrides {
-    #[serde(default)]
-    pub enabled: BTreeMap<String, bool>,
-    #[serde(default)]
-    /// Task-local automatic selection preferences.
-    pub auto: BTreeMap<String, bool>,
-    #[serde(default)]
-    pub scopes: BTreeMap<String, super::CheckScope>,
-}
-
-#[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-/// Captures one helper change with its previously inspected content identity.
-pub(crate) struct CheckHelper {
-    pub path: String,
-    pub source: String,
-    pub expected_digest: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-/// Publishes only check settings and explicitly captured managed helper files.
-pub(crate) struct ConfigureChecks {
-    pub expected_revision: String,
-    pub config: Vec<super::explicit::Definition>,
-    #[serde(default)]
-    pub helpers: Vec<CheckHelper>,
-}
-
+use super::ConfigureChecks;
+#[cfg(test)]
+use forge_checks::request::CheckHelper;
 enum DefinitionEdit {
     Replace {
         request: ConfigureChecks,
@@ -445,11 +417,7 @@ impl CheckToolScope {
                 ensure!(
                     self.operations.allows(request.purpose)
                         && self.agent.active_count() == 0
-                        && !matches!(
-                            self.mode,
-                            PromptMode::Plan
-                                | PromptMode::PlanDiscussion
-                        ),
+                        && !matches!(self.mode, PromptMode::Plan | PromptMode::PlanDiscussion),
                     "this check operation is unavailable: plan Verify permits read-only checks, Resolve permits fixes, and check setup or active delegated agents exclude both"
                 );
                 let call_id = identity
@@ -573,7 +541,22 @@ impl CheckToolScope {
     }
 }
 
-impl ConfigureChecks {
+/// Apply the workspace policy to a validated configuration edit.
+trait ConfigurationEdit {
+    fn review(
+        &self,
+        workspace: &Path,
+        directory: &Path,
+        ignored: &std::collections::BTreeSet<String>,
+    ) -> Result<String>;
+    fn replacement(
+        &self,
+        original: &Value,
+        ignored: &std::collections::BTreeSet<String>,
+    ) -> Result<Value>;
+}
+
+impl ConfigurationEdit for ConfigureChecks {
     fn review(
         &self,
         workspace: &Path,
@@ -779,7 +762,7 @@ impl CheckSupervisor {
             self.active()?.is_none(),
             "check settings cannot change while a run is active"
         );
-        let snapshot = ConfigSnapshot::load_effective(&self.workspace, &self.data_root)?;
+        let snapshot = super::load_effective(&self.workspace, &self.data_root)?;
         for id in overrides
             .enabled
             .keys()
@@ -814,7 +797,7 @@ impl CheckSupervisor {
         shell: CheckShell,
         trigger: String,
     ) -> Result<super::model::PreparedCheckRun> {
-        let mut snapshot = ConfigSnapshot::load_effective(&self.workspace, &self.data_root)?;
+        let mut snapshot = super::load_effective(&self.workspace, &self.data_root)?;
         if snapshot.explicit.is_some() {
             return self.prepare_plan(
                 snapshot,
@@ -969,7 +952,7 @@ impl CheckSupervisor {
             Ok(())
         };
         validate_directory()?;
-        let config_lock = crate::repository_access::lock_check_config(&directory)?;
+        let config_lock = crate::workspace_lock::lock_check_config(&directory)?;
         validate_directory()?;
         let destination = directory.join("checks.json");
         let original = super::config::read_document_at(&self.workspace, &directory)?;
@@ -1108,7 +1091,7 @@ impl CheckSupervisor {
             None => publication()?,
         }
         drop(config_lock);
-        let snapshot = ConfigSnapshot::load_effective(&self.workspace, &self.data_root)?;
+        let snapshot = super::load_effective(&self.workspace, &self.data_root)?;
         let mut run = self.prepare(
             snapshot,
             super::CheckAdmission {

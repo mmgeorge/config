@@ -4,18 +4,18 @@ use forge_buffer::block::{
 };
 use forge_buffer::document::BufferDocument;
 use forge_buffer::identity::{BlockId, DocumentId, DocumentRevision, TargetId};
-use forge_buffer::markdown::MarkdownRenderer;
 use forge_buffer::patch::BufferSnapshot;
 use forge_buffer::text::BufferText;
 use forge_buffer::width::{LayoutWidth, WidthProfile};
+use forge_markdown::markdown::MarkdownRenderer;
 
 use super::check_display::file_bullet;
-use super::duration::elapsed_label;
 use super::projection::TranscriptAction;
 use super::transcript::TranscriptRenderer;
 use crate::checks::{CheckState, CheckStatus};
 use crate::session::state_machine::{ExecutionStatus, SessionPhase, WorkflowActivity};
 use crate::timeline::StatusAgent;
+use forge_transcript::duration::elapsed_label;
 
 /// Complete status replacement, source removal, or an unrelated transcript update.
 #[derive(Default)]
@@ -153,7 +153,9 @@ impl StatusDocument {
     /// Update only the input rows and their adjacent separator.
     pub fn set_staging(&mut self, staging: Option<BufferBlock>) -> Result<()> {
         ensure!(
-            staging.as_ref().is_none_or(|block| block.id.0 == STAGING_BLOCK),
+            staging
+                .as_ref()
+                .is_none_or(|block| block.id.0 == STAGING_BLOCK),
             "staging has the wrong block identity"
         );
         self.compose(StatusSlots {
@@ -212,7 +214,11 @@ impl StatusDocument {
     fn compose(&mut self, slots: StatusSlots) -> Result<()> {
         let mut blocks = Vec::new();
         let mut previous = None;
-        for (name, block) in [("staging", &slots.staging), ("todos", &slots.todos), ("phase", &slots.phase)] {
+        for (name, block) in [
+            ("staging", &slots.staging),
+            ("todos", &slots.todos),
+            ("phase", &slots.phase),
+        ] {
             let Some(block) = block else { continue };
             if let Some(previous) = previous {
                 blocks.push(BufferBlock {
@@ -441,7 +447,10 @@ fn status_spinner(row: usize, column: usize, marker: &str) -> Decoration {
     Decoration {
         range: TextRange {
             start: TextPosition { row, column },
-            end: TextPosition { row, column: column + marker.len() },
+            end: TextPosition {
+                row,
+                column: column + marker.len(),
+            },
         },
         capture: "ForgeTimelineStatusSpinner".into(),
         priority: 110,
@@ -725,7 +734,11 @@ fn append_checks(
         if running_rows.contains(&source_row) {
             for (offset, row) in wrapped.iter().enumerate() {
                 if let Some(column) = row.find('⠋') {
-                    block.metadata.decoration.push(status_spinner(rendered_row + offset, column, "⠋"));
+                    block.metadata.decoration.push(status_spinner(
+                        rendered_row + offset,
+                        column,
+                        "⠋",
+                    ));
                     break;
                 }
             }
@@ -799,8 +812,8 @@ fn append_agents(
         if let Some(model) = &agent.model_label {
             row.push_str(&format!(" · {model}"));
         }
-        if let Some(tools) = super::projection::tool_count_label(
-            super::projection::ToolTally {
+        if let Some(tools) = forge_transcript::heading::tool_count_label(
+            forge_transcript::heading::ToolTally {
                 successful: agent.tool_completed,
                 total: agent.tool_total,
                 ..Default::default()
@@ -810,7 +823,10 @@ fn append_agents(
             row.push_str(&format!(" · {tools}"));
         }
         let spinner = prefix.len();
-        block.metadata.decoration.push(status_spinner(rows.len(), spinner, "⠋"));
+        block
+            .metadata
+            .decoration
+            .push(status_spinner(rows.len(), spinner, "⠋"));
         if let Some(summary) = &agent.reasoning_summary
             && let Some(thought) = MarkdownRenderer::styled_sentence(
                 BlockId(format!(
@@ -985,33 +1001,68 @@ mod tests {
     fn status_slots_leave_one_gap_only_between_occupied_blocks() -> Result<()> {
         use forge_provider_api::{Todo, TodoStatus};
 
-        let width = WidthProfile { columns: 5, ..WidthProfile::default() };
+        let width = WidthProfile {
+            columns: 5,
+            ..WidthProfile::default()
+        };
         let mut status = StatusDocument::new(&DocumentId("slots".into()))?;
         let mut todos = [
-            Todo { text: "Inspect long item".into(), status: TodoStatus::InProgress },
-            Todo { text: "Other".into(), status: TodoStatus::InProgress },
+            Todo {
+                text: "Inspect long item".into(),
+                status: TodoStatus::InProgress,
+            },
+            Todo {
+                text: "Other".into(),
+                status: TodoStatus::InProgress,
+            },
         ];
         let block = |id: &str| -> Result<_> {
-            Ok(Some(TranscriptRenderer::new(&width)?.literal(BlockId(id.into()), id, 0)?))
+            Ok(Some(TranscriptRenderer::new(&width)?.literal(
+                BlockId(id.into()),
+                id,
+                0,
+            )?))
         };
-        let ids = |status: &StatusDocument| status.snapshot().block.into_iter()
-            .map(|block| block.id.0).collect::<Vec<_>>();
+        let ids = |status: &StatusDocument| {
+            status
+                .snapshot()
+                .block
+                .into_iter()
+                .map(|block| block.id.0)
+                .collect::<Vec<_>>()
+        };
         let staging_gap = "slots:status:staging-gap";
         let todo_gap = "slots:status:todos-gap";
         assert!(ids(&status).is_empty());
         let review = StatusView {
             id: "phase",
-            status: &SessionPhase::AwaitingPlanReview { plan_id: "plan".into(), revision: 1 },
+            status: &SessionPhase::AwaitingPlanReview {
+                plan_id: "plan".into(),
+                revision: 1,
+            },
             agents: &[],
             status_thoughts: false,
             checks: None,
-        }.render(&width, 0)?;
-        status.apply(StatusProjection::Replace { source: "phase".into(), rendered: Box::new(review) })?;
+        }
+        .render(&width, 0)?;
+        status.apply(StatusProjection::Replace {
+            source: "phase".into(),
+            rendered: Box::new(review),
+        })?;
         assert_eq!(ids(&status), ["phase"]);
         status.set_staging(block(STAGING_BLOCK)?)?;
         assert_eq!(ids(&status), [STAGING_BLOCK, staging_gap, "phase"]);
         status.set_todos(&todos)?;
-        assert_eq!(ids(&status), [STAGING_BLOCK, staging_gap, "harness:todos", todo_gap, "phase"]);
+        assert_eq!(
+            ids(&status),
+            [
+                STAGING_BLOCK,
+                staging_gap,
+                "harness:todos",
+                todo_gap,
+                "phase"
+            ]
+        );
         let snapshot = status.snapshot();
         let target = TargetId("phase:review-plan".into());
         assert!(matches!(
@@ -1019,7 +1070,10 @@ mod tests {
             TranscriptAction::Plan { plan_id, .. } if plan_id == "plan"
         ));
         let active = &snapshot.block[2];
-        assert_eq!(active.text.wire_rows(), ["Todos", "◐ Inspect long item", "◐ Other"]);
+        assert_eq!(
+            active.text.wire_rows(),
+            ["Todos", "◐ Inspect long item", "◐ Other"]
+        );
         assert_eq!(active.metadata.decoration.len(), 2);
         for (index, marker) in active.metadata.decoration.iter().enumerate() {
             assert_eq!(marker.capture, "ForgeTimelineStatusSpinner");
@@ -1032,7 +1086,11 @@ mod tests {
         status.set_todos(&todos)?;
         assert!(status.snapshot().block[2].metadata.decoration.is_empty());
         status.clear()?;
-        assert!(status.action(status.id(), status.snapshot().revision, &target).is_err());
+        assert!(
+            status
+                .action(status.id(), status.snapshot().revision, &target)
+                .is_err()
+        );
         assert_eq!(ids(&status), [STAGING_BLOCK, staging_gap, "harness:todos"]);
         status.set_todos(&[])?;
         assert_eq!(ids(&status), [STAGING_BLOCK]);
@@ -1464,7 +1522,7 @@ mod tests {
             ]
         );
         let document = BufferDocument::new(DocumentId("status-layout:status".into()), vec![block])?;
-        forge_recorded_fixtures::assert_matches_recording(
+        forge_protocol_fixtures::assert_matches_recording(
             "status-layout.json",
             &serde_json::to_value(document.snapshot())?,
         );
@@ -1662,7 +1720,7 @@ mod tests {
             );
         }
         let document = BufferDocument::new(DocumentId("status-agents:status".into()), vec![block])?;
-        forge_recorded_fixtures::assert_matches_recording(
+        forge_protocol_fixtures::assert_matches_recording(
             "status-agents.json",
             &serde_json::to_value(document.snapshot())?,
         );
@@ -1868,7 +1926,7 @@ mod tests {
         assert!(!flag(&saving));
         let document =
             BufferDocument::new(DocumentId("status-stopping:status".into()), vec![stopping])?;
-        forge_recorded_fixtures::assert_matches_recording(
+        forge_protocol_fixtures::assert_matches_recording(
             "status-stopping.json",
             &serde_json::to_value(document.snapshot())?,
         );
@@ -1913,7 +1971,7 @@ mod tests {
         assert!(!working.metadata.status.as_ref().unwrap().handoff);
         let document =
             BufferDocument::new(DocumentId("status-handoff:status".into()), vec![hand_off])?;
-        forge_recorded_fixtures::assert_matches_recording(
+        forge_protocol_fixtures::assert_matches_recording(
             "status-handoff.json",
             &serde_json::to_value(document.snapshot())?,
         );

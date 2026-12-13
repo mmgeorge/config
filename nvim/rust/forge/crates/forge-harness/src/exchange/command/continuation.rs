@@ -7,7 +7,7 @@ use super::{
     TaskSelection,
 };
 use crate::{
-    exchange::{Exchange, ExchangeState},
+    exchange::Exchange,
     task::{Task, TaskTurnId},
 };
 
@@ -49,26 +49,21 @@ impl WorkflowContinuationRequest {
     }
 }
 
-/// Capture source identity and terminal-turn revision without exposing mutable latest selection.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ExchangeContinuationSelection {
-    id: crate::provider::ExchangeId,
-    task: Option<TaskSelection>,
-    completed_turn: TaskTurnId,
-    state: ExchangeState,
+pub(crate) use forge_exchange::input::ExchangeContinuationSelection;
+
+/// Revalidate recorded continuation authority against live task and exchange state.
+pub(crate) trait ExchangeContinuationAuthority: Sized {
+    fn capture(exchange: &Exchange, task: Option<&Task>) -> Result<Self, TaskCommandFailure>;
+    fn validate(&self, exchange: &Exchange, task: Option<&Task>) -> Result<(), TaskCommandFailure>;
 }
 
-impl ExchangeContinuationSelection {
+impl ExchangeContinuationAuthority for ExchangeContinuationSelection {
     /// Capture exchange state and the task authority selected by the same admission snapshot.
-    pub(crate) fn capture(
-        exchange: &Exchange,
-        task: Option<&Task>,
-    ) -> Result<Self, TaskCommandFailure> {
+    fn capture(exchange: &Exchange, task: Option<&Task>) -> Result<Self, TaskCommandFailure> {
         let id = exchange.id.clone().into();
         Ok(Self {
             id,
-            task: task.map(TaskSelection::capture),
+            task: task.map(|task| TaskSelection::capture(task).0),
             completed_turn: TaskTurnId {
                 exchange_ordinal: exchange.ordinal,
                 turn_ordinal: exchange.turn.len(),
@@ -77,22 +72,8 @@ impl ExchangeContinuationSelection {
         })
     }
 
-    /// Get the exact exchange selected by the caller.
-    pub(crate) fn id(&self) -> &crate::provider::ExchangeId {
-        &self.id
-    }
-
-    /// Get the completed provider-turn boundary captured at admission.
-    pub(crate) fn completed_turn(&self) -> &TaskTurnId {
-        &self.completed_turn
-    }
-
     /// Reject changed exchange or task authority before reserving or dispatching continuation.
-    pub(crate) fn validate(
-        &self,
-        exchange: &Exchange,
-        task: Option<&Task>,
-    ) -> Result<(), TaskCommandFailure> {
+    fn validate(&self, exchange: &Exchange, task: Option<&Task>) -> Result<(), TaskCommandFailure> {
         if self.id.as_str() != exchange.id
             || self.state != exchange.state()
             || self.completed_turn.exchange_ordinal != exchange.ordinal
@@ -101,7 +82,7 @@ impl ExchangeContinuationSelection {
             return Err(TaskCommandFailure::Changed);
         }
         match &self.task {
-            Some(selected) => selected.validate(task),
+            Some(selected) => TaskSelection::validate_selected(selected, task),
             None if task.is_none() => Ok(()),
             None => Err(TaskCommandFailure::Changed),
         }

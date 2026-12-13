@@ -5,8 +5,8 @@ use forge_buffer::block::{
     BlockAnchor, BufferBlock, Decoration, TargetRange, TextChunk, TextPosition, TextRange,
 };
 use forge_buffer::identity::{BlockId, FoldId, TargetId};
-use forge_diff::file_header::FileChange;
 use forge_diff::patch::{PatchStats, UnifiedPatch};
+use forge_diff_view::file_header::FileChange;
 
 use super::projection::TranscriptAction;
 use super::transcript::TranscriptRenderer;
@@ -198,7 +198,7 @@ impl ChangeTree {
                 checkpoint: None,
             },
         )?;
-        let presenter = forge_diff::presentation::DiffPresenter::new(Default::default());
+        let presenter = forge_diff_view::presentation::DiffPresenter::new(Default::default());
         for file in &patch.file {
             let file_start = tree.block.len();
             let path = file
@@ -257,7 +257,7 @@ impl ChangeTree {
                 } else {
                     "No textual diff"
                 };
-                tree.block.push(forge_diff::projection::header(
+                tree.block.push(forge_diff_view::projection::header(
                     BlockId(format!("{file_id}:empty")),
                     vec![TextChunk {
                         text: label.into(),
@@ -269,11 +269,11 @@ impl ChangeTree {
             for (hunk_index, hunk) in file.hunk.iter().enumerate() {
                 let hunk_start = tree.block.len();
                 let hunk_id = format!("{file_id}:hunk:{hunk_index}");
-                let (group, rows) = forge_diff::presentation::patch_rows(hunk);
+                let (group, rows) = forge_diff_view::presentation::patch_rows(hunk);
                 tree.block.push(presenter.hunk(
                     BlockId(hunk_id.clone()),
                     &group,
-                    forge_diff::presentation::HunkHeading::Saved(&hunk.header),
+                    forge_diff_view::presentation::HunkHeading::Saved(&hunk.header),
                 )?);
                 for (batch_index, rows) in rows.chunks(128).enumerate() {
                     let mut block = presenter.rows(
@@ -346,11 +346,11 @@ impl ChangeTree {
                 column: 0,
             },
         };
-        forge_diff::presentation::DiffPresenter::fold(
+        forge_diff_view::presentation::DiffPresenter::fold(
             &mut self.block[start],
             FoldId(id.into()),
             end,
-            forge_diff::presentation::FoldPolicy {
+            forge_diff_view::presentation::FoldPolicy {
                 closed: true,
                 collapse_children: start == 0,
                 expand_children,
@@ -441,10 +441,8 @@ mod tests {
 
     #[test]
     fn session_edit_labels_preserve_original_file_targets() -> Result<()> {
-        use forge_diff::{
-            saved_projection::{SavedDiffProjection, SavedPatchPresentation},
-            saved_source::SavedDiffSource,
-        };
+        use forge_diff::saved_source::SavedDiffSource;
+        use forge_diff_view::saved_projection::{SavedDiffProjection, SavedPatchPresentation};
         use std::sync::Arc;
 
         let width = WidthProfile::default();

@@ -33,6 +33,7 @@ fn reported_changes_keep_the_final_patch_and_opening_visibility() -> Result<()> 
         turn_id: "1",
     };
     let tool = ToolOwner {
+        display: crate::storage::event_store::tool::DISPLAY,
         turn,
         item_id: "native-tool",
     };
@@ -73,7 +74,9 @@ fn reported_changes_keep_the_final_patch_and_opening_visibility() -> Result<()> 
         4,
         &changes("@@ -1 +1 @@\n-before\n+first patch"),
     )?;
-    let saved = activity::tool(&transaction, 1, "native-tool")?.context("missing saved tool")?;
+    let saved = activity::exchange(&transaction, 1)?.into_iter().find(|row| {
+        row.turn_id == Some(1) && matches!(&row.activity, activity::Activity::Tool(tool) if tool.item_id == "native-tool")
+    }).context("missing saved tool")?;
     let first_changes = activity::visible_local_tool_by_id(&transaction, "source", saved.id)?
         .and_then(|tool| tool.file_changes)
         .context("missing saved patch")?;

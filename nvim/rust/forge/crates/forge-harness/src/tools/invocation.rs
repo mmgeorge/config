@@ -1,10 +1,8 @@
-use super::{ControlToolArgumentError, ControlToolRegistry, schema_violation_list};
 use crate::provider::ProviderCompletion;
 use crate::tools::error::{ToolContext, ToolResult as Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// Represents one provider callback into a Harness control tool.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -152,14 +150,6 @@ impl ControlToolInvocation {
     }
 }
 
-struct ControlToolValidator {
-    schema: Value,
-    validator: jsonschema::Validator,
-}
-
-static CONTROL_TOOL_VALIDATOR_MAP: OnceLock<HashMap<&'static str, ControlToolValidator>> =
-    OnceLock::new();
-
 /// Apply one provider-neutral control invocation to the normalized turn result.
 pub fn apply_invocation(
     invocation: &ControlToolInvocation,
@@ -184,68 +174,13 @@ pub fn apply_invocation(
 
 /// Validate the advertised schema without applying legacy completion semantics.
 pub(crate) fn validate_arguments(invocation: &ControlToolInvocation) -> Result<()> {
-    let validator_map = CONTROL_TOOL_VALIDATOR_MAP.get_or_init(|| {
-        ControlToolRegistry
-            .definition_list()
-            .into_iter()
-            .map(|definition| {
-                let schema = definition.input_schema;
-                let validator = jsonschema::validator_for(&schema)
-                    .expect("Harness control-tool schemas must compile");
-                (definition.name, ControlToolValidator { schema, validator })
-            })
-            .collect()
-    });
-    let validation = validator_map
-        .get(invocation.name.as_str())
-        .with_context(|| format!("unknown Harness control tool: {}", invocation.name))?;
-    let mut violation_list = validation
-        .validator
-        .iter_errors(&invocation.arguments)
-        .flat_map(|error| schema_violation_list(&error, &validation.schema))
-        .collect::<Vec<_>>();
-    violation_list.sort_by(|left, right| {
-        (&left.path, &left.code, &left.message).cmp(&(&right.path, &right.code, &right.message))
-    });
-    violation_list.dedup_by(|left, right| {
-        left.path == right.path && left.code == right.code && left.message == right.message
-    });
-    if violation_list.is_empty() {
-        return Ok(());
-    }
-    Err(ControlToolArgumentError {
-        violation: violation_list,
-    }
-    .into())
-}
-
-pub(crate) fn json_pointer_to_path(pointer: &str) -> String {
-    let mut path = String::new();
-    for segment in pointer.split('/').skip(1) {
-        let segment = segment.replace("~1", "/").replace("~0", "~");
-        if segment.chars().all(|character| character.is_ascii_digit()) {
-            path.push('[');
-            path.push_str(&segment);
-            path.push(']');
-        } else {
-            if !path.is_empty() {
-                path.push('.');
-            }
-            path.push_str(&segment);
-        }
-    }
-    path
+    forge_tools::validate_arguments(&invocation.name, &invocation.arguments).map_err(Into::into)
 }
 
 pub(in crate::tools) fn decode_arguments<T>(invocation: &ControlToolInvocation) -> Result<T>
 where
     T: for<'de> Deserialize<'de>,
 {
-    serde_path_to_error::deserialize(serde_stacker::Deserializer::new(
-        invocation.arguments.as_ref(),
-    ))
-    .map_err(|error| {
-        crate::tools::error::rejected!("{} at JSON path {}", error.inner(), error.path())
-    })
-    .with_context(|| format!("decode {} arguments", invocation.name))
+    forge_tools::decode_arguments(&invocation.arguments)
+        .with_context(|| format!("decode {} arguments", invocation.name))
 }

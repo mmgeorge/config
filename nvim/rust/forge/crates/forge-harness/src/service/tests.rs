@@ -114,7 +114,7 @@ async fn prepared_question_batch_keeps_the_original_owner_receipt() -> Result<()
         {
             let mut exchange = crate::storage::test::running_exchange("1");
             exchange.session_id = session_id.to_owned();
-            exchange.agent_id = crate::session::HarnessSession::primary_agent_id(session_id);
+            exchange.agent_id = forge_thread_identity::primary_agent_id(session_id);
             store.save_event_exchange_opening(&exchange)?;
         }
     }
@@ -146,14 +146,9 @@ async fn prepared_question_batch_keeps_the_original_owner_receipt() -> Result<()
             method: "session.active.question.answer_batch".into(),
             params: params.clone(),
         };
-        let prepared = service
-            .normalize_request(Some(session_id), &mut request)
-            .await?;
-        assert!(prepared.is_some());
-        assert_eq!(request.method, "session.active.question.answer");
-        assert_eq!(request.params["batch"], params);
+        let prepared = bootstrap::prepare_batch(&mut request)?;
         service
-            .dispatch_admitted(Some(session_id.into()), request, &sink, None, prepared)
+            .dispatch_question(Some(session_id.into()), request, &sink, Some(prepared))
             .await?;
         let received = response_for(&mut output, id).await?;
         let snapshot = &received["result"];
@@ -171,68 +166,6 @@ async fn prepared_question_batch_keeps_the_original_owner_receipt() -> Result<()
             response = Some(snapshot.clone());
         }
     }
-    service.shutdown(Duration::from_secs(5)).await?;
-    Ok(())
-}
-
-/// Delete only the named check at the revision the editor confirmed.
-#[tokio::test]
-async fn check_deletion_preserves_other_definitions_and_rejects_stale_requests() -> Result<()> {
-    let fixture = tempfile::tempdir()?;
-    let path = fixture.path().join(crate::checks::CHECK_CONFIG_PATH);
-    std::fs::create_dir(fixture.path().join(".forge"))?;
-    let original = json!({
-        "checks": [
-            {"name": "keep", "builtin": "rust-nextest"},
-            {"name": "remove", "builtin": "rust-nextest", "ignore": true}
-        ],
-        "other": {"setting": true}
-    });
-    let source = serde_json::to_vec(&original)?;
-    let revision = crate::plan::digest(&source);
-    std::fs::write(&path, &source)?;
-    let service = service();
-    let opened = service
-        .open_session(1, initialize(&fixture, "mock"))
-        .await?;
-    let session_id = opened.result().context("session result missing")?["session"]["id"]
-        .as_str()
-        .context("session id missing")?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    for (request_id, check_id, expected_revision, error) in [
-        (
-            2,
-            "remove",
-            "stale",
-            Some(".forge/checks.json configuration changed"),
-        ),
-        (3, "missing", revision.as_str(), Some("unknown check")),
-        (4, "remove", revision.as_str(), None),
-    ] {
-        service
-            .dispatch(
-                Some(session_id.into()),
-                Request {
-                    id: request_id,
-                    method: "session.active.check.delete".into(),
-                    params: json!({"check_id":check_id, "expected_revision":expected_revision}),
-                },
-                &sink,
-            )
-            .await?;
-        let response = response_for(&mut output, request_id).await?;
-        if let Some(error) = error {
-            let message = response["error"]["message"].as_str().unwrap_or("");
-            assert!(message.contains(error), "{response}");
-            assert_eq!(std::fs::read(&path)?, source);
-        } else {
-            assert!(response.get("error").is_none(), "{response}");
-        }
-    }
-    let mut expected = original;
-    expected["checks"].as_array_mut().unwrap().remove(1);
-    let saved: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-    assert_eq!(saved, expected);
     service.shutdown(Duration::from_secs(5)).await?;
     Ok(())
 }
@@ -328,7 +261,7 @@ async fn check_ignore_updates_preferences_and_execution_catalog() -> Result<()> 
 #[tokio::test]
 async fn lsp_callbacks_enforce_session_and_request_ownership() -> Result<()> {
     async fn callback(
-        service: &HarnessService,
+        service: &SessionFixture,
         session_id: &str,
         request: Request,
         sink: &MessageSender,
@@ -481,7 +414,7 @@ async fn isolated_generation_uses_configured_model_without_a_conversation() -> R
         TextGeneration::CommitMessage,
         generation_selection(),
         "Staged diff:\n+change",
-        crate::background::CancellationToken::new(),
+        crate::generation::CancellationToken::new(),
     )
     .await?;
     assert_eq!(text, "fix: preserve drafts\n\nKeep existing text.");
@@ -513,7 +446,7 @@ async fn isolated_generation_uses_configured_model_without_a_conversation() -> R
         TextGeneration::CommitMessage,
         unsupported_speed,
         "diff",
-        crate::background::CancellationToken::new(),
+        crate::generation::CancellationToken::new(),
     )
     .await
     .unwrap_err();
@@ -533,7 +466,7 @@ async fn isolated_generation_uses_configured_model_without_a_conversation() -> R
         generation_provider(cancelled_calls.clone(), cancelled_shutdown.clone(), false);
     let cancelled_provider =
         crate::provider::test_support::ProviderTestSession::from_native(cancelled_native)?;
-    let cancellation = crate::background::CancellationToken::new();
+    let cancellation = crate::generation::CancellationToken::new();
     cancellation.cancel();
     let error = generate_isolated_text(
         cancelled_provider.as_provider(),
@@ -548,10 +481,13 @@ async fn isolated_generation_uses_configured_model_without_a_conversation() -> R
     assert!(format!("{error:#}").contains("Cancelled"));
     assert!(cancelled_calls.lock().await.is_empty());
     assert!(cancelled_shutdown.load(Ordering::Acquire));
-    let descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().expect("mock fixture identity"),
-    )
-    .expect("mock fixture descriptor");
+    let descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .expect("mock fixture identity"),
+        )
+        .expect("mock fixture descriptor");
     let unsupported_native = crate::provider::test_support::EventFixtureProvider::new(
         descriptor,
         |request, _, start, _| async move {
@@ -572,7 +508,7 @@ async fn isolated_generation_uses_configured_model_without_a_conversation() -> R
         TextGeneration::CommitMessage,
         generation_selection(),
         "Staged diff:\n+change",
-        crate::background::CancellationToken::new(),
+        crate::generation::CancellationToken::new(),
     )
     .await
     .unwrap_err();
@@ -600,7 +536,7 @@ async fn isolated_generation_uses_configured_model_without_a_conversation() -> R
         TextGeneration::CommitMessage,
         generation_selection(),
         "Staged diff:\n+change",
-        crate::background::CancellationToken::new(),
+        crate::generation::CancellationToken::new(),
     )
     .await
     .unwrap_err();
@@ -635,10 +571,13 @@ fn generation_provider(
     shutdown: Arc<AtomicBool>,
     fail: bool,
 ) -> Arc<crate::provider::test_support::EventFixtureProvider> {
-    let descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().expect("mock fixture identity"),
-    )
-    .expect("mock fixture descriptor");
+    let descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .expect("mock fixture identity"),
+        )
+        .expect("mock fixture descriptor");
     let calls = requests.clone();
     let provider = crate::provider::test_support::EventFixtureProvider::new(descriptor, move |request, sink, start, _| {
         let calls = calls.clone();
@@ -729,6 +668,7 @@ async fn session_queries_complete_while_execution_owns_the_broker() {
     let registry = service.registry().await.unwrap();
     let controller = registry.resolve(&session_id).await.unwrap();
     let inactive = prepare_new_session(
+        forge_provider_fixtures::catalog(),
         std::path::Path::new(&registry.initialize.data_root),
         &registry.initialize.client_id,
         "mock",
@@ -871,8 +811,10 @@ async fn context_inspection_reports_fallback_without_submitting_input() -> Resul
     assert_eq!(missing["result"].get("last_usage"), Some(&Value::Null));
 
     let release = Arc::new(tokio::sync::Notify::new());
-    let descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().context("mock provider ID missing")?,
+    let descriptor = forge_provider_fixtures::catalog().descriptor(
+        &forge_provider_fixtures::catalog()
+            .nonselectable_id()
+            .context("mock provider ID missing")?,
     )?;
     let native = EventFixtureProvider::new(descriptor, {
         let release = release.clone();
@@ -1040,9 +982,10 @@ async fn context_inspection_server_catalog_requires_sampled_binding() -> Result<
     let detail_count = Arc::new(AtomicUsize::new(0));
     let reading = Arc::new(tokio::sync::Notify::new());
     let answer = Arc::new(tokio::sync::Notify::new());
-    let fixture_id =
-        forge_providers::registry::nonselectable_id().context("mock provider id missing")?;
-    let descriptor = forge_providers::registry::descriptor(&fixture_id)?;
+    let fixture_id = forge_provider_fixtures::catalog()
+        .nonselectable_id()
+        .context("mock provider id missing")?;
+    let descriptor = forge_provider_fixtures::catalog().descriptor(&fixture_id)?;
     let native = EventFixtureProvider::new(descriptor, |_, _, _, _| async {
         panic!("context inspection must not start a turn")
     })
@@ -1189,109 +1132,6 @@ async fn context_inspection_server_catalog_requires_sampled_binding() -> Result<
     Ok(())
 }
 
-/// Recall authored drafts across sessions in order, preserving each selected file span.
-#[tokio::test]
-async fn composer_recall_seeks_one_draft_across_sessions() -> Result<()> {
-    use crate::attachment::PromptDraft;
-
-    let fixture = tempfile::tempdir()?;
-    let service = service();
-    let opened = service
-        .open_session(1, initialize(&fixture, "mock"))
-        .await?;
-    let startup = opened.result().context("session result missing")?;
-    let session = startup["session"]["id"]
-        .as_str()
-        .context("session id missing")?;
-    let registry = service.registry().await?;
-    let data_root = std::path::Path::new(&registry.initialize.data_root);
-
-    let other = prepare_new_session(
-        data_root,
-        &registry.initialize.client_id,
-        "mock",
-        false,
-        session,
-        &json!({"name":"Other composer"}),
-        0,
-    )?;
-    let source = fixture.path().join("recalled.png");
-    std::fs::write(&source, b"\x89PNG\r\n\x1a\nrecalled image")?;
-    let selected = source.clone();
-    let older = PromptDraft {
-        text: "café 東京".to_owned(),
-        attachments: vec![selected],
-    };
-    SqliteStore::open(data_root)?.record_prompt_history(
-        &other.id,
-        std::path::Path::new(&other.workspace),
-        &older,
-    )?;
-    let older = serde_json::to_value(older)?;
-    let newer = json!({"text":"/local","attachments":[]});
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    service
-        .dispatch(
-            Some(session.into()),
-            Request {
-                id: 2,
-                method: "session.active.prompt.history.record".into(),
-                params: newer.clone(),
-            },
-            &sink,
-        )
-        .await?;
-    let recorded = response_for(&mut output, 2).await?;
-    {
-        assert_eq!(startup["prompt_recall"], true);
-        assert!(startup.get("prompt_history").is_none());
-        assert_eq!(recorded["result"], json!({"recorded":true}));
-
-        let mut before = None;
-        for (id, draft) in [(3, Some(&newer)), (4, Some(&older)), (5, None)] {
-            let params = before
-                .as_ref()
-                .map_or_else(|| json!({}), |cursor| json!({"before":cursor}));
-            service
-                .dispatch(
-                    Some(session.into()),
-                    Request {
-                        id,
-                        method: "session.prompt.history.recall".into(),
-                        params,
-                    },
-                    &sink,
-                )
-                .await?;
-            let response = response_for(&mut output, id).await?;
-            let entry = &response["result"]["entry"];
-            if let Some(draft) = draft {
-                assert_eq!(&entry["draft"], draft);
-                let cursor = entry["cursor"].as_str().context("recall cursor missing")?;
-                assert_ne!(Some(cursor), before.as_deref());
-                before = Some(cursor.to_owned());
-            } else {
-                assert_eq!(response["result"], json!({"entry":null}));
-            }
-        }
-        let malformed = service
-            .dispatch(
-                Some(session.into()),
-                Request {
-                    id: 6,
-                    method: "session.prompt.history.recall".into(),
-                    params: json!({"before":"0"}),
-                },
-                &sink,
-            )
-            .await
-            .expect_err("invalid recall cursor succeeded");
-        assert!(format!("{malformed:#}").contains("invalid prompt recall cursor"));
-    }
-    service.shutdown(Duration::from_secs(1)).await?;
-    Ok(())
-}
-
 /// Keep the original composer spans for recall and the transformed spans after queue recovery.
 #[tokio::test]
 async fn transformed_composer_admission_retains_one_original_draft() -> Result<()> {
@@ -1299,7 +1139,11 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
 
     let fixture = tempfile::tempdir()?;
     let mut request = initialize(&fixture, "mock");
-    let controller = SessionController::new(HarnessBroker::initialize(request.clone())?).await?;
+    let controller = SessionController::new(HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        request.clone(),
+    )?)
+    .await?;
     let session = controller.observer.session_id().to_owned();
 
     let source = fixture.path().join("prompt.png");
@@ -1359,7 +1203,11 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
     drop(controller);
 
     request.session_id = Some(session);
-    let reopened = SessionController::new(HarnessBroker::initialize(request)?).await?;
+    let reopened = SessionController::new(HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        request,
+    )?)
+    .await?;
     let restored = reopened.coordinator.submissions.snapshot()?;
     assert!(restored.messages.is_empty());
     {
@@ -2900,7 +2748,7 @@ async fn input_retry_reuses_the_prompt_id_with_a_fresh_attempt() -> Result<()> {
     let registry = service.registry().await?;
     let controller = registry.resolve(registry.initial_session_id()).await?;
     let session_id = registry.initial_session_id().to_owned();
-    controller.trace.configure(crate::trace::LogLevel::Trace)?;
+    controller.trace.configure(forge_trace::LogLevel::Trace)?;
     let (sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move {
         while output.recv().await?.is_some() {}
@@ -3079,47 +2927,25 @@ async fn input_retry_reuses_the_prompt_id_with_a_fresh_attempt() -> Result<()> {
     Ok(())
 }
 
-/// Submit through the session owner and wait for its exchange, including deliverables, to settle.
-pub(crate) async fn settle_fixture_prompt(broker: HarnessBroker, text: &str) -> Result<()> {
-    use crate::input::{
-        InputAction, InputDraft, InputIntent, InputMessage, InputOperation, InputPurpose,
-    };
+/// Exercise the same input worker as a session without exposing controller state to broker tests.
+pub(crate) struct InputOwner(Arc<SessionController>);
 
-    let session_id = broker.observer().session_id().to_owned();
-    let controller = SessionController::new(broker).await?;
-    let (sink, mut output) = forge_protocol::outbound::channel();
-    controller.attach_input(&sink).await?;
-    let drain =
-        tokio::spawn(
-            async move { while output.recv().await.is_ok_and(|message| message.is_some()) {} },
-        );
-    controller.coordinator.submissions.apply(InputOperation {
-        id: "fixture-submit".into(),
-        control_revision: 0,
-        after_control: None,
-        action: InputAction::Submit {
-            message: Box::new(InputMessage::queued(InputDraft {
-                id: "fixture-prompt".into(),
-                purpose: InputPurpose::User,
-                text: text.into(),
-                attachments: Vec::new(),
-                config: None,
-                intent: InputIntent::Auto,
-            })),
-        },
-    })?;
-    let history = SqliteStore::read_only(&controller.data_root)?;
-    loop {
-        if history
-            .list_exchange(&session_id)?
-            .first()
-            .is_some_and(|exchange| exchange.is_finished())
-        {
-            break;
-        }
-        tokio::task::yield_now().await;
+impl InputOwner {
+    /// Start an input worker attached to the fixture's event stream.
+    pub(crate) async fn start(broker: HarnessBroker, sink: &MessageSender) -> Result<Self> {
+        let controller = SessionController::new(broker).await?;
+        controller.attach_input(sink).await?;
+        Ok(Self(controller))
     }
-    let result = controller.finish_exchange_owner().await;
-    drain.abort();
-    result
+
+    /// Submit the fixture's queued operation through the live coordinator.
+    pub(crate) fn submit(&self, operation: crate::input::InputOperation) -> Result<()> {
+        self.0.coordinator.submissions.apply(operation)?;
+        Ok(())
+    }
+
+    /// Collect the execution owner after the fixture observes settlement.
+    pub(crate) async fn finish(self) -> Result<()> {
+        self.0.finish_exchange_owner().await
+    }
 }

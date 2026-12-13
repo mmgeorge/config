@@ -65,6 +65,7 @@ impl HarnessBroker {
             .context("read the review pending on the discussed plan")?;
         let saved = self.plan_file.saved_review_comments(&reviewed)?;
         let annotation = crate::plan::prepare_review_annotations(
+            self.providers,
             &self.data_root,
             &self.session,
             &reviewed.rendered,

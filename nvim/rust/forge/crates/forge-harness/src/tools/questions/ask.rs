@@ -1,27 +1,6 @@
-use crate::tools::ControlToolDefinition;
 use crate::tools::error::ToolContext;
+pub(super) use forge_tools::questions::ASK as NAME;
 use serde_json::Value;
-use serde_json::json;
-
-pub(super) const NAME: &str = "question_ask";
-
-/// Describe the question_ask tool and its accepted inputs.
-pub(super) fn definition() -> ControlToolDefinition {
-    ControlToolDefinition {
-        name: NAME,
-        description: "Ask the user one or more concise, self-contained questions for missing information, preferences, \
-                constraints, clarification, or approval. Respect requests not to ask questions. By default, \
-                returns Harness-generated question_ids immediately without ending the turn; keep working while \
-                answers arrive asynchronously as new user messages. Set wait:true only for important decisions \
-                that block progress: the tool stays pending and returns the resolved answers instead of sending \
-                them separately. While drafting or revising a plan, every question waits this way. When one option is a clear fit, \
-                mark it recommended:true and explain why in its description. Omit the recommendation when there is no clear preference. \
-                Never invent IDs or treat recommended choices or assumptions as user answers. \
-                New questions have revision 1. Use the returned question IDs with question_reply, \
-                question_revise, or question_withdraw.",
-        input_schema: plan_question_input_schema(),
-    }
-}
 
 /// Decide whether a `question_ask` call with `arguments`, made in a turn of `mode`, keeps its
 /// tool pending until the user answers.
@@ -32,45 +11,6 @@ pub(super) fn definition() -> ControlToolDefinition {
 /// no-progress limit stopped planning with the question still waiting.
 pub fn question_ask_waits(arguments: &Value, mode: crate::provider::PromptMode) -> bool {
     mode == crate::provider::PromptMode::Plan || arguments["wait"].as_bool() == Some(true)
-}
-
-/// Build the waiting and asynchronous question input schema.
-pub fn plan_question_input_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "wait": { "type": "boolean", "default": false, "description": "Wait for answers only when an important decision blocks progress. Otherwise return IDs immediately and continue work." },
-            "questions": {
-                "type": "array",
-                "minItems": 1,
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "header": { "type": "string" },
-                        "question": { "type": "string" },
-                        "options": {
-                            "type": "array",
-                                        "items": {
-                                "type": "object",
-                                "properties": {
-                                    "label": { "type": "string" },
-                                    "recommended": { "type": "boolean", "default": false, "description": "Mark the option you recommend, if any. Keep the label free of recommendation markers." },
-                                    "description": { "type": "string" }
-                                },
-                                "required": ["label", "description"],
-                                "additionalProperties": false
-                            }
-                        },
-                        "allow_freeform": { "type": "boolean" }
-                    },
-                    "required": ["header", "question", "options"],
-                    "additionalProperties": false
-                }
-            }
-        },
-        "required": ["questions"],
-        "additionalProperties": false
-    })
 }
 
 /// Ask persistent questions through their owner before returning a result.

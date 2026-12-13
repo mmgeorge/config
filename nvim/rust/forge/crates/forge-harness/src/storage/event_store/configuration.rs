@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use forge_harness_storage::session::configuration as effects;
+use rusqlite::{Connection, Transaction};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -91,13 +92,8 @@ pub(super) fn commit_effect(
             && !intent.id.is_empty(),
         "configuration intent owner mismatch"
     );
-    let effect = serde_json::to_string(&PendingEffect { intent, preference })?;
-    let changed = transaction.execute(
-        "UPDATE session SET configuration_operation_json = ?2
-         WHERE id = ?1 AND deleted = 0 AND configuration_operation_json IS NULL",
-        params![row.id, effect],
-    )?;
-    ensure!(changed == 1, "a configuration intent requires recovery");
+
+    effects::stage(transaction, &row.id, &PendingEffect { intent, preference })?;
     session::set_settings(
         transaction,
         &row.id,
@@ -135,17 +131,8 @@ pub(super) fn recover_effect(
     if let Some(preference) = effect.preference {
         preferences::apply_configuration(data_root, &effect.intent, &preference)?;
     }
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let changed = transaction.execute(
-        "UPDATE session SET configuration_operation_json = NULL WHERE id = ?1 AND deleted = 0
-         AND json_extract(configuration_operation_json, '$.intent.id') = ?2",
-        params![id, effect.intent.id],
-    )?;
-    ensure!(
-        changed == 1,
-        "configuration intent changed before acknowledgement"
-    );
-    transaction.commit()?;
+
+    effects::acknowledge(connection, id, &effect.intent.id)?;
     Ok(true)
 }
 
@@ -167,19 +154,9 @@ pub(super) fn pending_intent(
 }
 
 fn pending_effect(connection: &Connection, id: &str) -> Result<Option<PendingEffect>> {
-    let payload = connection
-        .query_row(
-            "SELECT configuration_operation_json FROM session WHERE id = ?1 AND deleted = 0",
-            [id],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten();
-    let Some(payload) = payload else {
+    let Some(effect) = effects::pending::<PendingEffect>(connection, id)? else {
         return Ok(None);
     };
-    let effect: PendingEffect =
-        serde_json::from_str(&payload).context("decode pending configuration effect")?;
     ensure!(
         effect.intent.session == id && !effect.intent.id.is_empty(),
         "configuration effect identity mismatch",

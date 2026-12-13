@@ -6,14 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-forge-method-policy = { workspace = true }
+thiserror = { workspace = true }
+forge-rpc-policy = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "sync", "macros", "rt"] }
+serde_json = { workspace = true, features = ["unbounded_depth"] }
+serde_stacker = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "time", "sync", "macros", "rt"] }
 
 [build-dependencies]
-forge-method-policy = { workspace = true }
+forge-rpc-policy = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 

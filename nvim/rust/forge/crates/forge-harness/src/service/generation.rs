@@ -4,15 +4,15 @@ use super::TextGenerationConfig;
 use crate::{
     permissions::store::PermissionStore,
     provider::{self, TextGeneration, text_generation::PreparedGeneration},
-    trace::TraceStore,
 };
 use anyhow::{Context, Result, ensure};
+use forge_trace::TraceStore;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 use tracing::{Instrument, instrument::WithSubscriber};
 
-#[derive(Default)]
 pub(super) struct GenerationRuntimes {
+    providers: forge_provider_api::registry::ProviderCatalog,
     state: Mutex<GenerationState>,
 }
 
@@ -47,6 +47,13 @@ struct GenerationRuntime {
 }
 
 impl GenerationRuntimes {
+    /// Share the host catalog across generation selections.
+    pub(super) fn new(providers: forge_provider_api::registry::ProviderCatalog) -> Self {
+        Self {
+            providers,
+            state: Mutex::default(),
+        }
+    }
     /// Start preparing the active selection while the repository evidence is collected.
     pub(super) async fn prepare(
         &self,
@@ -57,7 +64,7 @@ impl GenerationRuntimes {
     ) -> Result<()> {
         let selection = GenerationSelection::new(config, workspace, purpose)?;
         let mut state = self.state.lock().await;
-        let runtime = state.activate(&selection)?;
+        let runtime = state.activate(self.providers, &selection)?;
         if !state
             .spare
             .as_ref()
@@ -75,13 +82,13 @@ impl GenerationRuntimes {
         workspace: &str,
         purpose: TextGeneration,
         input: &str,
-        cancellation: crate::background::CancellationToken,
+        cancellation: crate::generation::CancellationToken,
         request_id: Option<u64>,
     ) -> Result<String> {
         let selection = GenerationSelection::new(config, workspace, purpose)?;
         let (runtime, prepared) = {
             let mut state = self.state.lock().await;
-            let runtime = state.activate(&selection)?;
+            let runtime = state.activate(self.providers, &selection)?;
             let prepared = match state.spare.take().filter(PreparedGeneration::available) {
                 Some(prepared) => prepared,
                 None => runtime.prepare(&selection, request_id)?,
@@ -187,13 +194,17 @@ impl GenerationSelection {
 }
 
 impl GenerationState {
-    fn activate(&mut self, selection: &GenerationSelection) -> Result<Arc<GenerationRuntime>> {
+    fn activate(
+        &mut self,
+        providers: forge_provider_api::registry::ProviderCatalog,
+        selection: &GenerationSelection,
+    ) -> Result<Arc<GenerationRuntime>> {
         ensure!(!self.closed, "repository generation is shutting down");
         let key = &selection.runtime;
         let runtime = match self.runtimes.get(key) {
             Some(runtime) => runtime.clone(),
             None => {
-                let runtime = Arc::new(GenerationRuntime::new(key)?);
+                let runtime = Arc::new(GenerationRuntime::new(providers, key)?);
                 self.runtimes.insert(key.clone(), runtime.clone());
                 runtime
             }
@@ -207,7 +218,10 @@ impl GenerationState {
 }
 
 impl GenerationRuntime {
-    fn new(key: &GenerationKey) -> Result<Self> {
+    fn new(
+        providers: forge_provider_api::registry::ProviderCatalog,
+        key: &GenerationKey,
+    ) -> Result<Self> {
         let permission_directory = tempfile::tempdir()?;
         let permission_store = PermissionStore::load(
             permission_directory.path().join("permissions.json"),
@@ -216,8 +230,8 @@ impl GenerationRuntime {
         let permission = Arc::new(provider::approval::PermissionCoordinator::new(Arc::new(
             std::sync::RwLock::new(permission_store),
         )));
-        let trace = Arc::new(TraceStore::open(&key.data_root)?);
-        let native = forge_providers::registry::create_for_generation(
+        let trace = Arc::new(crate::trace::open(&key.data_root)?);
+        let native = providers.create_for_generation(
             provider::ProviderLaunch {
                 kind: key.provider.clone(),
                 command: key.command.clone(),
@@ -226,6 +240,7 @@ impl GenerationRuntime {
         )?;
         Ok(Self {
             provider: provider::Provider::new(
+                providers,
                 native,
                 permission,
                 trace.clone(),

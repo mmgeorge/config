@@ -13,8 +13,11 @@ use anyhow::{Context, Result};
 async fn owner_reconnect_captures_latest_input_after_held_cancellation_publications() -> Result<()>
 {
     let root = tempfile::tempdir()?;
-    let controller =
-        SessionController::new(HarnessBroker::initialize(initialize(&root, "mock"))?).await?;
+    let controller = SessionController::new(HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        initialize(&root, "mock"),
+    )?)
+    .await?;
     let (sink, _output) = forge_protocol::outbound::channel();
     let scenario = async {
         let empty = controller.coordinator.submissions.snapshot()?;

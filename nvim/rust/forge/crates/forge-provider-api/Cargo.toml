@@ -8,8 +8,8 @@ license.workspace = true
 [dependencies]
 async-trait = { workspace = true }
 forge-protocol = { workspace = true }
+forge-process = { workspace = true }
 forge-shell = { workspace = true }
-futures-util = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt-multi-thread"] }
 uuid = { workspace = true, features = ["v4"] }
 serde = { workspace = true, features = ["derive", "rc"] }
@@ -20,5 +20,4 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

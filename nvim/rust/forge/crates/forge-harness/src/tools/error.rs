@@ -1,4 +1,4 @@
-use super::ControlToolArgumentError;
+use forge_tools::{ArgumentError, ControlToolArgumentError};
 use std::error::Error;
 use std::fmt;
 
@@ -69,6 +69,17 @@ impl Error for ToolError {
             Self::Operation(error) => Some(error.as_ref()),
             Self::Context { source, .. } => Some(source.as_ref()),
             Self::PlanIdMismatch { .. } | Self::MissingState(_) | Self::Rejected(_) => None,
+        }
+    }
+}
+
+impl From<ArgumentError> for ToolError {
+    /// Keep the same error chain for response classification and provider diagnostics.
+    fn from(error: ArgumentError) -> Self {
+        match error {
+            ArgumentError::Unknown(_) => Self::MissingState(error.to_string()),
+            ArgumentError::Invalid(cause) => Self::from(cause),
+            ArgumentError::Decode(message) => Self::Rejected(message),
         }
     }
 }

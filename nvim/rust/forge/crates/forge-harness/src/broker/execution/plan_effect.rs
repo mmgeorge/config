@@ -1,4 +1,5 @@
 use crate::broker::*;
+use crate::plan::WorkspaceDesign;
 use crate::provider::session_execution::{
     HostEffectAdmission, HostEffectGuard, HostEffectId, HostEffectOutput, ResultEffectAdmission,
     SettlementCell,
@@ -477,13 +478,15 @@ impl PlanMutationJob {
                     }
                 }
             }
-            PlanMutation::Design(request) => match original.patch_design(&workspace, request) {
-                Ok(document) => document,
-                Err(error) => {
-                    guard.cancel_definite()?;
-                    return Err(error);
+            PlanMutation::Design(request) => {
+                match original.patch_design(&crate::plan::PlanWorkspace(&workspace), request) {
+                    Ok(document) => document,
+                    Err(error) => {
+                        guard.cancel_definite()?;
+                        return Err(error);
+                    }
                 }
-            },
+            }
         };
         if plan.state == PlanState::AwaitingReview {
             if let Err(error) =
@@ -750,6 +753,7 @@ impl HarnessBroker {
                     &rendered,
                     |body, attachments| {
                         crate::plan::prepare_review_body(
+                            self.providers,
                             &self.data_root,
                             &self.session,
                             body,
@@ -857,7 +861,7 @@ impl HarnessBroker {
                 )?;
                 self.record_plan_trace("plan_submitted", plan_trace_fields(&plan));
                 let node_start = interaction.node_list.len();
-                nodes.append_to(interaction);
+                nodes.append_to(|node| interaction.append_content_node(node));
                 let event = self.event(if lifecycle_kind == PlanLifecycleKind::Created { "plan_created" } else { "plan_revision_created" },
                     json!({"plan":plan,"lifecycle":lifecycle,"document":document,"content":rendered.markdown,"navigation":rendered.navigation}))?;
                 guard.commit_output(HostEffectOutput {

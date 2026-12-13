@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use forge_diff::cache::AnalysisHandle;
 use forge_diff::raw::RawDiff;
-use forge_diff::source::SourceVersion;
-use forge_diff::syntax::{SourceOutline, SourceAnalysis, SyntaxLanguage, ParseRequest};
-use forge_diff::workers::WorkPriority;
+use forge_syntax::source::SourceVersion;
+use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SourceOutline, SyntaxLanguage};
+use forge_syntax::workers::WorkPriority;
 
 /// Maximum combined UTF-8 size of constructed system instructions and prompt text.
 pub(super) const MAX_INPUT_BYTES: usize = 500_000;

@@ -828,7 +828,9 @@ mod tests {
                 &scope,
                 PermissionRequest {
                     id: "pr-lookup".into(),
-                    provider: forge_providers::registry::nonselectable_id().unwrap(),
+                    provider: forge_provider_fixtures::catalog()
+                        .nonselectable_id()
+                        .unwrap(),
                     subject: forge_provider_api::permissions::PermissionSubject::Unattached,
                     reason: None,
                     target_list: vec![crate::permissions::matcher::PermissionTarget::Command {
@@ -1021,7 +1023,9 @@ mod tests {
                 &scope,
                 PermissionRequest {
                     id: "shell-write".into(),
-                    provider: forge_providers::registry::nonselectable_id().unwrap(),
+                    provider: forge_provider_fixtures::catalog()
+                        .nonselectable_id()
+                        .unwrap(),
                     subject: forge_provider_api::permissions::PermissionSubject::Unattached,
                     reason: None,
                     target_list: vec![crate::permissions::matcher::PermissionTarget::Command {
@@ -1068,7 +1072,7 @@ mod tests {
                 &scope,
                 PermissionRequest {
                     id: "method-invocation".into(),
-                    provider: forge_providers::registry::nonselectable_id().unwrap(),
+                    provider: forge_provider_fixtures::catalog().nonselectable_id().unwrap(),
                     subject: forge_provider_api::permissions::PermissionSubject::Unattached,
                     reason: None,
                     target_list: vec![crate::permissions::matcher::PermissionTarget::Command {
@@ -1193,7 +1197,9 @@ mod tests {
         context.bind_context(Some(&tools))?;
         let request = |write| PermissionRequest {
             id: "file-request".into(),
-            provider: forge_providers::registry::nonselectable_id().unwrap(),
+            provider: forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
             subject: forge_provider_api::permissions::PermissionSubject::Unattached,
             reason: None,
             target_list: vec![if write {
@@ -1288,7 +1294,9 @@ mod tests {
         let scope = forge_provider_api::InvocationScope::new(owner.clone(), "background-turn");
         let request = || forge_provider_api::permissions::PermissionRequest {
             id: "read".into(),
-            provider: forge_providers::registry::nonselectable_id().unwrap(),
+            provider: forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .unwrap(),
             subject: forge_provider_api::permissions::PermissionSubject::Unattached,
             reason: None,
             target_list: vec![forge_provider_api::permissions::PermissionTarget::Read {

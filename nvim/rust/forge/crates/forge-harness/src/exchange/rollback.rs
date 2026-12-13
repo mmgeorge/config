@@ -61,7 +61,9 @@ impl ForkCheckpoints {
     pub(crate) fn unavailable(&self, turn: &crate::turn::Turn) -> Option<&'static str> {
         let newest_compaction_ms = match self {
             Self::Unavailable(reason) => return Some(reason),
-            Self::Available { newest_compaction_ms } => newest_compaction_ms,
+            Self::Available {
+                newest_compaction_ms,
+            } => newest_compaction_ms,
         };
         let Some(finished_at) = turn.completed_at_ms() else {
             return Some("The selected turn has not finished");
@@ -845,7 +847,7 @@ Keep the rounding rule."
             id: format!("delegation-{id}"),
             parent_exchange_id: String::new(),
             parent_turn_id: None,
-            child_agent_id: crate::session::HarnessSession::primary_agent_id("session"),
+            child_agent_id: forge_thread_identity::primary_agent_id("session"),
             child_exchange_id: id.into(),
             task: format!("prompt {id}"),
             created_at_ms: ordinal as i64,

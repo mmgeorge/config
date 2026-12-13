@@ -2,10 +2,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
-use forge_buffer::block::{BufferBlock, Decoration, TextPosition, TextRange};
-use forge_buffer::identity::BlockId;
-use forge_buffer::text::BufferText;
+use forge_buffer::block::BufferBlock;
 use forge_buffer::width::WidthProfile;
+use forge_session_view::staging::{StagingRow, render};
 
 #[cfg(test)]
 use super::tests::{StagedContent, StagedInput};
@@ -52,11 +51,6 @@ struct PresentedInput {
 struct WaitingInput {
     id: String,
     text: String,
-}
-
-struct StagingRow<'source> {
-    text: Cow<'source, str>,
-    failed: bool,
 }
 
 impl From<&ExchangeInput> for WaitingInput {
@@ -345,10 +339,10 @@ impl Staging {
             .get(owner)
             .map_or(&[][..], Vec::as_slice);
         if before.len() == next.len()
-            && before.iter().zip(&next).all(|(before, after)| {
-                before.id == after.id
-                    && before.text == after.text
-            })
+            && before
+                .iter()
+                .zip(&next)
+                .all(|(before, after)| before.id == after.id && before.text == after.text)
         {
             return false;
         }
@@ -386,8 +380,6 @@ impl Staging {
         waiting.sort_unstable_by_key(|(position, _)| *position);
         let queue = pending.map_or(&[][..], |pending| pending.queue.as_slice());
         let steering = pending.map_or(&[][..], |pending| pending.steering.as_slice());
-        let mut rows = Vec::new();
-        let mut decoration = Vec::new();
         let waiting_rows = waiting
             .into_iter()
             .flat_map(|(_, inputs)| inputs.iter())
@@ -414,53 +406,22 @@ impl Staging {
             .enumerate()
             .filter_map(|(index, (id, _))| id.map(|id| (id.to_owned(), index)))
             .collect();
-        append_section(
-            &mut rows,
-            "Steering active turn",
-            visible.into_iter().map(|(_, row)| row),
+        let block = render(
+            STAGING_BLOCK,
             width,
-            false,
-            &mut decoration,
-        )?;
-        append_section(
-            &mut rows,
-            &queue_heading(pending.and_then(|pending| pending.queue_paused.as_deref())),
+            pending.and_then(|pending| pending.queue_paused.as_deref()),
+            visible.into_iter().map(|(_, row)| row),
             queue
                 .iter()
                 .filter(|input| !input.question_reply)
                 .filter_map(|input| self.pending_row(input)),
-            width,
-            true,
-            &mut decoration,
-        )?;
-        append_section(
-            &mut rows,
-            "Question replies",
             steering
                 .iter()
                 .chain(queue)
                 .filter(|input| input.question_reply)
                 .filter_map(|input| self.pending_row(input)),
-            width,
-            false,
-            &mut decoration,
         )?;
-        if rows.is_empty() {
-            status.set_staging(None)?;
-            return Ok(order);
-        }
-        let mut block = BufferBlock {
-            id: BlockId(STAGING_BLOCK.into()),
-            text: BufferText::from_rows(rows)?,
-            metadata: Default::default(),
-        };
-        block.metadata.decoration.push(Decoration {
-            range: row_range(0, block.text.row_count()),
-            capture: "ForgeStatusHint".into(),
-            priority: 100,
-        });
-        block.metadata.decoration.extend(decoration);
-        status.set_staging(Some(block))?;
+        status.set_staging(block)?;
         Ok(order)
     }
 
@@ -516,7 +477,8 @@ impl PendingInputRows {
             // suppresses the overlap, including a stale receipt after consumption.
             if message.delivery() == InputDelivery::Accepted {
                 if message.is_accepted_user_steer() {
-                    rows.steering.push(PresentedInput::from_message(message, false));
+                    rows.steering
+                        .push(PresentedInput::from_message(message, false));
                 }
                 continue;
             }
@@ -674,63 +636,4 @@ fn history_inputs(exchange: &Exchange) -> impl Iterator<Item = &str> {
             .filter(|input| !input.is_check_result())
             .map(|input| input.id.as_str()),
     )
-}
-
-fn queue_heading(paused: Option<&str>) -> Cow<'_, str> {
-    match paused {
-        None => Cow::Borrowed("Queued follow-up inputs"),
-        Some("") => Cow::Borrowed("Queued follow-up inputs · paused"),
-        Some(hint) => Cow::Owned(format!("Queued follow-up inputs · paused · {hint}")),
-    }
-}
-
-fn append_section<'source>(
-    rows: &mut Vec<String>,
-    label: &str,
-    values: impl Iterator<Item = StagingRow<'source>>,
-    width: &WidthProfile,
-    preview: bool,
-    decoration: &mut Vec<Decoration>,
-) -> Result<()> {
-    let mut values = values.peekable();
-    if values.peek().is_none() {
-        return Ok(());
-    }
-    if !rows.is_empty() {
-        rows.push(String::new());
-    }
-    rows.extend(width.wrap_plain(label, 0)?);
-    for value in values {
-        let start = rows.len();
-        if preview {
-            let first = value.text.split(['\r', '\n']).next().unwrap_or_default();
-            rows.push(width.clip_plain(&format!("• {first}"), "…")?);
-        } else {
-            rows.extend(width.wrap_plain(
-                &format!("• {}", value.text),
-                2.min(width.columns.saturating_sub(1)),
-            )?);
-        }
-        if value.failed {
-            decoration.push(Decoration {
-                range: row_range(start, rows.len()),
-                capture: "DiagnosticError".into(),
-                priority: 110,
-            });
-        }
-    }
-    Ok(())
-}
-
-fn row_range(start: usize, end: usize) -> TextRange {
-    TextRange {
-        start: TextPosition {
-            row: start,
-            column: 0,
-        },
-        end: TextPosition {
-            row: end,
-            column: 0,
-        },
-    }
 }

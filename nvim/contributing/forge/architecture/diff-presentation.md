@@ -1,6 +1,6 @@
 # Diff presentation and analysis
 
-Each view that rendered its own diffs would disagree about hunks, gutters, and folds, and a slow comparison could stall the editor. `forge-diff` therefore owns one presenter for every view and one bounded analysis engine, and neither one rejects a file for its size.
+Each view that rendered its own diffs would disagree about hunks, gutters, and folds, and a slow comparison could stall the editor. `forge-syntax` owns source identities, parsing and shared worker admission. `forge-diff` computes raw edits, semantic comparisons and display rows. `forge-diff-view` projects those results into buffer blocks and owns view controls. Each layer accepts files regardless of size.
 
 [Buffers and rendering](buffers-and-rendering.md) covers publication.
 
@@ -8,7 +8,7 @@ Check configuration approvals adapt host-authored field diffs and helper source 
 
 ## Shared presenter
 
-`forge-diff::presentation::DiffPresenter` owns file and hunk headings, row styling, gutter widths, and fold boundaries for Status, PlanReview, PR and commit reviews, walkthroughs, and Harness change trees. Consumers supply rows, block identities, and domain targets, and the presenter never mutates repositories. It sizes gutters from the whole display group so chunks of one hunk stay aligned.
+`forge_diff_view::presentation::DiffPresenter` owns file and hunk headings, row styling, gutter widths, and fold boundaries for Status, PlanReview, PR and commit reviews, walkthroughs, and Harness change trees. Consumers supply rows, block identities, and domain targets, and the presenter never mutates repositories. It sizes gutters from the whole display group so chunks of one hunk stay aligned.
 
 Plan Review and PR Review fit file headings to the width of the owning view. The formatter reserves cells for the change label and counts, then keeps the longest path suffix made of whole components. In an exceptionally narrow view, counts and then the label yield to the filename. Status applies the same rule in its Lua renderer after resolving the display path relative to the opening directory. These projections leave the paths used by staging, navigation, and review actions unchanged.
 
@@ -23,7 +23,7 @@ if publication fails. Visible continuation markers request up to one more
 window of lookahead. The timeline host checks the sequence and generation
 again after preparing a comparison outside the presentation lock.
 
-`forge_diff::view::projection` advances a private projection before publication.
+`forge_diff_view::view::projection` advances a private projection before publication.
 Full source pages share immutable row batches. Status and ordinary PR files
 format from the retained extent. A page that continues a hunk replaces the
 exclusive end marker and keeps the published heading. Layout changes and
@@ -36,7 +36,7 @@ The surrounding prose and complete edit travel with that block. The region retai
 target for the validated edit. A saved patch without verified source keeps
 its original patch coordinates.
 
-The continuation fixture in `forge-diff/tests/semantic_display.rs` compares a
+The continuation fixture in `forge-diff-view/tests/semantic_display.rs` compares a
 321-line addition at extents 128, 256 and 321 with a full render at each
 extent. The page renderer visits 321 source rows in total and the full
 renderer visits 705. The test also compares serialized block bytes and

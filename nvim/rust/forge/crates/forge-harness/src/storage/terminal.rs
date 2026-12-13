@@ -1,29 +1,12 @@
 //! Retain terminal intent separately from the workflow transition it may authorize.
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, params};
-use serde::{Deserialize, Serialize};
+use forge_harness_storage::terminal as receipt_store;
+pub(crate) use receipt_store::{TerminalCommit, TerminalDisposition};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::SqliteStore;
-
-/// Persist whether recorded terminal intent still waits or reached a definite disposition.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub(crate) enum TerminalDisposition {
-    /// The owning invocation has not committed or rejected this request.
-    Pending,
-    /// The task transition committed atomically with its replay result.
-    Committed { result: serde_json::Value },
-    /// A definite failure or superseding control prevents later advancement.
-    Rejected { reason: String },
-}
-
-/// Commit this receipt in the same SQL transaction as its task transition.
-pub(crate) struct TerminalCommit {
-    pub id: String,
-    pub result: serde_json::Value,
-}
 
 /// A committed terminal receipt's change to the resident acceptance and notice.
 pub(super) struct TerminalNoticeChange {
@@ -81,15 +64,11 @@ impl SqliteStore {
         session: &str,
         selection: &crate::exchange::command::PlanExecutionSelection,
     ) -> Result<Option<crate::exchange::command::CommandId>> {
-        let id: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT command_id FROM command_receipt
-             WHERE session_id = ?1 AND acceptance_key = ?2 AND state = 'committed'",
-                params![session, acceptance_key(selection)?],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let id = receipt_store::committed_plan_acceptance(
+            &self.connection,
+            session,
+            &acceptance_key(selection)?,
+        )?;
         id.map(|id| {
             let id = id
                 .strip_prefix("plan_acceptance:")
@@ -104,14 +83,7 @@ impl SqliteStore {
         &self,
         session: &str,
     ) -> Result<Vec<(String, Option<String>)>> {
-        let mut query = self.connection.prepare_cached(
-            "SELECT command_id, task_id FROM command_receipt
-             WHERE session_id = ?1 AND state = 'pending' AND json_type(request_json) IS NOT NULL
-             ORDER BY command_id",
-        )?;
-        Ok(query
-            .query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+        receipt_store::pending_terminal_requests(&self.connection, session)
     }
 
     /// Get the durable disposition without interpreting pending intent as task success.
@@ -120,7 +92,7 @@ impl SqliteStore {
         session: &str,
         id: &str,
     ) -> Result<Option<TerminalDisposition>> {
-        self.read_snapshot(|| disposition(&self.connection, session, id))
+        self.read_snapshot(|| receipt_store::disposition(&self.connection, session, id))
     }
 
     /// Reject an unsettled receipt while retaining its original intent.
@@ -133,12 +105,8 @@ impl SqliteStore {
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let changed = transaction.execute(
-            "UPDATE command_receipt SET state = 'rejected', error = ?3
-             WHERE session_id = ?1 AND command_id = ?2 AND state = 'pending'",
-            params![session, id, reason],
-        )?;
-        if changed == 0 {
+
+        if !receipt_store::reject(&transaction, session, id, reason)? {
             return Ok(transaction.commit()?);
         }
         let detail = Self::refresh_event_terminal_notice(
@@ -167,24 +135,9 @@ impl SqliteStore {
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let inserted = transaction.execute(
-            "INSERT INTO command_receipt (session_id, command_id, task_id, request_json, state, acceptance_key)
-             VALUES (?1, ?2, ?3, ?4, 'pending', ?5)
-             ON CONFLICT(session_id, command_id) DO NOTHING",
-            params![session, id, task, intent, acceptance],
-        )?;
-        if inserted == 0 {
-            let matches: bool = transaction.query_row(
-                "SELECT task_id IS ?3 AND request_json = ?4 AND acceptance_key IS ?5
-                 FROM command_receipt WHERE session_id = ?1 AND command_id = ?2",
-                params![session, id, task, intent, acceptance],
-                |row| row.get(0),
-            )?;
-            ensure!(
-                matches,
-                "terminal request identity was reused with different intent"
-            );
-        } else if let Some(event) = &event {
+
+        let inserted = receipt_store::record(&transaction, session, id, task, &intent, acceptance)?;
+        if inserted && let Some(event) = &event {
             ensure!(
                 event.session_id == session,
                 "terminal event belongs to another session"
@@ -192,7 +145,7 @@ impl SqliteStore {
             Self::event_task_timeline(&transaction, event)?;
         }
         transaction.commit()?;
-        if inserted == 1 {
+        if inserted {
             self.publish_terminal_request(session, event)?;
         }
         Ok(())
@@ -205,62 +158,12 @@ pub(super) fn commit_indexed(
     session: &str,
     receipt: TerminalCommit,
 ) -> Result<Option<TerminalNoticeChange>> {
-    let result = serde_json::to_string(&receipt.result)?;
-    let changed = transaction.execute(
-        "UPDATE command_receipt SET state = 'committed', result_json = ?3
-         WHERE session_id = ?1 AND command_id = ?2 AND state = 'pending'",
-        params![session, receipt.id, result],
-    )?;
-    let next = TerminalDisposition::Committed {
-        result: receipt.result,
+    let Some((id, next)) = receipt_store::commit(transaction, session, receipt)? else {
+        return Ok(None);
     };
-    if changed == 1 {
-        let detail =
-            SqliteStore::refresh_event_terminal_notice(transaction, session, &receipt.id, &next)?;
-        return Ok(Some(TerminalNoticeChange {
-            id: receipt.id,
-            detail,
-        }));
-    }
-    ensure!(
-        disposition(transaction, session, &receipt.id)? == Some(next),
-        "terminal request is no longer pending"
-    );
-    Ok(None)
+    let detail = SqliteStore::refresh_event_terminal_notice(transaction, session, &id, &next)?;
+    Ok(Some(TerminalNoticeChange { id, detail }))
 }
-
-fn disposition(
-    connection: &rusqlite::Connection,
-    session: &str,
-    id: &str,
-) -> Result<Option<TerminalDisposition>> {
-    let row = connection
-        .query_row(
-            "SELECT state, result_json, error FROM command_receipt
-         WHERE session_id = ?1 AND command_id = ?2",
-            params![session, id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            },
-        )
-        .optional()?;
-    row.map(
-        |(state, result, error)| match (state.as_str(), result, error) {
-            ("pending", None, None) => Ok(TerminalDisposition::Pending),
-            ("committed", Some(result), None) => Ok(TerminalDisposition::Committed {
-                result: serde_json::from_str(&result)?,
-            }),
-            ("rejected", None, Some(reason)) => Ok(TerminalDisposition::Rejected { reason }),
-            _ => anyhow::bail!("invalid stored terminal disposition {state}"),
-        },
-    )
-    .transpose()
-}
-
 fn acceptance_key(selection: &crate::exchange::command::PlanExecutionSelection) -> Result<String> {
     let source = selection.source();
     let encoded = serde_json::to_vec(&(

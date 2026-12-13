@@ -4,20 +4,21 @@ use crate::buffer::{
     projection::SavedCheckpoint,
 };
 use forge_buffer::{
-    block::{BlockAnchor, BufferBlock, ContentLayout, TextPosition},
+    block::BufferBlock,
     identity::{BlockId, FoldId},
-    node::{NodeDisplay, NodeKind, NodeState},
+    node::NodeKind,
 };
-use forge_diff::{
-    engine::DiffEngine,
+use forge_diff::{engine::DiffEngine, visibility::DiffVisibility};
+use forge_diff_view::{
     saved_projection::{SavedDiffProjection, SavedDiffTarget, SavedPatchPresentation},
-    syntax::SourceAnalysis,
     view::{
         DiffCapabilities, DiffViewAction, DiffViewOptions, DiffViewRequest, DiffViewState,
-        DiffVisibility,
         controller::{ExpansionState, OpenIntent},
         model::NodeRef,
     },
+};
+use forge_syntax::{
+    syntax::SourceAnalysis,
     workers::{AnalysisPool, WorkBudget, WorkPriority},
 };
 use std::{
@@ -26,9 +27,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-/// Content column of a block that carries no layout: the reserved marker column alone.
-const UNNESTED_INDENT: usize = 2;
-
+use forge_session_view::diff_view::{
+    diff_indent, native_nodes, nest_branch, replace_tree, retained_branch,
+};
 pub(super) struct TimelineDiffStore {
     pub view: DiffViewState,
     pub(super) root: BTreeMap<TargetId, RetainedDiff>,
@@ -233,12 +234,11 @@ pub(crate) async fn update(
             }
             PresentationRequest::Node { request } => {
                 presentation.flush_document()?;
-                let open =
-                    OpenPresentation::document_mut(&mut presentation.open, &request.document)?;
+                let open = OpenSession::document_mut(&mut presentation.open, &request.document)?;
                 let Some(root) = node_root(open, &request.node) else {
                     return Ok(None);
                 };
-                if !open.sections.admit(
+                if !open.view.sections.admit(
                     &request.view,
                     request.sequence,
                     &request.node,
@@ -249,19 +249,31 @@ pub(crate) async fn update(
                 request.width.validate()?;
                 if request.node == root.0
                     && matches!(request.action, NodeAction::SetExpansion { expanded: false })
-                    && open.sections.entry_owner(&root.0).is_some_and(|owner| {
-                        open.history
-                            .as_ref()
-                            .is_some_and(|history| history.entries.contains(owner))
-                    })
+                    && open
+                        .view
+                        .sections
+                        .entry_owner(&root.0)
+                        .is_some_and(|owner| {
+                            open.history
+                                .as_ref()
+                                .is_some_and(|history| history.entries.contains(owner))
+                        })
                 {
-                    open.diff.expansion.retire(&NodeRef { id: FoldId(request.node.clone()), generation: request.generation });
+                    open.diff.expansion.retire(&NodeRef {
+                        id: FoldId(request.node.clone()),
+                        generation: request.generation,
+                    });
                     release_indexed_root(open, request, &root)?;
                     return Ok(Some(
                         serde_json::json!({"diff_view":open.diff.view.committed()}),
                     ));
                 }
-                let node = open.sections.nodes.state(&request.node).context("diff node retired")?;
+                let node = open
+                    .view
+                    .sections
+                    .nodes
+                    .state(&request.node)
+                    .context("diff node retired")?;
                 open.diff.expansion.request(node, intent(request));
                 if !open.diff.expansion.current(&node.id, intent(request)) {
                     return Ok(Some(serde_json::json!({})));
@@ -290,7 +302,7 @@ pub(crate) async fn update(
                 let Some(open) = presentation
                     .open
                     .as_ref()
-                    .filter(|open| &open.transcript_id == document)
+                    .filter(|open| &open.view.transcript_id == document)
                 else {
                     return Ok(None);
                 };
@@ -320,7 +332,7 @@ pub(crate) async fn update(
                     .lock()
                     .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
                 let session_id = presentation.session_id.clone();
-                let open = OpenPresentation::document_mut(&mut presentation.open, &document)?;
+                let open = OpenSession::document_mut(&mut presentation.open, &document)?;
                 let options = match &transition {
                     Transition::Control(request) => {
                         if open.diff.view.requested() != *request {
@@ -329,11 +341,15 @@ pub(crate) async fn update(
                         request.options
                     }
                     Transition::Node(request, _, _) => {
-                        if !open.diff.expansion.current(&FoldId(request.node.clone()), intent(request)) {
+                        if !open
+                            .diff
+                            .expansion
+                            .current(&FoldId(request.node.clone()), intent(request))
+                        {
                             return Ok(serde_json::json!({}));
                         }
                         ensure!(
-                            open.sections.nodes.generation(&request.node)
+                            open.view.sections.nodes.generation(&request.node)
                                 == Some(request.generation),
                             "timeline diff node was retired"
                         );
@@ -352,7 +368,8 @@ pub(crate) async fn update(
                         let retained = previous.filter(|retained| retained.source.matches(action));
                         let selected = match &transition {
                             Transition::Control(_) => {
-                                retained.is_some() || open.sections.expansion(&id.0) == Some(true)
+                                retained.is_some()
+                                    || open.view.sections.expansion(&id.0) == Some(true)
                             }
                             Transition::Node(_, root, _) => root == id,
                             Transition::Refresh => previous.is_some() && retained.is_none(),
@@ -403,20 +420,23 @@ pub(crate) async fn update(
             let mut presentation = presentation
                 .lock()
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
-            let open = OpenPresentation::document_mut(&mut presentation.open, &document)?;
+            let open = OpenSession::document_mut(&mut presentation.open, &document)?;
             if let Transition::Control(request) = &transition
                 && open.diff.view.requested() != *request
             {
                 return Ok(serde_json::json!({"diff_view":open.diff.view.committed()}));
             }
             if let Transition::Node(request, _, _) = &transition
-                && (!open.diff.expansion.current(&FoldId(request.node.clone()), intent(request))
-                    || !open.sections.admit(
-                    &request.view,
-                    request.sequence,
-                    &request.node,
-                    request.generation,
-                )?)
+                && (!open
+                    .diff
+                    .expansion
+                    .current(&FoldId(request.node.clone()), intent(request))
+                    || !open.view.sections.admit(
+                        &request.view,
+                        request.sequence,
+                        &request.node,
+                        request.generation,
+                    )?)
             {
                 return Ok(serde_json::json!({}));
             }
@@ -442,7 +462,7 @@ pub(crate) async fn update(
             } in prepared
             {
                 let heading = BlockId(id.0.clone());
-                if let Some(heading_block) = open.transcript.document.block(&heading)
+                if let Some(heading_block) = open.view.transcript.document.block(&heading)
                     && let Some(fold) = heading_block
                         .metadata
                         .fold
@@ -457,13 +477,14 @@ pub(crate) async fn update(
                 }
                 retained_roots.push((id, retained));
             }
-            let changed = open.transcript.replace_diff_subtrees(edits)?;
+            let changed = open.view.transcript.replace_diff_subtrees(edits)?;
             if let Err(failure) = open
+                .view
                 .sections
-                .replace_diff_branches(&mut open.transcript, changed)
+                .replace_diff_branches(&mut open.view.transcript, changed)
             {
                 let diagnostic = format!("loaded section projection: {failure:#}");
-                open.failure = Some(diagnostic.clone());
+                open.view.failure = Some(diagnostic.clone());
                 return Err(super::super::TranscriptProjectionFailure::new(diagnostic).into());
             }
             open.diff.root.extend(retained_roots);
@@ -472,7 +493,7 @@ pub(crate) async fn update(
                 Transition::Node(request, _, _) if matches!(request.action, NodeAction::LoadMore)
             );
             if !extending {
-                retain_patches(open, Vec::new())?;
+                open.view.apply_projection()?;
             }
             match &transition {
                 Transition::Control(request) => {
@@ -483,6 +504,7 @@ pub(crate) async fn update(
                 }
                 Transition::Node(request, root, path) => {
                     let translated = if open
+                        .view
                         .transcript
                         .document
                         .block(&BlockId(request.node.clone()))
@@ -505,6 +527,7 @@ pub(crate) async fn update(
                             .find(|(target, value)| {
                                 value.file == key
                                     && open
+                                        .view
                                         .transcript
                                         .document
                                         .block(&BlockId(target.0.clone()))
@@ -526,8 +549,8 @@ pub(crate) async fn update(
                         NodeAction::LoadMore => (true, true),
                         NodeAction::RetryLoading => (true, false),
                     };
-                    open.sections.set(
-                        &mut open.transcript,
+                    open.view.sections.set(
+                        &mut open.view.transcript,
                         crate::buffer::sections::SectionRequest {
                             view: request.view.clone(),
                             sequence: request.sequence,
@@ -537,7 +560,7 @@ pub(crate) async fn update(
                             page: Some((request.rows, request.width.clone())),
                         },
                     )?;
-                    retain_patches(open, Vec::new())?;
+                    open.view.apply_projection()?;
                 }
                 Transition::Refresh => {}
             }
@@ -548,12 +571,20 @@ pub(crate) async fn update(
             && let Some(open) = presentation
                 .open
                 .as_mut()
-                .filter(|open| open.transcript_id == document)
+                .filter(|open| open.view.transcript_id == document)
         {
             match transition {
-                Transition::Control(request) if result.is_err() => { open.diff.view.fail(request); }
+                Transition::Control(request) if result.is_err() => {
+                    open.diff.view.fail(request);
+                }
                 Transition::Node(request, _, _) => {
-                    open.diff.expansion.settle(&NodeRef { id: FoldId(request.node.clone()), generation: request.generation }, intent(&request).sequence);
+                    open.diff.expansion.settle(
+                        &NodeRef {
+                            id: FoldId(request.node.clone()),
+                            generation: request.generation,
+                        },
+                        intent(&request).sequence,
+                    );
                 }
                 _ => {}
             }
@@ -706,7 +737,7 @@ async fn prepare_diff(
         for analysis in analysis {
             model.install(&analysis.key, analysis.projection, analysis.diagnostic)?;
         }
-        let limits = forge_diff::view::page_limits();
+        let limits = forge_diff_view::view::page_limits();
         if model.options() != options {
             model = model.into_reconfigured(options, limits)?;
         }
@@ -737,19 +768,19 @@ async fn prepare_diff(
     .await
 }
 
-fn in_edit_group(open: &OpenPresentation, target: &TargetId) -> bool {
-    let document = &open.transcript.document;
+fn in_edit_group(open: &OpenSession, target: &TargetId) -> bool {
+    let document = &open.view.transcript.document;
     document
         .block(&BlockId(target.0.clone()))
         .and_then(|block| block.metadata.node.as_ref())
         .and_then(|node| node.parent.as_ref())
-        .and_then(|parent| open.sections.nodes.anchor(&parent.0))
+        .and_then(|parent| open.view.sections.nodes.anchor(&parent.0))
         .and_then(|anchor| document.block(anchor))
         .and_then(|block| block.metadata.node.as_ref())
         .is_some_and(|node| node.kind == NodeKind::Changes)
 }
 
-fn node_root(open: &OpenPresentation, node: &str) -> Option<TargetId> {
+fn node_root(open: &OpenSession, node: &str) -> Option<TargetId> {
     if let Some((id, _)) = open
         .diff
         .root
@@ -763,6 +794,7 @@ fn node_root(open: &OpenPresentation, node: &str) -> Option<TargetId> {
         return Some(id);
     }
     let position = open
+        .view
         .transcript
         .document
         .block_index(&BlockId(node.into()))?;
@@ -773,16 +805,21 @@ fn node_root(open: &OpenPresentation, node: &str) -> Option<TargetId> {
                 return None;
             }
             let start = open
+                .view
                 .transcript
                 .document
                 .block_index(&BlockId(id.0.clone()))?;
-            let heading = open.transcript.document.block(&BlockId(id.0.clone()))?;
+            let heading = open
+                .view
+                .transcript
+                .document
+                .block(&BlockId(id.0.clone()))?;
             let end = heading
                 .metadata
                 .fold
                 .iter()
                 .find(|fold| fold.id.0 == id.0)
-                .and_then(|fold| open.transcript.document.block_index(&fold.end.block))?;
+                .and_then(|fold| open.view.transcript.document.block_index(&fold.end.block))?;
             (start <= position && position <= end).then_some((start, id.clone()))
         })
         .max_by_key(|(start, _)| *start)
@@ -800,7 +837,7 @@ fn is_diff(action: &TranscriptAction) -> bool {
 }
 
 fn release_indexed_root(
-    open: &mut OpenPresentation,
+    open: &mut OpenSession,
     request: &NodeRequest,
     root: &TargetId,
 ) -> Result<()> {
@@ -811,6 +848,7 @@ fn release_indexed_root(
     if open.diff.root.contains_key(root) {
         let heading = BlockId(root.0.clone());
         let previous = open
+            .view
             .transcript
             .document
             .block(&heading)
@@ -821,19 +859,20 @@ fn release_indexed_root(
             .iter()
             .find(|fold| fold.id.0 == root.0)
             .context("indexed diff heading has no fold")?;
-        let changes = open.transcript.replace_diff_subtrees(vec![
+        let changes = open.view.transcript.replace_diff_subtrees(vec![
             super::super::document::DiffSubtreeEdit {
                 block: nest_branch(root, Vec::new(), diff_indent(previous))?,
                 heading,
                 previous_end: fold.end.block.clone(),
             },
         ])?;
-        open.sections
-            .replace_diff_branches(&mut open.transcript, changes)?;
+        open.view
+            .sections
+            .replace_diff_branches(&mut open.view.transcript, changes)?;
         open.diff.root.remove(root);
     }
-    open.sections.set(
-        &mut open.transcript,
+    open.view.sections.set(
+        &mut open.view.transcript,
         crate::buffer::sections::SectionRequest {
             view: request.view.clone(),
             sequence: request.sequence,
@@ -843,200 +882,15 @@ fn release_indexed_root(
             page: Some((request.rows, request.width.clone())),
         },
     )?;
-    retain_patches(open, Vec::new())
+    open.view.apply_projection()
 }
 
 pub(super) fn captured_file_action(
-    open: &OpenPresentation,
+    open: &OpenSession,
     block: &BlockId,
 ) -> Option<TranscriptAction> {
     let root = node_root(open, &block.0)?;
     open.action.get(&root).cloned()
-}
-
-fn native_nodes(
-    block: &mut Vec<BufferBlock>,
-    root: &TargetId,
-    target: &BTreeMap<TargetId, SavedDiffTarget>,
-) {
-    // Native sections own continuation markers and compare the final materialized source row.
-    block.retain(|block| !block.id.0.ends_with(":more"));
-    let position = block
-        .iter()
-        .enumerate()
-        .map(|(index, block)| (block.id.clone(), index))
-        .collect::<HashMap<_, _>>();
-    let mut parent = Vec::<(usize, FoldId)>::new();
-    for (index, block) in block.iter_mut().enumerate() {
-        while parent.last().is_some_and(|(end, _)| *end <= index) {
-            parent.pop();
-        }
-        let section = block.metadata.section.first().cloned();
-        let descriptor = section
-            .as_ref()
-            .map(|section| (section.id.clone(), section.open, section.more))
-            .or_else(|| {
-                block
-                    .metadata
-                    .fold
-                    .first()
-                    .map(|fold| (fold.id.clone(), !fold.closed, false))
-            });
-        if let Some((id, expanded, more)) = descriptor {
-            let kind = match target.get(&TargetId(id.0.clone())) {
-                Some(target) if target.declaration.is_some() => NodeKind::Group,
-                Some(_) => NodeKind::File,
-                None => NodeKind::Hunk,
-            };
-            let mut node = NodeState::new(
-                id.clone(),
-                kind,
-                if expanded {
-                    NodeDisplay::Full
-                } else {
-                    NodeDisplay::Heading
-                },
-            );
-            node.parent = Some(
-                parent
-                    .last()
-                    .map_or_else(|| FoldId(root.0.clone()), |(_, id)| id.clone()),
-            );
-            node.more = more;
-            block.metadata.node = Some(node);
-            if let Some(end) = block
-                .metadata
-                .fold
-                .first()
-                .and_then(|fold| position.get(&fold.end.block))
-            {
-                parent.push((*end, id));
-            }
-        }
-        block.metadata.section.clear();
-    }
-}
-
-fn retained_branch(
-    transcript: &super::super::document::TranscriptDocument,
-    id: &TargetId,
-    nesting: usize,
-) -> Result<Option<Vec<BufferBlock>>> {
-    let heading = BlockId(id.0.clone());
-    let Some(block) = transcript
-        .document
-        .block(&heading)
-        .filter(|block| diff_indent(block) == nesting)
-    else {
-        return Ok(None);
-    };
-    let boundary = BlockId(format!("{}:shared:boundary", id.0));
-    if !block
-        .metadata
-        .fold
-        .iter()
-        .any(|fold| fold.id.0 == id.0 && fold.end.block == boundary)
-    {
-        return Ok(None);
-    }
-    let start = transcript
-        .document
-        .block_index(&heading)
-        .context("retained diff heading disappeared")?;
-    let end = transcript
-        .document
-        .block_index(&boundary)
-        .context("retained diff boundary disappeared")?;
-    ensure!(end > start, "retained diff boundary precedes its heading");
-    Ok(Some(
-        transcript
-            .document
-            .blocks(transcript.document.revision(), start + 1..end + 1)?
-            .cloned()
-            .collect(),
-    ))
-}
-
-fn diff_indent(heading: &BufferBlock) -> usize {
-    heading
-        .metadata
-        .layout
-        .as_ref()
-        .map_or(UNNESTED_INDENT, |layout| layout.indent)
-}
-
-fn nest_branch(
-    id: &TargetId,
-    mut block: Vec<BufferBlock>,
-    nesting: usize,
-) -> Result<Vec<BufferBlock>> {
-    // Inline diff rows inherit the transcript heading's node depth.
-    for block in &mut block {
-        block
-            .metadata
-            .layout
-            .get_or_insert(ContentLayout {
-                indent: UNNESTED_INDENT,
-                marker: None,
-                source_indent: 0,
-            })
-            .indent += nesting;
-        super::super::layout::materialize_diff(block)?;
-    }
-    block.push(BufferBlock {
-        id: BlockId(format!("{}:shared:boundary", id.0)),
-        text: Default::default(),
-        metadata: Default::default(),
-    });
-    Ok(block)
-}
-
-fn replace_tree(
-    block: &mut Vec<BufferBlock>,
-    id: &TargetId,
-    replacement: Vec<BufferBlock>,
-) -> Result<()> {
-    let Some(start) = block.iter().position(|block| block.id.0 == id.0) else {
-        return Ok(());
-    };
-    let Some(fold) = block[start]
-        .metadata
-        .fold
-        .iter()
-        .find(|fold| fold.id.0 == id.0)
-    else {
-        return Ok(());
-    };
-    let end = block
-        .iter()
-        .position(|block| block.id == fold.end.block)
-        .context("timeline diff boundary disappeared")?;
-    ensure!(end >= start, "timeline diff boundary precedes its heading");
-    let removed = block[start + 1..=end]
-        .iter()
-        .map(|block| block.id.clone())
-        .collect::<HashSet<_>>();
-    let anchor = BlockAnchor {
-        block: replacement
-            .last()
-            .context("timeline diff replacement has no boundary")?
-            .id
-            .clone(),
-        position: TextPosition { row: 0, column: 0 },
-    };
-    let replacement_end = start + replacement.len();
-    block.splice(start + 1..=end, replacement);
-    for (index, block) in block.iter_mut().enumerate() {
-        if index > start && index <= replacement_end {
-            continue;
-        }
-        for fold in &mut block.metadata.fold {
-            if (index == start && fold.id.0 == id.0) || removed.contains(&fold.end.block) {
-                fold.end = anchor.clone();
-            }
-        }
-    }
-    Ok(())
 }
 
 async fn worker<Value: Send + 'static>(
@@ -1055,218 +909,4 @@ async fn worker<Value: Send + 'static>(
     let result = receiver.await.context("timeline projection worker ended");
     ticket.completed().await;
     result?
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use forge_buffer::block::{
-        BlockMetadata, Decoration, FoldRange, Gutter, GutterPlacement, TextChunk, TextRange,
-    };
-    use forge_buffer::text::BufferText;
-
-    /// Build one block whose content column is `indent`, or unset when absent.
-    fn laid_out_block(id: &str, row: &str, indent: Option<usize>) -> Result<BufferBlock> {
-        Ok(BufferBlock {
-            id: BlockId(id.into()),
-            text: BufferText::from_rows([row])?,
-            metadata: BlockMetadata {
-                layout: indent.map(|indent| ContentLayout {
-                    indent,
-                    marker: None,
-                    source_indent: 0,
-                }),
-                ..Default::default()
-            },
-        })
-    }
-
-    /// Saved diff rows carry no transcript nesting, so the splice places them one level under
-    /// the heading they replace the body of, wherever that heading sits.
-    #[test]
-    fn replacement_rows_nest_under_their_heading() -> Result<()> {
-        let mut heading = laid_out_block("changes", "▸ Changed 1 file +1 -0", Some(4))?;
-        heading.metadata.fold.push(FoldRange {
-            collapsed_suffix: None,
-            heading_start: None,
-            id: FoldId("changes".into()),
-            start: TextPosition { row: 0, column: 0 },
-            end: BlockAnchor {
-                block: BlockId("changes:body".into()),
-                position: TextPosition { row: 1, column: 0 },
-            },
-            closed: false,
-            collapse_children: false,
-            expand_children: false,
-            heading_marker: false,
-        });
-        let mut block = vec![
-            heading,
-            laid_out_block("changes:body", "Created notes/wave.txt +1 -0", Some(6))?,
-            laid_out_block("following", "● Next row", Some(2))?,
-        ];
-        let mut source = laid_out_block("changes:shared:file:0:source", "wave", Some(4))?;
-        source.metadata.gutter.push(Gutter {
-            placement: GutterPlacement::Inline,
-            position: TextPosition { row: 0, column: 0 },
-            chunk: vec![TextChunk {
-                text: "  1 + ".into(),
-                capture: "ForgeAddLineNr".into(),
-            }],
-            priority: 100,
-        });
-        source.metadata.visible_decoration.push(Decoration {
-            range: TextRange {
-                start: TextPosition { row: 0, column: 0 },
-                end: TextPosition { row: 0, column: 4 },
-            },
-            capture: "ForgeInlineAddBg".into(),
-            priority: 200,
-        });
-        let replacement = vec![
-            laid_out_block(
-                "changes:shared:file:0",
-                "Created notes/wave.txt +1 -0",
-                None,
-            )?,
-            source,
-        ];
-        let id = TargetId("changes".into());
-        let replacement = nest_branch(&id, replacement, diff_indent(&block[0]))?;
-        replace_tree(&mut block, &id, replacement)?;
-        let indent = block
-            .iter()
-            .map(|block| {
-                (
-                    block.id.0.as_str(),
-                    block.metadata.layout.as_ref().map(|layout| layout.indent),
-                )
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            indent,
-            [
-                ("changes", Some(4)),
-                ("changes:shared:file:0", Some(6)),
-                ("changes:shared:file:0:source", Some(8)),
-                ("changes:shared:boundary", None),
-                ("following", Some(2)),
-            ]
-        );
-        assert_eq!(
-            block[1].text.row(0),
-            Some("    Created notes/wave.txt +1 -0")
-        );
-        let source = &block[2];
-        assert_eq!(source.text.row(0), Some("            wave"));
-        assert_eq!(source.metadata.gutter[0].position.column, 6);
-        assert_eq!(
-            source.metadata.gutter[0].placement,
-            GutterPlacement::Overlay
-        );
-        let emphasis = &source.metadata.visible_decoration[0].range;
-        assert_eq!((emphasis.start.column, emphasis.end.column), (12, 16));
-        Ok(())
-    }
-
-    #[test]
-    fn grouped_diff_replacements_keep_siblings_and_rebase_the_enclosing_fold() -> Result<()> {
-        use super::super::super::document::{DiffSubtreeEdit, TranscriptDocument, TranscriptEntry};
-
-        fn folded(id: &str, end: &str) -> Result<BufferBlock> {
-            let mut block = laid_out_block(id, id, Some(2))?;
-            block.metadata.fold.push(FoldRange {
-                collapsed_suffix: None,
-                heading_start: None,
-                id: FoldId(id.into()),
-                start: TextPosition { row: 0, column: 0 },
-                end: BlockAnchor {
-                    block: BlockId(end.into()),
-                    position: TextPosition { row: 1, column: 0 },
-                },
-                closed: false,
-                collapse_children: false,
-                expand_children: false,
-                heading_marker: false,
-            });
-            Ok(block)
-        }
-
-        let mut sibling = laid_out_block("sibling", "untouched", Some(4))?;
-        sibling.metadata.transcript_exchange = Some("sibling metadata stays allocated".into());
-        let mut source = TranscriptDocument::initialize(
-            DocumentId("diff-source".into()),
-            "session".into(),
-            1,
-            vec![TranscriptEntry {
-                id: "owner".into(),
-                block: vec![
-                    folded("outer", "right:old")?,
-                    folded("left", "left:old")?,
-                    laid_out_block("left:old", "old left", Some(4))?,
-                    sibling,
-                    folded("right", "right:old")?,
-                    laid_out_block("right:old", "old right", Some(4))?,
-                ],
-            }],
-        )?;
-        let mut loaded = super::super::super::sections::SectionProjection::new(
-            &mut source,
-            DocumentId("diff-loaded".into()),
-        )?;
-        let sibling_id = BlockId("sibling".into());
-        let sibling_at = |document: &TranscriptDocument| {
-            document
-                .document
-                .block(&sibling_id)
-                .unwrap()
-                .metadata
-                .transcript_exchange
-                .as_ref()
-                .unwrap()
-                .as_ptr()
-        };
-        let source_sibling = sibling_at(&source);
-        let loaded_sibling = sibling_at(&loaded.document);
-        let revision = source.document.revision();
-        let edit = |heading: &str| -> Result<DiffSubtreeEdit> {
-            Ok(DiffSubtreeEdit {
-                heading: BlockId(heading.to_owned()),
-                previous_end: BlockId(format!("{heading}:old")),
-                block: nest_branch(
-                    &TargetId(heading.to_owned()),
-                    vec![laid_out_block(
-                        &format!("{heading}:new"),
-                        "new row",
-                        Some(2),
-                    )?],
-                    2,
-                )?,
-            })
-        };
-
-        let changed = source.replace_diff_subtrees(vec![edit("right")?, edit("left")?])?;
-        assert_eq!(source.document.revision().0, revision.0 + 1);
-        assert_eq!(changed.len(), 2);
-        loaded.replace_diff_branches(&mut source, changed)?;
-        loaded.refresh(&mut source)?;
-
-        assert_eq!(sibling_at(&source), source_sibling);
-        assert_eq!(sibling_at(&loaded.document), loaded_sibling);
-        for document in [&source, &loaded.document] {
-            let outer = document.document.block(&BlockId("outer".into())).unwrap();
-            assert_eq!(outer.metadata.fold[0].end.block.0, "right:shared:boundary");
-            assert_eq!(
-                document.block_owner(&BlockId("left:new".into())),
-                Some("owner")
-            );
-            assert!(
-                document
-                    .document
-                    .block(&BlockId("right:old".into()))
-                    .is_none()
-            );
-        }
-        Ok(())
-    }
 }

@@ -6,7 +6,7 @@ A late response that overwrites newer text, or a refresh that moves the cursor w
 
 ## Document ownership
 
-`crates/forge-buffer` owns generated text, document revisions, editable regions, targets, folds, width measurement, and Markdown layout. A rendered Markdown block carries real text rows, styles, link targets, and byte ranges that map displayed text to its authored source. Opening a non-Harness view never creates a Harness session.
+`crates/forge-buffer` owns generated text, document revisions, editable regions, targets, folds and width measurement. Its `edit` module tracks region revisions, pending saves and merges for issue and pull request documents. Status and standalone source documents share `delivery::BodyState` and each service controls its own transitions. `forge-markdown` lays out Markdown and identifies suggestion fences. A consumer supplies the operation that turns a validated suggestion into diff blocks. A rendered Markdown block carries real text rows, styles, link targets, and byte ranges that map displayed text to its authored source. Opening a non-Harness view never creates a Harness session.
 
 `forge/buffer.lua` owns each physical buffer replica: its metadata namespace, applied revision, changedtick, block sequence, and editable owner. Patch preflight checks the base revision, changedtick, decoration handles, disjoint edits, row coverage, and metadata boundaries before anything is written. Application runs synchronously on the main loop, and the revision advances only after text, metadata, and row counts succeed. A partial API failure marks the replica desynchronized rather than claiming rollback, and snapshot recovery validates the complete candidate before replacing text.
 
@@ -25,6 +25,14 @@ before publishing buffer edits. Message revisions use the existing block
 identity for text changes. A visibility or role transition reprojects the
 containing transcript entry, using the selected child exchange as its source
 when a child transcript is open.
+
+Full timeline projection and single-message replacements both call
+`forge-session-view`'s `ExcerptCache::render`. It applies retained suggestion
+pages, verified context rows, syntax captures and formula results to the
+Markdown block from `forge-transcript`. It returns links, edits, pending
+syntax and append state alongside that block. Harness binds the actions,
+reads workspace files and schedules unresolved work. If a preview expansion
+fails, the cache restores the previous extent and discards the new page stream.
 
 The canonical document records inserted and removed entry identities for the
 loaded section owner. That owner resolves changed entries by index and applies

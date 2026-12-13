@@ -1,0 +1,2640 @@
+use super::source_sequence::{SourceHandle, SourceOrder, SourcePosition};
+use super::tool_duration::{ToolDurationIndex, ToolInterval};
+use super::{Exchange, ExchangeInput, ExchangeNode, InputIntent};
+use crate::turn::{ToolCall, ToolStore, TurnItem};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
+use std::sync::Arc;
+
+#[cfg(test)]
+mod tests;
+
+/// Orders visible exchange content independently of provider execution boundaries.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExchangeEntry {
+    Commentary { commentary: Commentary },
+    Steering { id: String },
+    Response { id: String },
+    Event { id: String },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+/// Owns activity records for one commentary without duplicating provider payloads.
+pub struct Commentary {
+    pub id: String,
+    pub source: CommentarySource,
+    pub tool: Vec<CommentaryTools>,
+    /// Locate the latest group admitted for each turn without walking the commentary's history.
+    #[serde(skip)]
+    pub(super) tool_group_by_turn: HashMap<String, usize>,
+    #[serde(default)]
+    pub check: Vec<Arc<crate::checks::CheckRun>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CommentarySource {
+    Provider { turn_id: String, message_id: String },
+    Initial { anchor: String },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CommentaryTools {
+    pub turn_id: String,
+    pub store: ToolStore,
+}
+
+/// Keep ordering separate from identity so inserting a row preserves unrelated tool handles.
+#[derive(Clone, Debug, Default)]
+pub struct EntryList {
+    ordered: BTreeMap<EntryPosition, ExchangeEntry>,
+    by_id: HashMap<String, EntryPosition>,
+    next: usize,
+}
+
+pub(super) type EntryPosition = (Option<SourceOrder>, usize);
+
+/// Locate an item in stable commentary, group, and admission order.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ToolPosition {
+    entry: EntryPosition,
+    group: usize,
+    item: usize,
+}
+
+/// Order active calls by native start time, breaking ties in transcript order.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct RunningToolPosition {
+    started_at_ms: Option<i64>,
+    position: ToolPosition,
+}
+
+/// Keep the original lifecycle of each tool whose execution was settled.
+pub(super) struct ToolSettlement(Vec<(ToolPosition, crate::turn::ToolFinishUndo)>);
+
+/// Restore one staged tool and its occupancy when persistence rejects the event.
+#[derive(Debug)]
+pub struct ToolUndo {
+    timing: super::metrics::ToolTimingPredecessor,
+    edit: ToolUndoEdit,
+}
+
+#[derive(Debug)]
+enum ToolUndoEdit {
+    Admission {
+        entry_next: usize,
+        owner: Option<(EntryPosition, usize)>,
+    },
+    Existing(crate::turn::ToolEventUndo),
+    Metadata,
+}
+
+impl ToolSettlement {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Track the entry allocator and cached response transition across provisional settlement.
+#[derive(Debug)]
+pub(super) struct MessageEntrySettlement {
+    next: usize,
+    has_final_assistant: bool,
+}
+
+impl RunningToolPosition {
+    fn for_tool(position: &ToolPosition, tool: &ToolCall) -> Option<Self> {
+        (tool.state() == crate::turn::ToolState::Running).then(|| Self {
+            started_at_ms: tool.started_at_ms,
+            position: position.clone(),
+        })
+    }
+}
+
+impl EntryList {
+    /// Visit entries in transcript order.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &ExchangeEntry> + ExactSizeIterator {
+        self.ordered.values()
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        anchor: Option<SourceOrder>,
+        entry: ExchangeEntry,
+    ) -> EntryPosition {
+        let position = (anchor, self.next);
+        self.next += 1;
+        self.by_id.insert(entry.id().to_owned(), position.clone());
+        self.ordered.insert(position.clone(), entry);
+        position
+    }
+
+    fn remove(&mut self, position: &EntryPosition) {
+        if let Some(entry) = self.ordered.remove(position) {
+            self.by_id.remove(entry.id());
+        }
+    }
+}
+
+impl Serialize for EntryList {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for EntryList {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut entries = Self::default();
+        for entry in Vec::<ExchangeEntry>::deserialize(deserializer)? {
+            entries.insert(None, entry);
+        }
+        Ok(entries)
+    }
+}
+
+/// Index the source order and ownership of live exchange content.
+#[derive(Clone, Debug, Default)]
+pub struct ContentIndex {
+    pub(super) approval_resolution: HashMap<String, usize>,
+    pub(super) turn: HashMap<String, usize>,
+    pub(super) compactions: BTreeSet<SourcePosition>,
+    tools: HashMap<String, HashMap<String, ToolPosition>>,
+    running_tools: BTreeSet<RunningToolPosition>,
+    tool_duration: ToolDurationIndex,
+    nodes: HashMap<String, SourceHandle>,
+    pub(super) turn_nodes: HashMap<String, BTreeSet<SourcePosition>>,
+    pub(super) input_positions: BTreeSet<SourcePosition>,
+    pub(super) awaiting_input: BTreeSet<SourcePosition>,
+    pub(super) input_by_submission:
+        HashMap<forge_provider_api::SubmissionId, BTreeSet<SourcePosition>>,
+    pub(super) restarted_inputs: HashMap<forge_provider_api::SubmissionId, BTreeSet<SourceHandle>>,
+    pub(super) consumption_anchors: HashMap<
+        forge_provider_api::SubmissionId,
+        HashMap<forge_provider_api::InvocationScope, BTreeSet<SourcePosition>>,
+    >,
+    question_calls: BTreeSet<SourcePosition>,
+    question_replies: BTreeSet<SourcePosition>,
+    projected_questions: BTreeSet<SourcePosition>,
+    boundaries: BTreeSet<EntryPosition>,
+    commentary: BTreeSet<EntryPosition>,
+    check_owner: HashMap<String, EntryPosition>,
+    responses: BTreeSet<SourcePosition>,
+    selected_response: Option<SourcePosition>,
+    response_start_turn: usize,
+    has_final_assistant: bool,
+    check_results: HashMap<String, BTreeSet<SourcePosition>>,
+    layout_response_boundaries: BTreeSet<SourcePosition>,
+    response_dependencies: HashMap<String, BTreeSet<SourcePosition>>,
+}
+
+impl ContentIndex {
+    fn index_layout_response(
+        &mut self,
+        position: &SourcePosition,
+        message: &crate::turn::Message,
+        displayed: bool,
+    ) {
+        // Unclassified agent prose can still mark the first response boundary in the layout.
+        let candidate = displayed
+            && message.has_visible_text
+            && matches!(
+                message.delivery(),
+                crate::turn::MessageDelivery::Final | crate::turn::MessageDelivery::Unknown
+            );
+        if candidate {
+            self.layout_response_boundaries.insert(position.clone());
+        } else {
+            self.layout_response_boundaries.remove(position);
+        }
+        for run in &message.pending_check_results {
+            if candidate {
+                if let Some(positions) = self.response_dependencies.get_mut(run) {
+                    positions.insert(position.clone());
+                } else {
+                    self.response_dependencies
+                        .insert(run.clone(), BTreeSet::from([position.clone()]));
+                }
+            } else {
+                remove_placement(&mut self.response_dependencies, run, position);
+            }
+        }
+    }
+
+    fn index_turn_node(&mut self, position: &SourcePosition, node: &ExchangeNode) {
+        if let ExchangeNode::TurnContent { turn_id, .. }
+        | ExchangeNode::SkillRead { turn_id, .. }
+        | ExchangeNode::InstructionRead { turn_id, .. } = node
+        {
+            self.turn_nodes
+                .entry(turn_id.clone())
+                .or_default()
+                .insert(position.clone());
+        }
+    }
+
+    fn index_input(&mut self, position: &SourcePosition, prompt: &ExchangeInput) {
+        self.input_positions.insert(position.clone());
+        if prompt.is_awaiting_consumption() {
+            self.awaiting_input.insert(position.clone());
+        }
+        if let Some(submission) = &prompt.submission_id {
+            self.input_by_submission
+                .entry(submission.clone())
+                .or_default()
+                .insert(position.clone());
+        }
+        if let Some(submission) = &prompt.restarted_submission {
+            self.restarted_inputs
+                .entry(submission.clone())
+                .or_default()
+                .insert(position.handle);
+        }
+    }
+
+    fn index_consumption_anchor(
+        &mut self,
+        position: &SourcePosition,
+        invocation: forge_provider_api::InvocationScope,
+        submission: forge_provider_api::SubmissionId,
+    ) {
+        self.consumption_anchors
+            .entry(submission)
+            .or_default()
+            .entry(invocation)
+            .or_default()
+            .insert(position.clone());
+    }
+
+    fn set_question_call(
+        &mut self,
+        nodes: &super::SourceSequence,
+        turn_id: &str,
+        item_id: &str,
+        asks: bool,
+    ) {
+        if let Some(&handle) = self.nodes.get(&format!("{turn_id}:content:{item_id}")) {
+            let position = nodes.position(handle);
+            if asks {
+                self.question_calls.insert(position);
+            } else {
+                self.question_calls.remove(&position);
+            }
+        }
+    }
+
+    fn index_node(&mut self, position: &SourcePosition, node: &ExchangeNode) {
+        self.nodes.insert(node.id().to_owned(), position.handle);
+        self.index_turn_node(position, node);
+        if let ExchangeNode::ExchangeInput { prompt } = node {
+            self.index_input(position, prompt);
+        }
+        if matches!(node, ExchangeNode::Compaction { .. }) {
+            self.compactions.insert(position.clone());
+        }
+        if node.is_projected_question() {
+            self.projected_questions.insert(position.clone());
+        }
+        if !node.question_replies().is_empty() {
+            self.question_replies.insert(position.clone());
+        }
+        for run in node.complete_check_results() {
+            self.check_results
+                .entry(run.to_owned())
+                .or_default()
+                .insert(position.clone());
+        }
+    }
+
+    fn unindex_input(
+        &mut self,
+        position: &SourcePosition,
+        node: &ExchangeNode,
+        prompt: &ExchangeInput,
+    ) {
+        self.input_positions.remove(position);
+        self.awaiting_input.remove(position);
+        self.question_replies.remove(position);
+        if let Some(submission) = &prompt.submission_id {
+            remove_placement(&mut self.input_by_submission, submission, position);
+        }
+        if let Some(submission) = &prompt.restarted_submission {
+            remove_placement(&mut self.restarted_inputs, submission, &position.handle);
+        }
+        for run in node.complete_check_results() {
+            remove_placement(&mut self.check_results, run, position);
+        }
+    }
+}
+
+fn remove_placement<Key, Lookup, Placement>(
+    index: &mut HashMap<Key, BTreeSet<Placement>>,
+    key: &Lookup,
+    placement: &Placement,
+) where
+    Key: std::borrow::Borrow<Lookup> + Eq + std::hash::Hash,
+    Lookup: Eq + std::hash::Hash + ?Sized,
+    Placement: Ord,
+{
+    if let Some(positions) = index.get_mut(key) {
+        positions.remove(placement);
+        if positions.is_empty() {
+            index.remove(key);
+        }
+    }
+}
+
+fn is_question_call(tool: &ToolCall) -> bool {
+    !tool.failed
+        && tool
+            .title
+            .split('(')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .ends_with("question_ask")
+}
+
+fn is_final_assistant(message: &crate::turn::Message) -> bool {
+    message.kind() == crate::turn::MessageKind::Assistant
+        && message.delivery() == crate::turn::MessageDelivery::Final
+}
+
+impl ExchangeEntry {
+    pub fn anchor(&self) -> &str {
+        match self {
+            Self::Commentary {
+                commentary:
+                    Commentary {
+                        source: CommentarySource::Initial { anchor },
+                        ..
+                    },
+            } => anchor,
+            _ => self.id(),
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Commentary { commentary } => &commentary.id,
+            Self::Steering { id } | Self::Response { id } | Self::Event { id } => id,
+        }
+    }
+}
+
+pub use crate::ToolCounter;
+
+impl Exchange {
+    pub fn commentary_is_eligible(&self, commentary: &Commentary) -> bool {
+        match &commentary.source {
+            CommentarySource::Initial { .. } => true,
+            CommentarySource::Provider {
+                turn_id,
+                message_id,
+            } => self
+                .turn_by_id(turn_id)
+                .and_then(|turn| turn.message(message_id))
+                .is_some_and(|message| {
+                    message.role() == Some(forge_provider_api::AgentMessageRole::Commentary)
+                        && message.has_visible_text
+                }),
+        }
+    }
+
+    pub fn rebuild_tool_counter(&mut self) {
+        self.content_index.running_tools.clear();
+        self.content_index.tool_duration = ToolDurationIndex::default();
+        let mut counter = ToolCounter::default();
+        for (entry, content) in &self.entry.ordered {
+            if let ExchangeEntry::Commentary { commentary } = content {
+                for (group, tools) in commentary.tool.iter().enumerate() {
+                    for (item, tool) in tools.store.iter().enumerate() {
+                        counter.add(ToolCounter::contribution(tool));
+                        self.content_index
+                            .tool_duration
+                            .replace(None, ToolInterval::of(tool));
+                        self.content_index
+                            .running_tools
+                            .extend(RunningToolPosition::for_tool(
+                                &ToolPosition {
+                                    entry: entry.clone(),
+                                    group,
+                                    item,
+                                },
+                                tool,
+                            ));
+                    }
+                }
+            }
+        }
+        self.tool_counter = counter;
+    }
+
+    /// Restore positions after loading history or changing the source order.
+    pub fn index_content(&mut self) {
+        self.content_index.approval_resolution = self
+            .approval_resolution
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| !event.is_requested())
+            .map(|(position, event)| (event.request_id().as_str().to_owned(), position))
+            .collect();
+        self.content_index.tools.clear();
+        self.content_index.running_tools.clear();
+        self.content_index.nodes.clear();
+        self.content_index.responses.clear();
+        self.content_index.has_final_assistant = self
+            .turn
+            .iter()
+            .any(|turn| turn.messages().iter().any(is_final_assistant));
+        self.content_index.check_results.clear();
+        self.content_index.layout_response_boundaries.clear();
+        self.content_index.response_dependencies.clear();
+        self.content_index.turn_nodes.clear();
+        self.content_index.input_positions.clear();
+        self.content_index.awaiting_input.clear();
+        self.content_index.input_by_submission.clear();
+        self.content_index.restarted_inputs.clear();
+        self.content_index.consumption_anchors.clear();
+        self.content_index.question_calls.clear();
+        self.content_index.question_replies.clear();
+        self.content_index.projected_questions.clear();
+        self.content_index.compactions.clear();
+        for (position, node) in self.node_list.placements() {
+            if let Some((invocation, submission)) = self.consumption_anchor_submission(node) {
+                let (invocation, submission) = (invocation.clone(), submission.clone());
+                self.content_index
+                    .index_consumption_anchor(&position, invocation, submission);
+            }
+            if let ExchangeNode::TurnContent {
+                turn_id,
+                item: TurnItem::Message { id },
+                ..
+            } = node
+                && let Some(&turn_index) = self.content_index.turn.get(turn_id)
+                && let Some(message) = self.turn[turn_index].message(id)
+            {
+                let displayed = self.displays_node(node);
+                if turn_index >= self.content_index.response_start_turn
+                    && super::thought::is_visible_response(message)
+                {
+                    self.content_index.responses.insert(position.clone());
+                }
+                self.content_index
+                    .index_layout_response(&position, message, displayed);
+            }
+            self.content_index.index_node(&position, node);
+        }
+        self.refresh_selected_response();
+        self.content_index.boundaries.clear();
+        self.content_index.commentary.clear();
+        self.content_index.check_owner.clear();
+        for content in self.entry.ordered.values_mut() {
+            if let ExchangeEntry::Commentary { commentary } = content {
+                commentary.tool_group_by_turn.clear();
+                commentary.tool_group_by_turn.extend(
+                    commentary
+                        .tool
+                        .iter()
+                        .enumerate()
+                        .map(|(index, group)| (group.turn_id.clone(), index)),
+                );
+            }
+        }
+        for (entry, content) in &self.entry.ordered {
+            if self.is_tool_boundary(content) {
+                self.content_index.boundaries.insert(entry.clone());
+            }
+            if let ExchangeEntry::Commentary { commentary } = content {
+                if self.commentary_is_eligible(commentary) {
+                    self.content_index.commentary.insert(entry.clone());
+                }
+                for check in &commentary.check {
+                    self.content_index
+                        .check_owner
+                        .insert(check.id.clone(), entry.clone());
+                }
+                for (group, tools) in commentary.tool.iter().enumerate() {
+                    for (item, tool) in tools.store.iter().enumerate() {
+                        if is_question_call(tool) {
+                            self.content_index.set_question_call(
+                                &self.node_list,
+                                &tools.turn_id,
+                                &tool.id,
+                                true,
+                            );
+                        }
+                        let position = ToolPosition {
+                            entry: entry.clone(),
+                            group,
+                            item,
+                        };
+                        self.content_index
+                            .tools
+                            .entry(tools.turn_id.clone())
+                            .or_default()
+                            .insert(tool.id.clone(), position.clone());
+                        self.content_index
+                            .running_tools
+                            .extend(RunningToolPosition::for_tool(&position, tool));
+                    }
+                }
+            }
+        }
+    }
+
+    fn tool_position(&self, turn_id: &str, tool_id: &str) -> Option<ToolPosition> {
+        self.content_index.tools.get(turn_id)?.get(tool_id).cloned()
+    }
+
+    fn is_tool_boundary(&self, entry: &ExchangeEntry) -> bool {
+        match entry {
+            ExchangeEntry::Steering { .. } | ExchangeEntry::Response { .. } => true,
+            ExchangeEntry::Event { id } => {
+                self.content_index.nodes.get(id).is_some_and(|&position| {
+                    matches!(
+                        self.node_list[position],
+                        ExchangeNode::QuestionPresented { .. } | ExchangeNode::ExchangeInput { .. }
+                    )
+                })
+            }
+            ExchangeEntry::Commentary { commentary } => {
+                self.commentary_is_eligible(commentary)
+                    || matches!(&commentary.source, CommentarySource::Provider { turn_id, message_id }
+                    if self.turn_by_id(turn_id)
+                        .and_then(|turn| turn.message(message_id))
+                        .is_some_and(|message| message.role() == Some(forge_provider_api::AgentMessageRole::Response)))
+            }
+        }
+    }
+
+    fn insert_entry(&mut self, order: Option<SourceOrder>, entry: ExchangeEntry) -> EntryPosition {
+        let position = self.entry.insert(order, entry);
+        self.index_entry_boundary(&position);
+        position
+    }
+
+    fn index_entry_boundary(&mut self, position: &EntryPosition) {
+        let entry = &self.entry.ordered[position];
+        if self.is_tool_boundary(entry) {
+            self.content_index.boundaries.insert(position.clone());
+        } else {
+            self.content_index.boundaries.remove(position);
+        }
+        if matches!(entry, ExchangeEntry::Commentary { commentary } if self.commentary_is_eligible(commentary))
+        {
+            self.content_index.commentary.insert(position.clone());
+        } else {
+            self.content_index.commentary.remove(position);
+        }
+    }
+
+    /// Append a source node and establish its ordinary event or input row.
+    pub fn append_content_node(&mut self, node: ExchangeNode) {
+        let index = self.node_list.len();
+        self.node_list.push(node);
+        self.index_admitted_node(
+            self.node_list
+                .handle_at(index)
+                .expect("newly admitted node"),
+        );
+    }
+
+    /// Remove the read rows and display entries appended by one rejected admission.
+    pub(super) fn restore_read_rows(&mut self, source_start: usize) {
+        while self.source_node_count() > source_start {
+            let source = self.tail_placement();
+            let node = &self.node_list[source.handle];
+            let (ExchangeNode::InstructionRead { turn_id, .. }
+            | ExchangeNode::SkillRead { turn_id, .. }) = node
+            else {
+                unreachable!("staged read row")
+            };
+            remove_placement(&mut self.content_index.turn_nodes, turn_id, &source);
+            self.content_index.nodes.remove(node.id());
+            let position = self.entry.by_id[node.id()].clone();
+            self.entry.remove(&position);
+            self.content_index.boundaries.remove(&position);
+            self.content_index.commentary.remove(&position);
+            self.node_list.pop();
+        }
+    }
+
+    /// Install saved message content without applying a provider observation.
+    pub fn restore_saved_message(
+        &mut self,
+        turn_index: usize,
+        message: crate::turn::Message,
+    ) -> Result<()> {
+        let turn = &mut self.turn[turn_index];
+        let turn_id = turn.id().to_owned();
+        let id = message.id().to_owned();
+        turn.restore_message(message)?;
+        self.append_content_node(ExchangeNode::TurnContent {
+            id: format!("{turn_id}:content:{id}"),
+            turn_id,
+            item: TurnItem::Message { id: id.clone() },
+        });
+        self.refresh_message_entry(turn_index, &id);
+        Ok(())
+    }
+
+    /// Install a saved tool and its committed activity under the owning turn.
+    pub fn restore_saved_tool(
+        &mut self,
+        turn_index: usize,
+        item: &forge_provider_api::ItemId,
+        tool: crate::turn::ToolCall,
+        execution: crate::turn::ToolExecution,
+    ) -> Result<()> {
+        let turn = &mut self.turn[turn_index];
+        ensure!(
+            turn.provider() == &execution.address && &execution.item_id == item,
+            "saved tool changed its owning turn"
+        );
+        let prepared = ToolStore::from_saved(tool, execution)?;
+        let turn_id = turn.id().to_owned();
+        turn.install_tool_item(item.as_str());
+        self.append_content_node(ExchangeNode::TurnContent {
+            id: format!("{turn_id}:content:{item}"),
+            turn_id: turn_id.clone(),
+            item: TurnItem::Tool {
+                id: item.to_string(),
+            },
+        });
+        self.install_tool(&turn_id, item, prepared);
+        Ok(())
+    }
+
+    fn index_admitted_node(&mut self, handle: SourceHandle) {
+        let position = self.node_list.position(handle);
+        let node = &self.node_list[handle];
+        let entry = match node {
+            ExchangeNode::TurnContent { .. } => None,
+            ExchangeNode::ExchangeInput { prompt }
+                if matches!(prompt.intent, InputIntent::User { .. }) =>
+            {
+                Some(ExchangeEntry::Steering {
+                    id: node.id().to_owned(),
+                })
+            }
+            _ => Some(ExchangeEntry::Event {
+                id: node.id().to_owned(),
+            }),
+        };
+        if let Some((invocation, submission)) = self.consumption_anchor_submission(node) {
+            let (invocation, submission) = (invocation.clone(), submission.clone());
+            self.content_index
+                .index_consumption_anchor(&position, invocation, submission);
+        }
+        if let ExchangeNode::TurnContent {
+            turn_id,
+            item: TurnItem::Message { id },
+            ..
+        } = node
+            && let Some(&turn_index) = self.content_index.turn.get(turn_id)
+            && let Some(message) = self.turn[turn_index].message(id)
+        {
+            let displayed = self.displays_node(node);
+            self.content_index
+                .index_layout_response(&position, message, displayed);
+        }
+        self.content_index.index_node(&position, node);
+        if node.complete_check_results().next().is_some() {
+            self.refresh_selected_response();
+        }
+        if let Some(entry) = entry {
+            self.insert_entry(Some(position.order), entry);
+        }
+    }
+
+    /// Replace an early native echo with its admitted input, or insert before dispatched work.
+    pub(super) fn place_admitted_input(
+        &mut self,
+        node: ExchangeNode,
+        anchor: Option<SourceHandle>,
+        before: Option<SourceHandle>,
+    ) -> SourceHandle {
+        let handle = if let Some(anchor) = anchor {
+            let previous = &self.node_list[anchor];
+            let position = self.node_list.position(anchor);
+            if let Some((invocation, submission)) = self.consumption_anchor_submission(previous) {
+                let (invocation, submission) = (invocation.clone(), submission.clone());
+                if let Some(invocations) =
+                    self.content_index.consumption_anchors.get_mut(&submission)
+                {
+                    remove_placement(invocations, &invocation, &position);
+                    if invocations.is_empty() {
+                        self.content_index.consumption_anchors.remove(&submission);
+                    }
+                }
+            }
+            if let ExchangeNode::TurnContent { turn_id, .. } = previous {
+                remove_placement(&mut self.content_index.turn_nodes, turn_id, &position);
+                self.content_index
+                    .layout_response_boundaries
+                    .remove(&position);
+            }
+            self.content_index.nodes.remove(previous.id());
+            self.node_list[anchor] = node;
+            if let Some(before) = before {
+                self.node_list.move_before(anchor, before);
+            }
+            anchor
+        } else {
+            let index = before.map_or(self.node_list.len(), |handle| self.node_list.rank(handle));
+            self.node_list.insert(index, node);
+            self.node_list
+                .handle_at(index)
+                .expect("newly inserted input")
+        };
+        self.index_admitted_node(handle);
+        handle
+    }
+
+    /// Move a consumed input and its entry to the tail of the retained order.
+    pub(super) fn advance_consumed_input(&mut self, handle: SourceHandle) {
+        let previous = self.node_list.position(handle);
+        let node = &self.node_list[handle];
+        let ExchangeNode::ExchangeInput { prompt } = node else {
+            unreachable!("consumption indexes only input nodes");
+        };
+        self.content_index.unindex_input(&previous, node, prompt);
+        let rank = self.node_list.rank(handle);
+        self.node_list.move_to_tail(rank);
+        let position = self.node_list.position(handle);
+        let node = &self.node_list[handle];
+        self.content_index.index_node(&position, node);
+        if node.complete_check_results().next().is_some() {
+            self.refresh_selected_response();
+        }
+        self.relocate_content_entry(position);
+    }
+
+    pub(super) fn restore_admission_input(
+        &mut self,
+        position: SourcePosition,
+        rank: usize,
+        consumption: super::InputConsumption,
+        restarted_submission: Option<forge_provider_api::SubmissionId>,
+        access_label: Option<String>,
+    ) {
+        let current = self.node_list.position(position.handle);
+        let node = &self.node_list[position.handle];
+        let ExchangeNode::ExchangeInput { prompt } = node else {
+            unreachable!("staged input owner");
+        };
+        self.content_index.unindex_input(&current, node, prompt);
+        let ExchangeNode::ExchangeInput { prompt } = &mut self.node_list[position.handle] else {
+            unreachable!("staged input owner");
+        };
+        prompt.consumption = consumption;
+        prompt.restarted_submission = restarted_submission;
+        prompt.access_label = access_label;
+        let handle = position.handle;
+        if current.order != position.order {
+            self.node_list.restore_placement(rank, position);
+        }
+        let position = self.node_list.position(handle);
+        self.content_index
+            .index_node(&position, &self.node_list[handle]);
+        if self.node_list[handle]
+            .complete_check_results()
+            .next()
+            .is_some()
+        {
+            self.refresh_selected_response();
+        }
+        self.relocate_content_entry(position);
+    }
+
+    /// Move an input or event entry without changing its identity or tie-breaker.
+    fn relocate_content_entry(&mut self, position: SourcePosition) {
+        let id = self.node_list[position.handle].id();
+        let Some(key) = self.entry.by_id.get_mut(id) else {
+            return;
+        };
+        if key.0.as_ref() == Some(&position.order) {
+            return;
+        }
+        let entry = self
+            .entry
+            .ordered
+            .remove(key)
+            .expect("retained content entry");
+        debug_assert!(matches!(
+            &entry,
+            ExchangeEntry::Steering { .. } | ExchangeEntry::Event { .. }
+        ));
+        self.content_index.boundaries.remove(key);
+        key.0 = Some(position.order);
+        let key = key.clone();
+        self.entry.ordered.insert(key.clone(), entry);
+        self.index_entry_boundary(&key);
+    }
+
+    /// Install prepared unsent steering rows for a queue transfer, rolling back on failure.
+    pub fn commit_unsent_steering(
+        &mut self,
+        rows: Vec<ExchangeInput>,
+        commit: impl FnOnce(&Exchange) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        self.commit_unjournaled_input_tail(
+            |exchange| {
+                for prompt in rows {
+                    exchange.append_content_node(ExchangeNode::ExchangeInput { prompt });
+                }
+                Ok(())
+            },
+            commit,
+        )
+    }
+
+    /// Append resolved question feedback for the duration of its task commit.
+    pub fn commit_question_feedback<T>(
+        &mut self,
+        text: String,
+        question: super::QuestionInput,
+        now_ms: i64,
+        commit: impl FnOnce(&Exchange) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.commit_unjournaled_input_tail(
+            |exchange| exchange.append_question_input(InputIntent::Answer, text, question, now_ms),
+            commit,
+        )
+    }
+
+    fn commit_unjournaled_input_tail<T>(
+        &mut self,
+        append: impl FnOnce(&mut Self) -> anyhow::Result<()>,
+        commit: impl FnOnce(&Self) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let start = self.node_list.len();
+        let entry_next = self.entry.next;
+        let result = append(self).and_then(|()| commit(self));
+        if result.is_err() {
+            while self.node_list.len() > start {
+                let position = self.tail_placement();
+                let row = self.node_list.pop().expect("staged input");
+                let entry = self.entry.by_id[row.id()].clone();
+                self.entry.remove(&entry);
+                self.content_index.boundaries.remove(&entry);
+                self.content_index.nodes.remove(row.id());
+                let ExchangeNode::ExchangeInput { prompt } = &row else {
+                    unreachable!("staged input tail contains only inputs");
+                };
+                self.content_index.unindex_input(&position, &row, prompt);
+                if row.complete_check_results().next().is_some() {
+                    self.refresh_selected_response();
+                }
+            }
+            self.entry.next = entry_next;
+        }
+        result
+    }
+
+    /// Hold a delegation at the tail while the child admission commits.
+    pub fn commit_agent_task<T>(
+        &mut self,
+        task: &crate::agent::AgentTask,
+        commit: impl FnOnce(&Exchange) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let entry_next = self.entry.next;
+        let appended = self.append_agent_task(task)?;
+        let result = commit(self);
+        if appended && result.is_err() {
+            let node = self.node_list.pop().expect("staged delegation");
+            self.entry.remove(&self.entry.by_id[node.id()].clone());
+            self.entry.next = entry_next;
+            self.content_index.nodes.remove(node.id());
+        }
+        result
+    }
+
+    /// Stage execution artifacts and a final report while the task transaction borrows them.
+    pub fn commit_execution_content<T>(
+        &mut self,
+        artifacts: Vec<ExchangeNode>,
+        report: Option<ExchangeNode>,
+        commit: impl FnOnce(&Exchange) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let mut ids = BTreeSet::new();
+        for artifact in &artifacts {
+            ensure!(
+                matches!(artifact, ExchangeNode::ArtifactChange { .. })
+                    && ids.insert(artifact.id())
+                    && !self.has_content_node(artifact.id()),
+                "execution artifact has an invalid or duplicate identity"
+            );
+        }
+        if let Some(report) = &report {
+            ensure!(
+                matches!(report, ExchangeNode::ImplementationReport { .. })
+                    && !ids.contains(report.id()),
+                "execution report has an invalid or duplicate identity"
+            );
+        }
+        let previous_handle = report
+            .as_ref()
+            .and_then(|node| self.content_node_handle(node.id()));
+        if let Some(handle) = previous_handle {
+            ensure!(
+                matches!(
+                    self.node_list[handle],
+                    ExchangeNode::ImplementationReport { .. }
+                ),
+                "execution report identity belongs to another content kind"
+            );
+        }
+
+        let entry_next = self.entry.next;
+        let staged_start = self.node_list.len();
+        for artifact in artifacts {
+            self.append_content_node(artifact);
+        }
+        // The newest report follows this turn's artifacts even when it replaces an older report.
+        let previous = match (previous_handle, report) {
+            (Some(handle), Some(report)) => {
+                let rank = self.node_list.rank(handle);
+                let position = self.node_list.position(handle);
+                let prior = std::mem::replace(&mut self.node_list[handle], report);
+                self.node_list.move_to_tail(rank);
+                self.relocate_content_entry(self.node_list.position(handle));
+                Some((rank, position, prior))
+            }
+            (None, Some(report)) => {
+                self.append_content_node(report);
+                None
+            }
+            (_, None) => None,
+        };
+        let result = commit(self);
+        if result.is_err() {
+            if let Some((rank, position, prior)) = previous {
+                let handle = position.handle;
+                self.node_list[handle] = prior;
+                self.node_list.restore_placement(rank, position);
+                self.relocate_content_entry(self.node_list.position(handle));
+            }
+            while self.node_list.len() > staged_start {
+                let node = self.node_list.pop().expect("staged execution content");
+                self.entry.remove(&self.entry.by_id[node.id()].clone());
+                self.content_index.nodes.remove(node.id());
+            }
+            self.entry.next = entry_next;
+        }
+        result
+    }
+
+    /// Keep a projected event at the end without rebuilding source or commentary indexes.
+    pub fn append_projected_timeline_event(
+        &mut self,
+        event: std::sync::Arc<crate::timeline::TimelineEvent>,
+    ) -> bool {
+        if self.has_content_node(event.id()) {
+            return false;
+        }
+        let id = event.id().to_owned();
+        self.node_list.push(ExchangeNode::TimelineEvent { event });
+        self.content_index
+            .nodes
+            .insert(id, self.tail_placement().handle);
+        true
+    }
+
+    /// Append a validated plan event at the source tail without rebuilding indexes.
+    pub fn append_projected_plan_event(
+        &mut self,
+        event: std::sync::Arc<forge_plan::ExchangePlanEvent>,
+    ) {
+        debug_assert_eq!(event.node_count, self.source_node_count());
+        debug_assert!(!self.has_content_node(&event.id));
+        let id = event.id.clone();
+        self.node_list.push(ExchangeNode::PlanEvent { event });
+        self.content_index
+            .nodes
+            .insert(id, self.tail_placement().handle);
+    }
+
+    /// Check an indexed node identity without walking the exchange.
+    pub fn has_content_node(&self, id: &str) -> bool {
+        self.content_node_handle(id).is_some()
+    }
+
+    pub fn content_node(&self, id: &str) -> Option<&ExchangeNode> {
+        self.content_node_handle(id)
+            .map(|handle| &self.node_list[handle])
+    }
+
+    pub(super) fn content_node_position(&self, id: &str) -> Option<usize> {
+        self.content_node_handle(id)
+            .map(|handle| self.node_list.rank(handle))
+    }
+
+    pub(super) fn content_node_handle(&self, id: &str) -> Option<SourceHandle> {
+        self.content_index.nodes.get(id).copied()
+    }
+
+    fn tail_placement(&self) -> SourcePosition {
+        let handle = self
+            .node_list
+            .handle_at(self.node_list.len() - 1)
+            .expect("nonempty source");
+        self.node_list.position(handle)
+    }
+
+    /// Count only the stored nodes external event owners address.
+    pub fn source_node_count(&self) -> usize {
+        self.node_list.source_count()
+    }
+
+    /// Resolve a durable source node without counting derived projection rows.
+    pub fn source_node(&self, position: usize) -> Option<&ExchangeNode> {
+        self.node_list
+            .source_handle_at(position)
+            .map(|handle| &self.node_list[handle])
+    }
+
+    /// Count the stored nodes preceding an absolute projected position.
+    pub fn source_boundary(&self, position: usize) -> usize {
+        self.node_list.source_before(position)
+    }
+
+    pub fn projected_question_positions(
+        &self,
+    ) -> impl ExactSizeIterator<Item = usize> + DoubleEndedIterator + '_ {
+        self.content_index
+            .projected_questions
+            .iter()
+            .map(|position| self.node_list.rank(position.handle))
+    }
+
+    /// Update projected payloads after their identities and source boundaries have been checked.
+    pub fn update_projected_questions(
+        &mut self,
+        rows: impl Iterator<Item = ExchangeNode>,
+        mut update: impl FnMut(&mut ExchangeNode, ExchangeNode),
+    ) {
+        for (position, row) in self.content_index.projected_questions.iter().zip(rows) {
+            update(&mut self.node_list[position.handle], row);
+        }
+    }
+
+    /// Visit the source boundaries directly after the calls that produced question operations.
+    pub fn question_call_boundaries(&self) -> impl Iterator<Item = usize> + '_ {
+        self.content_index
+            .question_calls
+            .iter()
+            .map(|position| self.source_boundary(self.node_list.rank(position.handle) + 1))
+    }
+
+    pub fn question_replies(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        let opening = match &self.opening {
+            super::ExchangeOpening::User { content } => content.question_replies(),
+            _ => &[],
+        };
+        opening
+            .iter()
+            .chain(
+                self.content_index
+                    .question_replies
+                    .iter()
+                    .flat_map(|position| self.node_list[position.handle].question_replies()),
+            )
+            .map(|response| {
+                (
+                    response.reply.question_id.as_str(),
+                    response.reply.message_id.as_str(),
+                )
+            })
+    }
+
+    /// Borrow the selected response from its existing transcript node.
+    pub fn response(&self) -> Option<(&ExchangeNode, &crate::turn::Message)> {
+        let position = self.content_index.selected_response.as_ref()?;
+        let node = &self.node_list[position.handle];
+        Some((node, self.message_for_node(node)?))
+    }
+
+    /// Choose an eligible response within a transcript subset when it excludes the selected node.
+    pub(super) fn response_where(
+        &self,
+        mut includes: impl FnMut(&ExchangeNode) -> bool,
+    ) -> Option<(&ExchangeNode, &crate::turn::Message)> {
+        let selected = self.response()?;
+        if includes(selected.0) {
+            return Some(selected);
+        }
+        self.content_index
+            .responses
+            .iter()
+            .rev()
+            .find_map(|position| {
+                let node = &self.node_list[position.handle];
+                if !includes(node) {
+                    return None;
+                }
+                self.eligible_response(position)
+                    .map(|message| (node, message))
+            })
+    }
+
+    /// Retire responses owned by turns through the replaced invocation.
+    pub fn retire_responses_through(&mut self, turn_index: usize) {
+        self.content_index.response_start_turn =
+            self.content_index.response_start_turn.max(turn_index + 1);
+        if self.content_index.response_start_turn >= self.turn.len() {
+            self.content_index.selected_response = None;
+            self.content_index.responses.clear();
+        } else {
+            self.refresh_selected_response();
+        }
+    }
+
+    fn eligible_response(&self, position: &SourcePosition) -> Option<&crate::turn::Message> {
+        let node = &self.node_list[position.handle];
+        let ExchangeNode::TurnContent { turn_id, .. } = node else {
+            return None;
+        };
+        if *self.content_index.turn.get(turn_id)? < self.content_index.response_start_turn {
+            return None;
+        }
+        let message = self.message_for_node(node)?;
+        (!self.awaits_check_result(node, message)).then_some(message)
+    }
+
+    fn refresh_selected_response(&mut self) {
+        self.content_index.selected_response = self
+            .content_index
+            .responses
+            .iter()
+            .rev()
+            .find(|position| self.eligible_response(position).is_some())
+            .cloned();
+    }
+
+    fn refresh_response_candidate(&mut self, position: &SourcePosition, visible: bool) {
+        if visible {
+            self.content_index.responses.insert(position.clone());
+            if self
+                .content_index
+                .selected_response
+                .as_ref()
+                .is_none_or(|current| position >= current)
+                && self.eligible_response(position).is_some()
+            {
+                self.content_index.selected_response = Some(position.clone());
+                return;
+            }
+        } else {
+            self.content_index.responses.remove(position);
+        }
+        if self.content_index.selected_response.as_ref() == Some(position) {
+            self.refresh_selected_response();
+        }
+    }
+
+    pub fn message_for_node(&self, node: &ExchangeNode) -> Option<&crate::turn::Message> {
+        let ExchangeNode::TurnContent {
+            turn_id,
+            item: TurnItem::Message { id },
+            ..
+        } = node
+        else {
+            return None;
+        };
+        self.turn_by_id(turn_id)?.message(id)
+    }
+
+    pub(super) fn check_result_precedes(&self, run: &str, node: &ExchangeNode) -> bool {
+        self.content_index
+            .check_results
+            .get(run)
+            .and_then(|positions| positions.first())
+            .zip(self.content_node_handle(node.id()))
+            .is_some_and(|(result, message)| result.order < self.node_list.position(message).order)
+    }
+
+    /// Find response candidates affected by this delivery, in source order.
+    /// The caller compares result placement with the candidate before selecting an answer.
+    pub fn check_result_dependents(&self, delivery: &ExchangeNode) -> Vec<&ExchangeNode> {
+        let positions: BTreeSet<_> = delivery
+            .complete_check_results()
+            .filter_map(|run| self.content_index.response_dependencies.get(run))
+            .flatten()
+            .collect();
+        positions
+            .into_iter()
+            .map(|position| &self.node_list[position.handle])
+            .collect()
+    }
+
+    /// Check whether inserting a hidden result may change earlier result or clarification layout.
+    pub fn check_delivery_changes_previous_boundary(&self, delivery: &ExchangeNode) -> bool {
+        let is_check_delivery = |node: &ExchangeNode| {
+            matches!(
+                node,
+                ExchangeNode::ExchangeInput { prompt }
+                    if matches!(&prompt.intent, InputIntent::User {
+                        content: crate::input::UserInputContent::CheckResult { .. }
+                    })
+            )
+        };
+        let Some(handle) = self.content_node_handle(delivery.id()) else {
+            return false;
+        };
+        if !is_check_delivery(delivery) {
+            return false;
+        }
+        let position = self.node_list.position(handle);
+        let inputs = &self.content_index.input_positions;
+        let previous = inputs
+            .range((Bound::Unbounded, Bound::Excluded(&position)))
+            .next_back();
+        // A check input ends clarification content even though the transcript hides its own row.
+        let clarification_may_end = previous.is_some_and(|previous| {
+            matches!(&self.node_list[previous.handle], ExchangeNode::ExchangeInput { prompt }
+                    if prompt.intent == InputIntent::Clarification)
+        }) && self
+            .node_list
+            .handle_at(self.node_list.rank(handle) + 1)
+            .is_some_and(|next| {
+                matches!(
+                    self.node_list[next],
+                    ExchangeNode::TurnContent { .. }
+                        | ExchangeNode::TimelineEvent { .. }
+                        | ExchangeNode::AgentReference { .. }
+                        | ExchangeNode::ArtifactChange { .. }
+                        | ExchangeNode::SkillRead { .. }
+                        | ExchangeNode::InstructionRead { .. }
+                        | ExchangeNode::Compaction { .. }
+                )
+            });
+        if clarification_may_end {
+            return true;
+        }
+        // An existing next check keeps the preceding interval in the same continuation.
+        if inputs
+            .range((Bound::Excluded(&position), Bound::Unbounded))
+            .next()
+            .is_some_and(|next| is_check_delivery(&self.node_list[next.handle]))
+        {
+            return false;
+        }
+        self.content_index
+            .layout_response_boundaries
+            .range((Bound::Unbounded, Bound::Excluded(&position)))
+            .next_back()
+            .is_some_and(|candidate| previous.is_none_or(|previous| candidate > previous))
+    }
+
+    /// Rebuild entries against a replaced source sequence.
+    pub fn reanchor_content(&mut self) {
+        let positions: HashMap<_, _> = self
+            .node_list
+            .placements()
+            .map(|(position, node)| (node.id(), position.order))
+            .collect();
+        self.entry.by_id.clear();
+        for ((_, sequence), entry) in std::mem::take(&mut self.entry.ordered) {
+            let order = positions.get(entry.anchor()).cloned();
+            if order.is_some() || entry.anchor() == self.id {
+                let position = (order, sequence);
+                self.entry
+                    .by_id
+                    .insert(entry.id().to_owned(), position.clone());
+                self.entry.ordered.insert(position, entry);
+            }
+        }
+        self.index_content();
+    }
+
+    /// Refresh only the row of a message whose visibility or role changed.
+    pub fn has_final_assistant(&self) -> bool {
+        self.content_index.has_final_assistant
+    }
+
+    pub(super) fn refresh_message_entry(&mut self, turn_index: usize, message_id: &str) {
+        self.refresh_message_entry_at(turn_index, message_id, None);
+    }
+
+    pub(super) fn message_entry_position(
+        &self,
+        turn_id: &str,
+        message_id: &str,
+    ) -> Option<EntryPosition> {
+        self.entry
+            .by_id
+            .get(&format!("{turn_id}:content:{message_id}"))
+            .cloned()
+    }
+
+    /// Restore a removed display entry at its original position before rebuilding the index.
+    pub(super) fn refresh_message_entry_at(
+        &mut self,
+        turn_index: usize,
+        message_id: &str,
+        position: Option<EntryPosition>,
+    ) {
+        let turn = &self.turn[turn_index];
+        let Some(message) = turn.message(message_id) else {
+            return;
+        };
+        self.content_index.has_final_assistant |= is_final_assistant(message);
+        let id = format!("{}:content:{message_id}", turn.id());
+        let Some(handle) = self.content_node_handle(&id) else {
+            return;
+        };
+        let source = self.node_list.position(handle);
+        let displayed = self.displays_node(&self.node_list[handle]);
+        let visible = turn_index >= self.content_index.response_start_turn
+            && super::thought::is_visible_response(message);
+        let role = message.has_visible_text.then(|| message.role()).flatten();
+        self.content_index
+            .index_layout_response(&source, message, displayed);
+        self.refresh_response_candidate(&source, visible);
+        let existing = self.entry.by_id.get(&id).cloned();
+        if let Some(position) = &existing
+            && matches!(&self.entry.ordered[position], ExchangeEntry::Commentary { commentary }
+                if !commentary.tool.is_empty() || !commentary.check.is_empty())
+        {
+            self.index_entry_boundary(position);
+            return;
+        }
+        let replacement = match role {
+            Some(forge_provider_api::AgentMessageRole::Response) => ExchangeEntry::Response { id },
+            Some(forge_provider_api::AgentMessageRole::Commentary) => ExchangeEntry::Commentary {
+                commentary: Commentary {
+                    id,
+                    source: CommentarySource::Provider {
+                        turn_id: self.turn[turn_index].id().to_owned(),
+                        message_id: message_id.to_owned(),
+                    },
+                    tool: Vec::new(),
+                    tool_group_by_turn: HashMap::new(),
+                    check: Vec::new(),
+                },
+            },
+            None => {
+                if let Some(position) = existing {
+                    self.entry.remove(&position);
+                    self.content_index.boundaries.remove(&position);
+                    self.content_index.commentary.remove(&position);
+                }
+                return;
+            }
+        };
+        if let Some(position) = existing {
+            self.entry.ordered.insert(position.clone(), replacement);
+            self.index_entry_boundary(&position);
+        } else if let Some(position) = position {
+            self.entry
+                .by_id
+                .insert(replacement.id().to_owned(), position.clone());
+            self.entry.ordered.insert(position.clone(), replacement);
+            self.index_entry_boundary(&position);
+        } else {
+            self.insert_entry(Some(source.order), replacement);
+        }
+    }
+
+    pub(super) fn message_entry_settlement(&self) -> MessageEntrySettlement {
+        MessageEntrySettlement {
+            next: self.entry.next,
+            has_final_assistant: self.content_index.has_final_assistant,
+        }
+    }
+
+    pub(super) fn restore_message_entry_settlement(&mut self, previous: MessageEntrySettlement) {
+        self.entry.next = previous.next;
+        self.content_index.has_final_assistant = previous.has_final_assistant;
+    }
+
+    pub(super) fn restore_message_source(
+        &mut self,
+        turn_index: usize,
+        item: &forge_provider_api::ItemId,
+        source_length: usize,
+    ) {
+        if self.node_list.len() > source_length {
+            assert_eq!(self.node_list.len(), source_length + 1);
+            let source = self.tail_placement();
+            let node = &self.node_list[source.handle];
+            let turn = &self.turn[turn_index];
+            let message = turn.provider_message(item).expect("staged message");
+            assert!(
+                matches!(node, ExchangeNode::TurnContent { turn_id, item: TurnItem::Message { id }, .. }
+                if turn_id == turn.id() && id == message.id())
+            );
+            if let Some((invocation, submission)) = self.consumption_anchor_submission(node) {
+                let (invocation, submission) = (invocation.clone(), submission.clone());
+                let anchors = self
+                    .content_index
+                    .consumption_anchors
+                    .get_mut(&submission)
+                    .expect("staged consumption anchor");
+                remove_placement(anchors, &invocation, &source);
+                if anchors.is_empty() {
+                    self.content_index.consumption_anchors.remove(&submission);
+                }
+            }
+            self.content_index
+                .index_layout_response(&source, message, false);
+            remove_placement(&mut self.content_index.turn_nodes, turn.id(), &source);
+            self.content_index.nodes.remove(node.id());
+            if let Some(position) = self.entry.by_id.get(node.id()).cloned() {
+                self.entry.remove(&position);
+                self.content_index.boundaries.remove(&position);
+                self.content_index.commentary.remove(&position);
+            }
+            self.refresh_response_candidate(&source, false);
+            self.node_list.pop();
+        }
+    }
+
+    /// Borrow the identified tool in its original turn without searching commentary groups.
+    pub fn tool(&self, turn_id: &str, item: &forge_provider_api::ItemId) -> Option<&ToolCall> {
+        self.tool_store(turn_id, item.as_str())?.get_item(item)
+    }
+
+    /// Resolve a rendered call's original execution evidence by its local turn and item.
+    pub fn tool_execution(&self, turn_id: &str, item: &str) -> Option<&crate::turn::ToolExecution> {
+        self.tool_store(turn_id, item)?.execution(item)
+    }
+
+    /// Borrow one durable tool record under its full provider address.
+    pub fn tool_history_record(
+        &self,
+        address: &crate::turn::ToolAddress,
+    ) -> Option<(&str, &ToolCall, &crate::turn::ToolExecution)> {
+        let turn_id = self.turn_by_address(&address.turn)?.id();
+        let item = &address.item_id;
+        let store = self.tool_store(turn_id, item.as_str())?;
+        Some((
+            turn_id,
+            store.get_item(item)?,
+            store.execution(item.as_str())?,
+        ))
+    }
+
+    /// Get a tool's original commentary owner and group position.
+    pub fn tool_history_location(
+        &self,
+        turn_id: &str,
+        item: &forge_provider_api::ItemId,
+    ) -> Option<(&str, usize, usize)> {
+        let position = self.tool_position(turn_id, item.as_str())?;
+        Some((
+            self.entry.ordered[&position.entry].id(),
+            position.group,
+            position.item,
+        ))
+    }
+
+    /// Resolve the tool and its ordered commentary owner without cloning either.
+    pub(super) fn tool_content(
+        &self,
+        turn_id: &str,
+        item: &str,
+    ) -> Option<(&EntryPosition, &ExchangeEntry, (usize, usize), &ToolCall)> {
+        let position = self.content_index.tools.get(turn_id)?.get(item)?;
+        let entry = self.entry.ordered.get(&position.entry)?;
+        let ExchangeEntry::Commentary { commentary } = entry else {
+            unreachable!("indexed tool commentary");
+        };
+        let tool = commentary.tool[position.group].store.get(item)?;
+        Some((
+            &position.entry,
+            entry,
+            (position.group, position.item),
+            tool,
+        ))
+    }
+
+    /// Resolve the previous call in this tool's admitted commentary store.
+    pub fn tool_predecessor_in_group(
+        &self,
+        address: &crate::turn::ToolAddress,
+    ) -> Option<crate::turn::ToolAddress> {
+        let turn_id = self.turn_by_address(&address.turn)?.id();
+        let item = address.item_id.as_str();
+        let position = self.tool_position(turn_id, item)?.item.checked_sub(1)?;
+        let previous = self.tool_store(turn_id, item)?.item_order().get(position)?;
+        Some(crate::turn::ToolAddress {
+            turn: address.turn.clone(),
+            item_id: previous.clone(),
+        })
+    }
+
+    fn tool_store(&self, turn_id: &str, tool_id: &str) -> Option<&crate::turn::ToolStore> {
+        let ToolPosition { entry, group, .. } = self.tool_position(turn_id, tool_id)?;
+        let ExchangeEntry::Commentary { commentary } = &self.entry.ordered[&entry] else {
+            unreachable!("indexed tool commentary");
+        };
+        Some(&commentary.tool[group].store)
+    }
+
+    /// Apply committed output bytes to the presentation copy at the corresponding prefix.
+    pub fn append_projected_tool_output(
+        &mut self,
+        turn_id: &str,
+        item: &forge_provider_api::ItemId,
+        offset: usize,
+        text: &str,
+    ) -> bool {
+        let Some(ToolPosition { entry, group, .. }) = self.tool_position(turn_id, item.as_str())
+        else {
+            return false;
+        };
+        let ExchangeEntry::Commentary { commentary } = self
+            .entry
+            .ordered
+            .get_mut(&entry)
+            .expect("indexed tool owner")
+        else {
+            unreachable!("indexed tool commentary");
+        };
+        commentary.tool[group]
+            .store
+            .append_projected_output(item, offset, text)
+    }
+
+    /// Update the recorded item's resident output.
+    pub fn replace_projected_tool_output(
+        &mut self,
+        call: &crate::turn::ToolAddress,
+        output: &crate::turn::ToolOutputText,
+    ) -> Result<bool> {
+        let Some((turn, _, _)) = self.tool_history_record(call) else {
+            return Ok(false);
+        };
+        let turn = turn.to_owned();
+        self.tool_store_mut(&turn, call.item_id.as_str())?
+            .replace_projected_output(&call.item_id, output);
+        Ok(true)
+    }
+
+    pub fn settle_tools(&mut self, now_ms: i64) {
+        self.settle_running_tools(now_ms, |_, _| {});
+    }
+
+    /// Settle active tools under their terminal turns for a checkpoint write.
+    pub(super) fn stage_tool_settlement(&mut self, now_ms: i64) -> ToolSettlement {
+        let mut undo = Vec::new();
+        self.settle_running_tools(now_ms, |position, previous| undo.push((position, previous)));
+        ToolSettlement(undo)
+    }
+
+    /// Restore the tool states and their indexed activity after a failed write.
+    pub(super) fn restore_tool_settlement(&mut self, undo: ToolSettlement) {
+        for (position, previous) in undo.0.into_iter().rev() {
+            self.update_settling_tool(&position, |store, item| {
+                store.restore_finish(item, previous);
+            });
+        }
+    }
+
+    fn settle_running_tools(
+        &mut self,
+        now_ms: i64,
+        mut retain: impl FnMut(ToolPosition, crate::turn::ToolFinishUndo),
+    ) {
+        let now = self.tool_instant(now_ms);
+        let finishing: Vec<_> = self
+            .content_index
+            .running_tools
+            .iter()
+            .filter_map(|running| {
+                let (turn_id, _, _) = self.running_tool_at(&running.position);
+                match self.turn_by_id(turn_id)?.state() {
+                    crate::turn::TurnState::Finished { outcome } => {
+                        Some((running.position.clone(), outcome))
+                    }
+                    crate::turn::TurnState::Running => None,
+                }
+            })
+            .collect();
+        for (position, outcome) in finishing {
+            if let Some(previous) = self.update_settling_tool(&position, |store, item| {
+                store.stage_finish(item, outcome, now)
+            }) {
+                retain(position, previous);
+            }
+        }
+    }
+
+    /// Integrates new timeline identities without changing existing tool ownership.
+    pub fn reconcile_entries(&mut self) -> Result<()> {
+        let legacy_checks: Vec<_> = self
+            .node_list
+            .iter()
+            .filter_map(|node| match node {
+                ExchangeNode::TimelineEvent { event } => match event.as_ref() {
+                    crate::timeline::TimelineEvent::Check { run } => Some(Arc::clone(run)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        self.node_list.retain(|node| !matches!(node,
+            ExchangeNode::TimelineEvent { event } if matches!(event.as_ref(), crate::timeline::TimelineEvent::Check { .. })));
+        let positions: std::collections::HashMap<_, _> = self
+            .node_list
+            .iter()
+            .enumerate()
+            .map(|(position, node)| (node.id(), position))
+            .collect();
+        let messages: std::collections::HashMap<_, _> = self
+            .turn
+            .iter()
+            .flat_map(|turn| {
+                turn.messages()
+                    .iter()
+                    .map(move |message| ((turn.id(), message.id()), message))
+            })
+            .collect();
+        let mut entries: Vec<_> = std::mem::take(&mut self.entry)
+            .ordered
+            .into_values()
+            .collect();
+        let previous_entry_count = entries.len();
+        entries.retain(|entry| entry.anchor() == self.id || positions.contains_key(entry.anchor()));
+        entries.retain_mut(|entry| {
+            let Some(&position) = positions.get(entry.id()) else {
+                return true;
+            };
+            let Some(ExchangeNode::TurnContent {
+                turn_id,
+                item: TurnItem::Message { id: message_id },
+                ..
+            }) = self.node_list.get(position)
+            else {
+                return true;
+            };
+            let message = messages
+                .get(&(turn_id.as_str(), message_id.as_str()))
+                .copied();
+            let role = message.and_then(|message| message.role());
+            if matches!(entry, ExchangeEntry::Commentary { commentary }
+                if !commentary.tool.is_empty() || !commentary.check.is_empty())
+            {
+                return true;
+            }
+            if message.is_none_or(|message| message.text().trim().is_empty()) {
+                return false;
+            }
+            match role {
+                Some(forge_provider_api::AgentMessageRole::Commentary) => {
+                    if !matches!(entry, ExchangeEntry::Commentary { .. }) {
+                        *entry = ExchangeEntry::Commentary {
+                            commentary: Commentary {
+                                id: entry.id().to_owned(),
+                                source: CommentarySource::Provider {
+                                    turn_id: turn_id.clone(),
+                                    message_id: message_id.clone(),
+                                },
+                                tool: Vec::new(),
+                                tool_group_by_turn: HashMap::new(),
+                                check: Vec::new(),
+                            },
+                        };
+                    }
+                    true
+                }
+                Some(forge_provider_api::AgentMessageRole::Response) => {
+                    *entry = ExchangeEntry::Response {
+                        id: entry.id().to_owned(),
+                    };
+                    true
+                }
+                _ => false,
+            }
+        });
+        let removed_entry = entries.len() != previous_entry_count;
+        let mut known: std::collections::HashSet<_> =
+            entries.iter().map(|entry| entry.id().to_owned()).collect();
+        for node in &self.node_list {
+            if known.contains(node.id()) {
+                continue;
+            }
+            let entry = match node {
+                ExchangeNode::TurnContent {
+                    id,
+                    turn_id,
+                    item: TurnItem::Message { id: message_id },
+                } => {
+                    let message = messages
+                        .get(&(turn_id.as_str(), message_id.as_str()))
+                        .context("entry references a missing provider message")?;
+                    if message.text().trim().is_empty() {
+                        continue;
+                    }
+                    if message.role() == Some(forge_provider_api::AgentMessageRole::Response) {
+                        ExchangeEntry::Response { id: id.clone() }
+                    } else if message.role()
+                        == Some(forge_provider_api::AgentMessageRole::Commentary)
+                    {
+                        ExchangeEntry::Commentary {
+                            commentary: Commentary {
+                                id: id.clone(),
+                                source: CommentarySource::Provider {
+                                    turn_id: turn_id.clone(),
+                                    message_id: message_id.clone(),
+                                },
+                                tool: Vec::new(),
+                                tool_group_by_turn: HashMap::new(),
+                                check: Vec::new(),
+                            },
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                ExchangeNode::TurnContent { .. } => continue,
+                ExchangeNode::ExchangeInput { prompt }
+                    if matches!(prompt.intent, InputIntent::User { .. }) =>
+                {
+                    ExchangeEntry::Steering {
+                        id: prompt.id.clone(),
+                    }
+                }
+                _ => ExchangeEntry::Event {
+                    id: node.id().to_owned(),
+                },
+            };
+            known.insert(entry.id().to_owned());
+            entries.push(entry);
+        }
+        for entry in entries {
+            let order = positions
+                .get(entry.anchor())
+                .copied()
+                .and_then(|rank| self.node_list.handle_at(rank))
+                .map(|handle| self.node_list.position(handle).order);
+            self.entry.insert(order, entry);
+        }
+        if removed_entry {
+            self.rebuild_tool_counter();
+        }
+        self.index_content();
+        for run in legacy_checks {
+            self.record_check(run)?;
+        }
+        Ok(())
+    }
+
+    /// Enumerates completed check records through their persisted commentary owners.
+    pub fn checks(&self) -> impl Iterator<Item = &crate::checks::CheckRun> {
+        self.check_records().map(Arc::as_ref)
+    }
+
+    /// Share frozen check evidence when attaching it to an owned recovery result.
+    pub fn check_records(&self) -> impl Iterator<Item = &Arc<crate::checks::CheckRun>> {
+        self.entry
+            .iter()
+            .filter_map(|entry| match entry {
+                ExchangeEntry::Commentary { commentary } => Some(&commentary.check),
+                _ => None,
+            })
+            .flatten()
+    }
+
+    /// Attaches a check to the commentary present at admission, retaining replay identities.
+    pub fn record_check(&mut self, run: impl Into<Arc<crate::checks::CheckRun>>) -> Result<bool> {
+        let run = run.into();
+        run.owner.validate_exchange(self)?;
+        if let Some(position) = self.content_index.check_owner.get(&run.id) {
+            let Some(ExchangeEntry::Commentary { commentary }) =
+                self.entry.ordered.get_mut(position)
+            else {
+                unreachable!("indexed check commentary");
+            };
+            let previous = commentary
+                .check
+                .iter_mut()
+                .find(|check| check.id == run.id)
+                .expect("indexed check");
+            ensure!(previous.owner == run.owner, "check ownership cannot change");
+            if Arc::ptr_eq(previous, &run)
+                || forge_protocol::codec::to_value(previous.as_ref())?
+                    == forge_protocol::codec::to_value(run.as_ref())?
+            {
+                return Ok(false);
+            }
+            *previous = run;
+            return Ok(true);
+        }
+        let crate::timeline::TimelineOwner::Exchange { node_count, .. } = run.owner.as_ref() else {
+            unreachable!()
+        };
+        let rank = node_count
+            .checked_sub(1)
+            .and_then(|index| self.node_list.source_handle_at(index))
+            .map(|handle| self.node_list.position(handle).order);
+        let owner = self
+            .content_index
+            .commentary
+            .range(..=(rank, usize::MAX))
+            .next_back()
+            .cloned();
+        let owner = owner.unwrap_or_else(|| {
+            self.insert_entry(
+                None,
+                ExchangeEntry::Commentary {
+                    commentary: Commentary {
+                        id: format!("{}:initial", self.id),
+                        source: CommentarySource::Initial {
+                            anchor: self.id.clone(),
+                        },
+                        tool: Vec::new(),
+                        tool_group_by_turn: HashMap::new(),
+                        check: Vec::new(),
+                    },
+                },
+            )
+        });
+        let ExchangeEntry::Commentary { commentary } = self
+            .entry
+            .ordered
+            .get_mut(&owner)
+            .expect("indexed check owner")
+        else {
+            unreachable!()
+        };
+        let insertion = commentary.check.partition_point(|left| {
+            left.started_at_ms
+                .cmp(&run.started_at_ms)
+                .then_with(|| left.id.cmp(&run.id))
+                .is_lt()
+        });
+        self.content_index.check_owner.insert(run.id.clone(), owner);
+        commentary.check.insert(insertion, run);
+        Ok(true)
+    }
+
+    pub fn tools(&self) -> impl Iterator<Item = (&crate::turn::Turn, &ToolCall)> {
+        self.entry
+            .iter()
+            .filter_map(|entry| match entry {
+                ExchangeEntry::Commentary { commentary } => Some(commentary),
+                _ => None,
+            })
+            .flat_map(|commentary| &commentary.tool)
+            .flat_map(|tools| {
+                let turn = self.turn_by_id(&tools.turn_id);
+                tools
+                    .store
+                    .iter()
+                    .filter_map(move |tool| turn.map(|turn| (turn, tool)))
+            })
+    }
+
+    /// Return the occupied duration of the exchange's tools without revisiting past calls.
+    pub fn tool_duration(&self, now_ms: i64) -> Option<u64> {
+        self.tool_duration_index()
+            .elapsed(self.tool_instant(now_ms))
+    }
+
+    pub fn tool_duration_index(&self) -> &ToolDurationIndex {
+        &self.content_index.tool_duration
+    }
+
+    /// Visit only tools with a live execution record and retain their native address.
+    pub fn running_tools(
+        &self,
+    ) -> impl Iterator<Item = (&crate::turn::Turn, &forge_provider_api::ItemId, &ToolCall)> {
+        self.content_index
+            .running_tools
+            .iter()
+            .filter_map(|running| {
+                let (turn, item, tool) = self.running_tool_at(&running.position);
+                Some((self.turn_by_id(turn)?, item, tool))
+            })
+    }
+
+    /// Describe the newest running tool and the number of other calls still running.
+    pub fn running_tool_label(&self) -> Option<String> {
+        let running = self.content_index.running_tools.len();
+        let (_, _, tool) = self.running_tool_at(&self.content_index.running_tools.last()?.position);
+        let title = if tool.title.trim().is_empty() {
+            &tool.kind
+        } else {
+            &tool.title
+        };
+        Some(if running == 1 {
+            title.clone()
+        } else {
+            format!("{title} (+{})", running - 1)
+        })
+    }
+
+    fn running_tool_at(
+        &self,
+        ToolPosition { entry, group, item }: &ToolPosition,
+    ) -> (&str, &forge_provider_api::ItemId, &ToolCall) {
+        let ExchangeEntry::Commentary { commentary } = &self.entry.ordered[entry] else {
+            unreachable!("indexed tool commentary");
+        };
+        let tools = &commentary.tool[*group];
+        let item = &tools.store.item_order()[*item];
+        let tool = tools.store.get_item(item).expect("indexed running tool");
+        (&tools.turn_id, item, tool)
+    }
+
+    pub fn tools_for_turn<'exchange>(
+        &'exchange self,
+        turn_id: &'exchange str,
+    ) -> impl Iterator<Item = &'exchange ToolCall> {
+        self.entry
+            .iter()
+            .filter_map(|entry| match entry {
+                ExchangeEntry::Commentary { commentary } => Some(commentary),
+                _ => None,
+            })
+            .flat_map(|commentary| &commentary.tool)
+            .filter(move |tools| tools.turn_id == turn_id)
+            .flat_map(|tools| tools.store.iter())
+    }
+
+    fn tool_store_mut(&mut self, turn_id: &str, tool_id: &str) -> Result<&mut ToolStore> {
+        let ToolPosition { entry, group, .. } = self
+            .tool_position(turn_id, tool_id)
+            .context("tool has no owned commentary")?;
+        let ExchangeEntry::Commentary { commentary } = self
+            .entry
+            .ordered
+            .get_mut(&entry)
+            .expect("indexed tool owner")
+        else {
+            unreachable!("indexed tool commentary");
+        };
+        Ok(&mut commentary.tool[group].store)
+    }
+
+    /// Install a validated tool at the newly admitted node's source position.
+    pub(super) fn install_tool(
+        &mut self,
+        turn_id: &str,
+        item: &forge_provider_api::ItemId,
+        prepared: ToolStore,
+    ) {
+        let anchor = format!("{turn_id}:content:{item}");
+        let order = self
+            .node_list
+            .position(self.content_index.nodes[&anchor])
+            .order;
+        let owner = self.tool_admission_owner().unwrap_or_else(|| {
+            self.insert_entry(
+                Some(order),
+                ExchangeEntry::Commentary {
+                    commentary: Commentary {
+                        id: format!("{anchor}:initial"),
+                        source: CommentarySource::Initial { anchor },
+                        tool: Vec::new(),
+                        tool_group_by_turn: HashMap::new(),
+                        check: Vec::new(),
+                    },
+                },
+            )
+        });
+        let contribution =
+            ToolCounter::contribution(prepared.get_item(item).expect("prepared admission"));
+        let ExchangeEntry::Commentary { commentary } =
+            self.entry.ordered.get_mut(&owner).expect("tool commentary")
+        else {
+            unreachable!("tool owner is commentary");
+        };
+        let group = if let Some(&group) = commentary.tool_group_by_turn.get(turn_id) {
+            commentary.tool[group].store.install(prepared);
+            group
+        } else {
+            let group = commentary.tool.len();
+            commentary
+                .tool_group_by_turn
+                .insert(turn_id.to_owned(), group);
+            commentary.tool.push(CommentaryTools {
+                turn_id: turn_id.to_owned(),
+                store: prepared,
+            });
+            group
+        };
+        let store = &commentary.tool[group].store;
+        let position = ToolPosition {
+            entry: owner,
+            group,
+            item: store.item_order().len() - 1,
+        };
+        let tool = store.get_item(item).expect("admitted tool");
+        if is_question_call(tool) {
+            self.content_index
+                .set_question_call(&self.node_list, turn_id, item.as_str(), true);
+        }
+        self.content_index
+            .tools
+            .entry(turn_id.to_owned())
+            .or_default()
+            .insert(item.as_str().to_owned(), position.clone());
+        self.content_index
+            .running_tools
+            .extend(RunningToolPosition::for_tool(&position, tool));
+        self.content_index
+            .tool_duration
+            .replace(None, ToolInterval::of(tool));
+        self.tool_counter.add(contribution);
+    }
+
+    fn tool_admission_owner(&self) -> Option<EntryPosition> {
+        self.content_index.boundaries.last().cloned().filter(|position| {
+            matches!(&self.entry.ordered[position], ExchangeEntry::Commentary { commentary } if self.commentary_is_eligible(commentary))
+        })
+    }
+
+    /// Capture the addressed predecessor, including for a late completion.
+    pub(super) fn stage_tool_update(
+        &self,
+        call: &crate::turn::ToolAddress,
+        event: &forge_provider_api::ItemEvent,
+    ) -> Option<ToolUndo> {
+        use forge_provider_api::ItemEvent;
+        let turn = self.turn_by_address(&call.turn)?;
+        let item = &call.item_id;
+        let edit = match event {
+            ItemEvent::Started(_)
+                if super::tool_event(event)
+                    && !turn.has_tool(item.as_str())
+                    && turn.provider_message(item).is_none() =>
+            {
+                let owner = self.tool_admission_owner().map(|position| {
+                    let ExchangeEntry::Commentary { commentary } = &self.entry.ordered[&position]
+                    else {
+                        unreachable!("indexed tool commentary")
+                    };
+                    (position, commentary.tool.len())
+                });
+                ToolUndoEdit::Admission {
+                    entry_next: self.entry.next,
+                    owner,
+                }
+            }
+            ItemEvent::Tool { .. } | ItemEvent::Completed(_) => {
+                let store = self.tool_store(turn.id(), item.as_str())?;
+                store
+                    .stage_event(item, event)
+                    .map_or(ToolUndoEdit::Metadata, ToolUndoEdit::Existing)
+            }
+            _ => return None,
+        };
+        let timing = self
+            .metrics
+            .tool_timing_predecessor(turn.id(), item.as_str());
+        Some(ToolUndo { timing, edit })
+    }
+
+    /// Restore the exact staged tool mutation and its activity before error finalization.
+    pub fn restore_tool_update(
+        &mut self,
+        call: &crate::turn::ToolAddress,
+        undo: ToolUndo,
+        metadata: Option<&super::ToolMetadataUpdate>,
+    ) {
+        let turn_id = self
+            .turn_by_address(&call.turn)
+            .expect("staged owner")
+            .id()
+            .to_owned();
+        match undo.edit {
+            ToolUndoEdit::Admission { entry_next, owner } => {
+                self.restore_tool_admission(call, &turn_id, entry_next, owner);
+            }
+            ToolUndoEdit::Existing(previous) => {
+                let position = self
+                    .tool_position(&turn_id, call.item_id.as_str())
+                    .expect("staged tool");
+                self.update_settling_tool(&position, |store, item| {
+                    store.restore_event(item, previous);
+                });
+            }
+            ToolUndoEdit::Metadata => {
+                self.restore_tool_metadata(metadata.expect("accepted metadata"));
+            }
+        }
+        self.metrics.restore_tool_timing(undo.timing);
+    }
+
+    fn restore_tool_admission(
+        &mut self,
+        call: &crate::turn::ToolAddress,
+        turn_id: &str,
+        entry_next: usize,
+        owner: Option<(EntryPosition, usize)>,
+    ) {
+        let items = self
+            .content_index
+            .tools
+            .get_mut(turn_id)
+            .expect("admitted tool index");
+        let position = items
+            .remove(call.item_id.as_str())
+            .expect("admitted tool position");
+        if items.is_empty() {
+            self.content_index.tools.remove(turn_id);
+        }
+        let ExchangeEntry::Commentary { commentary } = self
+            .entry
+            .ordered
+            .get_mut(&position.entry)
+            .expect("admitted tool commentary")
+        else {
+            unreachable!("indexed tool commentary")
+        };
+        let store = &mut commentary.tool[position.group].store;
+        let tool = store.restore_tail_admission(&call.item_id);
+        if let Some((entry, group_count)) = owner {
+            assert_eq!(position.entry, entry);
+            if position.group == group_count {
+                assert!(store.item_order().is_empty());
+                assert_eq!(position.group + 1, commentary.tool.len());
+                assert_eq!(
+                    commentary.tool_group_by_turn.remove(turn_id),
+                    Some(position.group)
+                );
+                commentary.tool.pop();
+            }
+        } else {
+            assert_eq!(position.entry.1, entry_next);
+            self.entry.remove(&position.entry);
+            self.content_index.boundaries.remove(&position.entry);
+            self.content_index.commentary.remove(&position.entry);
+            self.entry.next = entry_next;
+        }
+        if let Some(running) = RunningToolPosition::for_tool(&position, &tool) {
+            self.content_index.running_tools.remove(&running);
+        }
+        self.content_index
+            .tool_duration
+            .replace(ToolInterval::of(&tool), None);
+        self.tool_counter
+            .replace(ToolCounter::contribution(&tool), ToolCounter::default());
+
+        let anchor = format!("{turn_id}:content:{}", call.item_id);
+        let handle = self
+            .content_index
+            .nodes
+            .remove(&anchor)
+            .expect("admitted tool source");
+        let source = self.node_list.position(handle);
+        self.content_index.question_calls.remove(&source);
+        remove_placement(&mut self.content_index.turn_nodes, turn_id, &source);
+        let tail = self.node_list.len() - 1;
+        assert_eq!(self.node_list.handle_at(tail), Some(handle));
+        self.node_list.remove(tail);
+        self.turn_mut(&call.turn)
+            .expect("admitted tool turn")
+            .restore_tool_admission(call.item_id.as_str());
+    }
+
+    fn install_projected_tool(
+        &mut self,
+        call: &crate::turn::ToolAddress,
+        turn_id: &str,
+        anchor: String,
+        prepared: ToolStore,
+    ) -> Result<()> {
+        self.turn_mut(&call.turn)?
+            .admit_tool(call.item_id.as_str())?;
+        self.append_content_node(ExchangeNode::TurnContent {
+            id: anchor,
+            turn_id: turn_id.to_owned(),
+            item: TurnItem::Tool {
+                id: call.item_id.to_string(),
+            },
+        });
+        self.install_tool(turn_id, &call.item_id, prepared);
+        Ok(())
+    }
+
+    /// Copy the addressed transition into the existing presentation exchange.
+    pub fn project_tool_lifecycle(
+        &mut self,
+        source: &Self,
+        update: &super::ToolLifecycleUpdate,
+    ) -> Result<bool> {
+        use crate::turn::{ToolLifecycle, TurnState};
+        let item = &update.call.item_id;
+        let address = &update.call.turn;
+        let Some(turn) = self.turn_by_address(address) else {
+            return Ok(false);
+        };
+        let turn_id = turn.id().to_owned();
+        let Some(ToolPosition { entry, group, .. }) = source.tool_position(&turn_id, item.as_str())
+        else {
+            return Ok(false);
+        };
+        let ExchangeEntry::Commentary { commentary } = &source.entry.ordered[&entry] else {
+            unreachable!("indexed tool commentary");
+        };
+        let store = &commentary.tool[group].store;
+        if matches!(update.lifecycle, ToolLifecycle::Admitted) {
+            if turn.state() != TurnState::Running
+                || turn.has_tool(item.as_str())
+                || turn.provider_message(item).is_some()
+            {
+                return Ok(false);
+            }
+            let anchor = format!("{turn_id}:content:{item}");
+            let owner_matches = self.tool_admission_owner().map_or_else(
+                || commentary.id == format!("{anchor}:initial"),
+                |owner| self.entry.ordered[&owner].id() == commentary.id,
+            );
+            if !owner_matches {
+                return Ok(false);
+            }
+            let prepared = store.project_admission(item);
+            self.install_projected_tool(&update.call, &turn_id, anchor, prepared)?;
+        } else {
+            let Some(position) = self.tool_position(&turn_id, item.as_str()) else {
+                return Ok(false);
+            };
+            if self.entry.ordered[&position.entry].id() != commentary.id {
+                return Ok(false);
+            }
+            let target = self.tool_store_mut(&turn_id, item.as_str())?;
+            let previous = target.get_item(item).expect("indexed tool");
+            let previous_position = RunningToolPosition::for_tool(&position, previous);
+            let previous_interval = ToolInterval::of(previous);
+            let previous_asks = is_question_call(previous);
+            let previous = ToolCounter::contribution(previous);
+            target.project_lifecycle(item, update.lifecycle, store);
+            let next = target.get_item(item).expect("projected tool");
+            let next_position = RunningToolPosition::for_tool(&position, next);
+            let next_interval = ToolInterval::of(next);
+            let next_asks = is_question_call(next);
+            let next = ToolCounter::contribution(next);
+            self.tool_counter.replace(previous, next);
+            self.content_index
+                .tool_duration
+                .replace(previous_interval, next_interval);
+            self.replace_running_tool(previous_position, next_position);
+            if previous_asks != next_asks {
+                self.content_index.set_question_call(
+                    &self.node_list,
+                    &turn_id,
+                    item.as_str(),
+                    next_asks,
+                );
+            }
+        }
+        self.refresh_tool_timing(&turn_id, item, update.elapsed_ms);
+        self.metrics
+            .observe_elapsed(source.metrics.observed_elapsed_ms);
+        Ok(true)
+    }
+
+    pub(super) fn refresh_tool_timing(
+        &mut self,
+        turn_id: &str,
+        item: &forge_provider_api::ItemId,
+        elapsed_ms: u64,
+    ) {
+        use crate::turn::ToolState;
+        let tool = self.tool(turn_id, item).expect("recorded tool");
+        let running = tool.state() == ToolState::Running && tool.started_at_ms.is_some();
+        if tool.state() != ToolState::Running && tool.started_at_ms.is_none() {
+            self.metrics.timing_complete = false;
+        }
+        self.metrics.block(
+            super::ExchangeMetrics::tool_blocker_id(turn_id, item.as_str()),
+            running,
+            elapsed_ms,
+        );
+    }
+
+    /// Apply only the committed fields of an indexed tool's metadata.
+    pub fn project_tool_metadata(
+        &mut self,
+        source: &Self,
+        update: &super::ToolMetadataUpdate,
+    ) -> bool {
+        let Some((turn_id, projected, execution)) = self.tool_history_record(&update.call) else {
+            return false;
+        };
+        let Some((source_turn, tool, evidence)) = source.tool_history_record(&update.call) else {
+            return false;
+        };
+        let item = update.call.item_id.as_str();
+        if turn_id != source_turn
+            || !update.change.matches(projected, execution)
+            || self.tool_history_location(turn_id, &update.call.item_id)
+                != source.tool_history_location(source_turn, &update.call.item_id)
+        {
+            return false;
+        }
+        let position = self
+            .tool_position(turn_id, item)
+            .expect("indexed tool metadata");
+        self.update_settling_tool(&position, |store, item| {
+            store.project_metadata(item, &update.change, tool, evidence);
+        });
+        self.metrics.observe_elapsed(update.elapsed_ms);
+        true
+    }
+
+    /// Restore only the metadata and derived tool indexes staged by a rejected write.
+    pub fn restore_tool_metadata(&mut self, update: &super::ToolMetadataUpdate) {
+        let turn = self
+            .turn_by_address(&update.call.turn)
+            .expect("staged tool metadata owner");
+        let position = self
+            .tool_position(turn.id(), update.call.item_id.as_str())
+            .expect("staged tool metadata position");
+        self.update_settling_tool(&position, |store, item| {
+            store.restore_metadata(item, &update.change);
+        });
+        self.metrics.observed_elapsed_ms = update.previous_elapsed_ms;
+    }
+
+    /// Update the original projected tool from its committed metadata or completion record.
+    pub fn project_background_tool(
+        &mut self,
+        record: super::CommittedBackgroundTool,
+    ) -> Result<bool> {
+        let super::CommittedBackgroundTool {
+            call,
+            tool,
+            execution,
+            elapsed_ms,
+        } = record;
+        let Some(turn) = self.turn_by_address(&call.turn) else {
+            return Ok(false);
+        };
+        if turn.state() == crate::turn::TurnState::Running
+            || !self.has_running_background_tool(&call.turn, &call.item_id)
+        {
+            return Ok(false);
+        }
+        let turn_id = turn.id().to_owned();
+        let Some(position) = self.tool_position(&turn_id, call.item_id.as_str()) else {
+            return Ok(false);
+        };
+        self.update_settling_tool(&position, |store, item| {
+            store.project_record(item, tool, execution);
+        });
+        self.refresh_tool_timing(&turn_id, &call.item_id, elapsed_ms);
+        Ok(true)
+    }
+
+    /// Admit late native updates only for a positively certified background command.
+    pub fn accepts_settled_tool_update(
+        &self,
+        address: &forge_provider_api::TurnAddress,
+        item_id: &forge_provider_api::ItemId,
+        event: &forge_provider_api::ItemEvent,
+    ) -> bool {
+        let Some(turn) = self.turn_by_address(address) else {
+            return false;
+        };
+        let Some(store) = self.tool_store(turn.id(), item_id.as_str()) else {
+            return false;
+        };
+        store.execution(item_id.as_str()).is_some_and(|execution| {
+            execution.address == *address
+                && store
+                    .get_item(item_id)
+                    .is_some_and(|tool| execution.accepts_event_after_turn(tool, event))
+        })
+    }
+
+    /// Check the native lifetime of the addressed tool without inspecting another item.
+    pub fn has_running_background_tool(
+        &self,
+        address: &forge_provider_api::TurnAddress,
+        item_id: &forge_provider_api::ItemId,
+    ) -> bool {
+        self.turn_by_address(address).is_some_and(|turn| {
+            let Some(ToolPosition { entry, group, .. }) =
+                self.tool_position(turn.id(), item_id.as_str())
+            else {
+                return false;
+            };
+            let ExchangeEntry::Commentary { commentary } = &self.entry.ordered[&entry] else {
+                unreachable!("indexed tool commentary");
+            };
+            commentary.tool[group]
+                .store
+                .accepts_background_completion(address, item_id)
+        })
+    }
+
+    /// Check whether this exchange still owns a native background terminal.
+    pub fn has_running_background_terminals(&self) -> bool {
+        self.running_tools()
+            .any(|(turn, item, _)| self.has_running_background_tool(turn.provider(), item))
+    }
+
+    /// Address native interruption after the latest turn ended with a terminal still running.
+    pub fn background_interrupt_scope(&self) -> Option<&forge_provider_api::InvocationScope> {
+        self.turn
+            .last()
+            .filter(|turn| {
+                turn.completed_at_ms().is_some() && self.has_running_background_terminals()
+            })
+            .map(|turn| &turn.provider().scope)
+    }
+
+    pub fn record_tool_event(
+        &mut self,
+        turn_id: &str,
+        address: &forge_provider_api::TurnAddress,
+        item_id: &forge_provider_api::ItemId,
+        event: &forge_provider_api::ItemEvent,
+        now_ms: i64,
+    ) -> Result<bool> {
+        ensure!(
+            self.turn_by_address(address)
+                .is_some_and(|turn| turn.id() == turn_id
+                    && (turn.state() == crate::turn::TurnState::Running
+                        || self.accepts_settled_tool_update(address, item_id, event))),
+            "completed turn rejects tool events"
+        );
+        let tool_id = item_id.as_str();
+        let now = self.tool_instant(now_ms);
+        if let Some(
+            ref position @ ToolPosition {
+                ref entry, group, ..
+            },
+        ) = self.tool_position(turn_id, tool_id)
+        {
+            let ExchangeEntry::Commentary { commentary } = self
+                .entry
+                .ordered
+                .get_mut(entry)
+                .expect("indexed tool owner")
+            else {
+                unreachable!("indexed tool commentary");
+            };
+            let store = &mut commentary.tool[group].store;
+            if matches!(
+                event,
+                forge_provider_api::ItemEvent::Tool {
+                    event: forge_provider_api::ToolItemEvent::Output(_),
+                }
+            ) {
+                return Ok(store.record_item(address, item_id, event, now)?);
+            }
+            let previous = store.get_item(item_id).expect("indexed tool");
+            let previous_position = RunningToolPosition::for_tool(position, previous);
+            let previous_interval = ToolInterval::of(previous);
+            let previous_asks = is_question_call(previous);
+            let previous = ToolCounter::contribution(previous);
+            if !store.record_item(address, item_id, event, now)? {
+                return Ok(false);
+            }
+            let current = store.get_item(item_id).expect("updated tool");
+            let current_position = RunningToolPosition::for_tool(position, current);
+            let current_interval = ToolInterval::of(current);
+            let current_asks = is_question_call(current);
+            let current = ToolCounter::contribution(current);
+            self.tool_counter.replace(previous, current);
+            self.content_index
+                .tool_duration
+                .replace(previous_interval, current_interval);
+            self.replace_running_tool(previous_position, current_position);
+            if previous_asks != current_asks {
+                self.content_index.set_question_call(
+                    &self.node_list,
+                    turn_id,
+                    tool_id,
+                    current_asks,
+                );
+            }
+            return Ok(true);
+        }
+        anyhow::bail!("tool has no owned commentary")
+    }
+
+    pub(super) fn prepare_turn_tool_finishes(
+        &self,
+        turn_id: &str,
+        outcome: crate::turn::TurnOutcome,
+        now_ms: i64,
+    ) -> Vec<crate::turn::ToolTurnFinish> {
+        let now = self.tool_instant(now_ms);
+        self.running_tools_for_turn(turn_id)
+            .filter_map(|(tool, execution)| {
+                crate::turn::ToolTurnFinish::prepare(tool, execution, outcome, now)
+            })
+            .collect()
+    }
+
+    pub(super) fn can_apply_turn_tool_finishes(
+        &self,
+        turn_id: &str,
+        outcome: crate::turn::TurnOutcome,
+        finishes: &[crate::turn::ToolTurnFinish],
+    ) -> bool {
+        let mut required = self
+            .running_tools_for_turn(turn_id)
+            .filter(|(tool, execution)| {
+                crate::turn::ToolTurnFinish::is_required(tool, execution, outcome)
+            });
+        finishes.iter().all(|finish| {
+            required
+                .next()
+                .is_some_and(|(tool, execution)| finish.can_apply(tool, execution))
+        }) && required.next().is_none()
+    }
+
+    fn running_tools_for_turn<'a>(
+        &'a self,
+        turn_id: &'a str,
+    ) -> impl Iterator<Item = (&'a ToolCall, &'a crate::turn::ToolExecution)> + 'a {
+        self.content_index
+            .running_tools
+            .iter()
+            .filter_map(move |running| {
+                let (owner, item, tool) = self.running_tool_at(&running.position);
+                (owner == turn_id).then(|| {
+                    let store = self
+                        .tool_store(owner, item.as_str())
+                        .expect("indexed owner");
+                    (
+                        tool,
+                        store.execution(item.as_str()).expect("indexed execution"),
+                    )
+                })
+            })
+    }
+
+    pub(super) fn apply_turn_tool_finishes(
+        &mut self,
+        turn_id: &str,
+        finishes: &[crate::turn::ToolTurnFinish],
+    ) {
+        for finish in finishes {
+            let position = self
+                .tool_position(turn_id, finish.call.item_id.as_str())
+                .expect("prepared terminal tool owner");
+            self.update_settling_tool(&position, |store, _| {
+                store.apply_turn_finish(finish);
+            });
+        }
+    }
+
+    fn update_settling_tool<T>(
+        &mut self,
+        position: &ToolPosition,
+        update: impl FnOnce(&mut ToolStore, &forge_provider_api::ItemId) -> T,
+    ) -> T {
+        let ToolPosition { entry, group, item } = position;
+        let ExchangeEntry::Commentary { commentary } = self
+            .entry
+            .ordered
+            .get_mut(entry)
+            .expect("indexed tool owner")
+        else {
+            unreachable!("tool owner is commentary");
+        };
+        let tools = &mut commentary.tool[*group];
+        let store = &mut tools.store;
+        let item = store.item_order()[*item].clone();
+        let previous = store.get_item(&item).expect("indexed tool");
+        let previous_running = RunningToolPosition::for_tool(position, previous);
+        let previous_interval = ToolInterval::of(previous);
+        let previous_counter = ToolCounter::contribution(previous);
+        let previous_asks = is_question_call(previous);
+        let result = update(store, &item);
+        let current = store.get_item(&item).expect("updated tool");
+        let current_running = RunningToolPosition::for_tool(position, current);
+        self.tool_counter
+            .replace(previous_counter, ToolCounter::contribution(current));
+        self.content_index
+            .tool_duration
+            .replace(previous_interval, ToolInterval::of(current));
+        let current_asks = is_question_call(current);
+        if previous_asks != current_asks {
+            self.content_index.set_question_call(
+                &self.node_list,
+                &tools.turn_id,
+                &current.id,
+                current_asks,
+            );
+        }
+        self.replace_running_tool(previous_running, current_running);
+        result
+    }
+
+    fn replace_running_tool(
+        &mut self,
+        previous: Option<RunningToolPosition>,
+        current: Option<RunningToolPosition>,
+    ) {
+        if previous != current {
+            if let Some(previous) = previous {
+                self.content_index.running_tools.remove(&previous);
+            }
+            self.content_index.running_tools.extend(current);
+        }
+    }
+}

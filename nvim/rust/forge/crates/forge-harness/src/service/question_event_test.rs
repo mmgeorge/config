@@ -1,12 +1,16 @@
 use super::*;
+use crate::exchange::command::ExchangeContinuationAuthority as _;
 
 /// Initialize the actual question owner without a native provider protocol.
 pub(super) async fn controller_fixture() -> Result<(tempfile::TempDir, Arc<SessionController>)> {
     let root = tempfile::tempdir()?;
-    let broker = HarnessBroker::initialize(serde_json::from_value(json!({
-        "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"question-owner-events",
-        "provider":{"kind":"mock","command":[]},
-    }))?)?;
+    let broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        serde_json::from_value(json!({
+            "workspace":root.path(),"data_root":root.path().join("data"),"client_id":"question-owner-events",
+            "provider":{"kind":"mock","command":[]},
+        }))?,
+    )?;
     let controller = SessionController::new(broker).await?;
     Ok((root, controller))
 }
@@ -23,7 +27,7 @@ pub(super) async fn fixture() -> Result<(tempfile::TempDir, Arc<SessionControlle
         check_owner: None,
         input_message_id: None,
         provider_retry: None,
-        agent_id: crate::session::HarnessSession::primary_agent_id(session),
+        agent_id: forge_thread_identity::primary_agent_id(session),
         id: "1".into(),
         session_id: session.into(),
         ordinal: 1,

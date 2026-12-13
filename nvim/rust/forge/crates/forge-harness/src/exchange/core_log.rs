@@ -439,7 +439,7 @@ pub(crate) fn persist_test_session(root: &std::path::Path, id: &str) -> anyhow::
         return Ok(());
     }
     let session: crate::session::HarnessSession = serde_json::from_value(serde_json::json!({
-        "id":id, "primary_agent_id":crate::session::HarnessSession::primary_agent_id(id),
+        "id":id, "primary_agent_id":forge_thread_identity::primary_agent_id(id),
         "name":"Core evidence fixture", "workspace":"workspace", "provider":"mock", "model":"mock",
         "effort":"", "approval_mode":"ask", "created_at_ms":0, "updated_at_ms":0,
         "provider_fork_state":{"state":"ready"}

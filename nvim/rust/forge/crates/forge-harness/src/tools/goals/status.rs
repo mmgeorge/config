@@ -1,18 +1,4 @@
-use crate::tools::ControlToolDefinition;
-use crate::tools::schema::strict_object_input_schema;
-use crate::tools::schema::string_schema;
-
-pub(super) const NAME: &str = "goal_status";
-
-/// Describe the goal_status tool and its accepted inputs.
-pub(super) fn definition() -> ControlToolDefinition {
-    ControlToolDefinition {
-        name: NAME,
-        description: "Report observed nonterminal progress toward an active Goal or Implement task. This does not complete an \
-                Execute phase or change permissions.",
-        input_schema: strict_object_input_schema(vec![("status", string_schema())], &["status"]),
-    }
-}
+pub(super) use forge_tools::goals::STATUS as NAME;
 
 /// Execute goals_status within the current turn authority.
 pub(super) async fn execute(

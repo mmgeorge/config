@@ -1,35 +1,3 @@
-use crate::tools::ControlToolDefinition;
-
-/// Toolset name shared by every agents tool; `toolsets` tests keep it in step.
-pub(in crate::tools) const TOOLSET: &str = "agent_*";
-
-/// List the agents tools in presentation order.
-pub(in crate::tools) fn definitions() -> Vec<ControlToolDefinition> {
-    vec![
-        super::spawn::definition(),
-        super::send::definition(),
-        super::followup::definition(),
-        super::interrupt::definition(),
-        super::list::definition(),
-        super::activity::definition(),
-        super::tool_output::definition(),
-    ]
-}
-
-/// Identify a tool owned by the agents family.
-pub(crate) fn is_tool(name: &str) -> bool {
-    [
-        super::spawn::NAME,
-        super::send::NAME,
-        super::followup::NAME,
-        super::interrupt::NAME,
-        super::list::NAME,
-        super::activity::NAME,
-        super::tool_output::NAME,
-    ]
-    .contains(&name)
-}
-
 /// Dispatch an accepted agents call to its owning tool.
 pub(in crate::tools) async fn execute(
     runtime: &mut crate::tools::runtime::ControlToolRuntime,

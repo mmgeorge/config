@@ -1,4 +1,5 @@
 use super::*;
+use crate::plan::WorkspaceDesign;
 use crate::plan::{check_edits, removed_test_edits};
 use crate::session::SessionStore;
 use forge_provider_api::forge::PlanEdit;
@@ -13,6 +14,7 @@ fn edit_summary(edits: &[PlanEdit]) -> String {
 }
 
 fn prepare_overall_comment(
+    providers: forge_provider_api::registry::ProviderCatalog,
     data_root: &Path,
     session: &crate::session::HarnessSession,
     comment: Option<&str>,
@@ -21,8 +23,14 @@ fn prepare_overall_comment(
     if comment.is_none() && attachments.is_empty() {
         return Ok(None);
     }
-    crate::plan::prepare_review_body(data_root, session, comment.unwrap_or_default(), attachments)
-        .map(Some)
+    crate::plan::prepare_review_body(
+        providers,
+        data_root,
+        session,
+        comment.unwrap_or_default(),
+        attachments,
+    )
+    .map(Some)
 }
 
 /// Retain normalized execution configuration while approval decisions and owned collection settle.
@@ -116,7 +124,7 @@ impl BrokerObserver {
                     name,
                 } => {
                     let trace = crate::plan::edit_trace::PlanEditTrace::new(
-                        Arc::clone(&self.trace),
+                        crate::plan::diagnostics(Arc::clone(&self.trace)),
                         &self.session_id,
                         "session.active.plan.entity.rename",
                         &json!({"operation_id": operation_id, "plan_id": plan.id,
@@ -415,12 +423,14 @@ impl BrokerObserver {
                 Vec::new()
             };
             let annotation = crate::plan::prepare_review_annotations(
+                self.providers,
                 &self.data_root,
                 &session,
                 &reviewed.rendered,
                 review.annotations.clone(),
             )?;
             let comment = prepare_overall_comment(
+                self.providers,
                 &self.data_root,
                 &session,
                 review.comment.as_deref(),
@@ -925,10 +935,7 @@ impl BrokerObserver {
             crate::exchange::command::TaskCommandFailure::stale_plan(stale_paths, error.to_string())
         })?;
         // The reviewed snapshot describes project defaults; task preferences apply at execution admission.
-        let checks = crate::checks::ConfigSnapshot::load_effective(
-            Path::new(&session.workspace),
-            &self.data_root,
-        )?;
+        let checks = crate::checks::load_effective(Path::new(&session.workspace), &self.data_root)?;
         anyhow::ensure!(
             design.check_configuration.as_ref() == Some(&checks),
             "Configured checks changed. Reopen /plan to review them before acceptance."
@@ -1045,6 +1052,7 @@ impl BrokerObserver {
             .clone()
             .context("submitted plan digest is missing")?;
         let prepared_comment = prepare_overall_comment(
+            self.providers,
             &self.data_root,
             &session,
             feedback
@@ -1351,7 +1359,8 @@ impl HarnessBroker {
     ) -> Result<Vec<SessionEvent>> {
         // Read committed history: the observer recorded the questions outside this broker's
         // store, which may still hold the plan as it was before acceptance.
-        let Some(plan) = crate::storage::HistoryReader::current(&self.data_root)?.load_plan(plan_id)?
+        let Some(plan) =
+            crate::storage::HistoryReader::current(&self.data_root)?.load_plan(plan_id)?
         else {
             return Ok(Vec::new());
         };
@@ -1877,13 +1886,16 @@ mod tests {
         use forge_provider_api::{ProviderEvent, TurnEvent, turn::TurnStarted};
 
         let address = crate::storage::test::allocate_fixture_turn(&broker.store, exchange, now)?;
-        let start = crate::exchange::fixture::start(exchange, &address.scope.clone().into(),
-                &ProviderEvent::Turn {
-                    thread_id: address.thread_id.clone(),
-                    turn_id: address.turn_id.clone(),
-                    event: TurnEvent::Started(TurnStarted::new(now)),
-                })?
-            .context("fixture native turn was not admitted")?;
+        let start = crate::exchange::fixture::start(
+            exchange,
+            &address.scope.clone().into(),
+            &ProviderEvent::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                event: TurnEvent::Started(TurnStarted::new(now)),
+            },
+        )?
+        .context("fixture native turn was not admitted")?;
         assert!(broker.store.save_native_turn_start(exchange, &start, &[])?);
         Ok(address)
     }

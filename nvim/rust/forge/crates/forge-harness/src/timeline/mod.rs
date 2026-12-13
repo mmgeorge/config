@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-pub(crate) mod order;
+pub(crate) use forge_exchange::timeline::order;
 pub(crate) mod ownership;
 mod planning;
 pub(crate) use planning::execution_event;
@@ -19,51 +19,7 @@ pub use ownership::{TimelineEvent, TimelineOwner};
 pub use status_agent::StatusAgent;
 pub(crate) use status_agent::running_agents;
 
-/// Records a durable session action at its captured session or exchange boundary.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SessionEventKind {
-    /// Show a recorded approval independently of the eventual task transition.
-    TaskAdvancement {
-        message: String,
-    },
-    TaskFinished {
-        outcome: crate::task::TaskOutcome,
-    },
-    TaskStarted {
-        start: crate::exchange::TaskStart,
-        prompt: String,
-    },
-    /// Retains one configuration operation at a stable position throughout restart and resumption.
-    Configuration {
-        /// Identifies the durable task transition that owns cleanup and application.
-        operation_id: String,
-        /// Records application and resumption outcomes without creating model prompts.
-        state: String,
-        /// Names changed fields without retaining credentials or raw configuration.
-        field: Vec<String>,
-        /// Explains a failure or interruption when present.
-        reason: Option<String>,
-    },
-    /// Retains an explicitly requested compaction without creating a user exchange.
-    Compaction {
-        compaction: Box<crate::provider::Compaction>,
-    },
-    Renamed {
-        name: String,
-    },
-}
-
-/// Retains a session action and the timeline boundary that owns its presentation.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct SessionEventRecord {
-    pub id: String,
-    pub session_id: String,
-    pub owner: TimelineOwner,
-    pub created_at_ms: i64,
-    #[serde(flatten)]
-    pub detail: SessionEventKind,
-}
+pub use forge_exchange::timeline::{SessionEventKind, SessionEventRecord};
 
 /// Owns one projected timeline entry and the exchanges placed beneath it.
 /// Live patches identify this entry so the renderer can borrow it from its owner.
@@ -395,16 +351,19 @@ impl TimelineEntry {
         }
     }
 
-    pub(crate) fn active_comparison(&self) -> Option<&crate::session::state_machine::ExecutionStatus> {
+    pub(crate) fn active_comparison(
+        &self,
+    ) -> Option<&crate::session::state_machine::ExecutionStatus> {
         use crate::session::state_machine::WorkflowActivity;
 
         match self {
             Self::Status {
-                status: SessionPhase::Working {
-                    execution: Some(execution),
-                    activity: WorkflowActivity::Implementing,
-                    ..
-                },
+                status:
+                    SessionPhase::Working {
+                        execution: Some(execution),
+                        activity: WorkflowActivity::Implementing,
+                        ..
+                    },
                 ..
             } if execution.has_comparison() => Some(execution),
             _ => None,
@@ -660,7 +619,7 @@ pub(crate) fn restore_exchange_reports(exchange: &mut Exchange, plan_file: &Plan
 pub(crate) fn agent_owns_exchange(run: &Agent, exchange: &Exchange) -> bool {
     exchange.agent_id == run.id
         || (exchange.session_id == run.id
-            && exchange.agent_id == crate::session::HarnessSession::primary_agent_id(&run.id))
+            && exchange.agent_id == forge_thread_identity::primary_agent_id(&run.id))
 }
 
 fn project_agent_tree(

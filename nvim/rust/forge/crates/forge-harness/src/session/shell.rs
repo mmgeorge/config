@@ -1,19 +1,20 @@
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+pub use forge_checks::CheckShell;
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-/// Selects the interpreter for accepted local checks independently of provider tools.
-pub enum CheckShell {
-    #[default]
-    System,
-    Nushell,
+pub(crate) trait ShellCommand {
+    fn executable(self) -> Result<PathBuf>;
+    fn command(
+        self,
+        executable: &std::path::Path,
+        source: &str,
+        piped_input: bool,
+    ) -> Result<tokio::process::Command>;
 }
 
-impl CheckShell {
+impl ShellCommand for CheckShell {
     /// Resolve the selected interpreter without substituting another shell.
-    pub fn executable(self) -> Result<PathBuf> {
+    fn executable(self) -> Result<PathBuf> {
         let program = match self {
             Self::Nushell => "nu".to_owned(),
             Self::System => {
@@ -48,7 +49,7 @@ impl CheckShell {
     }
 
     /// Construct a noninteractive invocation that propagates native command failures.
-    pub fn command(
+    fn command(
         self,
         executable: &std::path::Path,
         source: &str,

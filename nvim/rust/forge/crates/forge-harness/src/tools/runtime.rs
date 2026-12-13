@@ -55,9 +55,9 @@ pub struct ControlTurnContext {
     pub has_active_execution: bool,
     pub workspace_root: Option<PathBuf>,
     /// Borrow the authenticated owner's source access without serializing a capability to the model.
-    pub(crate) repository_access: Option<crate::repository_access::RepositoryScope>,
+    pub(crate) repository_access: Option<crate::workspace_lock::RepositoryScope>,
     /// Retain the provider's registered process container through native collection.
-    pub(crate) repository_process: Option<Arc<dyn forge_shell::process::ProcessOwner>>,
+    pub(crate) repository_process: Option<Arc<dyn forge_process::process::ProcessOwner>>,
     pub repository: Option<Arc<super::repository::RepositoryToolScope>>,
     pub(crate) harness: Option<Arc<super::session::HarnessInspectionScope>>,
     pub(crate) lsp: Option<Arc<super::lsp::LspScope>>,
@@ -111,7 +111,10 @@ impl WorkflowPolicy for ControlTurnContext {
 
     fn allows_task_tool(&self, name: &str) -> bool {
         let goal = self.mode == PromptMode::GoalContinuation
-            && matches!(self.task_instructions, Some(crate::provider::TaskInstructions::Goal(_)));
+            && matches!(
+                self.task_instructions,
+                Some(crate::provider::TaskInstructions::Goal(_))
+            );
         match name {
             "plan_status" => self.plan_authoring.is_some(),
             "plan_capture_file" | "plan_submit" => {
@@ -128,17 +131,6 @@ impl WorkflowPolicy for ControlTurnContext {
 }
 
 impl ControlTurnContext {
-    /// Keep discussion discovery and dispatch restricted to the same operations.
-    pub(super) fn allows_discussion_tool(name: &str) -> bool {
-        matches!(
-            name,
-            "question_ask" | "question_reply" | "question_revise" | "question_withdraw"
-                | "plan_read" | "plan_status"
-        ) || super::session::is_tool(name)
-            || name == super::config::NAME
-            || (super::lsp::is_tool(name) && !super::lsp::is_mutation(name))
-    }
-
     /// Install one shared revision handle before permission and tool contexts are cloned.
     pub(crate) fn bind_task_authority_progress(&mut self) {
         if self.task_authority_progress.is_none() {
@@ -346,7 +338,7 @@ impl ControlToolRuntime {
         }
         if self.context.question_discussion {
             crate::tools::error::ensure!(
-                ControlTurnContext::allows_discussion_tool(&invocation.name),
+                forge_tools::allows_discussion_tool(&invocation.name),
                 "question discussion cannot change task state or workspace content"
             );
         }
@@ -436,7 +428,11 @@ impl ControlToolRuntime {
                 super::repository::execute(self, invocation, output).await
             }
             name if super::plan::is_tool(name) => {
-                let cache = self.context.plan_authoring.as_ref().map(|scope| scope.analysis());
+                let cache = self
+                    .context
+                    .plan_authoring
+                    .as_ref()
+                    .map(|scope| scope.analysis());
                 let work = super::plan::execute(self, invocation, output);
                 match cache {
                     Some(cache) => cache.scope(work).await,
@@ -578,6 +574,7 @@ impl ControlToolRuntime {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::plan::WorkspaceDesign;
     use crate::provider::ScopeOwner;
 
     enum CapturePermission {
@@ -655,11 +652,18 @@ mod test {
             super::super::ControlToolRegistry.definition_list_for_context(Some(&context), true);
         assert!(catalog.iter().any(|tool| tool.name == "plan_capture_file"));
         let sets = super::super::toolsets(&catalog);
-        assert!(sets.iter().any(|set| set.name == "plan_submit" && set.enabled));
-        assert!(!sets.iter().any(|set| set.name == "plan_complete" && set.enabled));
+        assert!(
+            sets.iter()
+                .any(|set| set.name == "plan_submit" && set.enabled)
+        );
+        assert!(
+            !sets
+                .iter()
+                .any(|set| set.name == "plan_complete" && set.enabled)
+        );
         assert!(sets.iter().any(|set| set.name == "goal_*" && !set.enabled));
-        let child = super::super::ControlToolRegistry
-            .definition_list_for_context(Some(&context), false);
+        let child =
+            super::super::ControlToolRegistry.definition_list_for_context(Some(&context), false);
         assert!(!child.iter().any(|tool| tool.name.starts_with("plan_")));
         assert!(
             !catalog
@@ -814,7 +818,10 @@ mod test {
                 &address,
                 Some(effects),
             );
-            assert_eq!(outcome.as_ref().unwrap_err().message(), Some("capacity detail"));
+            assert_eq!(
+                outcome.as_ref().unwrap_err().message(),
+                Some("capacity detail")
+            );
             assert_eq!(
                 matches!(outcome, Err(crate::provider::ProviderError::Retryable(_))),
                 allowed

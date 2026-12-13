@@ -13,9 +13,9 @@ use crate::cache::{
 };
 use crate::declaration_change::DeclarationPartition;
 use crate::raw::{PartitionError, RawDiff, RawHunk, compute_hunks, compute_partitioned_hunks};
-use crate::source::{Representation, SourceError, SourcePair};
-use crate::syntax::{LanguageCapability, SyntaxError, HighlightedSource, ParsedSource};
-use crate::workers::{
+use forge_syntax::source::{Representation, SourceError, SourcePair};
+use forge_syntax::syntax::{HighlightedSource, LanguageCapability, ParsedSource, SyntaxError};
+use forge_syntax::workers::{
     AnalysisPool, PoolError, PoolLimits, PoolUsage, WorkBudget, WorkPriority, WorkStop, WorkTicket,
 };
 
@@ -111,7 +111,7 @@ type ComputeDiff =
     dyn Fn(SourcePair, DiffMatcher, &WorkBudget) -> Result<RawDiff, EngineError> + Send + Sync;
 
 pub struct DiffEngine {
-    syntax: Arc<crate::syntax::SourceAnalysis>,
+    syntax: Arc<forge_syntax::syntax::SourceAnalysis>,
     state: Mutex<EngineState>,
     completed: Notify,
     max_jobs: usize,
@@ -158,7 +158,7 @@ struct AnalysisCompletion {
 
 impl DiffEngine {
     /// Share the runtime's parser with document and broker owners.
-    pub fn source_analysis(&self) -> Arc<crate::syntax::SourceAnalysis> {
+    pub fn source_analysis(&self) -> Arc<forge_syntax::syntax::SourceAnalysis> {
         self.syntax.clone()
     }
 
@@ -187,7 +187,7 @@ impl DiffEngine {
             }),
             completed: Notify::new(),
             max_jobs,
-            syntax: crate::syntax::SourceAnalysis::new(pool.clone()),
+            syntax: forge_syntax::syntax::SourceAnalysis::new(pool.clone()),
             pool,
             compute: Arc::new(compute_comparison),
         })
@@ -226,8 +226,8 @@ impl DiffEngine {
     ) -> Result<AnalysisHandle, EngineError> {
         let matcher = DiffMatcher::for_source(
             &source,
-            old.map(|prepared| prepared.root),
-            new.map(|prepared| prepared.root),
+            old.map(HighlightedSource::into_root),
+            new.map(HighlightedSource::into_root),
         );
         self.compare(DiffRequest {
             source,
@@ -540,8 +540,8 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
-    use crate::source::SourceVersion;
-    use crate::syntax::{SourceAnalysis, SyntaxLanguage, ParseRequest};
+    use forge_syntax::source::SourceVersion;
+    use forge_syntax::syntax::{ParseRequest, SourceAnalysis, SyntaxLanguage};
 
     fn pair(before: &str, after: &str) -> SourcePair {
         let version = |text: &str| {

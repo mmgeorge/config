@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::session::ShellCommand;
 use crate::storage::configuration::event_settings;
 
 const SETTINGS_FORMAT_VERSION: u32 = 5;
@@ -134,8 +135,8 @@ impl PortableSettings {
     }
 
     /// Resolve the exchange heading sections these settings select, applying each default.
-    pub(crate) fn heading_display(&self) -> crate::buffer::projection::HeadingDisplay {
-        crate::buffer::projection::HeadingDisplay::from_settings(
+    pub(crate) fn heading_display(&self) -> forge_transcript::heading::HeadingDisplay {
+        forge_transcript::heading::HeadingDisplay::from_settings(
             self.show_token_usage,
             self.show_context_growth,
         )
@@ -227,6 +228,7 @@ impl PortableSettings {
     /// Apply validated portable choices while preserving provider-local model identity.
     pub fn apply(
         &self,
+        providers: forge_provider_api::registry::ProviderCatalog,
         session: &mut crate::session::HarnessSession,
         native_compact: bool,
     ) -> Result<()> {
@@ -240,11 +242,10 @@ impl PortableSettings {
         if let Some(access) = &self.access {
             session.access = access.clone().validate()?;
         }
-        session.access = forge_providers::registry::resolve(&forge_providers::registry::select(
-            &session.provider,
-        )?)?
-        .capability
-        .resolve_access(session.access.clone());
+        session.access = providers
+            .resolve(&providers.select(&session.provider)?)?
+            .capability
+            .resolve_access(session.access.clone());
         if let Some(shell) = self.shell {
             shell.executable()?;
             session.shell = shell;
@@ -446,6 +447,10 @@ impl SettingsStore {
         Ok(())
     }
     /// Read persistent settings without creating or repairing their schema.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the settings store must own its attachment and control its write mode"
+    )]
     pub(crate) fn read_only(data_root: &Path) -> Result<Self> {
         crate::storage::layout::prepare(data_root)?;
         Self::with_layer_view(crate::storage::database::HistoryConnection::read_only(
@@ -454,6 +459,10 @@ impl SettingsStore {
     }
 
     /// Open persistent settings writable beside their disposable application state.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the settings store must own its attachment and control its write mode"
+    )]
     pub fn open(data_root: &Path) -> Result<Self> {
         Self::with_layer_view(
             crate::storage::database::HistoryConnection::open_settings_writer(data_root)?,
@@ -1498,6 +1507,10 @@ mod test {
     /// A history write transaction must never take the settings write lock: every history
     /// handle attaches settings read-only, so SQLite opens only a read transaction there.
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the settings store must own its attachment and control its write mode"
+    )]
     fn history_connections_attach_settings_read_only() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         drop(SettingsStore::open(fixture.path())?);

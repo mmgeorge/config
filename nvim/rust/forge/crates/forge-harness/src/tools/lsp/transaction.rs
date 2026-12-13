@@ -146,7 +146,7 @@ impl Transaction {
         scope: &LspScope,
         policy: &DirectoryPolicy,
         prepared: Prepared,
-        repository_scope: Option<&crate::repository_access::RepositoryScope>,
+        repository_scope: Option<&crate::workspace_lock::RepositoryScope>,
     ) -> Result<Self> {
         let mut roots = Vec::new();
         for operation in &prepared.operations {
@@ -784,7 +784,7 @@ mod tests {
     /// Commit under the caller's reservation and return its slot only after durable publication.
     #[test]
     fn borrowed_mutation_suspends_parent_until_recording() -> anyhow::Result<()> {
-        use crate::repository_access::{RepositoryAccess, RepositoryReservation};
+        use crate::workspace_lock::{RepositoryAccess, RepositoryReservation};
         let root = tempfile::tempdir()?;
         fs::write(root.path().join("a"), b"old")?;
         let owner = RepositoryReservation::acquire(
@@ -820,7 +820,7 @@ mod tests {
     /// Parent revocation prevents a prepared descendant from applying its first disk change.
     #[test]
     fn revoked_borrow_rejects_commit_without_releasing_uncollected_work() -> anyhow::Result<()> {
-        use crate::repository_access::{RepositoryAccess, RepositoryReservation};
+        use crate::workspace_lock::{RepositoryAccess, RepositoryReservation};
         let root = tempfile::tempdir()?;
         fs::write(root.path().join("a"), b"old")?;
         let owner = RepositoryReservation::acquire(

@@ -1,0 +1,30 @@
+[package]
+name = "forge-plan-review"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+test-fixtures = []
+
+[dependencies]
+similar = { workspace = true }
+toml = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+anyhow = { workspace = true }
+forge-diff = { workspace = true }
+forge-protocol = { workspace = true }
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+forge-syntax = { workspace = true }
+forge-checks = { workspace = true }
+forge-buffer = { workspace = true }
+forge-diff-view = { workspace = true }
+forge-markdown = { workspace = true }
+forge-plan = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+forge-plan = { workspace = true, features = ["test-fixtures"] }

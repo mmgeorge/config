@@ -55,7 +55,7 @@ impl From<ProviderError> for RegistryError {
 /// Retain one engine for each independent execution owner in a shared provider runtime.
 pub(crate) struct SessionExecutionRegistry {
     provider: Arc<Provider>,
-    trace: Arc<crate::trace::TraceStore>,
+    trace: Arc<forge_trace::TraceStore>,
     owners: Mutex<HashMap<ThreadOwner, Arc<OwnerExecution>>>,
     gate: tokio::sync::RwLock<()>,
     closed: AtomicBool,
@@ -93,7 +93,7 @@ impl SessionExecutionRegistry {
             .and_then(|slot| slot.engine.get())
             .cloned())
     }
-    pub(crate) fn new(provider: Arc<Provider>, trace: Arc<crate::trace::TraceStore>) -> Self {
+    pub(crate) fn new(provider: Arc<Provider>, trace: Arc<forge_trace::TraceStore>) -> Self {
         Self {
             provider,
             trace,
@@ -113,7 +113,7 @@ impl SessionExecutionRegistry {
         provider: Arc<Provider>,
         owner: ThreadOwner,
         observer: Arc<super::SessionObservationInbox>,
-        trace: Arc<crate::trace::TraceStore>,
+        trace: Arc<forge_trace::TraceStore>,
     ) -> Self {
         let mut owners = HashMap::new();
         owners.insert(
@@ -1115,11 +1115,7 @@ enum ExecutionTask {
     Failed(Arc<forge_provider_api::error::ObservationCleanup>),
 }
 
-/// Identify deliberate resource retirement without claiming native execution success.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum OwnerCloseReason {
-    Shutdown,
-}
+pub(crate) use forge_provider_bridge::inbox::OwnerCloseReason;
 
 enum Command {
     Close(Option<OwnerCloseReason>),
@@ -1443,7 +1439,7 @@ struct FailedWaiter {
 struct Driver {
     owner: ThreadOwner,
     provider: Arc<Provider>,
-    trace: Arc<crate::trace::TraceStore>,
+    trace: Arc<forge_trace::TraceStore>,
     queue_loss_reported: AtomicBool,
     state: ExecutionState,
     invocations: HashMap<TurnId, Invocation>,
@@ -1692,7 +1688,7 @@ impl SessionExecution {
         owner: ThreadOwner,
         thread_id: forge_provider_api::ThreadId,
         observer: Arc<super::SessionObservationInbox>,
-        trace: Arc<crate::trace::TraceStore>,
+        trace: Arc<forge_trace::TraceStore>,
     ) -> Result<Self, ProviderError> {
         let mut events = provider.session_events(owner.clone()).await?;
         let stream_stop = events.owner_stop();
@@ -4633,7 +4629,9 @@ impl Driver {
         invocation.ticket_nonce = nonce;
         let result = Ok(NativeReady {
             unanswered_denial: terminal.as_ref().ok().and_then(|turn| {
-                invocation.last_tool.unanswered_denial(turn.result().outcome())
+                invocation
+                    .last_tool
+                    .unanswered_denial(turn.result().outcome())
             }),
             outcome,
             batches,
@@ -5024,7 +5022,9 @@ mod tests {
     fn antigravity_denial_needs_normal_completion_without_an_answer() -> anyhow::Result<()> {
         use forge_provider_api::message::{AgentMessageStart, MessageClassification};
         use forge_provider_api::turn::{TurnCompletionReason, TurnOutcome};
-        use forge_provider_api::{ItemCompletion, ItemEvent, ItemId, ItemStart, ToolCompletion, ToolOutcome};
+        use forge_provider_api::{
+            ItemCompletion, ItemEvent, ItemId, ItemStart, ToolCompletion, ToolOutcome,
+        };
 
         let normal = TurnOutcome::Completed {
             stop_reason: TurnCompletionReason::Normal,
@@ -5032,7 +5032,9 @@ mod tests {
         let id = ItemId::new("refused")?;
         let reason = forge_provider_api::diagnostic::SanitizedMessage::new("Denied")?;
         let denial = ItemEvent::Completed(ItemCompletion::ToolCall(ToolCompletion {
-            outcome: ToolOutcome::Denied { reason: reason.clone() },
+            outcome: ToolOutcome::Denied {
+                reason: reason.clone(),
+            },
             descriptor: None,
             output: None,
             changes: Default::default(),
@@ -5225,10 +5227,12 @@ mod tests {
     async fn native_terminal_waits_for_settlement_and_host_effect_commit() -> anyhow::Result<()> {
         for not_started in [false, true] {
             let directory = tempfile::tempdir()?;
-            let trace = Arc::new(crate::trace::TraceStore::open(directory.path())?);
+            let trace = Arc::new(crate::trace::open(directory.path())?);
             let provider: Arc<Provider> = crate::provider::build(
+                forge_provider_fixtures::catalog(),
                 ProviderLaunch {
-                    kind: forge_providers::registry::nonselectable_id()
+                    kind: forge_provider_fixtures::catalog()
+                        .nonselectable_id()
                         .expect("registry supplies a nonselectable fixture identity"),
                     command: Vec::new(),
                 },
@@ -5305,7 +5309,7 @@ mod tests {
             let (delivery, mut deliveries) = mpsc::channel(forge_protocol::MAX_PENDING_FRAMES);
             let (commands, _receive) = mpsc::channel(1);
             let mut driver = Driver {
-                trace: Arc::new(crate::trace::TraceStore::open(directory.path())?),
+                trace: Arc::new(crate::trace::open(directory.path())?),
                 queue_loss_reported: AtomicBool::new(false),
                 owner,
                 provider,
@@ -5430,11 +5434,13 @@ mod tests {
             let Err(ProviderError::PreparationFailed(cause)) = response else {
                 panic!("collected owner admitted stale child control: {response:?}");
             };
-            assert!(matches!(cause.as_ref(), ProviderError::Failure { failure, .. }
+            assert!(
+                matches!(cause.as_ref(), ProviderError::Failure { failure, .. }
             if failure.operation() == forge_provider_api::ProviderOperation::TurnSteer
                 && failure.kind() == forge_provider_api::ProviderFailureKind::Rejected
                 && failure.phase() == forge_provider_api::ProviderPhase::Admission
-                && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged));
+                && failure.disposition() == forge_provider_api::FailureDisposition::Unchanged)
+            );
             assert!(
                 driver.submissions.is_empty(),
                 "revoked callback dispatched native work"

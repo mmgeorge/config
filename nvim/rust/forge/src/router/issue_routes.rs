@@ -1,13 +1,13 @@
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::Result;
+use forge_buffer::edit::RegionEdit;
 use forge_buffer::{
     identity::{DocumentId, ViewId},
     input::DocumentInput,
     width::WidthProfile,
 };
 use forge_github::{issue_store::IssueStore, model::GithubRepositoryId};
-use forge_review::edit::RegionEdit;
 use serde::Deserialize;
 use serde_json::{Value, json};
 

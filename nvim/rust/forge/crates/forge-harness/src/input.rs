@@ -1,47 +1,31 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-mod content;
-pub use content::{QuestionReplyContent, UserInputContent};
+pub(crate) use forge_exchange::input::InputDraft;
+pub use forge_exchange::input::{
+    InputDelivery, InputIntent, InputMessage, InputPurpose, InputRoute, QuestionReplyContent,
+    UserInputContent,
+};
+use forge_exchange::input::{STOP_DRAFT_PREFIX, STOP_DRAFT_RESTORED};
 
 mod authority;
 mod journal;
-mod message;
 mod mutation;
 pub(crate) use authority::{InputAuthorityError, input_purpose_is_current};
-pub(crate) use message::InputDraft;
-pub use message::InputMessage;
 mod queue;
 mod readiness;
-pub(crate) use queue::{SessionInputQueue, SteeringTransfer};
 #[cfg(test)]
 pub(crate) use queue::has_admitted_input;
+pub(crate) use queue::{SessionInputQueue, SteeringTransfer};
 pub(crate) use readiness::{
-    InputOfferError,
-    InputQueuePolicy, InputReadiness, PendingInput, TaskSuccessor, TurnOfferGates,
+    InputOfferError, InputQueuePolicy, InputReadiness, PendingInput, TaskSuccessor, TurnOfferGates,
     questions_block_task_work, select_pending_input, successor_turn_pending,
     task_successor_pending,
 };
 mod rejection;
 mod steering;
-pub(crate) use steering::{interrupt_available, interrupt_candidates, pending_for_restart};
 pub(crate) use rejection::InputRejection;
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InputIntent {
-    #[default]
-    Auto,
-    Queue,
-}
-
-/// Selects whether admission starts a queued turn or adds input to the active turn.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum InputRoute {
-    Turn,
-    Steering,
-}
+pub(crate) use steering::{interrupt_available, interrupt_candidates, pending_for_restart};
 
 /// Delivery order within an active invocation. Check results have a separate inbox.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -49,6 +33,58 @@ pub(crate) enum SteeringInputKind {
     User,
     Question,
     Deliverable,
+}
+
+/// Decide how a recorded input participates in the live queue.
+pub(crate) trait InputDeliveryPolicy {
+    fn steering_kind(&self) -> Option<SteeringInputKind>;
+    fn keeps_queue_place(&self) -> bool;
+    fn retracted_copy(&self, id: String) -> Self;
+}
+
+impl InputDeliveryPolicy for InputMessage {
+    /// Classify input that can target an invocation independently of queued follow-ups.
+    fn steering_kind(&self) -> Option<SteeringInputKind> {
+        if self.intent != InputIntent::Auto || self.config.is_some() || self.text.trim().is_empty()
+        {
+            return None;
+        }
+        match &self.purpose {
+            InputPurpose::User => Some(SteeringInputKind::User),
+            InputPurpose::Question { .. } => Some(SteeringInputKind::Question),
+            InputPurpose::CheckResult { .. } | InputPurpose::ChildResults { .. } => {
+                Some(SteeringInputKind::Deliverable)
+            }
+            _ => None,
+        }
+    }
+
+    /// Report whether a Stop that retracts this message leaves its unsent copy at its position.
+    ///
+    /// A follow-up, or the resend copy of a stopped prompt, runs in queue order, so the entries
+    /// behind it were submitted after it and its copy stays ahead of them. Like any failed
+    /// entry at the head, the copy holds them until the user retries, edits, or removes it. An
+    /// automatic prompt ran ahead of the queue instead, and holds no place among its entries.
+    fn keeps_queue_place(&self) -> bool {
+        self.intent == InputIntent::Queue
+    }
+
+    /// Create the unsent entry that keeps a retracted prompt's content under a new identity.
+    ///
+    /// The provider journal answers a later preparation of an identity it has seen with that
+    /// identity's record, and a retracted prompt's record can be `Accepted`, so a retry under the
+    /// old identity would never be sent. The entry stays failed, which no owner delivers, until
+    /// the user retries, edits, or removes it. It becomes a follow-up whatever the prompt's
+    /// intent was, because the user stopped the prompt: a retry must wait its turn in the queue
+    /// instead of steering active work, and a newer prompt must not wait behind it.
+    fn retracted_copy(&self, id: String) -> Self {
+        let reason = if matches!(self.purpose, InputPurpose::Compact) {
+            "Compaction was interrupted. Retry to compact again."
+        } else {
+            "Interrupted before the model replied. Retry to send it again."
+        };
+        self.recoverable_copy(id, reason)
+    }
 }
 
 /// Result of selecting from the inputs addressed to an active invocation.
@@ -129,81 +165,41 @@ impl StopDisposition {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InputDelivery {
-    #[default]
-    Queued,
-    Delivering,
-    Accepted,
-    Failed,
+/// Apply live admission and task receipt policies to a recorded input.
+pub(crate) trait InputPurposeExt {
+    fn runs_while_queue_paused(&self) -> bool;
+
+    fn submission_policy(
+        &self,
+        id: crate::exchange::command::InputId,
+    ) -> crate::provider::submission::SubmissionPolicy;
+
+    fn task_receipt(
+        &self,
+    ) -> Option<(
+        crate::task::TaskReceiptInput,
+        &crate::task::TaskRevision,
+        &crate::task::TaskInputId,
+    )>;
 }
 
-/// Keeps user input independent of task selection and fences generated task input by revision.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum InputPurpose {
-    #[default]
-    User,
-    /// Run compaction at this entry's position in the live input queue.
-    Compact,
-    /// Deliver a collected result only to the exchange that requested its run.
-    CheckResult {
-        exchange_id: String,
-        run_id: String,
-    },
-    /// Resume the assigning exchange with child reports already in its recipient inbox.
-    ChildResults {
-        exchange_id: String,
-    },
-    /// Preserve the exact legacy planning/exchange question selected by the caller.
-    Clarification {
-        target: crate::exchange::command::InputSubmissionTarget,
-    },
-    Question {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        content_revision: Option<u64>,
-        question_id: crate::question::QuestionId,
-        task_id: Option<String>,
-        message_kind: crate::question::QuestionMessageKind,
-        reply: forge_provider_api::QuestionReply,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        additional_replies: Vec<forge_provider_api::QuestionReply>,
-    },
-    /// Keep taskless continuation tied to the immutable exchange selected before admission.
-    #[serde(
-        rename = "workflow_continuation",
-        alias = "explicit_question_continuation"
-    )]
-    ExplicitQuestionContinuation {
-        exchange: crate::exchange::command::ExchangeContinuationSelection,
-    },
-    QuestionContinuation {
-        exchange_id: String,
-    },
-    /// Notify only the captured invocation. The actual entry stays on the task.
-    #[serde(skip)]
-    TaskNotice {
-        revision: crate::task::TaskRevision,
-    },
-    TaskEntry {
-        revision: crate::task::TaskRevision,
-        id: crate::task::TaskInputId,
-        /// Announce the task only on its first entry; a resumed entry continues the same task.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        start: Option<crate::exchange::TaskStart>,
-    },
-    TaskContinuation {
-        revision: crate::task::TaskRevision,
-        id: crate::task::TaskInputId,
-        completed_turn_id: crate::task::TaskTurnId,
-        reason: String,
-    },
-}
+impl InputPurposeExt for InputPurpose {
+    /// An independently authorized task input or reply can pass parked composer drafts.
+    ///
+    /// A task entry exists only while its task runs, and a Stop pauses the task itself, so the
+    /// pause of the composer queue never has to hold one.
+    fn runs_while_queue_paused(&self) -> bool {
+        matches!(
+            self,
+            Self::Question { .. }
+                | Self::Clarification { .. }
+                | Self::TaskEntry { .. }
+                | Self::TaskContinuation { .. }
+        )
+    }
 
-impl InputPurpose {
     /// Bind a native send to its owner before any attempt can cross the provider boundary.
-    pub(crate) fn submission_policy(
+    fn submission_policy(
         &self,
         id: crate::exchange::command::InputId,
     ) -> crate::provider::submission::SubmissionPolicy {
@@ -224,7 +220,7 @@ impl InputPurpose {
     }
 
     /// Get the workflow input acknowledged by delivery, independently of its route.
-    pub(crate) fn task_receipt(
+    fn task_receipt(
         &self,
     ) -> Option<(
         crate::task::TaskReceiptInput,
@@ -247,36 +243,6 @@ impl InputPurpose {
             | Self::QuestionContinuation { .. }
             | Self::ExplicitQuestionContinuation { .. } => None,
         }
-    }
-
-    /// Identify composer input subject to user queue ordering and Stop.
-    pub(crate) fn is_composer_input(&self) -> bool {
-        matches!(self, Self::User | Self::Compact)
-    }
-
-    pub(crate) fn deliverable_exchange(&self) -> Option<&str> {
-        match self {
-            Self::ChildResults { exchange_id } | Self::CheckResult { exchange_id, .. } => {
-                Some(exchange_id)
-            }
-            _ => None,
-        }
-    }
-}
-
-impl InputPurpose {
-    /// An independently authorized task input or reply can pass parked composer drafts.
-    ///
-    /// A task entry exists only while its task runs, and a Stop pauses the task itself, so the
-    /// pause of the composer queue never has to hold one.
-    pub(crate) fn runs_while_queue_paused(&self) -> bool {
-        matches!(
-            self,
-            Self::Question { .. }
-                | Self::Clarification { .. }
-                | Self::TaskEntry { .. }
-                | Self::TaskContinuation { .. }
-        )
     }
 }
 
@@ -440,9 +406,6 @@ impl InputSnapshot {
         }
     }
 }
-
-const STOP_DRAFT_RESTORED: &str = "Returned by Stop. Retry or edit this draft.";
-const STOP_DRAFT_PREFIX: &str = "stop-draft:";
 
 fn stop_draft_prefix(operation_id: &str) -> String {
     format!("{STOP_DRAFT_PREFIX}{}:{operation_id}:", operation_id.len())

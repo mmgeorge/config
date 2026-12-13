@@ -103,76 +103,6 @@ struct ReviewDraftWriteParams {
     draft: Value,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use forge_git::test_support::{
-        init_repository, stage_and_commit, write_commit, write_index_tree,
-    };
-
-    #[tokio::test]
-    async fn draft_preparation_reads_first_commit_line_and_optional_template() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let root = directory.path();
-        init_repository(root);
-        let file = root.join("file.txt");
-        std::fs::write(&file, "base")?;
-        let base = stage_and_commit(root, &["file.txt"], "Base");
-        std::fs::write(&file, "first")?;
-        stage_and_commit(root, &["file.txt"], "First line\nContinuation\n\nBody");
-        std::fs::write(&file, "second")?;
-        let head = stage_and_commit(root, &["file.txt"], "Second commit");
-        let host = ForgeRuntime::new()?;
-        let prepare = |base, head| {
-            route(
-                &host,
-                GithubRoute::PullRequestCreationPrepare,
-                json!({
-                    "directory": root,
-                    "base_commit": base,
-                    "head_commit": head,
-                }),
-            )
-        };
-        assert_eq!(
-            prepare(base.to_string(), head.to_string()).await?,
-            json!({"title": "First line", "body": ""})
-        );
-        let templates = root.join(".forge/templates");
-        std::fs::create_dir_all(&templates)?;
-        let template = templates.join("pr.md");
-        let body = "## Testing\n\n- [ ] Manual\n";
-        std::fs::write(&template, body)?;
-        assert_eq!(
-            prepare(base.to_string(), head.to_string()).await?,
-            json!({"title": "First line", "body": body})
-        );
-        std::fs::write(&template, [0xff])?;
-        let failure = prepare(base.to_string(), head.to_string())
-            .await
-            .unwrap_err();
-        assert!(failure.to_string().contains("Read PR template"));
-        let failure = prepare(base.to_string(), base.to_string())
-            .await
-            .unwrap_err();
-        assert_eq!(
-            failure.to_string(),
-            "No changes between the selected base and head"
-        );
-        std::fs::write(&file, "conflict")?;
-        stage_and_commit(root, &["file.txt"], "Conflicting change");
-        let divergent = write_commit(root, write_index_tree(root), &[base], "Divergent base");
-        let failure = prepare(divergent.to_string(), head.to_string())
-            .await
-            .unwrap_err();
-        assert_eq!(
-            failure.to_string(),
-            "Merge conflicts. Resolve them before creating the PR."
-        );
-        Ok(())
-    }
-}
-
 pub(super) async fn route(
     host: &ForgeRuntime,
     operation: GithubRoute,
@@ -299,4 +229,74 @@ pub(super) async fn route(
             json!({"saved":true})
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_git::test_support::{
+        init_repository, stage_and_commit, write_commit, write_index_tree,
+    };
+
+    #[tokio::test]
+    async fn draft_preparation_reads_first_commit_line_and_optional_template() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init_repository(root);
+        let file = root.join("file.txt");
+        std::fs::write(&file, "base")?;
+        let base = stage_and_commit(root, &["file.txt"], "Base");
+        std::fs::write(&file, "first")?;
+        stage_and_commit(root, &["file.txt"], "First line\nContinuation\n\nBody");
+        std::fs::write(&file, "second")?;
+        let head = stage_and_commit(root, &["file.txt"], "Second commit");
+        let host = ForgeRuntime::new()?;
+        let prepare = |base, head| {
+            route(
+                &host,
+                GithubRoute::PullRequestCreationPrepare,
+                json!({
+                    "directory": root,
+                    "base_commit": base,
+                    "head_commit": head,
+                }),
+            )
+        };
+        assert_eq!(
+            prepare(base.to_string(), head.to_string()).await?,
+            json!({"title": "First line", "body": ""})
+        );
+        let templates = root.join(".forge/templates");
+        std::fs::create_dir_all(&templates)?;
+        let template = templates.join("pr.md");
+        let body = "## Testing\n\n- [ ] Manual\n";
+        std::fs::write(&template, body)?;
+        assert_eq!(
+            prepare(base.to_string(), head.to_string()).await?,
+            json!({"title": "First line", "body": body})
+        );
+        std::fs::write(&template, [0xff])?;
+        let failure = prepare(base.to_string(), head.to_string())
+            .await
+            .unwrap_err();
+        assert!(failure.to_string().contains("Read PR template"));
+        let failure = prepare(base.to_string(), base.to_string())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure.to_string(),
+            "No changes between the selected base and head"
+        );
+        std::fs::write(&file, "conflict")?;
+        stage_and_commit(root, &["file.txt"], "Conflicting change");
+        let divergent = write_commit(root, write_index_tree(root), &[base], "Divergent base");
+        let failure = prepare(divergent.to_string(), head.to_string())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failure.to_string(),
+            "Merge conflicts. Resolve them before creating the PR."
+        );
+        Ok(())
+    }
 }

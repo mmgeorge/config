@@ -4,9 +4,9 @@ use anyhow::{Result, ensure};
 use forge_buffer::block::{BlockMetadata, BufferBlock};
 use forge_buffer::identity::BlockId;
 use forge_buffer::text::BufferText;
-use forge_diff::source::{Representation, SourceVersion};
-use forge_diff::syntax::{SyntaxLanguage, ParseRequest};
-use forge_diff::workers::WorkPriority;
+use forge_syntax::source::{Representation, SourceVersion};
+use forge_syntax::syntax::{ParseRequest, SyntaxLanguage};
+use forge_syntax::workers::WorkPriority;
 use serde::{Deserialize, Serialize};
 
 use super::ForgeRuntime;
@@ -73,7 +73,7 @@ pub(crate) async fn style(
     let mut metadata = BlockMetadata::default();
     for row in 0..text.row_count() {
         let row_text = text.row(row).expect("styled source row");
-        forge_diff::projection::append_markdown_render_row(
+        forge_diff_view::projection::append_markdown_render_row(
             &mut metadata,
             &syntax,
             row,
@@ -103,7 +103,8 @@ mod tests {
     #[tokio::test]
     async fn source_style_marks_rendered_markdown_at_source_columns() -> Result<()> {
         let host = ForgeRuntime::new()?;
-        let source = "## Heading\n- item\nSome **bold** text\n```lua\nlocal x = 1\n```\nPlain prose";
+        let source =
+            "## Heading\n- item\nSome **bold** text\n```lua\nlocal x = 1\n```\nPlain prose";
         let result = style(&host, request(source)).await?;
         assert_eq!(result.generation, 3);
         let rows: Vec<_> = (0..result.block.text.row_count())

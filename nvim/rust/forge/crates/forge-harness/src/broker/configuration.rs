@@ -1,5 +1,6 @@
 use super::*;
 use crate::exchange::command::ConfigurationRejection;
+use crate::session::ShellCommand;
 
 /// Select affected execution from the effective candidate, never request labels or provider names.
 ///
@@ -370,9 +371,13 @@ mod effect_tests {
     };
 
     fn manifest(restart: &[CapabilityId]) -> CapabilityManifest {
-        let mut descriptor =
-            forge_providers::registry::descriptor(&forge_providers::registry::nonselectable_id().unwrap())
-                .unwrap();
+        let mut descriptor = forge_provider_fixtures::catalog()
+            .descriptor(
+                &forge_provider_fixtures::catalog()
+                    .nonselectable_id()
+                    .unwrap(),
+            )
+            .unwrap();
         descriptor.capability.integration.limitations = restart
             .iter()
             .map(|id| FeatureLimitation {
@@ -601,7 +606,7 @@ impl HarnessBroker {
     /// Validate and commit explicit Background model controls before creating its input exchange.
     pub(crate) async fn configure_background_model(
         &mut self,
-        config: &crate::service::TextGenerationConfig,
+        config: &crate::generation::TextGenerationConfig,
     ) -> Result<crate::settings::ValidatedModelSelection> {
         anyhow::ensure!(
             self.session.background,
@@ -1968,11 +1973,10 @@ impl HarnessBroker {
             change.apply(
                 &mut access,
                 &mut approval,
-                forge_providers::registry::resolve(&forge_providers::registry::select(
-                    &self.session.provider,
-                )?)?
-                .capability
-                .supports_sandbox(),
+                self.providers
+                    .resolve(&self.providers.select(&self.session.provider)?)?
+                    .capability
+                    .supports_sandbox(),
             );
         }
         if matches!(
@@ -2313,8 +2317,10 @@ mod owned_tests {
         let data = tempfile::tempdir()?;
         let mut broker =
             super::super::test::planning_question_broker(workspace.path(), data.path(), false);
-        let provider = forge_providers::registry::select("antigravity")?;
-        broker.capability = forge_providers::registry::descriptor(&provider)?.capability;
+        let provider = forge_provider_fixtures::catalog().select("antigravity")?;
+        broker.capability = forge_provider_fixtures::catalog()
+            .descriptor(&provider)?
+            .capability;
         let models = [crate::provider::ProviderModel {
             id: broker.session.model.clone(),
             label: None,
@@ -2379,17 +2385,23 @@ mod owned_tests {
             (FailureDisposition::Unchanged, None),
             (FailureDisposition::Unchanged, Some("binding is busy")),
             (FailureDisposition::Uncertain, None),
-            (FailureDisposition::Uncertain, Some("binding may have changed")),
+            (
+                FailureDisposition::Uncertain,
+                Some("binding may have changed"),
+            ),
         ] {
             let workspace = super::super::test::repository();
             let data = tempfile::tempdir()?;
             let mut broker =
                 super::super::test::planning_question_broker(workspace.path(), data.path(), false);
             let owner = crate::provider::ThreadOwner::root(&broker.session.id);
-            let descriptor = forge_providers::registry::descriptor(
-                &forge_providers::registry::nonselectable_id().unwrap(),
-            )
-            .unwrap();
+            let descriptor = forge_provider_fixtures::catalog()
+                .descriptor(
+                    &forge_provider_fixtures::catalog()
+                        .nonselectable_id()
+                        .unwrap(),
+                )
+                .unwrap();
             let native = crate::provider::test_support::EventFixtureProvider::new(
                 descriptor,
                 |request, _writer, start, _| async move {
@@ -2464,8 +2476,10 @@ mod owned_tests {
                 .downcast_ref::<ProviderError>()
                 .context("native failure identity was lost")?;
             assert_eq!(native_error.message(), message);
-            assert!(matches!(native_error, ProviderError::Failure { failure, .. }
-                if failure.kind() == ProviderFailureKind::ResourceConflict && failure.disposition() == disposition));
+            assert!(
+                matches!(native_error, ProviderError::Failure { failure, .. }
+                if failure.kind() == ProviderFailureKind::ResourceConflict && failure.disposition() == disposition)
+            );
             assert_eq!(serde_json::to_value(&broker.session)?, original);
             assert_eq!(
                 broker.task_controller.configuration_is_uncertain(),
@@ -2546,10 +2560,13 @@ mod owned_tests {
             let mut broker =
                 super::super::test::planning_question_broker(workspace.path(), data.path(), false);
             let owner = crate::provider::ThreadOwner::root(&broker.session.id);
-            let descriptor = forge_providers::registry::descriptor(
-                &forge_providers::registry::nonselectable_id().unwrap(),
-            )
-            .unwrap();
+            let descriptor = forge_provider_fixtures::catalog()
+                .descriptor(
+                    &forge_provider_fixtures::catalog()
+                        .nonselectable_id()
+                        .unwrap(),
+                )
+                .unwrap();
             let native = crate::provider::test_support::EventFixtureProvider::new(
                 descriptor,
                 |_, _, _, _| async {

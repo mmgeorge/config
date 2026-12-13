@@ -20,6 +20,7 @@ struct ProviderDefaults {
 }
 
 pub(super) fn save(
+    providers: forge_provider_api::registry::ProviderCatalog,
     settings: &mut crate::settings::SettingsStore,
     revision: u64,
     provider: &str,
@@ -29,7 +30,8 @@ pub(super) fn save(
     if let Some(features) = &patch.features {
         for key in features.keys() {
             ensure!(
-                forge_providers::registry::features(provider)
+                providers
+                    .features(provider)
                     .iter()
                     .any(|feature| feature.configure.is_some() && feature.id == key),
                 "unknown or managed feature {provider}.{key}"
@@ -53,7 +55,7 @@ fn workspace_adapter(
     registry: &SessionControllerRegistry,
     provider: &str,
 ) -> Result<Arc<crate::provider::Provider>> {
-    let kind = forge_providers::registry::select(provider)?;
+    let kind = registry.runtime.providers.select(provider)?;
     let launch = registry
         .initialize
         .provider_launch_by_provider
@@ -68,6 +70,7 @@ fn workspace_adapter(
             command: Vec::new(),
         });
     crate::provider::build(
+        registry.runtime.providers,
         launch,
         Arc::new(crate::provider::approval::PermissionCoordinator::new(
             registry.runtime.permission_store.clone(),
@@ -112,10 +115,11 @@ pub(super) async fn skills(
     provider: &str,
     workspace: &str,
 ) -> Result<Value> {
-    let id = forge_providers::registry::select(provider)?;
-    let descriptor = forge_providers::registry::descriptor(&id)?;
+    let id = registry.runtime.providers.select(provider)?;
+    let descriptor = registry.runtime.providers.descriptor(&id)?;
     if let Some(target) = descriptor.capability.integration.resource_target.as_deref() {
         let configured = crate::settings::SessionResources::load(
+            registry.runtime.providers,
             Path::new(&registry.initialize.data_root),
             crate::provider::ResourceCatalogScope {
                 workspace,

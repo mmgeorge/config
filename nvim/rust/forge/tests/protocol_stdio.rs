@@ -12,7 +12,7 @@ struct HostProcess {
 }
 
 impl HostProcess {
-    async fn start() -> Self {
+    fn launch() -> Self {
         let mut process = tokio::process::Command::new(env!("CARGO_BIN_EXE_forge"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -22,15 +22,24 @@ impl HostProcess {
             .unwrap();
         let input = process.stdin.take();
         let output = BufReader::new(process.stdout.take().unwrap());
-        let mut host = Self {
+        Self {
             process,
             input,
             output,
             bytes: 0,
             frames: 0,
-        };
-        host.send(json!({"id":1,"method":"host.initialize","params":{"protocol_version":forge_protocol::WIRE_VERSION}})).await;
-        assert!(host.response(1).await.get("error").is_none());
+        }
+    }
+
+    async fn start() -> Self {
+        let mut host = Self::launch();
+        host.send(json!({"id":1,"method":"host.initialize","params":{"protocol_version":forge::WIRE_VERSION}})).await;
+        let response = host.response(1).await;
+        assert_eq!(
+            response["result"]["protocol_version"],
+            forge::WIRE_VERSION,
+            "{response}"
+        );
         host
     }
 
@@ -87,8 +96,10 @@ impl HostProcess {
             .unwrap_or_else(|| panic!("mock hold was not armed: {hold}"))
             .to_owned();
         self.send(json!({"id":3,"session_id":session_id,"method":"session.active.provider.mock_response","params":{"operation":"wait","id":hold_id}})).await;
-        self.send(json!({"id":5,"session_id":session_id,"method":"session.active.state.get","params":{}}))
-            .await;
+        self.send(
+            json!({"id":5,"session_id":session_id,"method":"session.active.state.get","params":{}}),
+        )
+        .await;
         loop {
             let message = self.read(true).await;
             assert_ne!(
@@ -116,6 +127,35 @@ impl HostProcess {
         }
         let status = self.process.wait().await.unwrap();
         (messages, status)
+    }
+}
+
+#[tokio::test]
+async fn mismatched_editors_receive_the_embedded_version_before_host_exit() {
+    let version = u64::from(forge::WIRE_VERSION);
+    for editor_version in [version.checked_sub(1), Some(version + 1)]
+        .into_iter()
+        .flatten()
+    {
+        let mut host = HostProcess::launch();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            host.send(json!({
+                "id": 1,
+                "method": "host.initialize",
+                "params": { "protocol_version": editor_version },
+            })).await;
+            // Rejection ends the connection before transport credit starts.
+            let response = host.read(false).await;
+            assert_eq!(response["id"], 1);
+            assert_eq!(response["error"], json!({
+                "code": "protocol_mismatch",
+                "message": "Forge client and host wire versions differ. Rebuild Forge and restart the client.",
+                "data": { "expected_version": forge::WIRE_VERSION },
+            }));
+            assert!(host.process.wait().await.unwrap().success());
+        })
+        .await
+        .expect("host did not reject the mismatched editor and exit");
     }
 }
 

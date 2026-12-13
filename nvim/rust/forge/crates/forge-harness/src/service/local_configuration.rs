@@ -102,7 +102,7 @@ pub(super) async fn apply(
                 ConfigurationChange::CheckPreferences(patch)
             } else {
                 let snapshot = controller.observer.snapshot()?;
-                let configuration = crate::checks::ConfigSnapshot::load_effective(
+                let configuration = crate::checks::load_effective(
                     std::path::Path::new(&snapshot.session.workspace),
                     &controller.data_root,
                 )?;

@@ -1,6 +1,7 @@
 use super::{ResourceCatalog, SettingsStore, SkillResource};
 use crate::provider::{McpDefinition, McpStatus, ResourceCatalogScope, SkillDefinition};
 use anyhow::Result;
+use forge_provider_api::registry::ProviderCatalog;
 use forge_provider_api::session::{McpLaunch, McpTransport, ResourceSelection};
 use forge_provider_api::{ProviderError, ProviderFailure, ProviderFailureKind, ProviderOperation};
 use std::collections::HashMap;
@@ -35,16 +36,18 @@ impl SessionResources {
 
     /// Resolve persisted selection and reject provider-name collisions before launching a session.
     pub(crate) fn load(
+        providers: ProviderCatalog,
         root: &Path,
         scope: ResourceCatalogScope<'_>,
         provider: &str,
         target: &str,
     ) -> Result<Self> {
-        Self::load_with_selection(root, scope, provider, target, None)
+        Self::load_with_selection(providers, root, scope, provider, target, None)
     }
 
     /// Resolve a proposed selection before committing it to the host settings store.
     pub(crate) fn load_with_selection(
+        providers: ProviderCatalog,
         root: &Path,
         scope: ResourceCatalogScope<'_>,
         provider: &str,
@@ -122,7 +125,7 @@ impl SessionResources {
                             )
                             .into());
                         }
-                        let skipped = forge_providers::registry::mcp_launch_incompatibility(provider, &payload)
+                        let skipped = providers.mcp_launch_incompatibility(provider, &payload)
                             .map(|reason| format!("MCP server {} was not started. {reason}.", definition.name))
                             .or_else(|| {
                                 unavailable_command(&payload, Path::new(scope.workspace)).map(|command| {
@@ -246,34 +249,79 @@ mod test {
         SettingsStore::open(root.path())?.configure_catalog(root.path())?;
         let workspace = root.path().join("workspace");
         std::fs::create_dir_all(&workspace)?;
-        let global = root.path().join("rulesync-global/.rulesync/skills/multi-agent");
-        let body = include_str!("../../../../../../../rulesync-global/.rulesync/skills/multi-agent/SKILL.md");
+        let global = root
+            .path()
+            .join("rulesync-global/.rulesync/skills/multi-agent");
+        let body = include_str!(
+            "../../../../../../../rulesync-global/.rulesync/skills/multi-agent/SKILL.md"
+        );
         let scope = || ResourceCatalogScope {
             workspace: workspace.to_str().unwrap(),
             session_id: "root",
         };
-        assert!(SessionResources::load(root.path(), scope(), "codex", "codexcli")?.skill.is_empty());
+        assert!(
+            SessionResources::load(
+                forge_provider_fixtures::catalog(),
+                root.path(),
+                scope(),
+                "codex",
+                "codexcli"
+            )?
+            .skill
+            .is_empty()
+        );
         std::fs::create_dir_all(&global)?;
         std::fs::write(global.join("SKILL.md"), body)?;
-        for registration in forge_providers::registry::descriptors().into_iter().filter(|item| item.selectable) {
+        for registration in forge_provider_fixtures::catalog()
+            .descriptors()
+            .into_iter()
+            .filter(|item| item.selectable)
+        {
             let provider = registration.id.as_str();
-            let target = registration.capability.integration.resource_target.as_deref().unwrap_or(provider);
-            let loaded = SessionResources::load(root.path(), scope(), provider, target)?;
+            let target = registration
+                .capability
+                .integration
+                .resource_target
+                .as_deref()
+                .unwrap_or(provider);
+            let loaded = SessionResources::load(
+                forge_provider_fixtures::catalog(),
+                root.path(),
+                scope(),
+                provider,
+                target,
+            )?;
             assert_eq!(loaded.selected_skill.len(), 1, "{provider}");
             let skill = &loaded.skill[0];
             assert_eq!(skill.name, "multi-agent");
             assert_eq!(std::fs::read_to_string(skill.path.as_ref().unwrap())?, body);
             let mut disabled = crate::settings::PortableSettings::default();
-            disabled.skill.insert(skill.resource_id.clone().unwrap(), false);
+            disabled
+                .skill
+                .insert(skill.resource_id.clone().unwrap(), false);
             let loaded = SessionResources::load_with_selection(
-                root.path(), scope(), provider, target, Some(&disabled),
+                forge_provider_fixtures::catalog(),
+                root.path(),
+                scope(),
+                provider,
+                target,
+                Some(&disabled),
             )?;
             assert!(loaded.selected_skill.is_empty());
         }
         let duplicate = workspace.join(".rulesync/skills/multi-agent");
         std::fs::create_dir_all(&duplicate)?;
         std::fs::write(duplicate.join("SKILL.md"), body)?;
-        assert!(SessionResources::load(root.path(), scope(), "codex", "codexcli").is_err());
+        assert!(
+            SessionResources::load(
+                forge_provider_fixtures::catalog(),
+                root.path(),
+                scope(),
+                "codex",
+                "codexcli"
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -301,6 +349,7 @@ mod test {
             provider_session_id: None,
         };
         let resources = SessionResources::load(
+            forge_provider_fixtures::catalog(),
             root.path(),
             (&request).into(),
             "antigravity",
@@ -353,6 +402,7 @@ mod test {
             provider_session_id: None,
         };
         let loaded = SessionResources::load(
+            forge_provider_fixtures::catalog(),
             root.path(),
             (&request).into(),
             "fixture-beta",
@@ -402,6 +452,7 @@ mod test {
             .unwrap();
         assert!(
             SessionResources::load(
+                forge_provider_fixtures::catalog(),
                 root.path(),
                 (&request).into(),
                 "fixture-beta",
@@ -427,8 +478,14 @@ mod test {
             ("fixture-gamma", "fixture-gamma-target"),
             ("fixture-delta", "fixture-delta-target"),
         ] {
-            let loaded =
-                SessionResources::load(root.path(), (&request).into(), provider, target).unwrap();
+            let loaded = SessionResources::load(
+                forge_provider_fixtures::catalog(),
+                root.path(),
+                (&request).into(),
+                provider,
+                target,
+            )
+            .unwrap();
             let missing = loaded
                 .mcp
                 .iter()

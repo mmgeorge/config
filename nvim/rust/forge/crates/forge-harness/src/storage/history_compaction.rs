@@ -1,31 +1,14 @@
 use anyhow::{Result, ensure};
-use rusqlite::OptionalExtension;
 
-use crate::exchange::{CompactionPredecessor, Exchange, ExchangeNode};
+use crate::exchange::Exchange;
 use crate::provider::{Compaction, TurnAddress};
 use crate::timeline::SessionEventRecord;
 
 use super::SqliteStore;
 
-/// Address a committed compaction and the exact predecessor it replaced.
-#[derive(Debug)]
-pub(crate) struct RetainedCompaction {
-    pub exchange_id: String,
-    pub node: ExchangeNode,
-    pub predecessor: CompactionPredecessor,
-}
-
-/// Keep the newest started turn eligible for automatic compaction.
-pub(crate) struct AutomaticCompactionSource {
-    pub(crate) exchange_id: String,
-    pub(crate) turn_id: String,
-    pub(crate) native_compacted: bool,
-}
-
-/// The proposed compaction identity already belongs to a saved owner.
-#[derive(Debug, thiserror::Error)]
-#[error("compaction already has a retained owner")]
-pub(crate) struct ExistingCompactionOwner;
+pub(crate) use forge_harness_storage::compaction::{
+    AutomaticCompactionSource, ExistingCompactionOwner, RetainedCompaction,
+};
 
 impl SqliteStore {
     /// Commit a compaction under the current live exchange and exact source predecessor.
@@ -44,7 +27,7 @@ impl SqliteStore {
         if let Some(failure) = self.history_write_failure(session_id) {
             return Err(failure.into());
         }
-        { self.retain_indexed_active_compaction(exchange, compaction, now_ms, address) }
+        self.retain_indexed_active_compaction(exchange, compaction, now_ms, address)
     }
 
     /// Load the first admitted session compaction matching the provider operation.
@@ -73,7 +56,7 @@ impl SqliteStore {
         if let Some(failure) = self.history_write_failure(session_id) {
             return Err(failure.into());
         }
-        { self.admit_indexed_late_exchange_compaction(session_id, address, compaction, now_ms) }
+        self.admit_indexed_late_exchange_compaction(session_id, address, compaction, now_ms)
     }
 
     /// Identify the status root with the same precedence as session observation.
@@ -81,36 +64,7 @@ impl SqliteStore {
         &self,
         session_id: &str,
     ) -> Result<Option<(String, crate::exchange::ExchangeState)>> {
-        self.event_compaction_status_root(session_id)
-    }
-
-    fn event_compaction_status_root(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<(String, crate::exchange::ExchangeState)>> {
-        use super::event_store::{admission::read_id, state_code::StateCode};
-        use crate::exchange::ExchangeState;
-
-        Ok(self
-            .connection
-            .query_row(
-                "SELECT id, state FROM exchange
-             WHERE session_id = ?1 AND history_disposition = 0 AND retracted_at_ms IS NULL
-             ORDER BY CASE state WHEN ?2 THEN 2 WHEN ?3 THEN 1 ELSE 0 END DESC,
-                      opened_at_ms DESC, id DESC LIMIT 1",
-                rusqlite::params![
-                    session_id,
-                    StateCode(ExchangeState::Running),
-                    StateCode(ExchangeState::Finalizing)
-                ],
-                |row| {
-                    Ok((
-                        read_id(row, 0)?,
-                        row.get::<_, StateCode<ExchangeState>>(1)?.0,
-                    ))
-                },
-            )
-            .optional()?)
+        forge_harness_storage::compaction::status_root(&self.connection, session_id)
     }
 
     /// Resolve the original compaction owner from the source-node index.
@@ -149,8 +103,9 @@ mod tests {
     use super::*;
     use crate::exchange::TerminalCompactionPolicy;
     use crate::provider::CompactionState;
-    use crate::session::{HarnessSession, SessionStore};
+    use crate::session::SessionStore;
     use anyhow::Context;
+    use forge_exchange::CompactionPredecessor;
 
     #[test]
     fn indexed_late_compaction_stays_with_its_original_settled_turn() -> Result<()> {
@@ -337,18 +292,21 @@ mod tests {
 
         let mut exchange = super::super::test::running_exchange(exchange_id);
         exchange.session_id = session_id.into();
-        exchange.agent_id = HarnessSession::primary_agent_id(session_id);
+        exchange.agent_id = forge_thread_identity::primary_agent_id(session_id);
         exchange.ordinal = ordinal;
         store.save_allocated_exchange_opening(&mut exchange, None, None)?;
         let address = crate::storage::test::next_indexed_turn_address(store, &exchange)?;
         super::super::test::seed_event_turn_request(store, &address.scope, at - 1)?;
-        let started = crate::exchange::fixture::start(&mut exchange, &address.scope.clone().into(),
-                &ProviderEvent::Turn {
-                    thread_id: address.thread_id.clone(),
-                    turn_id: address.turn_id.clone(),
-                    event: TurnEvent::Started(TurnStarted::new(at)),
-                })?
-            .context("missing native start")?;
+        let started = crate::exchange::fixture::start(
+            &mut exchange,
+            &address.scope.clone().into(),
+            &ProviderEvent::Turn {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                event: TurnEvent::Started(TurnStarted::new(at)),
+            },
+        )?
+        .context("missing native start")?;
         assert!(store.save_native_turn_start(&exchange, &started, &[])?);
         Ok((exchange, address))
     }
@@ -400,13 +358,16 @@ mod tests {
                      at|
          -> Result<()> {
             super::super::test::seed_event_turn_request(store, &address.scope, at - 1)?;
-            let started = crate::exchange::fixture::start(exchange, &address.scope.clone().into(),
-                    &ProviderEvent::Turn {
-                        thread_id: address.thread_id.clone(),
-                        turn_id: address.turn_id.clone(),
-                        event: TurnEvent::Started(TurnStarted::new(at)),
-                    })?
-                .context("missing native start")?;
+            let started = crate::exchange::fixture::start(
+                exchange,
+                &address.scope.clone().into(),
+                &ProviderEvent::Turn {
+                    thread_id: address.thread_id.clone(),
+                    turn_id: address.turn_id.clone(),
+                    event: TurnEvent::Started(TurnStarted::new(at)),
+                },
+            )?
+            .context("missing native start")?;
             assert!(store.save_native_turn_start(exchange, &started, &[])?);
             Ok(())
         };
@@ -433,21 +394,21 @@ mod tests {
         let address = crate::storage::test::indexed_turn_address(&exchange, "2");
         start(&mut store, &mut exchange, &address, 40)?;
         let scope = address.scope.clone().into();
-        let commentary = crate::exchange::fixture::message(exchange
-            .observe_provider_evidence(
-                &scope,
-                &ProviderEvent::Item {
-                    thread_id: address.thread_id.clone(),
-                    turn_id: address.turn_id.clone(),
-                    item_id: ItemId::new("commentary")?,
-                    event: ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
-                        text: "Preparing work".to_owned().into(),
-                        classification: MessageClassification::Known(AgentMessageRole::Commentary),
-                    })),
-                },
-                41,
-                Vec::new(),
-            )?).context("missing commentary source")?;
+        let commentary = crate::exchange::fixture::message(exchange.observe_provider_evidence(
+            &scope,
+            &ProviderEvent::Item {
+                thread_id: address.thread_id.clone(),
+                turn_id: address.turn_id.clone(),
+                item_id: ItemId::new("commentary")?,
+                event: ItemEvent::Started(ItemStart::AgentMessage(AgentMessageStart {
+                    text: "Preparing work".to_owned().into(),
+                    classification: MessageClassification::Known(AgentMessageRole::Commentary),
+                })),
+            },
+            41,
+            Vec::new(),
+        )?)
+        .context("missing commentary source")?;
         assert!(store.save_addressed_item_admission(&exchange, Some(&commentary), None)?);
         let prior_count = exchange.source_node_count();
         let predecessor = exchange
@@ -570,14 +531,14 @@ mod tests {
     fn active_compaction_append_commits_only_the_addressed_source_tail() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
-        { indexed_active_compaction_refuses_wrong_owner_and_failed_write(&mut store) }
+        indexed_active_compaction_refuses_wrong_owner_and_failed_write(&mut store)
     }
 
     #[test]
     fn late_compaction_appends_to_its_admitted_turn_atomically() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
-        { indexed_late_compaction_rolls_back_failed_source_admission(&mut store) }
+        indexed_late_compaction_rolls_back_failed_source_admission(&mut store)
     }
 
     #[test]
@@ -635,14 +596,14 @@ mod tests {
     fn exchange_compaction_lifecycle_updates_only_its_admitted_row() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
-        { indexed_compaction_lifecycle_updates_only_its_admitted_row(&mut store) }
+        indexed_compaction_lifecycle_updates_only_its_admitted_row(&mut store)
     }
 
     #[test]
     fn recovery_unconfirms_exchange_owned_compaction() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = SqliteStore::open(root.path())?;
-        { indexed_recovery_unconfirms_exchange_owned_compaction(&mut store) }
+        indexed_recovery_unconfirms_exchange_owned_compaction(&mut store)
     }
 
     fn indexed_active_compaction_refuses_wrong_owner_and_failed_write(

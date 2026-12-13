@@ -6,6 +6,10 @@ A review that drifts from the submitted revision, or loses comments when a reque
 
 ## Document
 
+`forge-plan-review` pairs a document from `forge-plan` with its rendered Markdown, navigation index, and saved digest. Harness loads the working copy, frozen revision, or execution report and supplies access to the saved comments and viewed markers. The review store checks admission and revision identity before starting file analysis, releases its lock while the syntax engine runs, then checks both again before installing the result. A newer cursor action can supersede a walkthrough jump while the editor still receives the file patch.
+
+The review crate matches annotations to canonical targets. Harness verifies the source digest and the previous annotation bytes before replacing the saved thread. It resolves attachments and delivers the review decision through the session owner.
+
 Working plans, frozen revisions, and execution reports carry their owning plan store's analysis cache into rendering and navigation. A presentation matches the parser path, declaration text, and ordered callable owners and behavior blocks. Editing only an Algorithm or Change block refreshes the displayed rows and source mappings even when declaration analysis remains reusable. Visibility selection, annotations, and viewed state stay with the review. The broker retains up to 4,096 presentations within an estimated 8 MiB budget. Larger results render normally without retention. Rendering outside a cache scope uses the same builder.
 
 The shared parser retains token maps for exact declaration and formatted text. The broker combines them with ordered behavior blocks for the selected revision. Highlighting uses display-only bytes and selects the Algorithm grammar separately. Temporary syntax repairs stay on private trees with restored source coordinates.

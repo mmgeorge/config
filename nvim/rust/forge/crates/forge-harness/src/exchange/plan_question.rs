@@ -17,7 +17,15 @@ pub(super) fn commit(
             .publications
             .ordered_mutation(QuestionEventError::AdmissionClosed, || {
                 store
-                    .commit_question_answer(permit, request)
+                    .commit_question_answer(permit, request, &|answer, workspace, provider| {
+                        answer.prepare_prompt(
+                            services.observer.providers,
+                            &services.root,
+                            workspace,
+                            permit.session(),
+                            provider,
+                        )
+                    })
                     .map_err(QuestionEventError::PlanAnswer)
             })?;
     {

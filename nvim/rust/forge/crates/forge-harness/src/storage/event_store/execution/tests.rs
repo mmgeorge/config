@@ -1,3 +1,7 @@
+use crate::storage::event_store::exchange::ExchangeFixture as _;
+#[cfg(test)]
+#[cfg(test)]
+use crate::storage::event_store::session::SessionProjection as _;
 use forge_provider_api::{
     AgentMessageStart, CheckpointId, ItemEvent, ItemId, ItemStart, MessageClassification,
     MessageItemEvent, ProviderEvent, TurnEvent, TurnId, TurnResult, TurnUsageReport, UsageReportId,
@@ -12,8 +16,7 @@ use crate::{
 
 use super::super::{
     exchange::ExchangeOwner,
-    fork,
-    schema,
+    fork, schema,
     session::{self, ForkState, SessionRow},
 };
 use super::*;
@@ -53,13 +56,16 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
     assert!(frontier.last_turn.is_none());
 
     let scope = address.scope.clone().into();
-    let start = crate::exchange::fixture::start(&mut exchange, &scope,
-            &ProviderEvent::Turn {
-                thread_id: address.thread_id.clone(),
-                turn_id: address.turn_id.clone(),
-                event: TurnEvent::Started(TurnStarted::new(10)),
-            })?
-        .context("missing initial start")?;
+    let start = crate::exchange::fixture::start(
+        &mut exchange,
+        &scope,
+        &ProviderEvent::Turn {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            event: TurnEvent::Started(TurnStarted::new(10)),
+        },
+    )?
+    .context("missing initial start")?;
     assert!(store.save_native_turn_start(&exchange, &start, &[])?);
     let frontier = store
         .latest_exchange_frontier("session")?
@@ -70,22 +76,22 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
         forge_provider_api::ProviderOperation::TurnStart,
         forge_provider_api::ProviderFailureKind::RateLimited,
     );
-    let crate::exchange::ExchangeChange::Metadata(metadata) = exchange
-        .observe_provider_evidence(
-            &scope,
-            &ProviderEvent::Turn {
-                thread_id: address.thread_id.clone(),
-                turn_id: address.turn_id.clone(),
-                event: TurnEvent::Error {
-                    error: failure,
-                    message: None,
-                },
+    let crate::exchange::ExchangeChange::Metadata(metadata) = exchange.observe_provider_evidence(
+        &scope,
+        &ProviderEvent::Turn {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            event: TurnEvent::Error {
+                error: failure,
+                message: None,
             },
-            10,
-            Vec::new(),
-        )? else {
-            anyhow::bail!("missing turn diagnostic");
-        };
+        },
+        10,
+        Vec::new(),
+    )?
+    else {
+        anyhow::bail!("missing turn diagnostic");
+    };
     store.save_turn_metadata(&exchange, &metadata)?;
     let item_id = ItemId::new("message")?;
     let event = |event| ProviderEvent::Item {
@@ -94,28 +100,28 @@ fn ordinary_message_writes_use_the_same_version_as_the_exchange() -> Result<()> 
         item_id: item_id.clone(),
         event,
     };
-    let started = crate::exchange::fixture::message(exchange
-        .observe_provider_evidence(
-            &scope,
-            &event(ItemEvent::Started(ItemStart::AgentMessage(
-                AgentMessageStart {
-                    text: "first".to_owned().into(),
-                    classification: MessageClassification::Unclassified,
-                },
-            ))),
-            11,
-            Vec::new(),
-        )?).context("missing message start")?;
+    let started = crate::exchange::fixture::message(exchange.observe_provider_evidence(
+        &scope,
+        &event(ItemEvent::Started(ItemStart::AgentMessage(
+            AgentMessageStart {
+                text: "first".to_owned().into(),
+                classification: MessageClassification::Unclassified,
+            },
+        ))),
+        11,
+        Vec::new(),
+    )?)
+    .context("missing message start")?;
     assert!(store.save_addressed_item_admission(&exchange, Some(&started), None)?);
-    let appended = crate::exchange::fixture::message(exchange
-        .observe_provider_evidence(
-            &scope,
-            &event(ItemEvent::Message {
-                event: MessageItemEvent::Delta(" second".to_owned()),
-            }),
-            12,
-            Vec::new(),
-        )?).context("missing message append")?;
+    let appended = crate::exchange::fixture::message(exchange.observe_provider_evidence(
+        &scope,
+        &event(ItemEvent::Message {
+            event: MessageItemEvent::Delta(" second".to_owned()),
+        }),
+        12,
+        Vec::new(),
+    )?)
+    .context("missing message append")?;
     assert!(appended.append().is_some());
     assert!(store.history_write_failure("session").is_none());
     let byte_end: usize = store.connection().query_row(
@@ -283,13 +289,16 @@ fn settle_before_collection(
     store.save_event_exchange_opening(&exchange)?;
     let address = first_turn_address(&exchange)?;
     let scope = address.scope.clone().into();
-    let start = crate::exchange::fixture::start(&mut exchange, &scope,
-            &ProviderEvent::Turn {
-                thread_id: address.thread_id.clone(),
-                turn_id: address.turn_id.clone(),
-                event: TurnEvent::Started(TurnStarted::new(10)),
-            })?
-        .context("missing native start")?;
+    let start = crate::exchange::fixture::start(
+        &mut exchange,
+        &scope,
+        &ProviderEvent::Turn {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            event: TurnEvent::Started(TurnStarted::new(10)),
+        },
+    )?
+    .context("missing native start")?;
     let owner = TurnOwner {
         session_id: "session",
         exchange_id: "1",
@@ -318,11 +327,11 @@ fn settle_before_collection(
 /// Keep live failure wording outside the receipt digest and persisted retry facts.
 #[tokio::test]
 async fn provider_error_message_does_not_change_late_settlement() -> Result<()> {
-    use forge_provider_api::{
-        BindingId, CompletedTurn, ProviderFailure, ProviderFailureKind, ProviderOperation,
-        events, turn::RetryDecision,
-    };
     use crate::storage::SettledTerminal;
+    use forge_provider_api::{
+        BindingId, CompletedTurn, ProviderFailure, ProviderFailureKind, ProviderOperation, events,
+        turn::RetryDecision,
+    };
 
     let directory = tempfile::tempdir()?;
     let mut store = SqliteStore::open(directory.path())?;
@@ -351,11 +360,11 @@ async fn provider_error_message_does_not_change_late_settlement() -> Result<()> 
     assert_eq!(saved.result().outcome(), outcome);
 
     let failure_json = |store: &SqliteStore| {
-        store.connection().query_row(
-            "SELECT failure_json FROM turn WHERE id = 1",
-            [],
-            |row| row.get::<_, String>(0),
-        )
+        store
+            .connection()
+            .query_row("SELECT failure_json FROM turn WHERE id = 1", [], |row| {
+                row.get::<_, String>(0)
+            })
     };
     let expected = serde_json::to_string(&(error, retry))?;
     assert_eq!(failure_json(&store)?, expected);
@@ -434,16 +443,19 @@ fn terminal_writes_and_confirmed_sends_commit_together() -> Result<()> {
     let mut exchange = crate::storage::test::running_exchange("1");
     let address = first_turn_address(&exchange)?;
     let native_turn_id = TurnId::new("provider-turn-id")?;
-    let start = crate::exchange::fixture::start(&mut exchange, &address.scope.clone().into(),
-            &ProviderEvent::Turn {
-                thread_id: address.thread_id.clone(),
-                turn_id: address.turn_id.clone(),
-                event: TurnEvent::Started(TurnStarted {
-                    started_at_ms: 10,
-                    native_turn_id: Some(native_turn_id.clone()),
-                }),
-            })?
-        .context("missing positive turn start")?;
+    let start = crate::exchange::fixture::start(
+        &mut exchange,
+        &address.scope.clone().into(),
+        &ProviderEvent::Turn {
+            thread_id: address.thread_id.clone(),
+            turn_id: address.turn_id.clone(),
+            event: TurnEvent::Started(TurnStarted {
+                started_at_ms: 10,
+                native_turn_id: Some(native_turn_id.clone()),
+            }),
+        },
+    )?
+    .context("missing positive turn start")?;
     let native_item = ItemId::new("native-message")?;
     let item_event = |event| ProviderEvent::Item {
         thread_id: address.thread_id.clone(),
@@ -474,18 +486,18 @@ fn terminal_writes_and_confirmed_sends_commit_together() -> Result<()> {
         |row| row.get(0),
     )?;
     assert_eq!(saved_native_turn_id, native_turn_id.as_str());
-    let opening = crate::exchange::fixture::message(exchange
-        .observe_provider_evidence(
-            &address.scope.clone().into(),
-            &item_event(ItemEvent::Started(ItemStart::AgentMessage(
-                AgentMessageStart {
-                    text: Default::default(),
-                    classification: MessageClassification::Unclassified,
-                },
-            ))),
-            11,
-            Vec::new(),
-        )?).context("missing accepted message opening")?;
+    let opening = crate::exchange::fixture::message(exchange.observe_provider_evidence(
+        &address.scope.clone().into(),
+        &item_event(ItemEvent::Started(ItemStart::AgentMessage(
+            AgentMessageStart {
+                text: Default::default(),
+                classification: MessageClassification::Unclassified,
+            },
+        ))),
+        11,
+        Vec::new(),
+    )?)
+    .context("missing accepted message opening")?;
     commit_message(&transaction, &exchange, 11, &opening)?;
     // Admission no longer pins a running turn; save the waiting child an earlier host admitted.
     let mut child = SessionRow::from_session(&fixture_session("child", "/workspace"), None);
@@ -507,15 +519,15 @@ fn terminal_writes_and_confirmed_sends_commit_together() -> Result<()> {
     pending_messages::enqueue(&transaction, &pending)?;
     transaction.commit()?;
 
-    crate::exchange::fixture::message(exchange
-        .observe_provider_evidence(
-            &address.scope.clone().into(),
-            &item_event(ItemEvent::Message {
-                event: MessageItemEvent::Delta("partial answer".into()),
-            }),
-            12,
-            Vec::new(),
-        )?).context("missing accepted message append")?;
+    crate::exchange::fixture::message(exchange.observe_provider_evidence(
+        &address.scope.clone().into(),
+        &item_event(ItemEvent::Message {
+            event: MessageItemEvent::Delta("partial answer".into()),
+        }),
+        12,
+        Vec::new(),
+    )?)
+    .context("missing accepted message append")?;
     let checkpoint_id = CheckpointId::new(native_turn_id.as_str())?;
     let completed = crate::provider::test_support::completed_turn(
         address.scope.clone(),

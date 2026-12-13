@@ -18,7 +18,7 @@ use crate::{
 #[test]
 fn report_retry_reuses_notice_and_replacement_keeps_the_original_body() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let objects = ObjectStore::open(directory.path())?;
+    let objects = crate::storage::objects::open(directory.path())?;
     #[expect(
         clippy::disallowed_methods,
         reason = "exercise report writes in disposable history"

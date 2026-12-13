@@ -1,4 +1,4 @@
-use crate::repository_access::{
+use crate::workspace_lock::{
     RepositoryAccess, RepositoryExecution, RepositoryReservation, RepositoryScope,
 };
 use anyhow::Result;
@@ -65,7 +65,7 @@ pub(crate) struct CheckReservation {
 
 impl CheckReservation {
     /// Keep admitted ownership attached to each spawned process worker.
-    pub(crate) fn process_owner(&self) -> Arc<dyn forge_shell::process::ProcessOwner> {
+    pub(crate) fn process_owner(&self) -> Arc<dyn forge_process::process::ProcessOwner> {
         self.execution.process_owner()
     }
 
@@ -181,8 +181,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(
-            error.downcast_ref::<crate::repository_access::RepositoryAccessError>(),
-            Some(crate::repository_access::RepositoryAccessError::Expired(_))
+            error.downcast_ref::<crate::workspace_lock::RepositoryAccessError>(),
+            Some(crate::workspace_lock::RepositoryAccessError::Expired(_))
         ));
         let _independent = MutationReservation::acquire(
             &(workspace.path()).join("harness-state"),

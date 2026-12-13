@@ -21,9 +21,10 @@ async fn provider_error_message_configuration_start() -> Result<()> {
 
     let root = tempfile::tempdir()?;
     crate::checks::configure_fixture(root.path());
-    let provider_id =
-        forge_providers::registry::nonselectable_id().context("no fixture provider")?;
-    let descriptor = forge_providers::registry::descriptor(&provider_id)?;
+    let provider_id = forge_provider_fixtures::catalog()
+        .nonselectable_id()
+        .context("no fixture provider")?;
+    let descriptor = forge_provider_fixtures::catalog().descriptor(&provider_id)?;
     let fail_catalog = Arc::new(AtomicBool::new(true));
     let native =
         crate::provider::test_support::EventFixtureProvider::new(descriptor, |_, _, _, _| async {
@@ -40,7 +41,10 @@ async fn provider_error_message_configuration_start() -> Result<()> {
             async move {
                 if fail {
                     Err(ProviderError::from_failure(
-                        ProviderFailure::new(ProviderOperation::ModelList, ProviderFailureKind::Timeout),
+                        ProviderFailure::new(
+                            ProviderOperation::ModelList,
+                            ProviderFailureKind::Timeout,
+                        ),
                         Some("Catalog Ω\nrequest expired".into()),
                     ))
                 } else {
@@ -50,7 +54,10 @@ async fn provider_error_message_configuration_start() -> Result<()> {
         }
     });
     let provider = crate::provider::test_support::ProviderTestSession::from_native(native.clone())?;
-    let mut broker = HarnessBroker::initialize(initialize(&root, "mock"))?;
+    let mut broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        initialize(&root, "mock"),
+    )?;
     broker.set_provider_for_test(provider.provider_handle());
     let controller = SessionController::new(broker).await?;
     let (sink, mut output) = forge_protocol::outbound::channel();
@@ -77,12 +84,25 @@ async fn provider_error_message_configuration_start() -> Result<()> {
         anyhow::bail!("catalog refusal must reject configuration");
     };
     assert_eq!(failure.code(), "configuration_provider_rejected");
-    assert_eq!(failure.to_string().matches("Catalog Ω\nrequest expired").count(), 1);
-    assert!(failure.to_string().contains("Existing settings remain active"));
+    assert_eq!(
+        failure
+            .to_string()
+            .matches("Catalog Ω\nrequest expired")
+            .count(),
+        1
+    );
+    assert!(
+        failure
+            .to_string()
+            .contains("Existing settings remain active")
+    );
     let record = serde_json::to_value(&failure)?;
-    assert_eq!(record, json!({
-        "failure":"configuration_rejected","reason":{"provider":"timeout"}
-    }));
+    assert_eq!(
+        record,
+        json!({
+            "failure":"configuration_rejected","reason":{"provider":"timeout"}
+        })
+    );
     let replay: CommandFailure = serde_json::from_value(record)?;
     assert!(replay.to_string().contains("Timeout"));
     assert!(!replay.to_string().contains("Catalog Ω"));
@@ -122,7 +142,11 @@ async fn provider_error_message_configuration_start() -> Result<()> {
         });
         let config = json!({"model":"fixture-model","effort":"low","session_policy":true});
         let request = if disposition == FailureDisposition::Unchanged {
-            Request { id: 2, method: "session.active.configure".into(), params: config }
+            Request {
+                id: 2,
+                method: "session.active.configure".into(),
+                params: config,
+            }
         } else {
             Request {
                 id: 3,
@@ -144,7 +168,10 @@ async fn provider_error_message_configuration_start() -> Result<()> {
         assert_eq!(text.matches(message).count(), 1, "{text}");
         assert!(text.contains(reminder), "{text}");
         assert!(!text.contains("background terminal"));
-        assert_eq!(controller.broker.lock().await.snapshot()?.session.effort, "high");
+        assert_eq!(
+            controller.broker.lock().await.snapshot()?.session.effort,
+            "high"
+        );
     }
     controller.input_stopping.store(true, Ordering::Release);
     controller.coordinator.submissions.changed.notify_one();
@@ -164,13 +191,20 @@ fn provider_error_message_configuration_reconciliation_record() -> Result<()> {
         message: Some("binding revoked".into()),
     };
     let record = serde_json::to_value(&failure)?;
-    assert_eq!(record, json!({
-        "failure":"configuration_reconcile_failed","reason":{"kind":"resource_conflict"}
-    }));
+    assert_eq!(
+        record,
+        json!({
+            "failure":"configuration_reconcile_failed","reason":{"kind":"resource_conflict"}
+        })
+    );
     let replay: CommandFailure = serde_json::from_value(record)?;
     assert_eq!(replay.code(), failure.code());
     assert!(replay.to_string().contains("ResourceConflict"));
-    assert!(replay.to_string().contains("execution remains blocked for recovery"));
+    assert!(
+        replay
+            .to_string()
+            .contains("execution remains blocked for recovery")
+    );
     Ok(())
 }
 
@@ -210,10 +244,13 @@ async fn second_configuration_waits_for_the_replayed_turn_to_start() -> Result<(
     let replay_interrupted_before_start = Arc::new(AtomicBool::new(false));
     let replay_start = Arc::new(tokio::sync::Notify::new());
     let (milestone, mut milestones) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
-    let descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().context("no fixture provider")?,
-    )
-    .context("no fixture provider descriptor")?;
+    let descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .context("no fixture provider")?,
+        )
+        .context("no fixture provider descriptor")?;
     let native = {
         let execution_count = execution_count.clone();
         let replay_interrupted_before_start = replay_interrupted_before_start.clone();
@@ -291,11 +328,14 @@ async fn second_configuration_waits_for_the_replayed_turn_to_start() -> Result<(
         "id":"fixture-model", "reasoning":["low","medium","high"],
         "context_window":[], "vision":false, "is_default":true,
     }))?]);
-    let mut broker = HarnessBroker::initialize(initialize(&root, "mock"))?;
+    let mut broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        initialize(&root, "mock"),
+    )?;
     let provider = crate::provider::test_support::host_fixture_provider(
         &broker.data_root,
         broker.permission_coordinator(),
-        Arc::new(crate::trace::TraceStore::open(&broker.data_root)?),
+        Arc::new(crate::trace::open(&broker.data_root)?),
         native,
     );
     broker.set_provider_for_test(provider.clone());
@@ -358,7 +398,10 @@ async fn second_configuration_waits_for_the_replayed_turn_to_start() -> Result<(
             .context("the second configuration change failed")?;
         super::owner_transition::settle_exchanges(&controller, &session, 1).await?;
         let effort = controller.broker.lock().await.snapshot()?.session.effort;
-        ensure!(effort == "low", "the second thinking level was lost: {effort:?}");
+        ensure!(
+            effort == "low",
+            "the second thinking level was lost: {effort:?}"
+        );
         let exchanges = crate::storage::HistoryReader::current(&controller.data_root)?
             .list_exchange(&session)?;
         ensure!(
@@ -397,10 +440,13 @@ async fn configuration_before_native_start(stop: bool) -> Result<()> {
     let interrupted_before_start = Arc::new(AtomicBool::new(false));
     let start_release = Arc::new(tokio::sync::Notify::new());
     let (accepted, mut acceptances) = tokio::sync::mpsc::unbounded_channel();
-    let descriptor = forge_providers::registry::descriptor(
-        &forge_providers::registry::nonselectable_id().context("no fixture provider")?,
-    )
-    .context("no fixture provider descriptor")?;
+    let descriptor = forge_provider_fixtures::catalog()
+        .descriptor(
+            &forge_provider_fixtures::catalog()
+                .nonselectable_id()
+                .context("no fixture provider")?,
+        )
+        .context("no fixture provider descriptor")?;
     let native = {
         let execution_count = execution_count.clone();
         let interrupted_before_start = interrupted_before_start.clone();
@@ -462,11 +508,14 @@ async fn configuration_before_native_start(stop: bool) -> Result<()> {
         "id":"fixture-model", "reasoning":["low","medium","high"],
         "context_window":[], "vision":false, "is_default":true,
     }))?]);
-    let mut broker = HarnessBroker::initialize(initialize(&root, "mock"))?;
+    let mut broker = HarnessBroker::initialize(
+        forge_provider_fixtures::catalog(),
+        initialize(&root, "mock"),
+    )?;
     let provider = crate::provider::test_support::host_fixture_provider(
         &broker.data_root,
         broker.permission_coordinator(),
-        Arc::new(crate::trace::TraceStore::open(&broker.data_root)?),
+        Arc::new(crate::trace::open(&broker.data_root)?),
         native,
     );
     broker.set_provider_for_test(provider.clone());

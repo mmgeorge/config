@@ -10,12 +10,13 @@ use crate::{
     checkpoint::{CheckpointFile, CheckpointRecord},
     checks::{CheckRun, CheckState},
     session::SessionStore,
-    storage::{SqliteStore, objects::ObjectStore, state::version_directory},
+    storage::{SqliteStore, state::version_directory},
     timeline::TimelineOwner,
 };
 
-use super::{artifact, reclaim_indexed_objects};
+use super::reclaim_idle_objects as reclaim_indexed_objects;
 use artifact::record::{artifact_get, artifact_put};
+use forge_harness_storage::artifact;
 
 #[test]
 fn capture_objects_survive_draft_and_amendment_recovery_until_session_deletion() -> Result<()> {
@@ -32,13 +33,19 @@ fn capture_objects_survive_draft_and_amendment_recovery_until_session_deletion()
         ids.push(id.clone());
         Ok(json!({"path": name, "source_digest": id, "declaration_object_id": id}))
     };
-    fs::write(draft.join("file.rs.json"), record("src/file.rs")?.to_string())?;
-    fs::write(amendment.join("capture-recovery.json"), record("extra.rs")?.to_string())?;
+    fs::write(
+        draft.join("file.rs.json"),
+        record("src/file.rs")?.to_string(),
+    )?;
+    fs::write(
+        amendment.join("capture-recovery.json"),
+        record("extra.rs")?.to_string(),
+    )?;
     let undo = json!({"old.rs": record("old.rs")?});
     fs::write(plans.join("draft/refresh-recovery.json"), undo.to_string())?;
     drop(store);
     assert_eq!(reclaim(root.path(), &mut || Ok(()))?, Some(0));
-    let objects = ObjectStore::open(root.path())?;
+    let objects = crate::storage::objects::open(root.path())?;
     for id in ids {
         objects.get(&id)?;
     }
@@ -58,10 +65,9 @@ fn keeps_manifest_dependencies_and_leaves_selected_source_files_in_place() -> Re
     let checkpoint = store.save_event_checkpoint(&manifest(&file))?;
     let manifest_id =
         artifact::record::checkpoint_manifest(&store.connection, &checkpoint)?.unwrap();
-    let orphan = store
-        .objects
-        .path(&store.objects.put(b"unreferenced content")?)?;
-    let legacy = ObjectStore::open_version(root.path(), 106)?;
+    let orphan =
+        crate::storage::objects::path(root.path(), &store.objects.put(b"unreferenced content")?)?;
+    let legacy = crate::storage::objects::open_version(root.path(), 106)?;
     let older_bytes = legacy.put(b"unrelated older version")?;
     let extra = orphan.parent().unwrap().join("unmanaged-file.txt");
     fs::write(&extra, b"outside the SHA object layout")?;
@@ -84,9 +90,8 @@ fn keeps_manifest_dependencies_and_leaves_selected_source_files_in_place() -> Re
 fn defers_while_an_owner_holds_the_version_lease() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = SqliteStore::open(root.path())?;
-    let orphan = store
-        .objects
-        .path(&store.objects.put(b"unreferenced content")?)?;
+    let orphan =
+        crate::storage::objects::path(root.path(), &store.objects.put(b"unreferenced content")?)?;
     assert_eq!(reclaim(root.path(), &mut || Ok(()))?, None);
     assert!(orphan.is_file());
     drop(store);
@@ -126,7 +131,7 @@ fn object_sweep_keeps_bytes_until_the_last_artifact_owner_is_deleted() -> Result
         )?;
     }
     transaction.commit()?;
-    let path = store.objects.path(&crate::plan::digest(bytes))?;
+    let path = crate::storage::objects::path(root.path(), &crate::plan::digest(bytes))?;
     store.mark_event_session_deleted("first", 3)?;
     store.sweep_event_session_deletions([("first".into(), || Ok(()))])?;
     let remaining: i64 =
@@ -156,12 +161,11 @@ fn preserves_every_blob_if_a_manifest_cannot_be_marked() -> Result<()> {
     let manifest_id =
         artifact::record::checkpoint_manifest(&store.connection, &checkpoint)?.unwrap();
     let retained = artifact_get(&store.connection, manifest_id)?.unwrap();
-    let path = store.objects.path(&retained.content.object_key)?;
+    let path = crate::storage::objects::path(root.path(), &retained.content.object_key)?;
     let original = fs::read(&path)?;
     fs::write(&path, b"corrupt manifest")?;
-    let orphan = store
-        .objects
-        .path(&store.objects.put(b"unreferenced content")?)?;
+    let orphan =
+        crate::storage::objects::path(root.path(), &store.objects.put(b"unreferenced content")?)?;
     drop(store);
 
     let error = reclaim(root.path(), &mut || Ok(())).unwrap_err();
@@ -178,16 +182,16 @@ fn preserves_every_blob_if_a_manifest_cannot_be_marked() -> Result<()> {
 fn resumes_after_interruption_between_unlinks() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = SqliteStore::open(root.path())?;
-    let first = store
-        .objects
-        .path(&store.objects.put(b"first unreachable blob")?)?;
-    let second = store
-        .objects
-        .path(&store.objects.put(b"second unreachable blob")?)?;
+    let first =
+        crate::storage::objects::path(root.path(), &store.objects.put(b"first unreachable blob")?)?;
+    let second = crate::storage::objects::path(
+        root.path(),
+        &store.objects.put(b"second unreachable blob")?,
+    )?;
     let transaction = store.connection.transaction()?;
     let retained = artifact_put(&transaction, &store.objects, b"registered artifact")?;
     transaction.commit()?;
-    let retained_path = store.objects.path(&retained.content.object_key)?;
+    let retained_path = crate::storage::objects::path(root.path(), &retained.content.object_key)?;
     drop(store);
 
     let error = reclaim(root.path(), &mut || {
@@ -213,9 +217,8 @@ fn resumes_after_interruption_between_unlinks() -> Result<()> {
 fn yields_to_waiting_admission_before_deleting_or_completing() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = SqliteStore::open(root.path())?;
-    let orphan = store
-        .objects
-        .path(&store.objects.put(b"unreferenced content")?)?;
+    let orphan =
+        crate::storage::objects::path(root.path(), &store.objects.put(b"unreferenced content")?)?;
     drop(store);
 
     let mut admission = None;
@@ -252,9 +255,8 @@ fn yields_to_waiting_admission_before_deleting_or_completing() -> Result<()> {
 fn completion_retires_pending_work_under_the_version_lease() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = SqliteStore::open(root.path())?;
-    let orphan = store
-        .objects
-        .path(&store.objects.put(b"unreferenced content")?)?;
+    let orphan =
+        crate::storage::objects::path(root.path(), &store.objects.put(b"unreferenced content")?)?;
     let pending = version_directory(root.path(), crate::storage::state::VERSION).join("pending");
     fs::write(&pending, b"pending object reclamation")?;
     drop(store);
@@ -290,9 +292,8 @@ fn keeps_check_baseline_and_session_check_artifacts_without_indexed_checkpoint_r
         version_directory(root.path(), crate::storage::state::VERSION).join("session/checks");
     let baseline = store.objects.put(b"check applicability capture")?;
     let capture = store.objects.put(b"session check input snapshot")?;
-    let orphan = store
-        .objects
-        .path(&store.objects.put(b"unreferenced content")?)?;
+    let orphan =
+        crate::storage::objects::path(root.path(), &store.objects.put(b"unreferenced content")?)?;
     fs::create_dir_all(&check_root)?;
     fs::write(
         check_root.join("change-baseline.json"),
@@ -340,9 +341,8 @@ fn keeps_indexed_check_inputs_and_preparation_snapshots() -> Result<()> {
     let evidence = store.objects.put(b"check command evidence")?;
     let before = store.objects.put(b"preparation before")?;
     let after = store.objects.put(b"preparation after")?;
-    let orphan = store
-        .objects
-        .path(&store.objects.put(b"unreferenced content")?)?;
+    let orphan =
+        crate::storage::objects::path(root.path(), &store.objects.put(b"unreferenced content")?)?;
     let mut run = check_run(
         "indexed-run",
         TimelineOwner::Exchange {

@@ -666,6 +666,23 @@ fn nushell_file_arguments<'a>(arguments: impl Iterator<Item = &'a str>) -> bool 
     false
 }
 
+/// Decode a POSIX-quoted argument vector before interpreting the launched shell's script.
+pub fn command_from_posix_arguments(encoded: &str) -> Option<(String, CommandShell)> {
+    command_from_arguments(shlex::split(encoded)?)
+}
+
+/// Recover the exact script passed to a launcher, or quote a direct invocation as Bash.
+pub fn command_from_arguments(mut arguments: Vec<String>) -> Option<(String, CommandShell)> {
+    if arguments.first()?.is_empty() {
+        return None;
+    }
+    if let Some((marker, shell)) = shell_script_argument(&arguments) {
+        return Some((arguments.swap_remove(marker + 1), shell));
+    }
+    let command = shlex::try_join(arguments.iter().map(String::as_str)).ok()?;
+    Some((command, CommandShell::Bash))
+}
+
 pub fn shell_script_argument(tokens: &[String]) -> Option<(usize, CommandShell)> {
     let shell = CommandShell::from_executable(tokens.first()?);
     if shell == CommandShell::Unknown

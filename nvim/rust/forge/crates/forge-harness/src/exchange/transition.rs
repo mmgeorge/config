@@ -1621,7 +1621,8 @@ mod tests {
             forked: false,
             profile: "worker".into(),
             instructions: String::new(),
-            provider: forge_providers::registry::nonselectable_id()
+            provider: forge_provider_fixtures::catalog()
+                .nonselectable_id()
                 .expect("registry supplies a nonselectable fixture identity"),
             model: "model".into(),
             reasoning_effort: "low".into(),
@@ -1703,7 +1704,8 @@ mod tests {
             forked: false,
             profile: "worker".into(),
             instructions: String::new(),
-            provider: forge_providers::registry::nonselectable_id()
+            provider: forge_provider_fixtures::catalog()
+                .nonselectable_id()
                 .expect("registry supplies a nonselectable fixture identity"),
             model: "model".into(),
             reasoning_effort: "low".into(),
