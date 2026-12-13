@@ -9,8 +9,8 @@ pub(super) const NAME: &str = "agent_list";
 pub(super) fn definition() -> ControlToolDefinition {
     ControlToolDefinition {
         name: NAME,
-        description: "List Main and Harness-owned children with execution selections, lifecycle, and latest task \
-                outcome. Optional path_prefix filters canonical task paths within this root. \
+        description: "List Main and Harness-owned children with execution selections, lifecycle, and latest assignment \
+                outcome. Optional path_prefix filters canonical child paths within this root. \
                 For a managed child, use agent.id as target in agent tools. To inspect the child's saved \
                 timeline when Session history is enabled, pass agent.id as session_id to \
                 harness_session_exchange_list, then pass that same session_id and the selected exchange_id \

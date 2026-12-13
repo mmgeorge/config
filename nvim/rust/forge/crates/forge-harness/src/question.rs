@@ -2406,6 +2406,7 @@ pub(crate) fn input_content(
         | TurnKind::CheckRepair { .. }
         | TurnKind::ChildResults
         | TurnKind::AgentTask { .. }
+        | TurnKind::AgentMessage { .. }
         | TurnKind::SessionMessage { .. }
         | TurnKind::PermissionTimeout { .. }
         | TurnKind::TaskStep { .. }

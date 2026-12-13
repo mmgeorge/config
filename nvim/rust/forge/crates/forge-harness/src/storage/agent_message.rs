@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use crate::agent::{Agent, AgentMessage, MessageDelivery};
+use crate::agent::{Agent, AgentMessage, MessageOutcome};
 
 use super::SqliteStore;
 
@@ -16,10 +16,10 @@ impl SqliteStore {
         agent_id: &str,
         id: String,
         message: Arc<String>,
-        delivery: MessageDelivery,
+        task_id: Option<String>,
         created_at_ms: i64,
     ) -> Result<(AgentMessage, bool)> {
-        self.event_append_agent_message(session_id, agent_id, id, message, delivery, created_at_ms)
+        self.event_append_agent_message(session_id, agent_id, id, message, task_id, created_at_ms)
     }
 
     /// Start the original child exchange while its provider input is being admitted.
@@ -27,13 +27,14 @@ impl SqliteStore {
         self.event_start_managed_task(agent, task_id)
     }
 
-    /// Delete a pending managed input after native steering accepts it.
-    pub(crate) fn accept_managed_message(
+    /// Commit the result of a live attempt before reporting it to the sender.
+    pub(crate) fn settle_managed_message(
         &mut self,
         agent_id: &str,
         message: &AgentMessage,
+        outcome: MessageOutcome,
     ) -> Result<()> {
-        self.event_accept_managed_message(agent_id, message)
+        self.event_settle_managed_message(agent_id, message, outcome)
     }
 }
 
@@ -41,7 +42,7 @@ impl SqliteStore {
 mod tests {
     use super::*;
     use crate::{
-        agent::{AgentSource, AgentTask},
+        agent::{AgentSource, AgentTask, MessageDelivery},
         exchange::{Exchange, ExchangeState},
         session::SessionStore,
     };
@@ -94,7 +95,7 @@ mod tests {
                 &agent.id,
                 id.into(),
                 Arc::clone(&text),
-                MessageDelivery::Queued,
+                None,
                 created_at_ms,
             )?;
             assert!(inserted);
@@ -108,7 +109,7 @@ mod tests {
             &agent.id,
             "z".into(),
             Arc::clone(&text),
-            MessageDelivery::Steered,
+            Some(task.id.clone()),
             3,
         )?;
         assert!(!inserted);
@@ -122,7 +123,7 @@ mod tests {
                     &agent.id,
                     "z".into(),
                     Arc::new("another note".into()),
-                    MessageDelivery::Queued,
+                    None,
                     3,
                 )
                 .is_err()
@@ -137,7 +138,7 @@ mod tests {
         assert_eq!(restored.updated_at_ms, 1);
 
         store.start_managed_task(&agent, &task.id)?;
-        store.accept_managed_message(&agent.id, &replay)?;
+        store.settle_managed_message(&agent.id, &replay, MessageOutcome::Steered)?;
         drop(store);
         let mut store = SqliteStore::open(directory.path())?;
         let (retained, inserted) = store.append_agent_message(
@@ -145,11 +146,13 @@ mod tests {
             &agent.id,
             "z".into(),
             Arc::clone(&text),
-            MessageDelivery::Queued,
+            None,
             5,
         )?;
         assert!(!inserted);
         assert_eq!(retained.ordinal, replay.ordinal);
+        assert_eq!(retained.delivery, MessageDelivery::Queued);
+        assert_eq!(retained.outcome, MessageOutcome::Steered);
         assert_eq!(retained.created_at_ms, replay.created_at_ms);
         let restored = store
             .list_agent_run("session")?

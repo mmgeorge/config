@@ -244,7 +244,7 @@ fn managed_admission_replays_under_the_same_independent_session() -> Result<()> 
         &agent.id,
         "send".into(),
         text.clone(),
-        MessageDelivery::Queued,
+        None,
         2,
     )?;
     assert!(inserted);
@@ -266,7 +266,7 @@ fn managed_admission_replays_under_the_same_independent_session() -> Result<()> 
         &agent.id,
         "send".into(),
         text,
-        MessageDelivery::Queued,
+        None,
         3,
     )?;
     assert!(!inserted);
@@ -278,7 +278,7 @@ fn managed_admission_replays_under_the_same_independent_session() -> Result<()> 
         &agent.id,
         "next".into(),
         Arc::new("Next note".into()),
-        MessageDelivery::Queued,
+        Some(task.id.clone()),
         3,
     )?;
     agent.updated_at_ms = 4;
@@ -304,6 +304,7 @@ fn managed_admission_replays_under_the_same_independent_session() -> Result<()> 
     assert_eq!(first.delivery, MessageDelivery::Queued);
     assert!(first.task_id.is_none());
     assert_eq!(agents[0].inbox[1].id, "next");
+    assert_eq!(agents[0].inbox[1].task_id.as_deref(), Some(task.id.as_str()));
     Ok(())
 }
 
@@ -548,7 +549,7 @@ fn root_recovery_interrupts_managed_work_before_parent_finalization() -> Result<
         &agent.id,
         "note".into(),
         Arc::new("Pending note".into()),
-        MessageDelivery::Queued,
+        None,
         2,
     )?;
     store.start_managed_task(&agent, &task.id)?;

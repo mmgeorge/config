@@ -9,9 +9,9 @@ pub(super) const NAME: &str = "agent_followup";
 pub(super) fn definition() -> ControlToolDefinition {
     ControlToolDefinition {
         name: NAME,
-        description: "Admit another task into an existing child's retained conversation while its profile is enabled. \
-                Serializes busy-child follow-ups with at most 32 pending tasks. Retains the child's provider \
-                selection and history. Current session delegation and profile settings govern every new task.",
+        description: "Send another assignment to an existing child's retained conversation while its profile is enabled. \
+                Serializes busy-child follow-ups with at most 32 pending assignments. Retains the child's provider \
+                selection and history. Current session delegation and profile settings govern every new assignment.",
         input_schema: strict_object_input_schema(
             vec![("target", string_schema()), ("message", string_schema())],
             &["target", "message"],

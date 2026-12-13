@@ -370,7 +370,7 @@ pub(crate) struct AgentInterruption {
 #[serde(tag = "failure", content = "detail", rename_all = "snake_case")]
 pub(crate) enum AgentFailure {
     /// The selected child or its task changed before execution.
-    #[error("the selected child task changed before the command applied")]
+    #[error("the selected child assignment changed before the command applied")]
     StaleTarget,
     /// Child input must contain nonempty text.
     #[error("child input must not be empty")]

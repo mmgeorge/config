@@ -27,7 +27,9 @@ impl HarnessBroker {
         if stopped_native {
             let collects_turn = matches!(&observation, OwnerObservation::Event(HarnessEvent::Native { event, .. })
                     if matches!(event.as_ref(), ProviderEvent::Turn { event: forge_provider_api::TurnEvent::Completed(_), .. }));
-            if !collects_turn {
+            let resolves_identity = matches!(&observation, OwnerObservation::Event(HarnessEvent::Native { event, .. })
+                if matches!(event.as_ref(), ProviderEvent::Thread { event: forge_provider_api::ThreadEvent::IdentityResolved(_), .. }));
+            if !collects_turn && !resolves_identity {
                 return Ok(AppliedProviderEvent::None);
             }
         }
@@ -120,36 +122,55 @@ impl HarnessBroker {
                 }
                 ProviderEvent::Provider { .. } | ProviderEvent::Agent { .. } => {}
             }
-            if let ProviderEvent::Thread {
-                event: forge_provider_api::ThreadEvent::IdentityResolved(identity),
+        }
+        // A binding can open before a turn exists. Its history belongs to the child even
+        // when the assignment fails or the provider has already collected the turn.
+        let identity = match &observation {
+            HarnessEvent::Host {
+                event: HostEvent::CapabilitiesNegotiated { binding_id, history: Some(id), .. },
                 ..
-            } = event.as_ref()
-            {
-                let task = self
-                    .agent_coordinator
-                    .task(task_id)
-                    .context("child identity has no admitted task")?;
-                anyhow::ensure!(
-                    task.agent_id == owner.agent_id().as_str(),
-                    "child identity crosses original task"
-                );
-                if task.completed_at_ms.is_none() {
-                    anyhow::ensure!(
-                        self.child_exchange_runtime_by_agent
-                            .get(&task.agent_id)
-                            .is_some_and(|runtime| runtime.exchange.id == task.id),
-                        "child identity has no resident assignment"
-                    );
-                    let mut agent = self.agent_coordinator.resolve(owner.agent_id().as_str())?;
-                    agent.provider_thread_id = Some(identity.to_string());
-                    self.store
-                        .save_owned_agent_identity(&agent, &self.client_id)?;
-                    self.agent_registry.insert(agent.clone());
-                    self.agent_coordinator.retain(agent, task)?;
-                    return self.prepare_agent_state();
-                }
+            } => Some((binding_id, forge_provider_api::EventSequence::default(), id)),
+            HarnessEvent::Native { source, event, .. } => match event.as_ref() {
+                ProviderEvent::Thread {
+                    event: forge_provider_api::ThreadEvent::IdentityResolved(id), ..
+                } => Some((&source.binding_id, source.sequence, id)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((binding, sequence, identity)) = identity {
+            let task = self.agent_coordinator.task(task_id)
+                .context("child identity has no admitted task")?;
+            anyhow::ensure!(
+                task.agent_id == owner.agent_id().as_str()
+                    && scope.invocation().is_none_or(|turn| turn.exchange_id.as_str() == task_id),
+                "child identity crosses original task"
+            );
+            if task.completed_at_ms.is_some() {
                 return Ok(AppliedProviderEvent::None);
             }
+            let runtime = self.child_exchange_runtime_by_agent.get_mut(&task.agent_id)
+                .filter(|runtime| runtime.exchange.id == task.id)
+                .context("child identity has no resident assignment")?;
+            if let Some((original, latest)) = &runtime.identity_source
+                && (original != binding || *latest >= sequence)
+            {
+                return Ok(AppliedProviderEvent::None);
+            }
+            if let Some(provider) = self.child_provider_by_agent.get(&task.agent_id) {
+                // Each assignment owns a separate bridge. Its ordered queue can outlive
+                // shutdown, so validate provenance even for an already retired binding.
+                provider.binding_source_status(binding, &execution_owner, None)?;
+            }
+            let mut agent = self.agent_coordinator.resolve(&task.agent_id)?;
+            if agent.provider_thread_id.as_deref() != Some(identity.as_str()) {
+                agent.provider_thread_id = Some(identity.to_string());
+                self.store.save_owned_agent_identity(&agent, &self.client_id)?;
+                self.agent_registry.insert(agent.clone());
+                self.agent_coordinator.retain(agent, task)?;
+            }
+            runtime.identity_source = Some((binding.clone(), sequence));
+            return Ok(AppliedProviderEvent::None);
         }
         if scope.invocation().is_none() {
             return Ok(match &observation {

@@ -65,7 +65,7 @@ impl AgentRuntime {
                 drop(self.lsp_lease.take());
                 let output = if *self.cancellation.borrow() {
                     Err(anyhow::Error::new(crate::broker::TurnCancelled)
-                        .context("child task cancelled before repository admission"))
+                        .context("child assignment cancelled before repository admission"))
                 } else {
                     Err(error.context("child repository admission failed"))
                 };
@@ -164,7 +164,7 @@ impl AgentRuntime {
             let prompt = crate::provider::retry::execute_cancellable(engine.as_ref(), request.clone(), event_sink.clone(), &self.trace, &self.submission_store, retry_admission.clone());
             tokio::pin!(prompt);
             loop {
-                if cancelled {break Err(anyhow::anyhow!("child task interrupted before dispatch"));}
+                if cancelled {break Err(anyhow::anyhow!("child assignment interrupted before dispatch"));}
                 tokio::select! {
                     biased;
                     expired = watchdog.expired() => {
@@ -229,7 +229,7 @@ impl AgentRuntime {
                         }
                     }
                     output = &mut prompt, if !cancelled => break output,
-                    else => break Err(anyhow::anyhow!("child task interrupted before dispatch")),
+                    else => break Err(anyhow::anyhow!("child assignment interrupted before dispatch")),
                 }
             }
           }.await;

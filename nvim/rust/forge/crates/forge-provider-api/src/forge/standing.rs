@@ -23,6 +23,9 @@ pub struct Permissions {
     pub write: WriteAccess,
     /// Toolsets that can change during a conversation, in display order.
     pub toolsets: Vec<Toolset>,
+    /// Enabled choices and default for this turn's agent_spawn tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_profiles: Option<String>,
 }
 
 /// Readable directories. `"."` always names the workspace.
@@ -108,6 +111,9 @@ impl Permissions {
                     .join(", ")
             ));
         }
+        if let Some(profiles) = &self.agent_profiles {
+            lines.push(format!("Available agent profiles for agent_spawn\n{profiles}"));
+        }
         writer.element("permissions", &[], &lines.join("\n"));
     }
 }
@@ -144,7 +150,7 @@ impl Aside {
 pub struct ChildAgent {
     /// The agent's own path, such as `/root/explore-1`.
     pub path: String,
-    /// Path of the agent that assigns its tasks and receives its answers.
+    /// Path of the agent that sends its assignments and receives its answers.
     pub parent: String,
     /// Instructions from the agent's profile; empty when the profile has none.
     pub profile_instructions: String,
@@ -154,9 +160,9 @@ pub struct ChildAgent {
 }
 
 /// Role of a child agent, written after the section names its path and parent.
-const CHILD_AGENT_RULE: &str = "You are a child agent. Your parent assigns each task in an <agent_message type=\"new_task\"> and may send more information about it in an <agent_message type=\"message\">. Harness delivers your final response to each task to your parent as your answer, so make that response a complete report of what you did and found.";
+const CHILD_AGENT_RULE: &str = "You are a child agent. Your parent sends each assignment in an <agent_message type=\"assignment\"> and may send more information about it in an <agent_message type=\"message\">. Harness delivers your final response to each assignment to your parent as your answer, so make that response a complete report of what you did and found.";
 
-const FORKED_CHILD_AGENT_RULE: &str = "Harness forked this conversation from your parent through its last finished exchange. Use the inherited conversation as background for your assignment. The parent's current turn is outside the fork. Your assignment starts with the new_task message, and your current permissions and profile instructions govern your work.";
+const FORKED_CHILD_AGENT_RULE: &str = "Harness forked this conversation from your parent through its last finished exchange. Use the inherited conversation as background. The parent's current turn is outside the fork. Your current permissions and profile instructions govern your work.";
 
 impl ChildAgent {
     pub(crate) fn write(&self, writer: &mut Writer) {

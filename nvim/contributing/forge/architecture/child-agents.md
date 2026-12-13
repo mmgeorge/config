@@ -4,7 +4,7 @@ Delegated work must not outlive its parent's authority or replay after a crash, 
 
 ## Child ownership
 
-`AgentCoordinator` owns child conversations per root session, including unique `/root/<name>` paths, durable `AgentTask` records, inboxes, follow-up queues, and cancellation. A child admission can reserve an execution slot immediately when capacity permits. The writer allocates the child exchange ID and commits the agent, its assigning exchange link, and the operational assignment in one transaction. The coordinator publishes the allocated exchange only after the transaction commits. Each child runs one task at a time in the shared workspace and starts with fresh provider history by default.
+`AgentCoordinator` owns child conversations per root session, including unique `/root/<name>` paths, durable `AgentTask` records, inboxes, follow-up queues, and cancellation. A child admission can reserve an execution slot immediately when capacity permits. The writer allocates the child exchange ID and commits the agent, its assigning exchange link, and the operational assignment in one transaction. The coordinator publishes the allocated exchange only after the transaction commits. Each child runs one assignment at a time in the shared workspace and starts with fresh provider history by default.
 
 With `agent_spawn` and `fork: true`, the broker selects the same finished-exchange boundary that an in-progress conversation fork uses. The provider copies that immutable checkpoint while the parent continues its turn. A different profile provider, a missing checkpoint, or a failed native fork rejects the tool call before child admission. The transaction saves the new provider thread ID with the agent selection, so the first assignment and later follow-ups open the same thread. The child starts with its own profile and permissions. Its standing `<agent>` section explains the inherited history and points to the new assignment.
 
@@ -34,6 +34,12 @@ The portable `subagent_limit` setting caps managed execution slots per root sess
 Provider tool callbacks reach the coordinator through a 64-entry channel instead of the broker lock, and tool authority ends with the root turn. Children never receive delegation or root planning tools.
 
 That channel also carries every child observation and completion, in order. A user's interrupt therefore takes effect before it is queued anywhere: `AgentCommand::capture` (`exchange/agent_command.rs`), which captures the editor's command at the request boundary, calls `AgentCoordinator::signal_user_interrupt` to set the child's cancellation and record the user as its interrupter when the captured target still names the child's latest task (`signal_user_interrupt_all` for `Ctrl-A`). The command then waits in the parent's command FIFO, behind any earlier child command, and in the channel; when it runs, the broker cancels the child's queued tasks and records the interrupt. Signalling only when the request joined the channel was not enough: an informational message ahead of it in the FIFO waited 33 seconds for the broker to reach it in the channel, and the interrupt waited behind that message while the child kept working. A model's interrupt is not signalled early, because only the broker authenticates it. Once the broker commits a user Stop, it preserves the child's committed transcript and discards further native content. With indexed history it still commits the collected terminal for the original invocation so the assignment can settle. The child's completion publishes the settled state.
+
+Each managed assignment opens a separate provider bridge. The child adapter
+saves the native conversation ID from the opening binding under the child's
+lease, even when no turn starts. Later identity events advance the same
+binding's sequence. Assignment cancellation and completion cannot overwrite
+that evidence. A follow-up resumes the saved child conversation.
 
 The child adapter in `broker/ingest/child.rs` resolves the task and lends its
 exchange to the same ingestion code that handles foreground turns. It returns
@@ -79,11 +85,25 @@ compaction. The child's final response returns to the parent as a
 `final_answer` element. The presentation suppresses a provider echo of that
 input because it opens with a `<forge>` block.
 
+An assignment starts a child run. It is separate from a Harness workflow such
+as `/goal`. The broker records messages against the latest unfinished assignment,
+or without an assignment while the child is idle. A live send cannot pass an
+earlier pending message or a queued follow-up. When an assignment starts, its
+`assignment` element follows older messages and precedes messages sent after
+its admission. Messages for a later assignment stay queued. The attributes
+`assignment_id` and `sent_at_ms` identify the exchange and admission time.
+Admission order decides placement even when timestamps tie.
+
 `agent_send` commits the recipient's typed pending message and the original
-operation receipt together. An exact retry returns that receipt. A running
-child can take the message through its live provider turn. On explicit steering
-acceptance the broker deletes the addressed message. At the start of a new task,
-dispatch includes queued messages in recipient order and records their exact
+operation receipt together. The receipt keeps `delivery: queued` and the
+original assignment in `task_id`. Its `outcome` field reports the live
+attempt as `steered`, `pending`, or `unconfirmed`. An exact retry returns the same
+identity without dispatching again. A running child can take the message
+through its live provider turn. On explicit steering acceptance the broker
+saves the outcome and deletes the addressed message in one transaction.
+Lost acknowledgement or a failed write leaves acceptance unconfirmed.
+At the start of an assignment, dispatch includes queued messages in
+recipient order and records their exact
 IDs in the invocation scope. A native start or confirmed completion deletes
 those IDs in the evidence transaction. If the provider never confirms the
 input, the original rows keep their sender, text, and queue position.
@@ -167,6 +187,11 @@ When a root turn ends before its children finish, the exchange releases the exec
 
 ## Profiles
 
+When `agent_spawn` is available, the permissions section includes the enabled
+profile names, descriptions and default from that invocation's resolved schema.
+A catalog change updates the section even on a thread with fixed registration.
+Spawn still validates the selected profile against current settings.
+
 `AgentProfileStore` discovers Markdown definitions in `subagents/` under the same global and workspace Rulesync roots as skills and MCP. Frontmatter supplies each name, description, provider targets, and provider defaults. The Markdown body supplies the child instructions. Forge lists both sources when a name appears in both scopes, and spawning by name prefers the enabled workspace definition. Without an explicit name, Forge prefers `explore` when enabled, then the first enabled Markdown profile in alphabetical order.
 
 Built-ins reserve their names in the Rust catalog. Callers select them by name, and the profile store overlays enablement, provider, and model settings using a stable built-in ID. The general-purpose `worker` inherits the parent's write scope and saves its fixed instructions with the child's selection.
@@ -183,7 +208,7 @@ Model overrides exist only for a specific provider. `agent.profile.save` rejects
 
 Each child persists its resolved selection, so editing a definition or override does not change an existing child. Follow-up admission still requires an enabled definition with the child's saved profile name. Removed profiles, including names retired with `subagents.json`, remain visible in history but cannot accept follow-ups. A running child never follows the root's settings. `AgentProviderFactory::resolve` captures the root's access policy (read scope, directory grants, sandboxing, and the resolved write scope) and approval mode in the child's selection at spawn, and `AgentProviderFactory::request` builds every dispatch from that snapshot alone. `AgentRuntime::run` does not intersect the child's write scope with the root's at dispatch, and the permission coordinator keys a child's directory policy and write-scope limit by the child's own session, so a root's `apply_write_scope` and `desired.access` never reach it. Narrowing the root, switching its approval mode, or turning its toolsets off leaves existing children unchanged, and a child spawned afterwards captures the root's settings at that moment. Children never receive the session-history tools.
 
-The shared child prompt editor binds its model choices to the selected profile or child. Manual spawn resolves them when it creates the child's selection. A follow-up can carry its own resolved model in the existing assignment-opening record, so a queued assignment uses the settings selected for it. An informational message stays in the child's inbox until its next task. Child requests retain selected file paths as references in the text they deliver.
+The shared child prompt editor binds its model choices to the selected profile or child. Manual spawn resolves them when it creates the child's selection. A follow-up can carry its own resolved model in the existing assignment-opening record, so a queued assignment uses the settings selected for it. An informational message can reach the active assignment through native steering. Sending to an idle child leaves it idle. Child requests retain selected file paths as references in the text they deliver.
 
 The `subagent` row stores the spawn-time profile, model controls, instructions, and access ceiling. The child session supplies its provider and fixed task name for the `/root/<name>` address. Reopening joins these rows across the root's child tree to restore captured profiles. The child's selection also holds the access policy and approval mode captured at spawn, and the current root does not change them. Follow-up controls belong to the child exchange that received them. The child's immediate spawning parent stays fixed across follow-ups, while each child exchange records the exchange that assigned that work.
 

@@ -7,7 +7,7 @@ use forge_provider_api::forge::{AgentMessage as ProviderMessage, ROOT_AGENT_PATH
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    agent::{Agent, AgentMessage, MessageDelivery},
+    agent::{Agent, AgentMessage, MessageDelivery, MessageOutcome},
     exchange::ExchangeState,
     storage::{SqliteStore, pending_messages},
 };
@@ -22,13 +22,9 @@ impl SqliteStore {
         child: &str,
         id: String,
         text: Arc<String>,
-        delivery: MessageDelivery,
+        task_id: Option<String>,
         now_ms: i64,
     ) -> Result<(AgentMessage, bool)> {
-        ensure!(
-            delivery != MessageDelivery::Attached,
-            "managed input must await or confirm steering"
-        );
         let writer = self.connection.writer(&self.data_root)?.clone();
         writer.exclusive(|_| -> Result<(AgentMessage, bool)> {
             let transaction = self
@@ -48,6 +44,8 @@ impl SqliteStore {
             let provider_message = ProviderMessage {
                 from: ROOT_AGENT_PATH.to_owned(),
                 text: Arc::clone(&text),
+                task_id: task_id.clone(),
+                sent_at_ms: Some(now_ms),
             };
 
             // Allocate the receipt and queue the exact provider message before publishing either.
@@ -65,29 +63,28 @@ impl SqliteStore {
                 id,
                 ordinal,
                 message: text,
-                delivery,
-                task_id: None,
+                delivery: MessageDelivery::Queued,
+                outcome: if task_id.is_some() {
+                    MessageOutcome::Unconfirmed
+                } else {
+                    MessageOutcome::Pending
+                },
+                task_id,
+                attached_task_id: None,
                 created_at_ms: now_ms,
             };
             transaction.execute(
-            "UPDATE command_receipt SET result_json = ?3 WHERE session_id = ?1 AND command_id = ?2",
-            params![child, command_id, serde_json::to_string(&record)?],
-        )?;
-            let pending = if delivery == MessageDelivery::Queued {
-                let pending = pending_messages::PendingMessage::prepare_managed_message(
-                    AgentMessage::pending_id(child, &record.id),
-                    child.to_owned(),
-                    &provider_message,
-                )?;
-                pending_messages::enqueue(&transaction, &pending)?;
-                Some(pending)
-            } else {
-                None
-            };
+                "UPDATE command_receipt SET result_json = ?3 WHERE session_id = ?1 AND command_id = ?2",
+                params![child, command_id, serde_json::to_string(&record)?],
+            )?;
+            let pending = pending_messages::PendingMessage::prepare_managed_message(
+                AgentMessage::pending_id(child, &record.id),
+                child.to_owned(),
+                &provider_message,
+            )?;
+            pending_messages::enqueue(&transaction, &pending)?;
             transaction.commit()?;
-            if let Some(pending) = pending {
-                writer.publish_pending(pending);
-            }
+            writer.publish_pending(pending);
             Ok((record, true))
         })?
     }
@@ -119,11 +116,12 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Stop owing the original managed input after native steering accepts it.
-    pub(in crate::storage) fn event_accept_managed_message(
+    /// Save live evidence alongside admission and retire only an acknowledged input.
+    pub(in crate::storage) fn event_settle_managed_message(
         &mut self,
         child: &str,
         message: &AgentMessage,
+        outcome: MessageOutcome,
     ) -> Result<()> {
         let writer = self.connection.writer(&self.data_root)?.clone();
         writer.exclusive(|_| -> Result<()> {
@@ -131,9 +129,19 @@ impl SqliteStore {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             let id = AgentMessage::pending_id(child, &message.id);
-            pending_messages::remove(&transaction, child, &id)?;
+            let changed = transaction.execute(
+                "UPDATE command_receipt SET result_json = json_set(result_json, '$.outcome', json(?3))
+                 WHERE session_id = ?1 AND command_id = ?2 AND state = 'committed'",
+                params![child, command_id(&message.id), serde_json::to_string(&outcome)?],
+            )?;
+            ensure!(changed == 1, "managed message lost its admission receipt");
+            if outcome == MessageOutcome::Steered {
+                pending_messages::remove(&transaction, child, &id)?;
+            }
             transaction.commit()?;
-            writer.publish_pending_removed(child, &id);
+            if outcome == MessageOutcome::Steered {
+                writer.publish_pending_removed(child, &id);
+            }
             Ok(())
         })?
     }

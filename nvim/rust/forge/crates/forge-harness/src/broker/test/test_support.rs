@@ -489,6 +489,7 @@ impl HarnessBroker {
             .store
             .acquire_session_lease(agent_id, &self.client_id)?;
         let mut input = forge_provider_api::forge::AgentTask {
+            sent_at_ms: Some(task.created_at_ms),
             builtin_prompt: None,
             task_id: task.id.clone(),
             from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
@@ -503,9 +504,9 @@ impl HarnessBroker {
         {
             input
                 .messages
-                .push(super::super::parent_message(Arc::clone(&message.message)));
+                .push(message.provider_message());
             message.delivery = crate::agent::MessageDelivery::Attached;
-            message.task_id = Some(task.id.clone());
+            message.attached_task_id = Some(task.id.clone());
             attached.push(crate::agent::AgentMessage::pending_id(
                 &agent.id,
                 &message.id,
@@ -548,6 +549,7 @@ impl HarnessBroker {
         self.child_exchange_runtime_by_agent.insert(
             agent.id.clone(),
             super::super::ChildExchangeRuntime {
+                identity_source: None,
                 exchange,
                 pending: crate::storage::writer::HistoryWriter::for_root(&self.data_root)?
                     .attach_pending(&agent.id, Arc::new(tokio::sync::Notify::new()))?,

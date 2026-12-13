@@ -34,6 +34,9 @@ local function open_picker(state)
     host = {},
     state_provider = function() return state end,
     on_select = function() end,
+    on_draft = function(action, run_id, draft, target, on_result)
+      recorder.action_list[#recorder.action_list + 1] = { action = action, run_id = run_id, on_result = on_result }
+    end,
     on_action = function(action, run_id, message, on_result)
       recorder.action_list[#recorder.action_list + 1] = { action = action, run_id = run_id, on_result = on_result }
     end,
@@ -93,8 +96,8 @@ T["interrupt_failure_is_shown_in_the_row"] = function()
   local state = picker_state("running")
   local recorder = open_picker(state)
   press_interrupt(recorder)
-  recorder.action_list[1].on_result("the child's task changed before the interrupt applied")
-  eq(child_detail(recorder):match("^Interrupt failed: the child's task changed") ~= nil, true)
+  recorder.action_list[1].on_result("the child's assignment changed before the interrupt applied")
+  eq(child_detail(recorder):match("^Interrupt failed: the child's assignment changed") ~= nil, true)
 end
 
 --- Replace the loop clock the picker reads for its notice period with a value the case sets.
@@ -168,6 +171,25 @@ T["interrupt_of_a_finished_child_is_refused_in_the_row"] = function()
   press_interrupt(recorder)
   eq(#recorder.action_list, 0)
   eq(child_detail(recorder):match("^Interrupt failed: code%-explorer%-11 is not running") ~= nil, true)
+end
+
+T["message_shows_provider_acceptance_until_the_next_assignment"] = function()
+  local state = picker_state("running")
+  state.session = { id = "parent", workspace = "." }
+  state.agent.summary.explorer.latest_exchange_id = "first"
+  local recorder = open_picker(state)
+  for _, action in ipairs(recorder.spec.action_list) do
+    if action.id == "message" then
+      action.callback({ option = recorder.spec.page_list[1].option_list[2] })
+      break
+    end
+  end
+  recorder.spec.on_confirm({ text = "Read the notes", draft = { text = "Read the notes" } })
+  recorder.action_list[1].on_result(nil, "steered")
+  eq(child_detail(recorder):find("Message accepted by provider", 1, true) ~= nil, true)
+  state.agent.summary.explorer.latest_exchange_id = "second"
+  require("forge.views.harness.agent_picker").refresh()
+  eq(child_detail(recorder):find("Message accepted by provider", 1, true), nil)
 end
 
 return T

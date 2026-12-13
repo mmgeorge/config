@@ -319,26 +319,31 @@ async fn interrupted_child_retains_conversation_and_all_children_guard_workspace
     let address = child_address(&broker, &owner, &admission.task.id);
     broker.prepare_child_fixture(&owner, &address.scope).await?;
     let thread_id = address.thread_id;
-    let identity = crate::provider::test_support::native_event(
-        forge_provider_api::EventScope::Binding {
-            thread_id: thread_id.clone(),
-        },
-        ProviderEvent::Thread {
-            thread_id,
-            event: forge_provider_api::ThreadEvent::IdentityResolved(
-                "durable-child-conversation".to_owned().try_into()?,
-            ),
-        },
-    );
-    broker
-        .observe_managed_agent(
-            owner.clone(),
-            &admission.task.id,
-            None,
-            crate::provider::session_execution::OwnerObservation::Event(identity),
-            &mut event,
+    let identity = |id: &str| {
+        crate::provider::test_support::native_event(
+            forge_provider_api::EventScope::Binding {
+                thread_id: thread_id.clone(),
+            },
+            ProviderEvent::Thread {
+                thread_id: thread_id.clone(),
+                event: forge_provider_api::ThreadEvent::IdentityResolved(
+                    id.to_owned().try_into().unwrap(),
+                ),
+            },
         )
-        .await?;
+    };
+    let stale = identity("old-conversation");
+    for evidence in [identity("durable-child-conversation"), identity("durable-child-conversation"), stale] {
+        broker
+            .observe_managed_agent(
+                owner.clone(),
+                &admission.task.id,
+                None,
+                crate::provider::session_execution::OwnerObservation::Event(evidence),
+                &mut event,
+            )
+            .await?;
+    }
     broker
         .interrupt_managed_agent(
             &admission.agent.id,
@@ -365,6 +370,7 @@ async fn interrupted_child_retains_conversation_and_all_children_guard_workspace
         &broker.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?,
         &admitted_request_fixture(&broker, retained.clone())?,
         forge_provider_api::forge::AgentTask {
+            sent_at_ms: None,
             builtin_prompt: None,
             task_id: "follow-up".into(),
             from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
@@ -376,7 +382,7 @@ async fn interrupted_child_retains_conversation_and_all_children_guard_workspace
         request.provider_session_id.clone().map(String::from),
         retained.provider_thread_id
     );
-    // The parent's task reaches the child as a `new_task` message rather than user text, and the
+    // The parent's request reaches the child as an `assignment` message rather than user text, and the
     // child learns its own path and profile from the standing `<agent>` section.
     assert!(matches!(
         request.input.turn().kind(),
@@ -1089,7 +1095,7 @@ async fn child_results_reach_their_parent_exchange_once_on_continuation() -> Res
         for message in continuation {
             assert!(
                 message.contains("<agent_message type=\"final_answer\" from=\"/root/")
-                    && message.contains(" task=\"")
+                    && message.contains(" assignment_id=\"")
                     && message.contains(" status=\""),
                 "{message}"
             );
@@ -1258,9 +1264,361 @@ pub(super) fn admit_model_task(
     Ok(work)
 }
 
+/// Keep registration stable while the same conversation learns about profile changes.
+#[tokio::test]
+async fn managed_coordination_profile_catalog_reaches_the_model() -> Result<()> {
+    let repository = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    broker.agent_coordinator.set_enabled(true);
+    let profile = repository.path().join(".rulesync/subagents/atlas.md");
+    let definition = "---\nname: atlas\ndescription: Locate the atlas index\n---\nRead the index.\n";
+    std::fs::write(&profile, definition)?;
+    let openings = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let turns = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let native = Arc::new(ResultReceivingProvider::default()).fixture()
+        .with_session_open({
+            let openings = openings.clone();
+            move |request| {
+                openings.lock().unwrap().push(request.tools);
+                async { Ok(()) }
+            }
+        })
+        .with_pre_dispatch({
+            let turns = turns.clone();
+            move |request| {
+                turns.lock().unwrap().push(request.user_message_block());
+                async { Ok(()) }
+            }
+        });
+    broker.provider = super::workflow_fixture_bridge(&broker, native);
+    for step in 0..5 {
+        match step {
+            2 => std::fs::remove_file(&profile)?,
+            3 => std::fs::write(&profile, definition)?,
+            4 => broker.agent_coordinator.set_enabled(false),
+            _ => {}
+        }
+        let prompt = format!("EXPLICIT_NEXT_TURN {step}");
+        broker.run_interaction(
+            prompt.clone().into(),
+            PromptMode::Chat,
+            Some(ExchangeAdmission::chat(prompt)),
+        ).await?;
+    }
+    let openings = openings.lock().unwrap();
+    assert_eq!(openings.len(), 1);
+    let spawn = openings[0].iter().find(|tool| tool.name == "agent_spawn").context("spawn tool")?;
+    assert!(spawn.input_schema["properties"]["profile"].get("enum").is_none());
+    let turns = turns.lock().unwrap();
+    assert_eq!(turns.len(), 5);
+    assert!(turns[0].contains("atlas: Locate the atlas index"), "{}", turns[0]);
+    assert!(turns[0].contains("Default: atlas"));
+    assert!(!turns[1].contains("Locate the atlas index"));
+    assert!(!turns[2].contains("Locate the atlas index"));
+    assert!(turns[2].contains("Default: code-explorer"));
+    assert!(turns[3].contains("Locate the atlas index"));
+    assert!(!turns[4].contains("Locate the atlas index"));
+    Ok(())
+}
+
+/// Start a child through the host so the control addresses its own provider.
+async fn start_message_recipient(
+    broker: &mut HarnessBroker,
+) -> Result<(String, String, crate::provider::mock_response::MockResponseControl)> {
+    use crate::agent::{AgentOperation, AgentRequest, AgentSource};
+    let mut events = Vec::new();
+    let child = broker
+        .handle_agent_request(
+            AgentRequest {
+                selection: None,
+                operation_id: Uuid::new_v4().to_string(),
+                source: AgentSource::User,
+                operation: AgentOperation::Spawn(crate::agent::SpawnAgentRequest {
+                    profile: Some("worker".into()),
+                    text: "Inspect".into(),
+                    access: None,
+                    fork: false,
+                }),
+            },
+            None,
+            &mut events,
+        )
+        .await?;
+    let agent_id = child["agent"]["id"].as_str().context("child id")?.to_owned();
+    let task_id = child["task"]["id"].as_str().context("task id")?.to_owned();
+    let control = broker.child_provider_by_agent[&agent_id]
+        .mock_response_control()
+        .context("child mock controls missing")?;
+    Ok((agent_id, task_id, control))
+}
+
+/// Keep an unconfirmed instruction from a cancelled assignment out of a follow-up's guidance.
+#[tokio::test]
+async fn managed_coordination_rejected_message_keeps_its_assignment() -> Result<()> {
+    verify_deferred_messages(false).await
+}
+
+#[tokio::test]
+async fn managed_coordination_rejected_message_survives_reopen() -> Result<()> {
+    verify_deferred_messages(true).await
+}
+
+async fn verify_deferred_messages(reopen: bool) -> Result<()> {
+    use crate::agent::{AgentOperation, AgentRequest, AgentSource};
+    use crate::provider::mock_response::MockResponseCommand;
+    use crate::session::SessionStore;
+    use forge_provider_api::testing::{TestHoldId, TestPromptScript, TestPromptStep, TestPromptTerminal};
+
+    let repository = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    broker.agent_coordinator.set_enabled(true);
+    let (agent_id, task_id, control) = start_message_recipient(&mut broker).await?;
+    let barrier = TestHoldId::new("responding")?;
+    control.dispatch(&agent_id, MockResponseCommand::Script {
+        script: TestPromptScript {
+            acceptance: Default::default(),
+            steps: vec![TestPromptStep::Barrier { id: barrier }],
+            terminal: TestPromptTerminal::Completed,
+        },
+    }).await?;
+    control.dispatch(&agent_id, MockResponseCommand::Wait { id: "responding".into() }).await?;
+    let mut events = Vec::new();
+    while broker.drain_next_agent_command(None, &mut events).await {}
+    let send = |id: &str, text: &str| AgentRequest {
+        selection: None,
+        operation_id: id.into(),
+        source: AgentSource::User,
+        operation: AgentOperation::Message {
+            target: agent_id.clone(),
+            message: text.to_owned().into(),
+        },
+    };
+    let old = broker.handle_agent_request(send("pause", "Pause for checks"), None, &mut events).await?;
+    let opened = broker.store.load_session(&agent_id)?.context("missing child")?
+        .provider_session_id.context("missing opening identity")?;
+    broker.interrupt_managed_agent(&agent_id, AgentSource::Model, &mut events).await?;
+    settle_managed_children(&mut broker).await?;
+    let idle = broker.handle_agent_request(send("idle", "Read the notes"), None, &mut events).await?;
+    if reopen {
+        broker = reopen_parent(broker, data.path(), repository.path()).await?;
+        broker.agent_coordinator.set_enabled(true);
+        let replay = broker.handle_agent_request(send("pause", "Pause for checks"), None, &mut events).await?;
+        assert_eq!(replay, old);
+    }
+    broker.handle_agent_request(AgentRequest {
+        selection: None,
+        operation_id: "resume".into(),
+        source: AgentSource::User,
+        operation: AgentOperation::Followup {
+            target: agent_id.clone(),
+            message: "Checks passed. Resume editing".into(),
+        },
+    }, None, &mut events).await?;
+    let control = broker.child_provider_by_agent[&agent_id]
+        .mock_response_control()
+        .context("follow-up mock controls missing")?;
+    settle_managed_children(&mut broker).await?;
+    let resumed = broker.store.load_session(&agent_id)?.context("missing resumed child")?;
+    assert_eq!(resumed.provider_session_id.as_deref(), Some(opened.as_str()));
+    let inputs = control.submitted_inputs(&agent_id);
+    let input = &inputs.last().context("follow-up missing")?.turn;
+    let block = forge_provider_api::forge::input_block(input);
+    assert!(block.contains("Resume editing"), "{block}");
+    let pause = block.find("Pause for checks").context("pause missing")?;
+    let notes = block.find("Read the notes").context("idle message missing")?;
+    let resume = block.find("Resume editing").context("assignment missing")?;
+    assert!(pause < notes && notes < resume, "{block}");
+    assert!(block.contains(&format!("assignment_id=\"{task_id}\" sent_at_ms=\"100\">\nPause for checks")));
+    assert_eq!(block.matches("sent_at_ms=").count(), 3);
+    assert!(block.contains("Your inbox also contains messages received before this run."));
+    assert_eq!(old["outcome"], "pending");
+    assert_eq!(idle["outcome"], "pending");
+    assert_eq!(block.matches("Read the notes").count(), 1);
+    assert_eq!(old["task_id"], task_id);
+    assert!(idle["task_id"].is_null());
+    Ok(())
+}
+
+struct HeldRecipient {
+    agent_id: String,
+    task_id: String,
+    control: crate::provider::mock_response::MockResponseControl,
+    id: String,
+}
+
+impl HeldRecipient {
+    async fn release(self) -> Result<()> {
+        use crate::provider::mock_response::MockResponseCommand;
+        self.control.dispatch(&self.agent_id, MockResponseCommand::Release { id: self.id }).await?;
+        Ok(())
+    }
+}
+
+async fn hold_recipient(broker: &mut HarnessBroker) -> Result<HeldRecipient> {
+    use crate::provider::mock_response::MockResponseCommand;
+    let (agent_id, task_id, control) = start_message_recipient(broker).await?;
+    let hold = control
+        .dispatch(
+            &agent_id,
+            MockResponseCommand::Hold {
+                mode: None,
+                any_session: false,
+            },
+        )
+        .await?;
+    let id = hold["id"].as_str().context("missing hold")?.to_owned();
+    control
+        .dispatch(&agent_id, MockResponseCommand::Wait { id: id.clone() })
+        .await
+        .context("waiting for the child mock to receive the assignment")?;
+    let mut events = Vec::new();
+    while broker.drain_next_agent_command(None, &mut events).await {}
+    Ok(HeldRecipient { agent_id, task_id, control, id })
+}
+
+/// Send to the actual child bridge while the mock still accepts input.
+#[tokio::test]
+async fn managed_coordination_live_message_reaches_only_the_running_child() -> Result<()> {
+    use crate::agent::{AgentOperation, AgentRequest, AgentSource};
+    let repository = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    let mut events = Vec::new();
+    let child = hold_recipient(&mut broker).await?;
+    let sibling = hold_recipient(&mut broker).await?;
+    let agent_id = child.agent_id.clone();
+    let task_id = child.task_id.clone();
+    let sibling_id = sibling.task_id.clone();
+    let send = || AgentRequest {
+        selection: None,
+        operation_id: "live-message".into(),
+        source: AgentSource::User,
+        operation: AgentOperation::Message {
+            target: agent_id.clone(),
+            message: String::from("Read </agent_message> & report").into(),
+        },
+    };
+    let reply = broker.handle_agent_request(send(), None, &mut events).await;
+    let retry = broker.handle_agent_request(send(), None, &mut events).await;
+    let pending = broker.child_exchange_runtime_by_agent[&agent_id].pending.snapshot();
+    child.release().await?;
+    sibling.release().await?;
+    settle_managed_children(&mut broker).await?;
+    let other = broker.store.load_exchange(&sibling_id)?.context("sibling exchange")?;
+    assert!(!other.response().context("sibling response")?.1.text().contains("& report"));
+    let reply = reply?;
+    assert!(pending.is_empty(), "accepted input stayed pending: {reply}");
+    assert_eq!(reply["delivery"], "queued");
+    assert_eq!(reply["outcome"], "steered");
+    assert_eq!(reply["task_id"], task_id);
+    assert_eq!(retry?, reply);
+    let exchange = broker.store.load_exchange(&task_id)?.context("child exchange")?;
+    let response = exchange.response().context("child response")?.1.text();
+    assert_eq!(response.matches("Read &lt;/agent_message> & report").count(), 1, "{response}");
+    Ok(())
+}
+
+/// A message after a queued assignment must wait for that assignment, even at equal timestamps.
+#[tokio::test]
+async fn managed_coordination_messages_follow_their_queued_assignments() -> Result<()> {
+    use crate::agent::{AgentOperation, AgentRequest, AgentSource};
+
+    let repository = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    let child = hold_recipient(&mut broker).await?;
+    let target = &child.agent_id;
+    let mut events = Vec::new();
+    for name in ["first", "second"] {
+        let assignment = broker.handle_agent_request(AgentRequest {
+            selection: None,
+            operation_id: format!("assign-{name}"),
+            source: AgentSource::User,
+            operation: AgentOperation::Followup {
+                target: target.clone(),
+                message: format!("Inspect {name}"),
+            },
+        }, None, &mut events).await?;
+        let reply = broker.handle_agent_request(AgentRequest {
+            selection: None,
+            operation_id: format!("note-{name}"),
+            source: AgentSource::User,
+            operation: AgentOperation::Message {
+                target: target.clone(),
+                message: Arc::new(format!("Note for {name}")),
+            },
+        }, None, &mut events).await?;
+        assert_eq!(reply["task_id"], assignment["task"]["id"]);
+        assert_eq!(reply["outcome"], "pending");
+    }
+    let control = broker.child_provider_by_agent[target]
+        .mock_response_control().context("mock controls missing")?;
+    let target = target.clone();
+    child.release().await?;
+    settle_managed_children(&mut broker).await?;
+    let inputs = control.submitted_inputs(&target);
+    assert_eq!(inputs.len(), 3);
+    for (input, name) in inputs[1..].iter().zip(["first", "second"]) {
+        let block = forge_provider_api::forge::input_block(&input.turn);
+        let assignment = block.find(&format!("Inspect {name}")).context("missing assignment")?;
+        let note = block.find(&format!("Note for {name}")).context("missing note")?;
+        assert!(assignment < note, "{block}");
+        assert_eq!(block.matches("Note for").count(), 1, "{block}");
+    }
+    Ok(())
+}
+
+/// Losing the write after native acceptance must preserve the uncertain receipt and pending ID.
+#[tokio::test]
+async fn managed_coordination_failed_acceptance_write_remains_unconfirmed() -> Result<()> {
+    use crate::agent::{AgentOperation, AgentRequest, AgentSource};
+    use crate::storage::test::execute_fixture_sql;
+
+    let repository = repository();
+    let data = tempfile::tempdir()?;
+    let mut broker = planning_question_broker(repository.path(), data.path(), false);
+    let child = hold_recipient(&mut broker).await?;
+    let target = child.agent_id.clone();
+    let send = || AgentRequest {
+        selection: None,
+        operation_id: "lost-receipt".into(),
+        source: AgentSource::User,
+        operation: AgentOperation::Message {
+            target: target.clone(),
+            message: Arc::new("Read the change".into()),
+        },
+    };
+    execute_fixture_sql(&broker.store,
+        "CREATE TEMP TRIGGER reject_message_delete BEFORE DELETE ON pending_messages
+         BEGIN SELECT RAISE(ABORT,'receipt unavailable'); END;"
+    )?;
+    let mut events = Vec::new();
+    let result = broker.handle_agent_request(send(), None, &mut events).await;
+    execute_fixture_sql(&broker.store, "DROP TRIGGER reject_message_delete")?;
+    child.release().await?;
+    settle_managed_children(&mut broker).await?;
+    assert!(format!("{:#}", result.unwrap_err()).contains("receipt unavailable"));
+    let mut broker = reopen_parent(broker, data.path(), repository.path()).await?;
+    let replay = broker.handle_agent_request(send(), None, &mut events).await?;
+    assert_eq!(replay["outcome"], "unconfirmed");
+    assert_eq!(broker.agent_coordinator.resolve(&target)?.inbox.len(), 1);
+    Ok(())
+}
+
 /// Keep a rejected live steering message in the original child session's inbox.
 #[tokio::test]
 async fn foreground_message_settles_against_child_inbox() -> Result<()> {
+    verify_foreground_send(false).await
+}
+
+#[tokio::test]
+async fn managed_coordination_foreground_message_reaches_active_provider() -> Result<()> {
+    verify_foreground_send(true).await
+}
+
+async fn verify_foreground_send(active: bool) -> Result<()> {
     use super::super::{ForegroundAction, ForegroundSignal, OwnedAgentRequest};
     use crate::agent::{AgentOperation, AgentSource, SpawnAgentRequest};
 
@@ -1269,6 +1627,7 @@ async fn foreground_message_settles_against_child_inbox() -> Result<()> {
     let mut broker = planning_question_broker(repository.path(), data.path(), false);
     broker.checkpoint = None;
     broker.agent_coordinator.set_enabled(true);
+    let held = if active { Some(hold_recipient(&mut broker).await?) } else { None };
     let mut staged = broker.stage_foreground_interaction(
         "Inspect the sources",
         PromptMode::Chat,
@@ -1276,23 +1635,26 @@ async fn foreground_message_settles_against_child_inbox() -> Result<()> {
         ProviderInput::from_user_text("Inspect the sources"),
     )?;
     broker.begin_exchange_runtime(&mut staged.exchange, broker.clock.now_ms())?;
-    let child = admit_model_task(
-        &mut broker,
-        &mut staged.exchange,
-        AgentOperation::Spawn(SpawnAgentRequest {
-            fork: false,
-            profile: Some("worker".into()),
-            access: None,
-            text: "Inspect the entry point".into(),
-        }),
-    )?;
     let registry = broker.execution_registry();
     let engine = registry
         .owner(crate::provider::ThreadOwner::root(&broker.session.id))
         .await?;
-    broker
-        .child_execution_by_agent
-        .insert(child.agent.id.clone(), registry);
+    let agent = if let Some(child) = &held {
+        broker.agent_coordinator.resolve(&child.agent_id)?
+    } else {
+        let child = admit_model_task(
+            &mut broker,
+            &mut staged.exchange,
+            AgentOperation::Spawn(SpawnAgentRequest {
+                fork: false,
+                profile: Some("worker".into()),
+                access: None,
+                text: "Inspect the entry point".into(),
+            }),
+        )?;
+        broker.child_execution_by_agent.insert(child.agent.id.clone(), registry);
+        child.agent
+    };
     let parent_id = staged.exchange.id.clone();
     let mut transaction = broker.construct_foreground_transaction(&mut Some(staged), engine)?;
     let (response, reply) = tokio::sync::oneshot::channel();
@@ -1304,7 +1666,7 @@ async fn foreground_message_settles_against_child_inbox() -> Result<()> {
                 operation_id: "foreground-message".into(),
                 source: AgentSource::User,
                 operation: AgentOperation::Message {
-                    target: child.agent.task_path.clone(),
+                    target: agent.task_path.clone(),
                     message: String::from("Check the entry point first").into(),
                 },
             },
@@ -1327,7 +1689,7 @@ async fn foreground_message_settles_against_child_inbox() -> Result<()> {
     else {
         anyhow::bail!("expected the steering completion");
     };
-    assert!(result.is_err(), "fixture has no active child provider turn");
+    assert_eq!(result.is_ok(), active, "{result:?}");
     broker.commit_foreground_agent_message(
         &mut transaction,
         request,
@@ -1335,8 +1697,16 @@ async fn foreground_message_settles_against_child_inbox() -> Result<()> {
         receipt,
         result,
     )?;
-    assert_eq!(reply.await??["delivery"], "queued");
-    let child = broker.agent_coordinator.resolve(&child.agent.id)?;
+    let reply = reply.await??;
+    assert_eq!(reply["delivery"], "queued");
+    if let Some(held) = held {
+        held.release().await?;
+        settle_managed_children(&mut broker).await?;
+        assert_eq!(reply["outcome"], "steered");
+    } else {
+        assert_eq!(reply["outcome"], "pending");
+    }
+    let child = broker.agent_coordinator.resolve(&agent.id)?;
     assert_eq!(
         child.inbox[0].message.as_str(),
         "Check the entry point first"
@@ -1524,17 +1894,26 @@ async fn resumed_parent_can_reuse_a_stopped_child() -> Result<()> {
     );
 
     run_resumed_child_assignment(&mut broker, &first, &queued, 1).await?;
+    let mut reopened = reopen_parent(broker, data.path(), repository.path()).await?;
+    run_resumed_child_assignment(&mut reopened, &first, &queued, 2).await
+}
+
+async fn reopen_parent(
+    broker: HarnessBroker,
+    data: &std::path::Path,
+    repository: &std::path::Path,
+) -> Result<HarnessBroker> {
     let session = broker.session.id.clone();
     broker.provider.shutdown().await?;
     drop(broker);
 
-    let mut reopened = HarnessBroker::initialize(InitializeRequest {
+    HarnessBroker::initialize(InitializeRequest {
         background: false,
         provider_launch_by_provider: Default::default(),
         config_dir: None,
-        data_root: data.path().to_string_lossy().into_owned(),
+        data_root: data.to_string_lossy().into_owned(),
         permission_file: None,
-        workspace: repository.path().to_string_lossy().into_owned(),
+        workspace: repository.to_string_lossy().into_owned(),
         client_id: "stopped-child-reopen".into(),
         provider: ProviderLaunch {
             kind: forge_providers::registry::nonselectable_id()
@@ -1546,8 +1925,7 @@ async fn resumed_parent_can_reuse_a_stopped_child() -> Result<()> {
         session_id: Some(session),
         new_session_name: None,
         goal_max_turns: 20,
-    })?;
-    run_resumed_child_assignment(&mut reopened, &first, &queued, 2).await
+    })
 }
 
 /// Have the resumed model admit a new task and inspect all original child outcomes.
@@ -2281,7 +2659,8 @@ async fn recovery_settles_children_before_closing_parent() -> Result<()> {
 
 /// Keep child results private until the original background terminal exits or Stop takes over.
 #[tokio::test]
-async fn child_report_waits_for_owned_background_terminal() -> Result<()> {
+async fn managed_coordination_child_report_waits_for_owned_background_terminal() -> Result<()> {
+    use crate::session::SessionStore;
     use crate::{
         agent::{AgentCommand, AgentRuntime, AgentSource, AgentTask},
         provider::session_execution::SessionExecutionRegistry,
@@ -2374,6 +2753,7 @@ async fn child_report_waits_for_owned_background_terminal() -> Result<()> {
         broker.child_exchange_runtime_by_agent.insert(
             agent_id.clone(),
             super::super::ChildExchangeRuntime {
+                identity_source: None,
                 exchange: HarnessBroker::child_assignment_exchange(&child.task),
                 pending,
                 pending_offer: None,
@@ -2390,6 +2770,7 @@ async fn child_report_waits_for_owned_background_terminal() -> Result<()> {
             &broker.provider_request(ProviderInput::from_user_text(""), PromptMode::Chat)?,
             &child,
             forge_provider_api::forge::AgentTask {
+                sent_at_ms: Some(child.task.created_at_ms),
                 task_id: task_id.clone(),
                 from: "/root".into(),
                 text: child.task.message.clone(),
@@ -2447,6 +2828,13 @@ async fn child_report_waits_for_owned_background_terminal() -> Result<()> {
                 .is_some()
         );
         assert!(!broker.pending.contains(&report_id));
+        // This adapter supplies only the opening identity. A successful close can mask its loss.
+        let opened = broker.child_provider_by_agent[agent_id]
+            .retained_session_id(&broker.managed_execution_owner(&owner))
+            .await
+            .context("missing native opening identity")?;
+        let saved = broker.store.load_session(agent_id)?.context("child missing")?;
+        assert_eq!(saved.provider_session_id.as_deref(), Some(opened.as_str()));
         if stop {
             broker
                 .flag_managed_agent_interrupt(agent_id, AgentSource::User, &mut events)
@@ -2487,6 +2875,8 @@ async fn child_report_waits_for_owned_background_terminal() -> Result<()> {
             }
         }
         runtime.await??;
+        let saved = broker.store.load_session(agent_id)?.context("child missing")?;
+        assert_eq!(saved.provider_session_id.as_deref(), Some(opened.as_str()));
         let task = broker
             .agent_coordinator
             .task(task_id)
@@ -2557,6 +2947,7 @@ async fn write_off_child_dispatch_denies_writes_under_a_shared_reservation() -> 
             &root,
             &admitted_request_fixture(&broker, agent)?,
             forge_provider_api::forge::AgentTask {
+                sent_at_ms: None,
                 builtin_prompt: None,
                 task_id: "dispatch".into(),
                 from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
@@ -2625,6 +3016,7 @@ async fn child_requests_keep_spawn_access_and_approval_after_root_changes() -> R
         .apply_write_scope(&broker.session.id, WriteScope::Off);
 
     let task = |id: &str| forge_provider_api::forge::AgentTask {
+        sent_at_ms: None,
         builtin_prompt: None,
         task_id: id.into(),
         from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
@@ -3960,6 +4352,7 @@ async fn managed_children_inherit_active_plan_access_roots() -> Result<()> {
         .write_access = crate::session::WriteScope::Off;
 
     let child_task = |id: &str| forge_provider_api::forge::AgentTask {
+        sent_at_ms: None,
         builtin_prompt: None,
         task_id: id.into(),
         from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),

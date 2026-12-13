@@ -2291,7 +2291,7 @@ end
 ---@param action string
 ---@param run_id string?
 ---@param message string|ForgePromptDraft|nil
----@param on_result? fun(failure_message: string?) Receives why the host could not carry the action out, or nil.
+---@param on_result? fun(failure_message: string?, outcome?: string) Receives the failure or live message outcome.
 function M.agent_action(action, run_id, message, on_result)
   local state = harness_state()
   local draft = type(message) == "table" and message or nil
@@ -2339,7 +2339,7 @@ function M.agent_action(action, run_id, message, on_result)
       state.child_prompt_selection[run_id] = nil
     end
     synchronize_state(nil, state)
-    if on_result then on_result(target_failure) end
+    if on_result then on_result(target_failure, result and result.outcome) end
   end)
 end
 

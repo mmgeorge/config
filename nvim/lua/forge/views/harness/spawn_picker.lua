@@ -20,7 +20,7 @@ local notifications = require("forge.infra.notifications")
 ---@field on_spawn fun(request: ForgeSpawnRequest, complete?: fun(error?: string)): boolean? Return true while awaiting host acknowledgement.
 ---@field on_close? fun()
 
---- Select a profile and access mode before composing a fresh child's task.
+--- Select a profile and access mode before composing a fresh child's assignment.
 ---@param options ForgeSpawnPickerOptions
 ---@return boolean
 function SpawnPicker.open(options)
@@ -58,9 +58,9 @@ function SpawnPicker.open(options)
     show({
       initial_input_kind = "other",
       page_list = { {
-        id = "spawn-task", title = "Task for " .. selected_profile,
-        column_headers = { "Task", "Details" }, allow_input = true, input_height = 5, prompt_target = target,
-        option_list = { { id = "task", label = "Task message", input_kind = "other",
+        id = "spawn-task", title = "Assignment for " .. selected_profile,
+        column_headers = { "Assignment", "Details" }, allow_input = true, input_height = 5, prompt_target = target,
+        option_list = { { id = "task", label = "Assignment", input_kind = "other",
           detail = "Fresh conversation using this profile's configured provider and model." } },
       } },
       on_confirm = function(result)

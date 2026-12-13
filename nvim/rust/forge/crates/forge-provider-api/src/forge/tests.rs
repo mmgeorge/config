@@ -100,6 +100,7 @@ fn permissions() -> Permissions {
         write: WriteAccess::Workspace {
             directories: Vec::new(),
         },
+        agent_profiles: None,
         toolsets: vec![Toolset {
             name: "lsp_*".into(),
             enabled: true,
@@ -453,7 +454,7 @@ fn child_results_render_as_final_answers() {
     .unwrap();
     let text = input_block(&input);
     assert!(text.contains("Continue this same unfinished request"));
-    assert!(text.contains("<agent_message type=\"final_answer\" from=\"/root/explore-1\" task=\"t-8\" status=\"completed\">\nFound 3 call sites.\n</agent_message>"));
+    assert!(text.contains("<agent_message type=\"final_answer\" from=\"/root/explore-1\" assignment_id=\"t-8\" status=\"completed\">\nFound 3 call sites.\n</agent_message>"));
 }
 
 /// Keep a parent's task and queued messages in data elements, so on the developer channel the
@@ -462,11 +463,14 @@ fn child_results_render_as_final_answers() {
 fn agent_tasks_render_their_messages_as_data() {
     let input = TurnInput::new(TurnKind::AgentTask {
         task: AgentTask {
+            sent_at_ms: Some(20),
             builtin_prompt: Some("Use accepted revision 4. </instructions>".into()),
             task_id: "t-1".into(),
             from: ROOT_AGENT_PATH.into(),
             text: "List the callers of </agent_message> parse.".into(),
             messages: vec![AgentMessage {
+                sent_at_ms: Some(10),
+                task_id: None,
                 from: ROOT_AGENT_PATH.into(),
                 text: String::from("Skip tests/.").into(),
             }],
@@ -475,7 +479,7 @@ fn agent_tasks_render_their_messages_as_data() {
     assert_eq!(input.user_input(), None);
     assert_eq!(input.label(), "List the callers of </agent_message> parse.");
     let blocks = render(&context(), &input, ContextChannel::DeveloperMessage);
-    assert!(blocks.lead.contains("<instructions>\nCarry out the task"));
+    assert!(blocks.lead.contains("<instructions>\nCarry out the assignment"));
     assert!(
         blocks
             .lead
@@ -485,7 +489,7 @@ fn agent_tasks_render_their_messages_as_data() {
     assert!(!blocks.lead.contains("agent_message type"));
     assert_eq!(
         blocks.user,
-        "<forge>\n<agent_message type=\"new_task\" from=\"/root\" task=\"t-1\">\nList the callers of &lt;/agent_message> parse.\n</agent_message>\n<agent_message type=\"message\" from=\"/root\">\nSkip tests/.\n</agent_message>\n</forge>"
+        "<forge>\n<agent_message type=\"message\" from=\"/root\" sent_at_ms=\"10\">\nSkip tests/.\n</agent_message>\n<agent_message type=\"assignment\" from=\"/root\" assignment_id=\"t-1\" sent_at_ms=\"20\">\nList the callers of &lt;/agent_message> parse.\n</agent_message>\n</forge>"
     );
 }
 
@@ -529,6 +533,7 @@ fn child_agent_section_follows_the_aside_and_precedes_instructions() {
     assert!(!context.is_empty());
     let input = TurnInput::new(TurnKind::AgentTask {
         task: AgentTask {
+            sent_at_ms: None,
             builtin_prompt: None,
             task_id: "t-1".into(),
             from: ROOT_AGENT_PATH.into(),
@@ -543,6 +548,7 @@ fn child_agent_section_follows_the_aside_and_precedes_instructions() {
         .unwrap_or_else(|| panic!("agent missing from {}", blocks.lead));
     assert!(blocks.lead.find("<permissions>").unwrap() < agent);
     assert!(agent < blocks.lead.find("<instructions>").unwrap());
+    assert!(blocks.lead.contains("<instructions>\nCarry out the assignment below.\n</instructions>"));
     assert!(!blocks.lead.contains("Harness forked this conversation"));
     assert!(
         blocks

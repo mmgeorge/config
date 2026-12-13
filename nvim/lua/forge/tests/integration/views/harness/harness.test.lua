@@ -605,6 +605,19 @@ T["editor_prompts_create_an_active_timeline_and_show_its_live_status"] = functio
   eq(host.stop(), true)
 end
 
+-- Session idle can arrive before the transcript publishes its final revision.
+local function latest_exchange_settled(presentation)
+  local document = presentation.transcript
+  if presentation.pending or presentation.syncing or presentation.applying or document.update_pending then
+    return false
+  end
+  for index = document.sequence:count() - 1, 0, -1 do
+    local node = document.sequence:at(index).entry.metadata.node
+    if node and node ~= vim.NIL and node.kind == "exchange" then return node.lifecycle == "settled" end
+  end
+  return false
+end
+
 -- requires-forge-host
 T["transcript_distinguishes_links_and_opens_their_destinations"] = function()
   local workspace = temp.directory("harness-transcript-links")
@@ -676,8 +689,9 @@ T["transcript_distinguishes_links_and_opens_their_destinations"] = function()
   eq(lost_context, false)
   request("session.active.provider.mock_response", { operation = "release", id = "second-fence" })
   wait_until(function()
-    return buffer.find_row(state.transcript_buf, "Rust reference") and state.status.kind == "idle"
-  end, "Harness did not render the mock response")
+    return state.status.kind == "idle" and latest_exchange_settled(state.presentation)
+      and buffer.find_row(state.transcript_buf, "Rust reference")
+  end, "Harness did not render the settled mock response", { errors = diagnostics })
   eq(lost_context, false)
   local opened
   stub(vim.ui, "open", function(destination) opened = destination end)
@@ -6920,15 +6934,8 @@ T["undo_selection_previews_the_exchange_and_restores_the_timeline"] = function()
   local function opening()
     return buffer.line(state.transcript_buf, view().lnum)
   end
-  -- Session idle can arrive before the transcript publishes its completion and reveals the tail.
-  wait_until(function()
-    local presentation = state.presentation
-    if presentation.pending or presentation.syncing or presentation.applying then return false end
-    for index = document.sequence:count() - 1, 0, -1 do
-      local node = document.sequence:at(index).entry.metadata.node
-      if node and node ~= vim.NIL and node.kind == "exchange" then return node.lifecycle == "settled" end
-    end
-  end, "latest exchange did not settle in the transcript")
+  wait_until(function() return latest_exchange_settled(state.presentation) end,
+    "latest exchange did not settle in the transcript")
   vim.api.nvim_win_set_cursor(transcript, { 1, 0 })
   vim.api.nvim_set_current_win(state.composer_win)
   local origin = view()

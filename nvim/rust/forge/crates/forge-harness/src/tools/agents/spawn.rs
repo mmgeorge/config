@@ -9,7 +9,7 @@ pub(super) const NAME: &str = "agent_spawn";
 pub(super) fn definition() -> ControlToolDefinition {
     ControlToolDefinition {
         name: NAME,
-        description: "Start a child using a profile and task text. The profile owns provider, \
+        description: "Start a child using a profile and an assignment. The profile owns provider, \
                 model, thinking, speed, and instructions. Name a built-in profile explicitly. Set access \
                 to read for inspection or write for edits. Write requires permission from both the parent and \
                 the profile. Omit access to use the profile's setting. Set fork to true to copy the parent's \

@@ -38,15 +38,18 @@ local function edit_message(instance, action, context)
     page_list = { {
       id = "agent-message", title = (action == "message" and "Message " or "Follow up with ") .. agent_summary.label(run),
       allow_input = true, input_height = 5, column_headers = { "Action", "Details" }, prompt_target = target,
-      option_list = { { id = action, label = action == "message" and "Informational message" or "Follow-up task",
-        input_kind = "other", detail = action == "message" and "Waits in the inbox until the child's next task. An idle child remains idle."
+      option_list = { { id = action, label = action == "message" and "Informational message" or "Follow-up assignment",
+        input_kind = "other", detail = action == "message" and "Tries the running assignment, then queues undelivered messages in order. An idle child stays idle."
           or "Queued for this child's next turn. Retains only its own conversation history." } },
     } },
     on_confirm = function(result)
       if sending or result.text == nil then return false end
-      local function complete(failure)
+      local function complete(failure, outcome)
         sending = false
         if failure or active ~= instance or not picker.is_open("agent") then return end
+        if action == "message" and outcome then
+          instance.message_by_run_id[run.id] = { outcome = outcome, exchange_id = target and target.turn_id }
+        end
         instance.editing = false
         picker.update(build_spec(instance))
       end
@@ -166,6 +169,17 @@ local function option_list(instance, state, selected_run_id)
       if summary and type(summary.run_tool_label) == "string" then
         detail = detail .. " · " .. summary.run_tool_label .. " across " .. tostring(summary.exchange_count) .. " runs"
       end
+      local message = instance.message_by_run_id[run.id]
+      if message and message.exchange_id == (summary and summary.latest_exchange_id) then
+        local label = ({
+          steered = "Message accepted by provider",
+          pending = "Message queued",
+          unconfirmed = "Message delivery unconfirmed",
+        })[message.outcome]
+        if label then detail = label .. " · " .. detail end
+      else
+        instance.message_by_run_id[run.id] = nil
+      end
       local note = interrupt_note(instance.interrupt_by_run_id[run.id], agent_summary.status(run, summary), summary)
       if note then
         detail = note .. " · " .. detail
@@ -213,7 +227,7 @@ build_spec = function(instance)
     },
     action_list = instance.on_action and {
       { id = "message", key = "<C-g>", desc = "Send informational message", callback = function(context) edit_message(instance,"message",context) end },
-      { id = "followup", key = "<C-f>", desc = "Queue follow-up task", callback = function(context) edit_message(instance,"followup",context) end },
+      { id = "followup", key = "<C-f>", desc = "Queue follow-up assignment", callback = function(context) edit_message(instance,"followup",context) end },
       { id = "interrupt", key = "<C-x>", desc = "Interrupt selected child", callback = function(context)
         local run = context.option and context.option.value.run
         if run then interrupt_run(instance, run) end
@@ -246,7 +260,7 @@ end
 ---@field state_provider fun(): table
 ---@field on_select fun(run_id: string?)
 ---@field on_action? fun(action: string, run_id: string?, message: string?, complete: fun(error?: string)?)
----@field on_draft? fun(action: string, run_id: string, draft: ForgePromptDraft, target: ForgeTurnPromptTarget, complete: fun(error?: string))
+---@field on_draft? fun(action: string, run_id: string, draft: ForgePromptDraft, target: ForgeTurnPromptTarget, complete: fun(error?: string, outcome?: string))
 ---@field on_close? fun()
 
 ---@param options ForgeAgentPickerOptions
@@ -263,6 +277,7 @@ function AgentPicker.open(options)
     on_draft = options.on_draft,
     on_close = options.on_close,
     interrupt_by_run_id = {},
+    message_by_run_id = {},
     timer = vim.uv.new_timer(),
   }
   active = instance

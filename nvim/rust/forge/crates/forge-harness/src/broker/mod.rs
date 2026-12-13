@@ -1544,9 +1544,7 @@ impl ForegroundJob {
                 let result = match registry.owner(owner).await {
                     Ok(engine) => engine
                         .steer_current_authorized(
-                            crate::provider::SteeringInput::AgentMessage(Arc::clone(
-                                &receipt.message,
-                            )),
+                            crate::provider::SteeringInput::AgentMessage(receipt.provider_message()),
                             authority,
                         )
                         .await
@@ -1868,6 +1866,7 @@ impl Drop for ExchangeRuntime {
 
 struct ChildExchangeRuntime {
     exchange: Exchange,
+    identity_source: Option<(forge_provider_api::BindingId, forge_provider_api::EventSequence)>,
     pending: Arc<crate::storage::pending_messages::PendingInbox>,
     pending_offer: Option<(crate::provider::InvocationScope, Arc<[String]>)>,
     background_settled: Option<oneshot::Sender<Result<()>>>,
@@ -4148,6 +4147,70 @@ impl HarnessBroker {
         Ok((result, event))
     }
 
+    /// A live send cannot bypass a queued assignment or an earlier undelivered message.
+    fn managed_message_target(
+        &self,
+        agent_id: &str,
+        receipt: &crate::agent::AgentMessage,
+    ) -> Option<&Arc<crate::provider::session_execution::SessionExecutionRegistry>> {
+        let registry = self.child_execution_by_agent.get(agent_id)?;
+        if receipt.task_id.as_ref()? != &self.agent_coordinator.active_task_id(agent_id)? {
+            return None;
+        }
+        if let Some(runtime) = self.child_exchange_runtime_by_agent.get(agent_id) {
+            let id = crate::agent::AgentMessage::pending_id(agent_id, &receipt.id);
+            if !runtime.pending.first_managed_message_is(&id) {
+                return None;
+            }
+        }
+        Some(registry)
+    }
+
+    /// Resolve one provider attempt identically for the editor and the parent tool.
+    fn settle_managed_message(
+        &mut self,
+        agent_id: &str,
+        mut receipt: crate::agent::AgentMessage,
+        attempt: Option<Result<()>>,
+    ) -> Result<Value> {
+        use crate::agent::MessageOutcome;
+        use crate::provider::ProviderError;
+
+        let outcome = match attempt {
+            None => MessageOutcome::Pending,
+            Some(Ok(())) => MessageOutcome::Steered,
+            Some(Err(error)) => {
+                let outcome = match error.downcast_ref::<ProviderError>() {
+                    Some(ProviderError::PreparationFailed(_) | ProviderError::NotConsumed
+                        | ProviderError::Unsupported(_)) => MessageOutcome::Pending,
+                    Some(ProviderError::Failure { failure, .. })
+                        if failure.disposition() == forge_provider_api::FailureDisposition::Unchanged =>
+                    {
+                        MessageOutcome::Pending
+                    }
+                    _ => MessageOutcome::Unconfirmed,
+                };
+                self.trace.record(&self.session.id, "agent.message_queued", json!({
+                    "agent_id": agent_id, "outcome": outcome, "error": error.to_string(),
+                }));
+                outcome
+            }
+        };
+        if receipt.outcome != outcome
+            && let Err(error) = self.store.settle_managed_message(agent_id, &receipt, outcome)
+        {
+            self.publish_managed_message(agent_id, receipt);
+            return Err(error.context(format!("could not save child message outcome {outcome:?}")));
+        }
+        receipt.outcome = outcome;
+        let reply = serde_json::to_value(&receipt)?;
+        if outcome == MessageOutcome::Steered {
+            receipt.delivery = crate::agent::MessageDelivery::Steered;
+        }
+        self.publish_managed_message(agent_id, receipt);
+        Ok(reply)
+    }
+
     /// Publish the message's current delivery display after its queue write commits.
     fn publish_managed_message(&mut self, agent_id: &str, message: crate::agent::AgentMessage) {
         if let Some(agent) = self.agent_registry.get_mut(agent_id) {
@@ -4278,44 +4341,30 @@ impl HarnessBroker {
                     !message.trim().is_empty(),
                     "informational message must contain nonempty text"
                 );
-                let agent_id = self.agent_coordinator.inbox_owner(target)?;
-                let (mut receipt, inserted) = self.store.append_agent_message(
+                let (agent_id, task_id) = self.agent_coordinator.inbox_owner(target)?;
+                let (receipt, inserted) = self.store.append_agent_message(
                     &self.session.id,
                     &agent_id,
                     request.operation_id,
                     Arc::clone(message),
-                    crate::agent::MessageDelivery::Queued,
+                    task_id,
                     self.clock.now_ms(),
                 )?;
-                let reply = serde_json::to_value(&receipt)?;
                 if !inserted {
-                    return Ok(reply);
+                    return Ok(serde_json::to_value(receipt)?);
                 }
-                if let Some(registry) = self.child_execution_by_agent.get(&agent_id) {
-                    let owner = crate::provider::ThreadOwner::new(
-                        self.session.id.clone().into(),
-                        crate::provider::AgentId::new(agent_id.clone())?,
-                    )
-                    .expect("registered session and agent identities are nonempty");
-                    let engine = registry.owner(self.managed_execution_owner(&owner)).await?;
-                    match engine
-                        .steer_current(crate::provider::SteeringInput::AgentMessage(Arc::clone(
-                            message,
-                        )))
-                        .await
-                    {
-                        Ok(()) => {
-                            self.store.accept_managed_message(&agent_id, &receipt)?;
-                            receipt.delivery = crate::agent::MessageDelivery::Steered;
-                        }
-                        Err(error) => {
-                            self.trace.record(&self.session.id, "agent.message_queued", json!({
-                                "agent_id":agent_id,"reason":"steering_not_accepted","error":error.to_string()}));
-                        }
-                    }
+                if let Some(registry) = self.managed_message_target(&agent_id, &receipt) {
+                    let owner = crate::provider::ThreadOwner::root(&agent_id);
+                    let result = match registry.owner(owner).await {
+                        Ok(engine) => engine
+                            .steer_current(crate::provider::SteeringInput::AgentMessage(receipt.provider_message()))
+                            .await
+                            .map_err(anyhow::Error::from),
+                        Err(error) => Err(error.into()),
+                    };
+                    return self.settle_managed_message(&agent_id, receipt, Some(result));
                 }
-                self.publish_managed_message(&agent_id, receipt);
-                return Ok(reply);
+                return self.settle_managed_message(&agent_id, receipt, None);
             }
             AgentOperation::Interrupt { target } => {
                 self.interrupt_managed_agent(target, request.source, event)
@@ -4908,8 +4957,6 @@ impl HarnessBroker {
         );
         let mut child_lease = false;
         let prepared = (|| -> Result<_> {
-            // Messages the parent queued before this task started travel with it, each as its
-            // own `<agent_message type="message">` after the task.
             let builtin_prompt = self
                 .agent_coordinator
                 .take_builtin_assignment(&admission.task.id)?
@@ -4929,6 +4976,7 @@ impl HarnessBroker {
             );
             let mut task = forge_provider_api::forge::AgentTask {
                 task_id: admission.task.id.clone(),
+                sent_at_ms: Some(admission.task.created_at_ms),
                 from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
                 text: admission.task.message.clone(),
                 builtin_prompt,
@@ -4945,15 +4993,22 @@ impl HarnessBroker {
                 if let crate::storage::pending_messages::PendingPayload::ManagedMessage(message) =
                     queued.decode()?
                 {
+                    if let Some(id) = &message.task_id
+                        && self.agent_coordinator.task_handle(id)
+                            .is_some_and(|task| task.ordinal > admission.task.ordinal)
+                    {
+                        break;
+                    }
                     pending_message_ids.push(queued.id.clone());
                     task.messages.push(message);
                 }
             }
+            let offered: HashSet<_> = pending_message_ids.iter().collect();
             for incoming in &mut admission.agent.inbox {
                 let pending_id = crate::agent::AgentMessage::pending_id(&child.id, &incoming.id);
-                if pending.contains(&pending_id) {
+                if offered.contains(&pending_id) {
                     incoming.delivery = crate::agent::MessageDelivery::Attached;
-                    incoming.task_id = Some(admission.task.id.clone());
+                    incoming.attached_task_id = Some(admission.task.id.clone());
                 }
             }
             let mut request = self.agent_provider_factory.request(
@@ -5054,6 +5109,7 @@ impl HarnessBroker {
                     admission.agent.id.clone(),
                     ChildExchangeRuntime {
                         exchange,
+                        identity_source: None,
                         pending,
                         pending_offer: None,
                         background_settled: None,
@@ -5445,7 +5501,10 @@ impl HarnessBroker {
             .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?;
         let settled_at_ms = self.clock.now_ms();
         task.completed_at_ms = Some(settled_at_ms);
-        if let Ok(output) = &output {
+        if let Ok(output) = &output
+            && self.child_exchange_runtime_by_agent.get(&agent.id)
+                .is_none_or(|runtime| runtime.identity_source.is_none())
+        {
             agent.provider_thread_id = output
                 .provider_session_id
                 .clone()
@@ -5463,13 +5522,14 @@ impl HarnessBroker {
             }
             let ChildExchangeRuntime {
                 exchange,
+                identity_source,
                 pending,
                 pending_offer,
                 background_settled,
             } = runtime;
             (
                 exchange,
-                Some((pending, pending_offer, background_settled)),
+                Some((identity_source, pending, pending_offer, background_settled)),
             )
         } else {
             anyhow::ensure!(
@@ -5548,11 +5608,11 @@ impl HarnessBroker {
                 |exchange, settlement| {
                     if exchange.turn.is_empty() {
                         for message in agent.inbox.iter_mut().filter(|message| {
-                            message.task_id.as_deref() == Some(task_id.as_str())
+                            message.attached_task_id.as_deref() == Some(task_id.as_str())
                                 && message.delivery == crate::agent::MessageDelivery::Attached
                         }) {
                             message.delivery = crate::agent::MessageDelivery::Queued;
-                            message.task_id = None;
+                            message.attached_task_id = None;
                         }
                     }
                     task.final_response = exchange
@@ -5630,13 +5690,14 @@ impl HarnessBroker {
                 for edit in staged_file_changes.into_values().rev() {
                     exchange.restore_host_file_record(edit);
                 }
-                if let Some((pending, pending_offer, background_settled)) =
+                if let Some((identity_source, pending, pending_offer, background_settled)) =
                     retained_runtime
                 {
                     self.child_exchange_runtime_by_agent.insert(
                         owner.agent_id().to_string(),
                         ChildExchangeRuntime {
                             exchange,
+                            identity_source,
                             pending,
                             pending_offer,
                             background_settled,
@@ -7859,8 +7920,8 @@ impl HarnessBroker {
                     )));
                     return Ok(ForegroundAction::Wait);
                 }
-                let agent_id = match self.agent_coordinator.inbox_owner(target) {
-                    Ok(agent_id) => agent_id,
+                let (agent_id, task_id) = match self.agent_coordinator.inbox_owner(target) {
+                    Ok(owner) => owner,
                     Err(error) => {
                         let _ = owned.response.send(Err(error));
                         return Ok(ForegroundAction::Wait);
@@ -7877,7 +7938,7 @@ impl HarnessBroker {
                         &agent_id,
                         owned.request.operation_id.clone(),
                         Arc::clone(message),
-                        crate::agent::MessageDelivery::Queued,
+                        task_id,
                         self.clock.now_ms(),
                     )
                 };
@@ -7898,7 +7959,7 @@ impl HarnessBroker {
                         .send(serde_json::to_value(&receipt).map_err(Into::into));
                     return Ok(ForegroundAction::Wait);
                 }
-                if let Some(registry) = self.child_execution_by_agent.get(&agent_id) {
+                if let Some(registry) = self.managed_message_target(&agent_id, &receipt) {
                     let recipient = crate::provider::AgentId::new(agent_id)?;
                     let owner = crate::provider::ThreadOwner::root(recipient.as_str());
                     Ok(ForegroundAction::Effect(ForegroundJob::AgentMessageSteer(
@@ -7911,8 +7972,7 @@ impl HarnessBroker {
                         }),
                     )))
                 } else {
-                    let reply = serde_json::to_value(&receipt).map_err(Into::into);
-                    self.publish_managed_message(&agent_id, receipt);
+                    let reply = self.settle_managed_message(&agent_id, receipt, None);
                     let _ = owned.response.send(reply);
                     Ok(ForegroundAction::Wait)
                 }
@@ -8052,25 +8112,11 @@ impl HarnessBroker {
         transaction: &mut ForegroundTransaction,
         owned: OwnedAgentRequest,
         recipient: crate::provider::AgentId,
-        mut receipt: crate::agent::AgentMessage,
+        receipt: crate::agent::AgentMessage,
         result: Result<()>,
     ) -> Result<ForegroundAction> {
         transaction.agent_command_active = false;
-        let agent_id = recipient.as_str();
-        let reply = (|| {
-            let reply = serde_json::to_value(&receipt)?;
-            match result {
-                Ok(()) => {
-                    self.store.accept_managed_message(agent_id, &receipt)?;
-                    receipt.delivery = crate::agent::MessageDelivery::Steered;
-                }
-                Err(error) => {
-                    self.trace.record(&self.session.id, "agent.message_queued", json!({"agent_id":agent_id,"reason":"steering_not_accepted","error":error.to_string()}));
-                }
-            }
-            self.publish_managed_message(agent_id, receipt);
-            Ok(reply)
-        })();
+        let reply = self.settle_managed_message(recipient.as_str(), receipt, Some(result));
         let _ = owned.response.send(reply);
         Ok(ForegroundAction::Wait)
     }
@@ -12360,18 +12406,6 @@ fn default_effort() -> String {
 }
 fn default_goal_max_turns() -> u32 {
     20
-}
-
-/// Address information from the root session to one of its children.
-///
-/// Every message to a child comes from the root session's agent commands, whether the root's
-/// model or its user sent it, so the root's path names the sender.
-#[cfg(test)]
-fn parent_message(text: Arc<String>) -> forge_provider_api::forge::AgentMessage {
-    forge_provider_api::forge::AgentMessage {
-        from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
-        text,
-    }
 }
 
 pub use forge_provider_api::error::TurnCancelled;

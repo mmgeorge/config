@@ -35,8 +35,21 @@ pub enum MessageDelivery {
     Attached,
 }
 
+/// Report the live attempt independently of the immutable queue admission.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageOutcome {
+    /// No live attempt occurred or the provider declined it.
+    Pending,
+    /// The active provider acknowledged this message.
+    Steered,
+    /// No definitive acknowledgement survived dispatch or recovery.
+    #[default]
+    Unconfirmed,
+}
+
+/// Preserve one ordered informational message independently of child assignment cancellation.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-/// Preserves one ordered informational message independently of child task cancellation.
 pub struct AgentMessage {
     /// Identifies the message independently of its text.
     pub id: String,
@@ -46,13 +59,29 @@ pub struct AgentMessage {
     pub message: Arc<String>,
     /// Reports the confirmed delivery boundary.
     pub delivery: MessageDelivery,
-    /// Records the task that accepted this message, when applicable.
+    /// Identify the latest unfinished assignment when the sender addressed the child.
     pub task_id: Option<String>,
+    /// Keep live acknowledgement separate from the admission receipt on replay.
+    #[serde(default)]
+    pub outcome: MessageOutcome,
+    /// Identify the resident assignment offering this queued message to its provider.
+    #[serde(skip)]
+    pub attached_task_id: Option<String>,
     /// Records durable admission time.
     pub created_at_ms: i64,
 }
 
 impl AgentMessage {
+    /// Preserve the original metadata on a live or queued send.
+    pub(crate) fn provider_message(&self) -> forge_provider_api::forge::AgentMessage {
+        forge_provider_api::forge::AgentMessage {
+            from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
+            text: Arc::clone(&self.message),
+            task_id: self.task_id.clone(),
+            sent_at_ms: Some(self.created_at_ms),
+        }
+    }
+
     /// Address a managed send across all recipient inboxes.
     pub(crate) fn pending_id(recipient: &str, operation_id: &str) -> String {
         format!(

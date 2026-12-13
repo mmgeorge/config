@@ -80,7 +80,7 @@ function AgentCatalog.replace(state, agent)
 end
 
 local interrupt_failure_text = {
-  stale_target = "the child's task changed before the interrupt applied",
+  stale_target = "the child's assignment changed before the interrupt applied",
   rejected = "the child coordinator rejected the interrupt",
   cleanup_failed = "the child's cleanup remains unresolved",
   outcome_uncertain = "the interrupt is still unconfirmed",

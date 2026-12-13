@@ -1602,13 +1602,8 @@ impl ProviderBridge {
                     attachments,
                 )
             }
-            None => match input.agent_result() {
-                Some(result) => (
-                    forge_provider_api::SteeringDelivery::Context,
-                    forge_provider_api::forge::TurnInput::child_continuation(vec![result.clone()])
-                        .expect("one child result is not empty"),
-                    Arc::from([]),
-                ),
+            None => match input.agent_context() {
+                Some(context) => (forge_provider_api::SteeringDelivery::Context, context, Arc::from([])),
                 None => {
                     return Err(failure(
                         ProviderOperation::TurnSteer,

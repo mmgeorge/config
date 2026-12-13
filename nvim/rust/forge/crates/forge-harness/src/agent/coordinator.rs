@@ -243,7 +243,7 @@ impl AgentCommandSender {
         loop {
             ensure!(
                 !*cancelled.borrow(),
-                "child task cancelled before repository admission"
+                "child assignment cancelled before repository admission"
             );
             {
                 let state = self
@@ -289,7 +289,7 @@ impl AgentCommandSender {
                 }
                 Err(crate::repository_access::RepositoryAccessError::Busy(_)) => {
                     tokio::select! {
-                        _ = cancelled.wait_for(|cancelled| *cancelled) => anyhow::bail!("child task cancelled while waiting for repository ownership"),
+                        _ = cancelled.wait_for(|cancelled| *cancelled) => anyhow::bail!("child assignment cancelled while waiting for repository ownership"),
                         _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
                     }
                 }
@@ -1438,7 +1438,7 @@ impl AgentCoordinator {
     pub(crate) fn validate_target(&self, target: &AgentTarget) -> Result<()> {
         ensure!(
             self.capture_target(&target.agent_id)? == *target,
-            "the selected child task changed before the command applied"
+            "the selected child assignment changed before the command applied"
         );
         Ok(())
     }
@@ -1452,10 +1452,14 @@ impl AgentCoordinator {
         .clone())
     }
 
-    /// Resolve one managed inbox without copying the agent or its task history.
-    pub(crate) fn inbox_owner(&self, target: &str) -> Result<String> {
+    /// Capture the last admitted assignment so a send cannot overtake a queued follow-up.
+    pub(crate) fn inbox_owner(&self, target: &str) -> Result<(String, Option<String>)> {
         let state = self.state.lock().expect("agent state poisoned");
-        Ok(resolve_agent(&state, &self.session_id, target)?.id.clone())
+        let agent = resolve_agent(&state, &self.session_id, target)?;
+        let assignment = state.latest_task(&agent.id)
+            .filter(|task| task.completed_at_ms.is_none())
+            .map(|task| task.id.clone());
+        Ok((agent.id.clone(), assignment))
     }
 
     /// Publish an addressed inbox receipt after the durable insertion succeeds.

@@ -79,8 +79,10 @@ pub enum TurnKind {
     CheckResult { result: super::CheckResult },
     /// Settled child results continue the parent's unfinished request.
     ChildResults,
-    /// A parent assigned a child agent one task.
+    /// A parent sent a child agent an assignment.
     AgentTask { task: AgentTask },
+    /// A parent sent information to the child's running assignment.
+    AgentMessage { message: AgentMessage },
     /// Another session, such as an aside, sent this session a message.
     SessionMessage { message: SessionMessage },
     /// An approval request timed out while no task could continue.
@@ -415,6 +417,9 @@ pub struct AgentResult {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AgentTask {
     pub task_id: String,
+    /// Unix milliseconds at assignment admission, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at_ms: Option<i64>,
     /// Path of the parent that assigned the task.
     pub from: String,
     pub text: String,
@@ -429,6 +434,12 @@ pub struct AgentTask {
 /// Information one agent sent another about a task.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AgentMessage {
+    /// Assignment already admitted when the message entered the inbox, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// Unix milliseconds at message admission, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at_ms: Option<i64>,
     /// Path of the sending agent.
     pub from: String,
     pub text: std::sync::Arc<String>,
@@ -634,6 +645,7 @@ impl TurnInput {
             | TurnKind::CheckResult { .. }
             | TurnKind::ChildResults
             | TurnKind::AgentTask { .. }
+            | TurnKind::AgentMessage { .. }
             | TurnKind::SessionMessage { .. }
             | TurnKind::PermissionTimeout { .. }
             | TurnKind::TaskStep { .. } => None,
@@ -697,6 +709,7 @@ impl TurnInput {
             ),
             TurnKind::ChildResults => "Child results".into(),
             TurnKind::AgentTask { task } => task.text.clone(),
+            TurnKind::AgentMessage { message } => message.text.as_ref().clone(),
             TurnKind::SessionMessage { message } => format!(
                 "Message from aside session {}:\n\n{}",
                 message.sender(),
@@ -829,6 +842,7 @@ impl TurnInput {
             TurnKind::CheckRepair { repair } => repair.write(writer),
             TurnKind::CheckResult { result } => result.write(writer),
             TurnKind::AgentTask { task } => task.write(writer),
+            TurnKind::AgentMessage { message } => message.write(writer),
             TurnKind::SessionMessage { message } => message.write(writer),
             TurnKind::UserMessage { .. }
             | TurnKind::PlanDiscussion { .. }
@@ -1036,7 +1050,7 @@ impl AgentResult {
             &[
                 ("type", "final_answer".into()),
                 ("from", self.agent.clone()),
-                ("task", self.task_id.clone()),
+                ("assignment_id", self.task_id.clone()),
                 ("status", self.status.clone()),
             ],
         );
@@ -1051,29 +1065,41 @@ impl AgentResult {
 }
 
 impl AgentTask {
+    /// Keep inbox order across the assignment boundary even when send times tie.
     fn write(&self, writer: &mut Writer) {
-        writer.element(
-            AGENT_MESSAGE,
-            &[
-                ("type", "new_task".into()),
-                ("from", self.from.clone()),
-                ("task", self.task_id.clone()),
-            ],
-            &self.text,
-        );
-        for message in &self.messages {
+        let boundary = self.messages.iter()
+            .position(|message| message.task_id.as_deref() == Some(self.task_id.as_str()))
+            .unwrap_or(self.messages.len());
+        let (earlier, later) = self.messages.split_at(boundary);
+        for message in earlier {
+            message.write(writer);
+        }
+        let mut attributes = vec![
+            ("type", "assignment".into()),
+            ("from", self.from.clone()),
+            ("assignment_id", self.task_id.clone()),
+        ];
+        if let Some(time) = self.sent_at_ms {
+            attributes.push(("sent_at_ms", time.to_string()));
+        }
+        writer.element(AGENT_MESSAGE, &attributes, &self.text);
+        for message in later {
             message.write(writer);
         }
     }
 }
 
 impl AgentMessage {
+    /// Render the original sender and send time on both live and deferred input.
     fn write(&self, writer: &mut Writer) {
-        writer.element(
-            AGENT_MESSAGE,
-            &[("type", "message".into()), ("from", self.from.clone())],
-            &self.text,
-        );
+        let mut attributes = vec![("type", "message".into()), ("from", self.from.clone())];
+        if let Some(id) = &self.task_id {
+            attributes.push(("assignment_id", id.clone()));
+        }
+        if let Some(time) = self.sent_at_ms {
+            attributes.push(("sent_at_ms", time.to_string()));
+        }
+        writer.element(AGENT_MESSAGE, &attributes, &self.text);
     }
 }
 

@@ -158,6 +158,14 @@ impl ProviderRequest {
             read,
             write,
             toolsets: crate::tools::toolsets(tools),
+            // Reuse this invocation's resolved schema. The binding's tool registration
+            // can outlive changes to the enabled profiles or their workspace overrides.
+            agent_profiles: tools.iter().find(|tool| tool.name == "agent_spawn").map(|tool| {
+                tool.input_schema["properties"]["profile"]["description"]
+                    .as_str()
+                    .unwrap_or("No profile choices are available.")
+                    .to_owned()
+            }),
         }
     }
 }

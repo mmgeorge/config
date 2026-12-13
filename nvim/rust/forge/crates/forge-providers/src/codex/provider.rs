@@ -7144,6 +7144,57 @@ mod continuation_tests {
         }.await;
     }
 
+    /// Contextual sends steer the addressed turn once without creating a user submission.
+    #[tokio::test]
+    async fn managed_coordination_codex_steers_one_parent_message() {
+        use forge_provider_api::forge::{AgentMessage, TurnInput, TurnKind};
+
+        let (provider, session, _events, mut socket) =
+            compaction_fixture(forge_provider_api::SessionHistory::Durable { resume: None }).await;
+        let request = Arc::new(request());
+        let scope = request.scope.clone();
+        let (cancel, _receiver) = mpsc::unbounded_channel();
+        *session.active.lock().await = Some(ActiveExecution {
+            scope: scope.clone(),
+            native_turn_id: "child-turn".into(),
+            turn_updates: watch::channel(Some("child-turn".into())).0,
+            submissions: Arc::new(Mutex::new(Vec::new())),
+            request,
+            cancel,
+            task: None,
+        });
+        let input = TurnInput::new(TurnKind::AgentMessage {
+            message: AgentMessage {
+                task_id: Some(scope.exchange_id.to_string()),
+                sent_at_ms: Some(100),
+                from: "/root".into(),
+                text: Arc::new("Read </agent_message> once".into()),
+            },
+        });
+        let expected = forge_provider_api::forge::input_block(&input);
+        let steer = provider.turn_steer(
+            context(),
+            &session.binding.id,
+            SteeringRequest {
+                scope,
+                delivery: forge_provider_api::SteeringDelivery::Context,
+                dispatch: None,
+                input,
+                attachments: Arc::from([]),
+            },
+        );
+        let wire = answer_native_request(&mut socket, "turn/steer", json!({"result": {}}));
+        let (result, frame) = tokio::join!(steer, wire);
+        assert!(matches!(result, Ok(SteeringAcceptance::Context)), "{result:?}");
+        assert_eq!(frame["params"]["threadId"], "compaction-thread");
+        assert_eq!(frame["params"]["expectedTurnId"], "child-turn");
+        assert!(frame["params"].get("clientUserMessageId").is_none());
+        assert_eq!(frame["params"]["input"], json!([{"type":"text", "text":expected}]));
+        assert!(expected.contains("type=\"message\" from=\"/root\""));
+        assert_eq!(expected.matches("Read &lt;/agent_message> once").count(), 1);
+        session.rpc.lock().await.close().await.unwrap();
+    }
+
     /// Apply each write scope at turn start on the same retained thread.
     #[tokio::test]
     async fn write_scope_updates_turn_start_without_replacing_the_codex_thread() {

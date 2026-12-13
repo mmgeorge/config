@@ -168,6 +168,7 @@ mod tests {
                 read: ReadAccess::Full,
                 write: WriteAccess::Off,
                 toolsets: Vec::new(),
+                agent_profiles: None,
             }),
             aside: None,
             agent: None,

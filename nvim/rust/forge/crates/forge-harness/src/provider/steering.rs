@@ -29,7 +29,7 @@ pub enum SteeringInput {
     /// Adds an attributed child result while its transcript remains under the child.
     AgentResult(forge_provider_api::forge::AgentResult),
     /// Shares one informational delivery attempt with the managed child's durable inbox.
-    AgentMessage(Arc<String>),
+    AgentMessage(forge_provider_api::forge::AgentMessage),
 }
 
 impl SteeringInput {
@@ -38,15 +38,19 @@ impl SteeringInput {
         match self {
             Self::User { text, .. } | Self::TaskNotice { text, .. } | Self::TaskEntry { text, .. } => text,
             Self::AgentResult(_) => "",
-            Self::AgentMessage(message) => message,
+            Self::AgentMessage(message) => &message.text,
         }
     }
 
-    /// Returns the child result this input reports, if any.
-    pub(crate) fn agent_result(&self) -> Option<&forge_provider_api::forge::AgentResult> {
+    /// Preserve the sender and role of untracked agent input through native steering.
+    pub(crate) fn agent_context(&self) -> Option<forge_provider_api::forge::TurnInput> {
+        use forge_provider_api::forge::{TurnInput, TurnKind};
         match self {
-            Self::AgentResult(result) => Some(result),
-            Self::User { .. } | Self::TaskNotice { .. } | Self::TaskEntry { .. } | Self::AgentMessage(_) => None,
+            Self::AgentResult(result) => TurnInput::child_continuation(vec![result.clone()]),
+            Self::AgentMessage(message) => Some(TurnInput::new(TurnKind::AgentMessage {
+                message: message.clone(),
+            })),
+            Self::User { .. } | Self::TaskNotice { .. } | Self::TaskEntry { .. } => None,
         }
     }
 

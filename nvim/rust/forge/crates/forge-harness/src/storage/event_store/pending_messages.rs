@@ -506,6 +506,17 @@ impl PendingInbox {
             .collect()
     }
 
+    /// Check the front of the child inbox without copying its queued messages.
+    pub(crate) fn first_managed_message_is(&self, id: &str) -> bool {
+        self.messages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .by_order
+            .values()
+            .find(|message| message.id.starts_with("managed-message:"))
+            .is_some_and(|message| message.id == id)
+    }
+
     /// Check an input's residency while staging dispatch or receiving acceptance.
     pub(crate) fn contains(&self, id: &str) -> bool {
         self.messages

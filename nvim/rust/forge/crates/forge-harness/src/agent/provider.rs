@@ -371,7 +371,7 @@ impl AgentProviderFactory {
 
     /// Build the child's request for one task.
     ///
-    /// The parent's task travels as an `<agent_message type="new_task">`, never as user text, and
+    /// The parent's request travels as an `<agent_message type="assignment">`, never as user text, and
     /// the profile instructions travel in the standing `<agent>` section, so compaction cannot
     /// summarize them away.
     pub fn request(

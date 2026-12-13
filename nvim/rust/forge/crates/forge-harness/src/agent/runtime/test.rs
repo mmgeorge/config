@@ -284,6 +284,7 @@ impl RuntimeFixture {
         let native_owner = ThreadOwner::root(admitted.agent.id.as_str());
         let native_session_id = native_owner.session_id().to_string();
         let task = forge_provider_api::forge::AgentTask {
+            sent_at_ms: None,
             builtin_prompt: None,
             task_id: admitted.task.id.clone(),
             from: forge_provider_api::forge::ROOT_AGENT_PATH.into(),
