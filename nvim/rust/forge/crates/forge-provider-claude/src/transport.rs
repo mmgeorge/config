@@ -89,9 +89,23 @@ struct TransportShared {
 
 impl TransportShared {
     /// Write one frame as a single line.
+    #[tracing::instrument(
+        target = "forge::result",
+        level = "trace",
+        skip_all,
+        fields(
+            event_name = "provider.message",
+            provider = "claude",
+            direction = "outgoing",
+            bytes = tracing::field::Empty,
+        ),
+        ret,
+        err(level = "trace")
+    )]
     async fn write(&self, frame: &impl Serialize) -> Result<(), TransportFailure> {
         let mut line = serde_json::to_vec(frame).map_err(|_| TransportFailure::Encode)?;
         line.push(b'\n');
+        tracing::Span::current().record("bytes", line.len());
         let mut writer = self.writer.lock().await;
         let writer = writer.as_mut().ok_or(TransportFailure::Closed)?;
         writer.write_all(&line).await.map_err(|_| TransportFailure::Write)?;
@@ -225,6 +239,26 @@ async fn read_frames(
             Ok(frame) => frame,
             Err(error) => break Some(error.into()),
         };
+        let (event_name, request_id) = match &frame {
+            StdoutFrame::ControlResponse(response) => {
+                ("provider.response", Some(response.request_id.as_str()))
+            }
+            StdoutFrame::ControlRequest(request) => {
+                ("provider.request", Some(request.request_id.as_str()))
+            }
+            StdoutFrame::ControlCancelRequest { request_id } => {
+                ("provider.notification", Some(request_id.as_str()))
+            }
+            _ => ("provider.notification", None),
+        };
+        tracing::trace!(
+            target: "forge::record",
+            event_name,
+            provider = "claude",
+            direction = "incoming",
+            bytes = line.len(),
+            request_id,
+        );
         match frame {
             StdoutFrame::ControlResponse(response) => {
                 let waiter = shared

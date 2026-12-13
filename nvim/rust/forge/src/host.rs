@@ -224,6 +224,14 @@ impl ConnectionHost {
         }
     }
 
+    #[tracing::instrument(
+        target = "forge::result",
+        level = "info",
+        skip_all,
+        fields(event_name = "ipc.connection.closed"),
+        ret,
+        err(level = "error"),
+    )]
     async fn run<Input, Output>(&self, input: Input, mut output: Output) -> Result<()>
     where
         Input: AsyncRead + Unpin,
@@ -301,6 +309,17 @@ impl ConnectionHost {
         }
         let accepted = response.error().is_none();
         if !accepted {
+            let error_code = response
+                .error()
+                .map_or("unknown", |error| error.code.as_str());
+            tracing::error!(
+                target: "forge::record",
+                event_name = "ipc.response",
+                direction = "outgoing",
+                request_id = initialize_id,
+                method = "host.initialize",
+                error_code,
+            );
             output
                 .write_all(&outbound::encode(
                     &Message::Response(response),
@@ -321,10 +340,11 @@ impl ConnectionHost {
         )?;
         let (sink, stream) = outbound::channel();
         let writer_credit = Arc::clone(&credit);
+        let handshake_request_id = initialize_id;
         let (writer_stop, stopped) = oneshot::channel();
         let mut writer = tokio::spawn(async move {
             tokio::select! {
-                result = write_messages(output, stream, writer_credit, handshake) => result,
+                result = write_messages(output, stream, writer_credit, handshake, handshake_request_id) => result,
                 _ = stopped => anyhow::bail!("Forge writer stopped before output drained"),
             }
         });
@@ -423,6 +443,17 @@ impl ConnectionHost {
                         continue;
                     }
                 };
+            if envelope.request.method != "host.transport.consumed" {
+                tracing::trace!(
+                    target: "forge::record",
+                    event_name = "ipc.request",
+                    direction = "incoming",
+                    request_id = envelope.request.id,
+                    session_id = envelope.session_id.as_deref().unwrap_or("global"),
+                    method = %envelope.request.method,
+                    bytes = line.len(),
+                );
+            }
             if matches!(
                 envelope.request.method.as_str(),
                 "host.transport.consumed" | "host.shutdown"
@@ -481,6 +512,8 @@ impl ConnectionHost {
             }
             let router = Arc::clone(&self.router);
             let sink = sink.clone();
+            let request_method = envelope.request.method.clone();
+            let request_session = envelope.session_id.clone();
             let preparation_turn = preparation_order.reserve(&envelope)?;
             self.requests.spawn(envelope.request.id, async move {
                 let _permit = permit;
@@ -507,10 +540,22 @@ impl ConnectionHost {
                 }
                 .await;
                 if let Err(error) = outcome {
+                    let response = request_failure_response(request_id, &error);
+                    let error_code = response
+                        .error()
+                        .map_or("unknown", |error| error.code.as_str());
+                    tracing::error!(
+                        target: "forge::record",
+                        event_name = "ipc.request.failed",
+                        direction = "outgoing",
+                        request_id,
+                        method = %request_method,
+                        session_id = request_session.as_deref(),
+                        error_code,
+                    );
                     // Wait for capacity: a stalled editor must delay this answer, not lose it or
                     // close the connection. The task's error reports only a broken transport.
-                    sink.send_response(request_failure_response(request_id, &error))
-                        .await?;
+                    sink.send_response(response).await?;
                 }
                 Ok(())
             })?;
@@ -570,7 +615,7 @@ impl ConnectionHost {
                 } else {
                     Response::failure(request_id, "shutdown_incomplete", failure.join("\n"))
                 };
-                if let Err(error) = sink.send_terminal(Message::Response(response)) {
+                if let Err(error) = sink.send_terminal_response(response) {
                     failure.push(error.to_string());
                 }
             }
@@ -812,7 +857,10 @@ fn request_failure_response(request_id: u64, error: &anyhow::Error) -> Response 
 enum RequestCompletion {
     Delivered,
     /// The task ran to completion, but output rejected its response.
-    DeliveryFailed(anyhow::Error),
+    DeliveryFailed {
+        request_id: u64,
+        error: anyhow::Error,
+    },
     /// The task panicked or was cancelled before it could answer `request_id`.
     Unanswered {
         request_id: u64,
@@ -825,7 +873,7 @@ impl RequestCompletion {
     fn into_result(self) -> Result<()> {
         match self {
             Self::Delivered => Ok(()),
-            Self::DeliveryFailed(error) | Self::Unanswered { error, .. } => Err(error),
+            Self::DeliveryFailed { error, .. } | Self::Unanswered { error, .. } => Err(error),
         }
     }
 }
@@ -845,9 +893,12 @@ fn complete_request(
         .context("Forge completed an unregistered request task")?;
     Ok(match outcome {
         Ok((_, Ok(()))) => RequestCompletion::Delivered,
-        Ok((_, Err(error))) => RequestCompletion::DeliveryFailed(error.context(format!(
-            "Forge request {request_id} failed to deliver its response"
-        ))),
+        Ok((_, Err(error))) => RequestCompletion::DeliveryFailed {
+            request_id,
+            error: error.context(format!(
+                "Forge request {request_id} failed to deliver its response"
+            )),
+        },
         Err(error) => RequestCompletion::Unanswered {
             request_id,
             error: anyhow::Error::new(error)
@@ -870,7 +921,7 @@ impl RejectionQueue {
     /// Admit the rejection now when nothing precedes it and control capacity remains.
     fn deliver(&mut self, sink: &MessageSender, response: Response) -> Result<()> {
         if self.pending.is_empty() {
-            match sink.send_control(Message::Response(response.clone())) {
+            match sink.try_send_control_response(response.clone()) {
                 Ok(()) => return Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(error.into()),
@@ -893,7 +944,7 @@ impl RejectionQueue {
         async move {
             match (sink, oldest) {
                 (Some(sink), Some(response)) => {
-                    sink.send_control_wait(Message::Response(response)).await
+                    sink.send_control_response_wait(response).await
                 }
                 _ => std::future::pending().await,
             }
@@ -918,9 +969,28 @@ impl RejectionQueue {
     fn settle(&mut self, sink: &MessageSender, completion: RequestCompletion) -> Result<()> {
         match completion {
             RequestCompletion::Delivered => Ok(()),
-            RequestCompletion::DeliveryFailed(_) => Ok(()),
+            RequestCompletion::DeliveryFailed { request_id, .. } => {
+                tracing::warn!(
+                    target: "forge::record",
+                    event_name = "ipc.response.delivery_failed",
+                    direction = "outgoing",
+                    request_id,
+                );
+                Ok(())
+            }
             RequestCompletion::Unanswered { request_id, error } => {
-                self.deliver(sink, request_failure_response(request_id, &error))
+                let response = request_failure_response(request_id, &error);
+                let error_code = response
+                    .error()
+                    .map_or("unknown", |error| error.code.as_str());
+                tracing::error!(
+                    target: "forge::record",
+                    event_name = "ipc.request.unanswered",
+                    direction = "outgoing",
+                    request_id,
+                    error_code,
+                );
+                self.deliver(sink, response)
             }
         }
     }
@@ -942,10 +1012,56 @@ async fn write_messages<Output: AsyncWrite + Unpin>(
     mut stream: MessageReceiver,
     credit: Arc<ReceiveCredit>,
     handshake: Vec<u8>,
+    handshake_request_id: u64,
 ) -> Result<()> {
+    let bytes = handshake.len();
     write_frame(&mut output, &credit, &handshake).await?;
+    tracing::trace!(
+        target: "forge::record",
+        event_name = "ipc.response",
+        direction = "outgoing",
+        request_id = handshake_request_id,
+        method = "host.initialize",
+        bytes,
+    );
+    tracing::info!(
+        target: "forge::record",
+        event_name = "ipc.connection.established",
+        direction = "outgoing",
+        method = "host.initialize",
+    );
     while let Some(frame) = stream.recv().await? {
+        let bytes = frame.bytes().len();
         write_frame(&mut output, &credit, frame.bytes()).await?;
+        match frame.trace() {
+            forge_protocol::outbound::FrameTrace::Response { request_id } => {
+                tracing::trace!(
+                    target: "forge::record",
+                    event_name = "ipc.response",
+                    direction = "outgoing",
+                    request_id,
+                    bytes,
+                );
+            }
+            forge_protocol::outbound::FrameTrace::Notification { session_id, event } => {
+                tracing::trace!(
+                    target: "forge::record",
+                    event_name = "ipc.notification",
+                    direction = "outgoing",
+                    session_id,
+                    event,
+                    bytes,
+                );
+            }
+            forge_protocol::outbound::FrameTrace::Other => {
+                tracing::trace!(
+                    target: "forge::record",
+                    event_name = "ipc.message",
+                    direction = "outgoing",
+                    bytes,
+                );
+            }
+        }
         if frame.is_terminal() {
             break;
         }

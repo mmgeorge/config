@@ -28,10 +28,10 @@ pub async fn repair(session: &super::handle::CopilotSession) -> Result<Option<Hi
         .take_while(|event| event.id != event_id)
         .map(|event| event.id.as_str())
         .collect::<Vec<_>>();
-    let result = session
-        .rpc()
-        .history()
-        .truncate(HistoryTruncateRequest { event_id })
+    let result = super::request::typed(
+        "session.history.truncate",
+        session.rpc().history().truncate(HistoryTruncateRequest { event_id }),
+    )
         .await
         .map_err(|error| {
             super::error::sdk_failure(
@@ -83,10 +83,10 @@ async fn read_history(session: &github_copilot_sdk::session::Session) -> Result<
     let mut history = Vec::new();
     let mut seen_cursor = HashSet::new();
     loop {
-        let page = session
-            .rpc()
-            .event_log()
-            .read(super::request::history_page(cursor.clone()))
+        let page = super::request::typed(
+            "session.eventLog.read",
+            session.rpc().event_log().read(super::request::history_page(cursor.clone())),
+        )
             .await
             .map_err(|error| {
                 super::error::sdk_failure(

@@ -626,9 +626,21 @@ where
             .name("forge-harness")
             .on_receive_notification(
                 async move |notification: UntypedMessage, _context| {
-                    notification_handler
-                        .notification(notification.method(), notification.params())
-                        .await
+                    let method = notification.method();
+                    let started = std::time::Instant::now();
+                    let result = notification_handler
+                        .notification(method, notification.params())
+                        .await;
+                    tracing::trace!(
+                        target: "forge::record",
+                        event_name = "provider.notification",
+                        provider = "antigravity",
+                        direction = "incoming",
+                        method = %method,
+                        succeeded = result.is_ok(),
+                        duration_ms = started.elapsed().as_millis() as u64,
+                    );
+                    result
                         .map_err(|error| {
                             agent_client_protocol::util::internal_error(format!("{error:#}"))
                         })
@@ -639,24 +651,50 @@ where
                 async move |request: UntypedMessage, responder, context| {
                     let handler = Arc::clone(&handler);
                     context.spawn(async move {
-                        let callback = super::wire::ClientRequest::decode(request.method(), request.params());
+                        let method = request.method();
+                        tracing::trace!(
+                            target: "forge::record",
+                            event_name = "provider.request",
+                            provider = "antigravity",
+                            direction = "incoming",
+                            method = %method,
+                        );
+                        let started = std::time::Instant::now();
+                        let callback =
+                            super::wire::ClientRequest::decode(request.method(), request.params());
                         let permission = !matches!(callback, super::wire::ClientRequest::Unsupported);
                         let work = handler.request(callback);
-                        let response = if permission {
+                        let (response, cancelled) = if permission {
                             let cancellation = responder.cancellation();
                             tokio::select! {
                                 biased;
-                                _ = cancellation.cancelled() => Ok(super::permission::permission_reply(None)),
-                                result = work => result,
+                                _ = cancellation.cancelled() => (
+                                    Ok(super::permission::permission_reply(None)),
+                                    true,
+                                ),
+                                result = work => (result, false),
                             }
                         } else {
-                            work.await
-                        }
-                        .map_err(|error| {
+                            (work.await, false)
+                        };
+                        let response = response.map_err(|error| {
                             agent_client_protocol::util::internal_error(format!("{error:#}"))
                         });
+                        tracing::trace!(
+                            target: "forge::record",
+                            event_name = "provider.response",
+                            provider = "antigravity",
+                            direction = "outgoing",
+                            method = %method,
+                            succeeded = response.is_ok(),
+                            cancelled,
+                            duration_ms = started.elapsed().as_millis() as u64,
+                        );
                         match response {
-                            Ok(reply) => responder.respond(serde_json::to_value(reply).expect("ACP permission outcomes contain only strings")),
+                            Ok(reply) => responder.respond(
+                                serde_json::to_value(reply)
+                                    .expect("ACP permission outcomes contain only strings"),
+                            ),
                             Err(error) => responder.respond_with_error(error),
                         }
                     })
@@ -999,6 +1037,13 @@ impl AcpConnection {
         let Some(((), handoff)) = published else {
             return Ok(None);
         };
+        tracing::trace!(
+            target: "forge::record",
+            event_name = "provider.request",
+            provider = "antigravity",
+            direction = "outgoing",
+            method,
+        );
         if let Some(observation) = observation {
             observation.published();
         }
@@ -1016,6 +1061,19 @@ impl AcpConnection {
     /// Await the reply of a published prompt, interrupting the session if the invocation stops.
     ///
     /// The result is the stamped native terminal fact for exactly that request.
+    #[tracing::instrument(
+        target = "forge::result",
+        level = "trace",
+        skip_all,
+        fields(
+            event_name = "provider.response",
+            provider = "antigravity",
+            direction = "incoming",
+            method = %published.method,
+        ),
+        ret,
+        err(level = "trace"),
+    )]
     pub(super) async fn await_prompt_reply(
         &self,
         published: PublishedPrompt,
@@ -1041,7 +1099,7 @@ impl AcpConnection {
         } else {
             receiver.await
         };
-        let result = match result {
+        match result {
             Ok(result) => result,
             Err(source) => {
                 if let Some(cancellation) = cancellation {
@@ -1053,8 +1111,7 @@ impl AcpConnection {
                     source: Box::new(source),
                 }))
             }
-        };
-        result
+        }
     }
 
     /// Enqueue before releasing the publication gate; await the reply outside it.
@@ -1063,13 +1120,44 @@ impl AcpConnection {
         method: &'a str,
         message: UntypedMessage,
     ) -> impl Future<Output = Result<Value, AcpConnectionError>> + 'a {
+        let started = std::time::Instant::now();
         let request = self.connection.send_request(message);
+        tracing::trace!(
+            target: "forge::record",
+            event_name = "provider.request",
+            provider = "antigravity",
+            direction = "outgoing",
+            method,
+        );
         async move {
-            response_value(method, request.block_task().await)
+            let result = response_value(method, request.block_task().await);
+            tracing::trace!(
+                target: "forge::record",
+                event_name = "provider.response",
+                provider = "antigravity",
+                direction = "incoming",
+                method,
+                succeeded = result.is_ok(),
+                duration_ms = started.elapsed().as_millis() as u64,
+            );
+            result
         }
     }
 
     /// Send the session's native interruption without closing its response reader.
+    #[tracing::instrument(
+        target = "forge::result",
+        level = "trace",
+        skip_all,
+        fields(
+            event_name = "provider.notification",
+            provider = "antigravity",
+            direction = "outgoing",
+            method = "session/cancel",
+        ),
+        ret,
+        err(level = "trace"),
+    )]
     fn cancel(&self, session_id: &str) -> Result<(), AcpConnectionError> {
         let method = "session/cancel";
         let notification = request_message(

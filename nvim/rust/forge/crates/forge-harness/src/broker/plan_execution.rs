@@ -536,17 +536,13 @@ impl ExecutionConformanceJob {
             objects,
         } = self;
         tokio::task::spawn_blocking(move || {
-            analysis.clone().run(|| {
-                let started = std::time::Instant::now();
+            analysis.run(|| {
                 let files = CompletionFiles::read(initial.as_deref(), &workspace, &data_root)?;
                 if let Some(previous) = previous
                     && previous.identity == identity
                     && previous.files == files
                     && previous.sources.current(&workspace)
                 {
-                    analysis
-                        .declarations
-                        .log("comparison", &identity.execution, true, started);
                     return Ok(previous);
                 }
                 let sources = std::cell::RefCell::new(Observations::default());
@@ -558,9 +554,6 @@ impl ExecutionConformanceJob {
                     files.0.keys().cloned().collect(),
                     |path| sources.borrow_mut().read(&workspace, path),
                 )?;
-                analysis
-                    .declarations
-                    .log("comparison", &identity.execution, false, started);
                 Ok(Arc::new(ComparisonRetry {
                     identity,
                     files,

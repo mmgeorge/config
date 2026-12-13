@@ -208,8 +208,8 @@ impl<'a> QueueEnvelope<'a> {
     }
 }
 
-/// Identify a routing conflict without serializing the event's user content.
-fn event_kind(event: &ProviderEvent) -> &'static str {
+/// Get the stable event name without serializing provider content.
+pub fn event_kind(event: &ProviderEvent) -> &'static str {
     match event {
         ProviderEvent::Provider { event } => match event {
             crate::ProviderConnectionEvent::CapabilitiesChanged(..) => {

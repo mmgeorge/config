@@ -1924,8 +1924,9 @@ The endpoints do not wrap.
 Logging opens the same picker as `/log`: None, Error, Warn, Info, and Trace.
 Info is the default. It records rate-limited slow UI and queue-edit diagnostics
 locally in `stdpath("cache")/forge/harness-perf.log`. Trace enables detailed
-editor performance logging. The Rust host currently emits no Forge application
-events. Its log can still contain dependency diagnostics and earlier records.
+editor performance logging. The Rust host records connection and provider
+lifecycle changes at Info. Trace adds message metadata at the editor and
+provider boundaries.
 `/log none|error|warn|info|trace` sets a level directly; `/log open` opens
 the current session's JSONL log in Normal mode, with `N records lost` in its header when the host
 failed to write records, and `/log clear` clears it. Saved choices persist

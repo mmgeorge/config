@@ -1509,6 +1509,12 @@ async fn collect_failed_foreground(
                                         },
                                     )
                                     .expect("provider diagnostic is serializable");
+                                    tracing::warn!(
+                                        target: "forge::record",
+                                        event_name = "stop_interrupt_slow",
+                                        session_id = %session,
+                                        duration_ms = STOP_INTERRUPT_WARNING.as_millis() as u64,
+                                    );
                                     let _ = publications.publish(warning, None);
                                     tokio::time::timeout(
                                         STOP_INTERRUPT_DEADLINE - STOP_INTERRUPT_WARNING,

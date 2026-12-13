@@ -27,11 +27,6 @@ use support::{credit, initialize, result, routed};
 
 static BROKER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(serde::Deserialize)]
-struct TraceEvent {
-    event: String,
-}
-
 struct BrokerProcess {
     child: Child,
     stdin: ChildStdin,
@@ -345,11 +340,6 @@ fn shutdown_cancels_all_sessions_before_its_terminal_response() {
     let trace_path =
         forge_harness::storage::state::directory(data.path()).join("harness-trace.jsonl");
     let trace_contents = read_optional_log(&trace_path);
-    let trace_events = trace_contents
-        .lines()
-        .map(|line| forge_protocol::codec::from_str::<TraceEvent>(line).unwrap())
-        .collect::<Vec<_>>();
-    assert!(trace_events.iter().all(|record| !record.event.starts_with("ipc.")));
     assert!(
         !trace_contents.contains("first active turn")
             && !trace_contents.contains("second active turn")

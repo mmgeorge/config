@@ -50,10 +50,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = { workspace = true, features = ["compat"] }
 toml = { workspace = true }
+tracing = { workspace = true }
 uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]
-tracing = { workspace = true }
 forge-test = { workspace = true }
 forge-test-support = { workspace = true }
 forge-exchange = { workspace = true, features = ["test-fixtures"] }

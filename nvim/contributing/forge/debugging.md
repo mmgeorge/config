@@ -11,7 +11,7 @@ Forge records evidence ahead of time, because a failed session or a vanished edi
 
 ## Protocol trace
 
-Forge currently emits no application events to the Rust tracing subscriber. The host still installs the subscriber, so dependency diagnostics can appear. Existing records remain available for inspection. [Trace locations](trace-locations.md) lists proposed instrumentation.
+Forge records connection and provider lifecycle changes at Info. Select Trace to follow requests, responses, and notifications between Lua, Harness, the adapters, and native providers. [Trace locations](trace-locations.md) maps the events to their call sites. The subscriber also accepts dependency diagnostics.
 
 The first writer for each data root reads the logging preference and retains a state lease through its final drain. Use `/log` or `/config` Logging to change levels. Info is the default. Trace also enables detailed Lua performance logging. Dependency Info and Debug events require Trace. Inspect local diagnostic text before sharing it.
 

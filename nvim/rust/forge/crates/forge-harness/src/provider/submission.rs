@@ -9,6 +9,7 @@ use anyhow::{Context, Result, ensure};
 use super::ProviderRequest;
 use super::contract::SubmissionInvocation;
 use forge_provider_api::{DeliveryAttemptId, RecoveryToken, SubmissionId};
+use serde::Serialize;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]

@@ -1,6 +1,6 @@
 use super::{AdapterError, RunExit};
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     process::Stdio,
 };
 use tokio::{

@@ -1389,23 +1389,19 @@ impl HarnessBroker {
                         receipt.session = self.resident_session_view()?;
                     }
                 }
-                settlement_stage("prepared_response");
                 anyhow::ensure!(
                     finalization.prepared_response.is_some(),
                     "settled response is missing"
                 );
-                settlement_stage("runtime_ownership");
                 anyhow::ensure!(
                     self.exchange_runtime.is_none(),
                     "another foreground runtime is already installed"
                 );
-                settlement_stage("background_observation");
                 transaction.session_events.monitor_background(
                     transaction.state.scope.clone(),
                     transaction.native.watchdog.clone(),
                     self.provider.clone(),
                 )?;
-                settlement_stage("host_settlement_release");
                 self.clear_host_settlement(&transaction.settlement)?;
                 self.discard_answered_timeout_feedback(transaction.state.interaction.record())?;
                 let response = finalization
@@ -1428,7 +1424,6 @@ impl HarnessBroker {
                     unreachable!("finalization owner checked above")
                 };
                 let mut transaction = transaction;
-                settlement_stage("check_lifecycle_release");
                 transaction._check_lease.bind_lifecycle(None)?;
                 transaction.delivery_sink = None;
                 admission.sink = None;
@@ -1450,7 +1445,6 @@ impl HarnessBroker {
                     response,
                     event: events,
                 });
-                settlement_stage("completed");
                 Ok(ForegroundAction::Finish)
             }
             ForegroundSignal::SettlementReady { checkout, ready } => {

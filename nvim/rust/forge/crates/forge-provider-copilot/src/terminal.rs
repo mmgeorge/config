@@ -285,17 +285,17 @@ impl CopilotTerminalMonitor {
                         // Refresh once at attachment; refreshing on each notification would
                         // manufacture another notification and create a feedback loop.
                         if first {
-                            session
-                                .rpc()
-                                .tasks()
-                                .refresh()
+                            super::request::typed(
+                                "session.tasks.refresh",
+                                session.rpc().tasks().refresh(),
+                            )
                                 .await
                                 .context("refresh Copilot background terminals")?;
                         }
-                        let result = session
-                            .rpc()
-                            .tasks()
-                            .list()
+                        let result = super::request::typed(
+                            "session.tasks.list",
+                            session.rpc().tasks().list(),
+                        )
                             .await
                             .context("list Copilot background terminals")?;
                         Ok(crate::task::parse_snapshot(

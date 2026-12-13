@@ -64,6 +64,14 @@ pub async fn send(
             authority
                 .commit(|| {
                     super::operation::dispatch()?;
+                    tracing::trace!(
+                        target: "forge::record",
+                        event_name = "provider.request",
+                        provider = "copilot",
+                        direction = "outgoing",
+                        method = "session.send",
+                        thread_id = %session.id(),
+                    );
                     Ok(match sending.as_mut().poll(context) {
                         Poll::Ready(result) => Some(result),
                         Poll::Pending => None,
@@ -82,7 +90,17 @@ pub async fn send(
         Some(result) => result,
         None => sending.await,
     };
-    acknowledgement(operation, reply.map(serde_json::from_value))
+    let response = acknowledgement(operation, reply.map(serde_json::from_value));
+    tracing::trace!(
+        target: "forge::record",
+        event_name = "provider.response",
+        provider = "copilot",
+        direction = "incoming",
+        method = "session.send",
+        thread_id = %session.id(),
+        succeeded = response.is_ok(),
+    );
+    response
 }
 
 #[derive(serde::Deserialize)]

@@ -72,6 +72,7 @@ pub(super) fn diagnostic_field(key: &str) -> bool {
             | "file"
             | "line"
             | "method"
+            | "direction"
             | "command_id"
             | "sequence"
             | "update_step"

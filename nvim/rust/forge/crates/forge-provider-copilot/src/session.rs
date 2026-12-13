@@ -255,7 +255,7 @@ pub async fn open(
             super::event_stream::StartupState::Pending,
             generation.clone(),
         );
-        let start = || prepared.start();
+        let start = || super::request::typed(method, prepared.start());
         let started = async {
             super::operation::dispatch()?;
             start()
@@ -378,11 +378,10 @@ pub(super) async fn confirm_isolated_instructions(
         skip_custom_instructions: Some(true),
         ..Default::default()
     };
-    let result = session
-        .inner
-        .rpc()
-        .options()
-        .update(patch)
+    let result = super::request::typed(
+        "session.options.update",
+        session.inner.rpc().options().update(patch),
+    )
         .await
         .map_err(|error| {
             ProviderError::from_failure(

@@ -428,12 +428,10 @@ pub fn resolve_algorithm_reference(
 
 /// Render function summaries and behavior blocks for review.
 pub fn present(path: &str, text: &str, calls: &[FunctionBody]) -> Result<Arc<CallPresentation>> {
-    let started = std::time::Instant::now();
     let cache = crate::analysis::active();
     if let Some(cache) = &cache
         && let Some(value) = cache.presentations.get(path, text, calls)
     {
-        cache.log("presentation", path, true, started);
         return Ok(value);
     }
     let result = Arc::new(build_presentation(path, text, calls)?);
@@ -464,7 +462,6 @@ pub fn present(path: &str, text: &str, calls: &[FunctionBody]) -> Result<Arc<Cal
                 },
             );
         }
-        cache.log("presentation", path, false, started);
     }
     Ok(result)
 }

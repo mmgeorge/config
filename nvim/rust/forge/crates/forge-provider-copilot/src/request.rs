@@ -1,5 +1,6 @@
 use github_copilot_sdk::Client;
 use github_copilot_sdk::rpc::{EventLogReadRequest, EventsAgentScope};
+use std::future::Future;
 
 /// Identify the session for methods without additional options.
 #[derive(serde::Serialize)]
@@ -27,8 +28,34 @@ pub(super) async fn call<Response: serde::de::DeserializeOwned>(
     params: Option<impl serde::Serialize>,
 ) -> github_copilot_sdk::Result<serde_json::Result<Response>> {
     let params = params.map(serde_json::to_value).transpose()?;
-    client
-        .call(method, params)
-        .await
-        .map(serde_json::from_value)
+    let response = typed(method, client.call(method, params)).await?;
+    Ok(serde_json::from_value(response))
+}
+
+/// Track one typed SDK request without exposing its request or response values.
+#[tracing::instrument(
+    target = "forge::record",
+    level = "trace",
+    skip_all,
+    fields(provider = "copilot", method = %method),
+)]
+pub(super) async fn typed<T, E>(
+    method: &'static str,
+    request: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    tracing::trace!(
+        target: "forge::record",
+        event_name = "provider.request",
+        direction = "outgoing",
+    );
+    let started = std::time::Instant::now();
+    let response = request.await;
+    tracing::trace!(
+        target: "forge::record",
+        event_name = "provider.response",
+        direction = "incoming",
+        succeeded = response.is_ok(),
+        duration_ms = started.elapsed().as_millis() as u64,
+    );
+    response
 }

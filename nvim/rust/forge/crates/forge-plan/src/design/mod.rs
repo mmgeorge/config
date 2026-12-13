@@ -432,14 +432,12 @@ impl DeclarationDesign {
         let (parsed, structure) = design.derive_parsed()?;
         design.parsed = Some(parsed);
         let configuration = load()?;
-        let artifacts = measure("declarations.artifacts", None, || {
-            super::design_artifact::parse_authored_with_checks(
-                title,
-                &design,
-                &configuration.config,
-                configuration.explicit.as_deref(),
-            )
-        })?;
+        let artifacts = super::design_artifact::parse_authored_with_checks(
+            title,
+            &design,
+            &configuration.config,
+            configuration.explicit.as_deref(),
+        )?;
         if !structure.is_empty() {
             crate::declaration::DeclarationValidationError::ensure_empty(
                 structure
@@ -501,16 +499,11 @@ impl DeclarationDesign {
                 }
             }
         }
-        measure("declarations.validate_parsed", None, || design.validate())?;
-        let mut resolver = measure("declarations.resolver_init", None, || {
-            crate::declaration::DeclarationResolver::planned(workspace, &design, false)
-        })?;
-        authored.extend(measure("declarations.behaviors", None, || {
-            super::calls::validate_behaviors(&design)
-        })?);
-        let report = measure("declarations.resolve_references", None, || {
-            resolver.validate(&design)
-        })?;
+        design.validate()?;
+        let mut resolver =
+            crate::declaration::DeclarationResolver::planned(workspace, &design, false)?;
+        authored.extend(super::calls::validate_behaviors(&design)?);
+        let report = resolver.validate(&design)?;
         crate::declaration::DeclarationValidationError::ensure_empty(
             report.diagnostic.iter().cloned().chain(authored).collect(),
         )?;

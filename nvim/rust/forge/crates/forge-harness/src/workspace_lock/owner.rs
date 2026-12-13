@@ -216,7 +216,14 @@ impl Drop for RepositoryReservation {
                 level.live = false;
             }
             if state.levels.first().is_some_and(|level| !level.live) {
-                let _ = self.core.journal().collecting();
+                if self.core.journal().collecting().is_err() {
+                    tracing::error!(
+                        target: "forge::record",
+                        event_name = "repository.reservation.drop.failed",
+                        error_code = "repository_journal_collecting_failed",
+                        operation_id = %self.id,
+                    );
+                }
             }
             state.collect_retired();
         }

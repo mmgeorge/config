@@ -147,10 +147,10 @@ pub(super) async fn apply_exclusions(
         BTreeSet::new()
     } else {
         let instructions = rpc.instructions();
-        let sources = super::operation::wait(
-            instructions
-                .get_sources()
-        )
+        let sources = super::operation::wait(super::request::typed(
+            "session.instructions.getSources",
+            instructions.get_sources(),
+        ))
         .await?
         .context("list Copilot instruction sources for workspace exclusions")?;
         catalog(workspace, sources.sources)

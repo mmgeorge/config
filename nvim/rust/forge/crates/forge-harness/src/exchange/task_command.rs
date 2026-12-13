@@ -1280,6 +1280,7 @@ impl TaskCommandRun {
                     broker
                         .review_approval_record(
                             exchange_id,
+                            &self.command.record.request.id,
                             &selection,
                             &validated,
                             || {

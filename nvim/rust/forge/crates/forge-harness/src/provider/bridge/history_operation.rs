@@ -114,6 +114,7 @@ impl HistoryOperations {
             let context = retained.control.context();
             operation::observe(
                 core,
+                ProviderOperation::ThreadFork,
                 &context,
                 EventScope::SessionOperation {
                     thread_id: forge_provider_api::ThreadId::from(request.target.owner().clone()),
@@ -166,6 +167,7 @@ impl HistoryOperations {
             .await?;
         let result = operation::observe(
             core,
+            ProviderOperation::ThreadCompact,
             &context,
             prepared.request.scope.clone(),
             Some(prepared.target.binding.clone()),

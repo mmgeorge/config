@@ -113,7 +113,6 @@ impl ReferenceContext {
                 },
                 &source.syntax,
                 None,
-                None,
                 super::design_review::ReviewSelection {
                     filter: forge_syntax::syntax::DeclarationFilter::ALL,
                     revealed: &HashSet::new(),

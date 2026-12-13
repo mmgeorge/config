@@ -1359,6 +1359,7 @@ impl HarnessBroker {
     pub(crate) fn review_approval_record(
         &mut self,
         exchange_id: String,
+        command: &crate::exchange::command::CommandId,
         selection: &crate::exchange::command::PlanExecutionSelection,
         validated: &ValidatedPlanExecution,
         record: impl FnOnce() -> Result<()>,

@@ -99,13 +99,14 @@ impl SessionEventStream {
         mut subscription: github_copilot_sdk::subscription::EventSubscription,
         session_id: String,
         accepts: fn(&SessionEvent) -> bool,
-        _harness_session_id: String,
+        harness_session_id: String,
         initial: StartupState,
         generation: super::client_generation::ClientGeneration,
     ) -> Self {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let (startup, mut startup_state) = tokio::sync::watch::channel(initial);
         let stream_session_id = session_id.clone();
+        let native_thread_id = session_id.clone();
         let observation_times = ObservationTimes::default();
         let observations = observation_times.clone();
         let task = tokio::spawn(async move {
@@ -138,6 +139,15 @@ impl SessionEventStream {
                             return Err(failure);
                         }
                     };
+                    tracing::trace!(
+                        target: "forge::record",
+                        event_name = "provider.notification",
+                        provider = "copilot",
+                        direction = "incoming",
+                        method = %event.event_type,
+                        session_id = %harness_session_id,
+                        thread_id = %native_thread_id,
+                    );
                     observations.record(&event);
                     if accepts(&event) && sender.send(event).is_err() {
                         return Ok(());

@@ -2479,7 +2479,20 @@ impl Driver {
     async fn native_event(&mut self, envelope: crate::provider::bridge::ProviderObservation) {
         let crate::provider::bridge::ProviderObservation { event, native } = envelope;
         let event = match event {
-            OwnerObservation::Event(event) => event,
+            OwnerObservation::Event(event) => {
+                if let HarnessEvent::Native { scope, event, .. } = &event {
+                    tracing::trace!(
+                        target: "forge::record",
+                        event_name = "adapter.observation",
+                        direction = "incoming",
+                        provider = self.provider.descriptor().kind.as_str(),
+                        session_id = self.owner.session_id().as_str(),
+                        exchange_id = scope.invocation().map(|scope| scope.exchange_id.as_str()),
+                        event = forge_provider_api::events::event_kind(event),
+                    );
+                }
+                event
+            }
             OwnerObservation::HostFileChange {
                 binding_id,
                 scope,
@@ -3796,23 +3809,7 @@ impl Driver {
             {
                 DeliveryState::NotConsumed
             }
-            Err(error) => {
-                use crate::provider::submission::SendAttemptState;
-                let operation = if control_reply.is_some() {
-                    forge_provider_api::ProviderOperation::TurnSteer
-                } else {
-                    forge_provider_api::ProviderOperation::TurnStart
-                };
-                let state = receipt_state.as_ref().map(|state| match state {
-                    SendAttemptState::Prepared => "prepared",
-                    SendAttemptState::Sending { .. } => "sending",
-                    SendAttemptState::Accepted { .. } => "accepted",
-                    SendAttemptState::Cancelled => "cancelled",
-                    SendAttemptState::Discarded => "discarded",
-                });
-                let _ = (submission, error, operation, state);
-                DeliveryState::Failed
-            }
+            Err(_) => DeliveryState::Failed,
         };
         let collected_without_start = not_started.is_some();
         if let Some(error) = not_started {

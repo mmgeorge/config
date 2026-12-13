@@ -393,6 +393,12 @@ impl ExchangeDriver {
                     } else {
                         "stop_interrupt_failed"
                     };
+                    tracing::error!(
+                        target: "forge::record",
+                        event_name = code,
+                        session_id = %session_id,
+                        error_code = code,
+                    );
                     for queued in state.pending.drain(..) {
                         notify(
                             queued.completion,

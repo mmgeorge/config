@@ -151,10 +151,10 @@ pub async fn run(
     let owned_session = session;
     let session = &session.inner;
     if !owned_session.instructions.lock_unpoisoned().initialized() {
-        let sources = session
-            .rpc()
-            .instructions()
-            .get_sources()
+        let sources = super::request::typed(
+            "session.instructions.getSources",
+            session.rpc().instructions().get_sources(),
+        )
             .await;
         let mut included = Vec::new();
         let mut available = Vec::new();
@@ -583,10 +583,10 @@ async fn input_text(session: &Arc<Session>, input: &PromptInput) -> Result<Strin
     Ok(match input {
         PromptInput::Text(text) => text.clone(),
         PromptInput::Skill { name, arguments } => {
-            let skill_available = session
-                .rpc()
-                .skills()
-                .list()
+            let skill_available = super::request::typed(
+                "session.skills.list",
+                session.rpc().skills().list(),
+            )
                 .await
                 .map_err(|_| {
                     native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
@@ -600,14 +600,14 @@ async fn input_text(session: &Arc<Session>, input: &PromptInput) -> Result<Strin
                     ProviderFailureKind::Rejected,
                 ));
             }
-            match session
-                .rpc()
-                .commands()
-                .invoke(CommandsInvokeRequest {
+            match super::request::typed(
+                "session.commands.invoke",
+                session.rpc().commands().invoke(CommandsInvokeRequest {
                     origin: None,
                     name: name.clone(),
                     input: (!arguments.is_empty()).then(|| arguments.clone()),
-                })
+                }),
+            )
                 .await
                 .map_err(|_| {
                     native_failure(ProviderOperation::TurnStart, ProviderFailureKind::Rejected)

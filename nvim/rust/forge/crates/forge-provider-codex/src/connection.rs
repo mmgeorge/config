@@ -164,9 +164,18 @@ async fn run_socket(
         tokio::select! {
             command = commands.recv() => match command {
                 Some(Command::Write { encoded, reply }) => {
+                    let bytes = encoded.len();
                     let result = socket.send(Message::Text(encoded.into())).await.map_err(|source| CodexConnectionError::Transport {
                         operation: "write shared Codex app-server JSON-RPC request", source: Arc::new(source),
                     });
+                    tracing::trace!(
+                        target: "forge::record",
+                        event_name = "provider.request",
+                        provider = "codex",
+                        direction = "outgoing",
+                        bytes,
+                        succeeded = result.is_ok(),
+                    );
                     let failure = result.as_ref().err().cloned();
                     let _ = reply.send(result);
                     if let Some(error) = failure { return Err(error); }
@@ -195,6 +204,30 @@ async fn run_socket(
                     Message::Close(close) => return Err(CodexConnectionError::Closed(format!("shared Codex app-server closed the session channel: {close:?}"))),
                 };
                 let message = ReceivedMessage { value: serde_json::from_str(&encoded) };
+                if tracing::enabled!(target: "forge::record", tracing::Level::TRACE) {
+                    let frame = message.value.as_ref().ok();
+                    let method = frame.and_then(|value| value.get("method")?.as_str());
+                    let id = frame.and_then(|value| value.get("id"));
+                    let event_name = match (method, id) {
+                        (Some(_), Some(_)) => "provider.request",
+                        (Some(_), None) => "provider.notification",
+                        (None, Some(_)) => "provider.response",
+                        (None, None) => "provider.message",
+                    };
+                    tracing::trace!(
+                        target: "forge::record",
+                        event_name,
+                        provider = "codex",
+                        direction = "incoming",
+                        bytes = encoded.len(),
+                        method,
+                        request_id = id.and_then(|value| match value {
+                            serde_json::Value::Number(number) => Some(number.to_string()),
+                            serde_json::Value::String(id) => Some(id.clone()),
+                            _ => None,
+                        }).as_deref(),
+                    );
+                }
                 if publish.send(message).is_err() { return Ok(()); }
             },
         }

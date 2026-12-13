@@ -88,9 +88,7 @@ impl CopilotClient {
 
     pub async fn models(&self) -> Result<Vec<ProviderModel>, ProviderError> {
         let result: Result<Vec<ProviderModel>> = async {
-            let models = self
-                .inner
-                .list_models()
+            let models = super::request::typed("models.list", self.inner.list_models())
                 .await
                 .context("list Copilot models")?;
             let mut models: Vec<_> = models
@@ -111,14 +109,13 @@ impl CopilotClient {
     }
     pub async fn discover_mcp(&self, workspace: &str) -> Result<Vec<McpDefinition>, ProviderError> {
         let result: Result<Vec<McpDefinition>> = async {
-            let discovery = self
-                .inner
-                .rpc()
-                .mcp()
-                .discover(McpDiscoverRequest {
+            let discovery = super::request::typed(
+                "mcp.discover",
+                self.inner.rpc().mcp().discover(McpDiscoverRequest {
                     include_effective_source: Some(true),
                     working_directory: Some(workspace.to_owned()),
-                })
+                }),
+            )
                 .await
                 .context("discover configured Copilot MCP servers")?;
             let mut servers = discovery
@@ -161,15 +158,14 @@ impl CopilotClient {
     ) -> Result<String, ProviderError> {
         let result: Result<String> = async {
             super::operation::dispatch_for(forge_provider_api::ProviderOperation::ThreadFork)?;
-            Ok(self
-                .inner
-                .rpc()
-                .sessions()
-                .fork(SessionsForkRequest {
+            Ok(super::request::typed(
+                "sessions.fork",
+                self.inner.rpc().sessions().fork(SessionsForkRequest {
                     name: None,
                     session_id: SessionId::new(session_id),
                     to_event_id: checkpoint,
-                })
+                }),
+            )
                 .await
                 .context("fork Copilot session")?
                 .session_id
@@ -197,15 +193,15 @@ impl CopilotClient {
             checkpoint,
             ProviderOperation::ThreadFork,
             |cursor| async move {
-                self.inner
-                    .rpc()
-                    .sessions()
-                    .read_persisted_events(SessionsReadPersistedEventsRequest {
+                super::request::typed(
+                    "sessions.readPersistedEvents",
+                    self.inner.rpc().sessions().read_persisted_events(SessionsReadPersistedEventsRequest {
                         session_id: SessionId::new(session_id),
                         cursor,
                         direction: Some(EventsReadDirection::Forward),
                         max: Some(100),
-                    })
+                    }),
+                )
                     .await
                     .map_err(|error| transport_failure(ProviderOperation::ThreadFork, &error))
             },
@@ -222,14 +218,14 @@ impl CopilotSession {
         operation: ProviderOperation,
     ) -> Result<Option<ForkCut>, ProviderError> {
         resolve_fork_cut(checkpoint, operation, |cursor| async move {
-            self.inner
-                .rpc()
-                .event_log()
-                .read(EventLogReadRequest {
+            super::request::typed(
+                "session.eventLog.read",
+                self.inner.rpc().event_log().read(EventLogReadRequest {
                     direction: Some(EventsReadDirection::Forward),
                     max: Some(100),
                     ..super::request::history_page(cursor)
-                })
+                }),
+            )
                 .await
                 .map_err(|error| transport_failure(operation, &error))
         })
@@ -289,9 +285,7 @@ impl CopilotSession {
             // Keep cleanup ownership until the runtime supplies a CollectedClient witness.
             return intake.and_then(|()| self.generation.ensure_healthy());
         }
-        let native = self
-            .inner
-            .disconnect()
+        let native = super::request::typed("session.disconnect", self.inner.disconnect())
             .await
             .map_err(|error| {
                 transport_failure(
@@ -359,10 +353,10 @@ impl CopilotSession {
 
     pub async fn abort(&self) -> Result<(), ProviderError> {
         self.ensure_healthy()?;
-        let result = self
-            .inner
-            .rpc()
-            .abort(AbortRequest::default())
+        let result = super::request::typed(
+            "session.abort",
+            self.inner.rpc().abort(AbortRequest::default()),
+        )
             .await
             .map_err(|error| {
                 ProviderError::from_failure(
@@ -397,11 +391,10 @@ impl CopilotSession {
     pub async fn get_todos(&self) -> Result<Vec<forge_provider_api::Todo>, ProviderError> {
         self.ensure_healthy()?;
         let operation = ProviderOperation::GetTodos;
-        let snapshot = super::operation::wait(
-            self.inner
-                .rpc()
-                .plan()
-                .read_sql_todos_with_dependencies()
+        let snapshot = super::operation::wait(super::request::typed(
+            "session.plan.readSqlTodosWithDependencies",
+            self.inner.rpc().plan().read_sql_todos_with_dependencies(),
+        )
         )
         .await?
         .map_err(|error| transport_failure(operation, &error))?;
@@ -427,18 +420,12 @@ impl CopilotSession {
     /// Refresh native liveness before reading task rows for display or cancellation.
     async fn native_terminal_tasks(&self) -> Result<TaskList, ProviderError> {
         self.ensure_healthy()?;
-        self.inner
-            .rpc()
-            .tasks()
-            .refresh()
+        super::request::typed("session.tasks.refresh", self.inner.rpc().tasks().refresh())
             .await
             .map_err(|error| {
                 transport_failure(forge_provider_api::ProviderOperation::TerminalList, &error)
             })?;
-        self.inner
-            .rpc()
-            .tasks()
-            .list()
+        super::request::typed("session.tasks.list", self.inner.rpc().tasks().list())
             .await
             .map_err(|error| {
                 transport_failure(forge_provider_api::ProviderOperation::TerminalList, &error)
@@ -477,8 +464,10 @@ impl CopilotSession {
         effort: Option<String>,
         context: Option<&str>,
     ) -> Result<(), ProviderError> {
-        self.inner
-            .set_model(model, Some(model_options(effort, context)?))
+        super::request::typed(
+            "session.model.switchTo",
+            self.inner.set_model(model, Some(model_options(effort, context)?)),
+        )
             .await
             .map(|_| ())
             .map_err(|error| {
@@ -497,17 +486,16 @@ impl CopilotSession {
         context: Option<&str>,
     ) -> Result<(), ProviderError> {
         let options = model_options(effort, context)?;
-        let result = self
-            .inner
-            .rpc()
-            .model()
-            .switch_to(ModelSwitchToRequest {
+        let result = super::request::typed(
+            "session.model.switchTo",
+            self.inner.rpc().model().switch_to(ModelSwitchToRequest {
                 model_id: model.to_owned(),
                 reasoning_effort: options.reasoning_effort,
                 reasoning_summary: options.reasoning_summary,
                 context_tier: options.context_tier,
                 ..Default::default()
-            })
+            }),
+        )
             .await
             .map_err(|error| {
                 transport_failure(
@@ -519,11 +507,10 @@ impl CopilotSession {
     }
     pub async fn skills(&self) -> Result<Vec<SkillDefinition>, ProviderError> {
         let result: Result<Vec<SkillDefinition>> = async {
-            let skill_list = self
-                .inner
-                .rpc()
-                .skills()
-                .list()
+            let skill_list = super::request::typed(
+                "session.skills.list",
+                self.inner.rpc().skills().list(),
+            )
                 .await
                 .context("list Copilot skills")?;
             Ok(skill_list
@@ -582,7 +569,11 @@ impl CopilotSession {
                 FailureDisposition::Unchanged,
             )),
             result = async {
-                match metadata.get_context_attribution()
+                match super::request::typed(
+                    "session.metadata.getContextAttribution",
+                    metadata.get_context_attribution(),
+                )
+                .await
                 {
                     Ok(reply) => {
                         if let Some(report) = reply.context_attribution {
@@ -604,16 +595,15 @@ impl CopilotSession {
     ) -> Result<Option<forge_provider_api::context::ContextBreakdown>, ProviderError> {
         const OPERATION: ProviderOperation = ProviderOperation::Inspect;
         context.check_admission(OPERATION)?;
-        let reply = self
-            .inner
-            .rpc()
-            .metadata()
-            .context_info(MetadataContextInfoRequest {
+        let reply = super::request::typed(
+            "session.metadata.contextInfo",
+            self.inner.rpc().metadata().context_info(MetadataContextInfoRequest {
                 output_token_limit: 0,
                 prompt_token_limit: 0,
                 provider_id: None,
                 selected_model: None,
-            })
+            }),
+        )
             .await;
         match reply {
             Ok(reply) => reply
@@ -631,10 +621,13 @@ impl CopilotSession {
         let mcp = rpc.mcp();
         let metadata = rpc.metadata();
         let (tools, attribution) = tokio::join!(
-            mcp.list_tools(McpListToolsRequest {
+            super::request::typed("session.mcp.listTools", mcp.list_tools(McpListToolsRequest {
                 server_name: row.name.clone()
-            }),
-            metadata.get_context_attribution()
+            })),
+            super::request::typed(
+                "session.metadata.getContextAttribution",
+                metadata.get_context_attribution(),
+            )
         );
         row.token_count = attribution
             .ok()
@@ -687,11 +680,10 @@ impl CopilotSession {
             super::operation::dispatch_for(
                 forge_provider_api::ProviderOperation::TerminalTerminate,
             )?;
-            let result = self
-                .inner
-                .rpc()
-                .tasks()
-                .cancel(github_copilot_sdk::rpc::TasksCancelRequest { id: id.into() })
+            let result = super::request::typed(
+                "session.tasks.cancel",
+                self.inner.rpc().tasks().cancel(github_copilot_sdk::rpc::TasksCancelRequest { id: id.into() }),
+            )
                 .await?;
             anyhow::ensure!(
                 result.cancelled,
@@ -712,20 +704,14 @@ impl CopilotSession {
     }
     /// Capture a durable event anchor before sending, independently of process-local cursors.
     pub async fn delivery_boundary(&self) -> Result<(String, Option<String>), ProviderError> {
-        let tail = self
-            .inner
-            .rpc()
-            .event_log()
-            .tail()
+        let tail = super::request::typed("session.eventLog.tail", self.inner.rpc().event_log().tail())
             .await
             .map_err(|error| {
                 transport_failure(forge_provider_api::ProviderOperation::TurnStart, &error)
             })?;
-        let history = self
-            .inner
-            .rpc()
-            .event_log()
-            .read(EventLogReadRequest {
+        let history = super::request::typed(
+            "session.eventLog.read",
+            self.inner.rpc().event_log().read(EventLogReadRequest {
                 agent_ids: None,
                 direction: Some(EventsReadDirection::Backward),
                 include_ephemeral: Some(false),
@@ -734,7 +720,8 @@ impl CopilotSession {
                 types: None,
                 max: Some(1),
                 wait_ms: Some(0),
-            })
+            }),
+        )
             .await
             .map_err(|error| {
                 transport_failure(forge_provider_api::ProviderOperation::TurnStart, &error)
@@ -766,11 +753,9 @@ impl CopilotSession {
             let mut last_event = None;
             let mut seen = HashSet::new();
             loop {
-                let history = self
-                    .inner
-                    .rpc()
-                    .event_log()
-                    .read(EventLogReadRequest {
+                let history = super::request::typed(
+                    "session.eventLog.read",
+                    self.inner.rpc().event_log().read(EventLogReadRequest {
                         agent_ids: None,
                         direction: None,
                         include_ephemeral: Some(false),
@@ -779,7 +764,8 @@ impl CopilotSession {
                         types: None,
                         max: Some(100),
                         wait_ms: Some(0),
-                    })
+                    }),
+                )
                     .await
                     .context("check exact cancelled input before native truncation")?;
                 anyhow::ensure!(
@@ -814,11 +800,10 @@ impl CopilotSession {
                 "Copilot retraction history boundary changed"
             );
             super::operation::dispatch_for(forge_provider_api::ProviderOperation::InputRetract)?;
-            let result = self
-                .inner
-                .rpc()
-                .history()
-                .truncate(HistoryTruncateRequest { event_id })
+            let result = super::request::typed(
+                "session.history.truncate",
+                self.inner.rpc().history().truncate(HistoryTruncateRequest { event_id }),
+            )
                 .await
                 .context("rewind output-free Copilot turn")?;
             anyhow::ensure!(
@@ -850,11 +835,10 @@ impl CopilotSession {
             return Ok(());
         };
         super::operation::dispatch_for(OPERATION)?;
-        let result = self
-            .inner
-            .rpc()
-            .history()
-            .truncate(HistoryTruncateRequest { event_id })
+        let result = super::request::typed(
+            "session.history.truncate",
+            self.inner.rpc().history().truncate(HistoryTruncateRequest { event_id }),
+        )
             .await;
         if result.is_err() || self.first_input_after(after).await?.is_some() {
             return Err(ProviderError::from_failure(
@@ -887,11 +871,9 @@ impl CopilotSession {
         let mut past_checkpoint = after.is_none();
         let mut seen = HashSet::new();
         loop {
-            let history = self
-                .inner
-                .rpc()
-                .event_log()
-                .read(EventLogReadRequest {
+            let history = super::request::typed(
+                "session.eventLog.read",
+                self.inner.rpc().event_log().read(EventLogReadRequest {
                     agent_ids: None,
                     direction: Some(EventsReadDirection::Forward),
                     include_ephemeral: Some(false),
@@ -900,7 +882,8 @@ impl CopilotSession {
                     types: None,
                     max: Some(100),
                     wait_ms: Some(0),
-                })
+                }),
+            )
                 .await
                 .map_err(|error| transport_failure(OPERATION, &error))?;
             if history.cursor_status != EventsCursorStatus::Ok {
@@ -956,12 +939,11 @@ impl CopilotSession {
             completed_at_ms: None,
             result,
         };
-        match self
-            .inner
-            .rpc()
-            .history()
-            .compact()
-            .await
+        match super::request::typed(
+            "session.history.compact",
+            self.inner.rpc().history().compact(),
+        )
+        .await
         {
             Ok(native) => Ok(compaction(
                 if native.success {
@@ -1058,11 +1040,10 @@ impl CopilotSession {
         let result: Result<()> = async {
             let mut stage = "inspect Copilot skill selection";
             super::operation::wait(async {
-                let loaded = self
-                    .inner
-                    .rpc()
-                    .skills()
-                    .list()
+                let loaded = super::request::typed(
+                    "session.skills.list",
+                    self.inner.rpc().skills().list(),
+                )
                     .await
                     .context("inspect Copilot skill selection")?;
                 for skill in loaded.skills.iter().filter(|skill| {
@@ -1071,23 +1052,22 @@ impl CopilotSession {
                             .iter()
                             .any(|wanted| wanted.name == skill.name && wanted.enabled)
                 }) {
-                    self.inner
-                        .rpc()
-                        .skills()
-                        .disable(SkillsDisableRequest {
+                    super::request::typed(
+                        "session.skills.disable",
+                        self.inner.rpc().skills().disable(SkillsDisableRequest {
                             name: skill.name.clone(),
-                        })
+                        }),
+                    )
                         .await
                         .with_context(|| {
                             format!("exclude unselected Copilot skill {}", skill.name)
                         })?;
                 }
                 stage = "verify Copilot skill selection";
-                let loaded = self
-                    .inner
-                    .rpc()
-                    .skills()
-                    .list()
+                let loaded = super::request::typed(
+                    "session.skills.list",
+                    self.inner.rpc().skills().list(),
+                )
                     .await
                     .context("verify Copilot skill selection")?;
                 for skill in selected {

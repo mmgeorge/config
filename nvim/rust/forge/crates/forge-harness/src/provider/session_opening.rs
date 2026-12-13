@@ -107,6 +107,7 @@ impl SessionOpening {
         let owner = request.owner().clone();
         let result = super::operation::observe_owned(
             core,
+            ProviderOperation::ThreadOpen,
             &operation,
             super::operation::OperationTarget {
                 scope: forge_provider_api::EventScope::Binding {
@@ -160,6 +161,7 @@ impl SessionOpening {
         let owner = request.owner().clone();
         let result = super::operation::observe_owned(
             core,
+            ProviderOperation::ThreadOpen,
             &operation,
             super::operation::OperationTarget {
                 scope: forge_provider_api::EventScope::Binding {

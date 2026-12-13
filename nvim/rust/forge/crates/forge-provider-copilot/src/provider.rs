@@ -459,14 +459,12 @@ impl CallbackRouter {
         let Some(native) = self.mcp_session.read().await.clone() else {
             return;
         };
-        let Ok(Ok(tools)) = super::operation::wait(
-            native
-                .rpc()
-                .mcp()
-                .list_tools(github_copilot_sdk::rpc::McpListToolsRequest {
-                    server_name: server.to_owned(),
-                })
-        )
+        let Ok(Ok(tools)) = super::operation::wait(super::request::typed(
+            "session.mcp.listTools",
+            native.rpc().mcp().list_tools(github_copilot_sdk::rpc::McpListToolsRequest {
+                server_name: server.to_owned(),
+            }),
+        ))
         .await
         else {
             return;
@@ -1674,11 +1672,10 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
             };
             let session = state.session.read().await.clone();
             if !state.closing.load(Ordering::Acquire) {
-                let _ = session
-                    .inner
-                    .rpc()
-                    .name()
-                    .set(github_copilot_sdk::rpc::NameSetRequest { name })
+                let _ = super::request::typed(
+                    "session.name.set",
+                    session.inner.rpc().name().set(github_copilot_sdk::rpc::NameSetRequest { name }),
+                )
                     .await;
             }
         });
@@ -2587,8 +2584,10 @@ impl CopilotProvider {
         let instructions = rpc.instructions();
         let sources = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            instructions
-                .get_sources()
+            super::request::typed(
+                "session.instructions.getSources",
+                instructions.get_sources(),
+            )
         )
         .await
         .map_err(|_| native_failure(operation, ProviderFailureKind::Timeout))?

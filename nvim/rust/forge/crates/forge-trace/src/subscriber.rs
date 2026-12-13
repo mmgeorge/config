@@ -137,6 +137,12 @@ where
                     .get::<DiagnosticFields>()
                     .map(|fields| fields.values.clone())
                     .unwrap_or_default();
+                // A nested SDK event must keep its own name even inside a result span.
+                if span.metadata().target() == "forge::result"
+                    && event.metadata().target() != "forge::result"
+                {
+                    retained.remove("event_name");
+                }
                 inherited.extend(retained.clone());
                 retained.insert("name".into(), span.name().into());
                 span_path.push(Value::Object(retained));
@@ -198,6 +204,7 @@ where
 enum FieldSource {
     Dependency,
     Native,
+    Result,
     Metadata,
 }
 
@@ -212,6 +219,8 @@ impl DiagnosticFields {
     fn for_target(target: &str) -> Self {
         let source = if target == "forge::record" {
             FieldSource::Metadata
+        } else if target == "forge::result" {
+            FieldSource::Result
         } else if target.starts_with("forge") {
             FieldSource::Native
         } else {
@@ -275,6 +284,15 @@ impl Visit for DiagnosticFields {
 
     /// Format only allowlisted display fields, not arbitrary provider arguments.
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        // Paired instrument(ret, err) events identify the outcome by field name.
+        // Never format the underlying provider reply or error.
+        if matches!(self.source, FieldSource::Result)
+            && matches!(field.name(), "return" | "error")
+        {
+            self.values
+                .insert("succeeded".into(), (field.name() == "return").into());
+            return;
+        }
         if self.accepts(field.name())
             || field.name() == "payload" && matches!(self.source, FieldSource::Metadata)
         {

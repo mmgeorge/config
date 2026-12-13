@@ -125,30 +125,30 @@ pub async fn exclude_unselected<'a>(
     let statuses = &session.events.mcp;
     let session = &session.inner;
     super::operation::wait(async {
-        let loaded = session
-            .rpc()
-            .mcp()
-            .list_configured()
+        let loaded = super::request::typed(
+            "session.mcp.listConfigured",
+            session.rpc().mcp().list_configured(),
+        )
             .await
             .context("inspect Copilot MCP selection")?;
         for server in loaded.servers.iter().filter(|server| {
             server.enabled && !selected.clone().any(|name| name == server.name.as_str())
         }) {
-            session
-                .rpc()
-                .mcp()
-                .disable(McpDisableRequest {
+            super::request::typed(
+                "session.mcp.disable",
+                session.rpc().mcp().disable(McpDisableRequest {
                     server_name: server.name.clone(),
-                })
+                }),
+            )
                 .await
                 .with_context(|| {
                     format!("exclude unselected Copilot MCP server {}", server.name)
                 })?;
         }
-        let verified = session
-            .rpc()
-            .mcp()
-            .list_configured()
+        let verified = super::request::typed(
+            "session.mcp.listConfigured",
+            session.rpc().mcp().list_configured(),
+        )
             .await
             .context("verify excluded Copilot MCP servers")?;
         anyhow::ensure!(
@@ -195,10 +195,10 @@ pub fn start_selected(
                 let name = request.server_name.clone();
                 // The first poll runs inside the open operation, whose deadline must not bound a
                 // startup the native runtime already bounds; the request is awaited unwrapped.
-                let result = session
-                    .rpc()
-                    .mcp()
-                    .start_server(request)
+                let result = super::request::typed(
+                    "session.mcp.startServer",
+                    session.rpc().mcp().start_server(request),
+                )
                     .await;
                 result.err().map(|error| {
                     let detail = rpc_error_detail(&error)
@@ -247,12 +247,10 @@ async fn verify_selected(
     let session = &binding.inner;
     // Startup can re-enable servers natively; enforce the selected set again before reading status.
     exclude_unselected(binding, selected.iter().map(String::as_str)).await?;
-    let verified = super::operation::wait(
-        session
-            .rpc()
-            .mcp()
-            .list_configured()
-    )
+    let verified = super::operation::wait(super::request::typed(
+        "session.mcp.listConfigured",
+        session.rpc().mcp().list_configured(),
+    ))
     .await
     .context("Copilot MCP status inspection timed out")?
     .context("inspect Copilot MCP status")?;

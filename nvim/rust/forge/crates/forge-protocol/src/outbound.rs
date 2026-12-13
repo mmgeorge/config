@@ -97,8 +97,21 @@ pub struct EncodedFrame {
     terminal: bool,
     reservation: usize,
     control: bool,
+    trace: FrameTrace,
     budget: Arc<Mutex<Budget>>,
     capacity: watch::Sender<()>,
+}
+
+/// Describe safe correlation fields for one encoded IPC message.
+#[derive(Clone, Default)]
+pub enum FrameTrace {
+    /// The frame carries a response to a Lua request.
+    Response { request_id: u64 },
+    /// The frame carries a session event to Lua.
+    Notification { session_id: String, event: String },
+    /// The frame carries another IPC message.
+    #[default]
+    Other,
 }
 
 struct LimitedWriter {
@@ -150,7 +163,15 @@ impl MessageSender {
     /// A caller retaining the event may retry; this method never waits or begins a multipart transfer.
     pub fn try_send_event(&self, event: &SessionEvent) -> io::Result<()> {
         event.validate().map_err(io::Error::other)?;
-        self.try_admit(event, false, false)
+        self.try_admit(
+            event,
+            false,
+            false,
+            FrameTrace::Notification {
+                session_id: event.session_id.clone(),
+                event: event.event.clone(),
+            },
+        )
     }
 
     /// Offer a retained event with its durable sequence while borrowing the producer payload.
@@ -161,7 +182,15 @@ impl MessageSender {
         sequence: NonZeroU64,
     ) -> io::Result<()> {
         event.validate().map_err(io::Error::other)?;
-        self.try_admit(event.publication(sequence), false, false)
+        self.try_admit(
+            event.publication(sequence),
+            false,
+            false,
+            FrameTrace::Notification {
+                session_id: event.session_id.clone(),
+                event: event.event.clone(),
+            },
+        )
     }
 
     /// Records a response before transport can fail, without changing event delivery.
@@ -176,6 +205,9 @@ impl MessageSender {
 
     /// Use reserved capacity up to the frame ceiling and transfer larger responses losslessly.
     pub async fn send_control_response(&self, response: Response) -> io::Result<()> {
+        let trace = FrameTrace::Response {
+            request_id: response.id,
+        };
         let encoded = match encode(&response, MAX_FRAME_BYTES) {
             Ok(encoded) => encoded,
             Err(_) => return self.send_response(response).await,
@@ -183,13 +215,37 @@ impl MessageSender {
         if let Some(observer) = &self.response_observer {
             observer(&response)?;
         }
-        self.send_encoded_wait(encoded, true).await
+        self.send_encoded_wait(encoded, true, trace).await
+    }
+
+    /// Try to admit one control response while retaining its request ID for transport tracing.
+    pub fn try_send_control_response(&self, response: Response) -> io::Result<()> {
+        let request_id = response.id;
+        self.admit_traced(
+            Message::Response(response),
+            true,
+            false,
+            FrameTrace::Response { request_id },
+        )
+    }
+
+    /// Wait for control capacity while retaining the response request ID for transport tracing.
+    pub async fn send_control_response_wait(&self, response: Response) -> io::Result<()> {
+        let trace = FrameTrace::Response {
+            request_id: response.id,
+        };
+        self.send_control_wait_traced(Message::Response(response), trace)
+            .await
     }
     /// Deliver a session receipt on reserved output capacity while preserving large event support.
     pub async fn send_control_event(&self, event: SessionEvent) -> io::Result<()> {
         event.validate().map_err(io::Error::other)?;
+        let trace = FrameTrace::Notification {
+            session_id: event.session_id.clone(),
+            event: event.event.clone(),
+        };
         if let Ok(encoded) = encode(&event, MAX_FRAME_BYTES) {
-            return self.send_encoded_wait(encoded, true).await;
+            return self.send_encoded_wait(encoded, true, trace).await;
         }
         self.send_event(event).await
     }
@@ -198,9 +254,13 @@ impl MessageSender {
     pub async fn send_event(&self, event: SessionEvent) -> io::Result<()> {
         event.validate().map_err(io::Error::other)?;
         let session_id = event.session_id.clone();
+        let trace = FrameTrace::Notification {
+            session_id: event.session_id.clone(),
+            event: event.event.clone(),
+        };
         let message = Message::Event(event);
         if let Ok(encoded) = encode(&message, MAX_FRAME_BYTES) {
-            return self.send_encoded_wait(encoded, false).await;
+            return self.send_encoded_wait(encoded, false, trace).await;
         }
         let _permit = self.begin_transfer().await?;
         let transfer = crate::transfer::JsonTransfer::new(&message)?;
@@ -210,7 +270,7 @@ impl MessageSender {
             .to_string();
         let completion = TransferComplete::from(&transfer);
         for part in transfer {
-            self.send_wait(Message::Event(SessionEvent {
+            self.send_wait_traced(Message::Event(SessionEvent {
                 session_id: session_id.clone(),
                 event: "event.part".into(),
                 payload: serde_json::to_value(EventPart {
@@ -218,10 +278,10 @@ impl MessageSender {
                     part,
                 })
                 .map_err(io::Error::other)?,
-            }))
+            }), trace.clone())
             .await?;
         }
-        self.send_wait(Message::Event(SessionEvent {
+        self.send_wait_traced(Message::Event(SessionEvent {
             session_id,
             event: "event.complete".into(),
             payload: serde_json::to_value(EventPart {
@@ -229,7 +289,7 @@ impl MessageSender {
                 part: completion,
             })
             .map_err(io::Error::other)?,
-        }))
+        }), trace)
         .await
     }
 
@@ -238,7 +298,10 @@ impl MessageSender {
         if let Some(observer) = &self.response_observer {
             observer(&response)?;
         }
-        self.send_terminal(Message::Response(response))
+        let trace = FrameTrace::Response {
+            request_id: response.id,
+        };
+        self.admit_traced(Message::Response(response), false, true, trace)
     }
 
     /// Transfers a complete response without exceeding individual frame limits.
@@ -247,9 +310,10 @@ impl MessageSender {
             observer(&response)?;
         }
         let request_id = response.id;
+        let trace = FrameTrace::Response { request_id };
         let response = Message::Response(response);
         if let Ok(encoded) = encode(&response, MAX_FRAME_BYTES) {
-            self.send_encoded_wait(encoded, false).await?;
+            self.send_encoded_wait(encoded, false, trace).await?;
             return Ok(());
         }
         let prepared = self.begin_transfer().await.and_then(|permit| {
@@ -258,33 +322,33 @@ impl MessageSender {
         let (_permit, transfer) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                self.send_wait(Message::Response(Response::failure_with_details(
+                self.send_wait_traced(Message::Response(Response::failure_with_details(
                     request_id,
                     "result_encoding_failed",
                     format!(
                         "Forge operation completed, but its result cannot be transferred: {error}"
                     ),
                     TransferFailure { operation_completed:true },
-                ).map_err(io::Error::other)?))
+                ).map_err(io::Error::other)?), trace.clone())
                 .await?;
                 return Ok(());
             }
         };
         let complete = TransferComplete::from(&transfer);
         for part in transfer {
-            self.send_wait(Message::RequestEvent(RequestEvent {
+            self.send_wait_traced(Message::RequestEvent(RequestEvent {
                 request_id,
                 event: "result.part".into(),
                 payload: serde_json::to_value(part).map_err(io::Error::other)?,
-            }))
+            }), trace.clone())
             .await?;
             tokio::task::yield_now().await;
         }
-        self.send_wait(Message::RequestEvent(RequestEvent {
+        self.send_wait_traced(Message::RequestEvent(RequestEvent {
             request_id,
             event: "result.complete".into(),
             payload: serde_json::to_value(complete).map_err(io::Error::other)?,
-        }))
+        }), trace)
         .await?;
         Ok(())
     }
@@ -318,7 +382,7 @@ impl MessageSender {
             .reserve_frame_wait(false, timing.as_deref_mut())
             .await?;
         let started = Instant::now();
-        match self.encode_and_publish(frame, message, timing) {
+        match self.encode_and_publish(frame, message, timing, FrameTrace::default()) {
             Ok(bytes) => Ok(InlineDelivery::Sent { bytes }),
             Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
                 Ok(InlineDelivery::NeedsTransfer {
@@ -338,7 +402,7 @@ impl MessageSender {
         let frame = self
             .reserve_frame_wait(false, timing.as_deref_mut())
             .await?;
-        let result = self.encode_and_publish(frame, message, timing);
+        let result = self.encode_and_publish(frame, message, timing, FrameTrace::default());
         if let Err(error) = &result {
             self.record_failure(error);
         }
@@ -368,9 +432,18 @@ impl MessageSender {
 
     /// Waits for reserved control capacity without treating congestion as transport failure.
     pub async fn send_control_wait(&self, message: impl Serialize) -> io::Result<()> {
+        self.send_control_wait_traced(message, FrameTrace::default())
+            .await
+    }
+
+    async fn send_control_wait_traced(
+        &self,
+        message: impl Serialize,
+        trace: FrameTrace,
+    ) -> io::Result<()> {
         let mut capacity = self.capacity.subscribe();
         loop {
-            match self.try_admit(&message, true, false) {
+            match self.try_admit(&message, true, false, trace.clone()) {
                 Ok(()) => return Ok(()),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(error),
@@ -400,7 +473,17 @@ impl MessageSender {
     }
 
     fn admit(&self, message: impl Serialize, control: bool, terminal: bool) -> io::Result<()> {
-        let result = self.try_admit(message, control, terminal);
+        self.admit_traced(message, control, terminal, FrameTrace::default())
+    }
+
+    fn admit_traced(
+        &self,
+        message: impl Serialize,
+        control: bool,
+        terminal: bool,
+        trace: FrameTrace,
+    ) -> io::Result<()> {
+        let result = self.try_admit(message, control, terminal, trace);
         if let Err(error) = &result
             && error.kind() != io::ErrorKind::WouldBlock
         {
@@ -421,10 +504,29 @@ impl MessageSender {
     }
 
     /// Wait for a lane reservation while retaining the single successful encoding.
-    async fn send_encoded_wait(&self, bytes: Vec<u8>, control: bool) -> io::Result<()> {
+    async fn send_encoded_wait(
+        &self,
+        bytes: Vec<u8>,
+        control: bool,
+        trace: FrameTrace,
+    ) -> io::Result<()> {
         let mut frame = self.reserve_frame_wait(control, None).await?;
+        frame.trace = trace;
         self.set_frame_bytes(&mut frame, bytes);
         self.publish_frame(frame)
+    }
+
+    async fn send_wait_traced(
+        &self,
+        message: impl Serialize,
+        trace: FrameTrace,
+    ) -> io::Result<()> {
+        let frame = self.reserve_frame_wait(false, None).await?;
+        let result = self.encode_and_publish(frame, message, None, trace);
+        if let Err(error) = &result {
+            self.record_failure(error);
+        }
+        result.map(|_| ())
     }
 
     /// Wait for a reservation before allocating the frame or running its serializer.
@@ -481,6 +583,7 @@ impl MessageSender {
             terminal,
             reservation: limit,
             control,
+            trace: FrameTrace::default(),
             budget: Arc::clone(&self.budget),
             capacity: self.capacity.clone(),
         })
@@ -507,9 +610,15 @@ impl MessageSender {
     }
 
     /// Encode only after queue admission succeeds, and release failed reservations by drop.
-    fn try_admit(&self, message: impl Serialize, control: bool, terminal: bool) -> io::Result<()> {
+    fn try_admit(
+        &self,
+        message: impl Serialize,
+        control: bool,
+        terminal: bool,
+        trace: FrameTrace,
+    ) -> io::Result<()> {
         let frame = self.reserve_frame(control, terminal)?;
-        self.encode_and_publish(frame, message, None).map(|_| ())
+        self.encode_and_publish(frame, message, None, trace).map(|_| ())
     }
 
     fn encode_and_publish(
@@ -517,6 +626,7 @@ impl MessageSender {
         mut frame: EncodedFrame,
         message: impl Serialize,
         timing: Option<&mut SendTiming>,
+        trace: FrameTrace,
     ) -> io::Result<usize> {
         let started = timing.as_ref().map(|_| Instant::now());
         let bytes = encode(&message, MAX_FRAME_BYTES)?;
@@ -526,6 +636,7 @@ impl MessageSender {
             timing.frames += 1;
         }
         let len = bytes.len();
+        frame.trace = trace;
         self.set_frame_bytes(&mut frame, bytes);
         self.publish_frame(frame)?;
         Ok(len)
@@ -598,6 +709,11 @@ impl MessageReceiver {
 }
 
 impl EncodedFrame {
+    /// Get the safe correlation metadata attached to this encoded frame.
+    pub fn trace(&self) -> &FrameTrace {
+        &self.trace
+    }
+
     pub fn decode<T: serde::de::DeserializeOwned>(&self) -> serde_json::Result<T> {
         crate::codec::from_slice(self.bytes())
     }

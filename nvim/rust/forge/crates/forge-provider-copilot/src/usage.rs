@@ -206,10 +206,10 @@ pub(super) async fn read(session: &Session) -> Result<Option<ProviderUsage>, Pro
     let metrics = session.rpc().usage();
     let (quota, metrics) = tokio::join!(
         read_quota(session),
-        super::operation::wait(
-            metrics
-                .get_metrics()
-        ),
+        super::operation::wait(super::request::typed(
+            "session.usage.getMetrics",
+            metrics.get_metrics(),
+        )),
     );
     let (projection, usage) = quota?;
     let metrics = metrics.ok().and_then(Result::ok);
@@ -224,8 +224,11 @@ async fn read_quota(
     session: &Session,
 ) -> Result<(Option<SessionQuotaProjection>, Option<ProviderUsage>), ProviderError> {
     let quota = session.rpc().quota();
-    let projection =
-        super::operation::wait(quota.refresh()).await;
+    let projection = super::operation::wait(super::request::typed(
+        "session.quota.refresh",
+        quota.refresh(),
+    ))
+    .await;
     let projection = projection?.ok();
     let mut usage = decode_copilot_usage(projection.as_ref(), None);
     if usage.as_ref().is_none_or(|usage| usage.groups.is_empty()) {
@@ -286,10 +289,7 @@ async fn account_quota(session: &Session) -> Option<AccountGetQuotaResult> {
         return None;
     }
     super::operation::check().ok()?;
-    client
-        .rpc()
-        .account()
-        .get_quota()
+    super::request::typed("account.getQuota", client.rpc().account().get_quota())
         .await
         .ok()
 }

@@ -870,6 +870,7 @@ impl ProviderBridge {
         let native_scope = request.scope.clone();
         let result = super::operation::observe(
             &self.core_events,
+            ProviderOperation::TurnStart,
             &context,
             native_scope.clone().into(),
             Some(binding.clone()),
@@ -1277,6 +1278,7 @@ impl ProviderBridge {
         drop(admission);
         let work = super::operation::observe(
             &self.core_events,
+            ProviderOperation::TurnSteer,
             &context,
             request.scope.clone().into(),
             Some(binding.clone()),
@@ -1750,6 +1752,7 @@ impl ProviderBridge {
         };
         let configured = super::operation::observe(
             &self.core_events,
+            ProviderOperation::ThreadConfigure,
             &context,
             forge_provider_api::EventScope::Binding {
                 thread_id: forge_provider_api::ThreadId::from(owner.clone()),
@@ -2402,6 +2405,7 @@ impl ProviderBridge {
         host.clear_context();
         super::operation::observe(
             &self.core_events,
+            ProviderOperation::InputRetract,
             &context,
             request.scope.clone().into(),
             Some(bound.binding.id.clone()),
@@ -2459,6 +2463,7 @@ impl ProviderBridge {
         let context = control.context();
         super::operation::observe(
             &self.core_events,
+            ProviderOperation::ThreadRewind,
             &context,
             forge_provider_api::EventScope::Binding {
                 thread_id: forge_provider_api::ThreadId::from(owner),
@@ -2599,6 +2604,7 @@ impl ProviderBridge {
         let context = operation.context();
         let native = super::operation::observe(
             &self.core_events,
+            ProviderOperation::TurnInterrupt,
             &context,
             scope.clone().into(),
             Some(bound.binding.id.clone()),
@@ -3028,12 +3034,17 @@ impl ProviderBridge {
         if let Err(error) = self.utility.shutdown().await {
             errors.push(error);
         }
-        match self
-            .binding_collection
-            .adapter()
-            .shutdown(OperationControl::fresh(ProviderOperation::Shutdown)?.context())
-            .await
-        {
+        let context = OperationControl::fresh(ProviderOperation::Shutdown)?.context();
+        let shutdown = self.binding_collection.adapter().shutdown(context.clone()).await;
+        tracing::info!(
+            event_name = "adapter.response",
+            operation = ?ProviderOperation::Shutdown,
+            operation_id = context.id().as_str(),
+            provider = self.descriptor().kind.as_str(),
+            direction = "incoming",
+            succeeded = shutdown.is_ok(),
+        );
+        match shutdown {
             Ok(()) => {
                 self.binding_collection.confirm_collection();
                 let remaining = self
@@ -3131,6 +3142,7 @@ impl ProviderBridge {
                         OperationControl::fresh(ProviderOperation::ThreadClose)?.context();
                     match super::operation::observe(
                         &self.core_events,
+                        ProviderOperation::ThreadClose,
                         &context,
                         forge_provider_api::EventScope::Binding {
                             thread_id: forge_provider_api::ThreadId::from(owner.clone()),

@@ -217,7 +217,7 @@ impl CopilotRuntime {
             if let Some(directory) = &spill_directory {
                 command.envs(directory.environment());
             }
-            let mut process = owner.spawn(command).map_err(process_error)?;
+            let mut process = owner.spawn(command).map_err(|_| process_error())?;
             let writer = process
                 .stdin()
                 .take()
@@ -236,7 +236,7 @@ impl CopilotRuntime {
             return Ok(CopilotClient::new(client, spill_directory));
         }
         if let Some(owner) = owner {
-            owner.register_external().map_err(process_error)?;
+            owner.register_external().map_err(|_| process_error())?;
         }
         let mut options = ClientOptions::new().with_cwd(workspace);
         if let Some(directory) = &spill_directory {
@@ -252,7 +252,7 @@ impl CopilotRuntime {
             .await
             .map_err(start_error)?;
         if let (Some(owner), Some(process_id)) = (owner, client.pid()) {
-            owner.adopt_external(process_id).map_err(process_error)?;
+            owner.adopt_external(process_id).map_err(|_| process_error())?;
         }
         Ok(CopilotClient::new(client, spill_directory))
     }
@@ -260,7 +260,7 @@ impl CopilotRuntime {
     async fn stop_process(&self) -> Result<(), ProviderError> {
         let mut retained = self.process.lock().await;
         if let Some(process) = retained.as_mut() {
-            Box::into_pin(process.kill()).await.map_err(|error| {
+            Box::into_pin(process.kill()).await.map_err(|_| {
                 process_error()
                     .for_operation(forge_provider_api::error::ProviderOperation::ThreadClose)
             })?;

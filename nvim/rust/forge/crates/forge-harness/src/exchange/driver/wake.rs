@@ -217,9 +217,22 @@ impl ExchangeDriver {
                 foreground_status,
             };
         }
+        let foreground_pending = foreground.is_some();
         {
             let group_ready = check_runs.group_ready.clone();
             let wake = tokio::select! {
+                // A diagnostic must never complete the wait or restart the other branches.
+                wake = async {
+                    let threshold = std::time::Duration::from_secs(30);
+                    tokio::time::sleep(threshold).await;
+                    tracing::warn!(
+                        event_name = "exchange.driver.wait.slow",
+                        session_id = %session_id,
+                        update_step = step,
+                        duration_ms = threshold.as_millis() as u64,
+                    );
+                    std::future::pending::<DriverWake>().await
+                }, if foreground_pending && tracing::enabled!(tracing::Level::WARN) => wake,
                 _ = std::future::ready(()), if question_tool_ready => DriverWake::QuestionTool,
                 _ = self.question_waits.next() => DriverWake::QuestionWait,
                 _ = async {
