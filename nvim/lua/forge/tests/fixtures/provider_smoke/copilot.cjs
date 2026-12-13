@@ -73,6 +73,8 @@ function handleRequest({ id, method, params = {} }) {
     case "session.destroy":
       sessionIds.delete(params.sessionId);
       return reply({ success: true });
+    case "session.model.switchTo":
+      return reply({ status: "applied", deferred: false, modelId: params.modelId });
     case "session.options.update":
       return reply({ success: true });
     case "session.skills.reload":

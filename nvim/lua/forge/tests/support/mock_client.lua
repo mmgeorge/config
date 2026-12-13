@@ -1,4 +1,5 @@
--- Mocks `forge.client.request` for the rest of the current case, restoring it when the case ends.
+-- Forge fixtures use mock_client.new() to script request delivery and subscriptions.
+-- The GitHub plugin still uses the callback-based recording helpers below.
 -- `record` keeps every request so the case can inspect and answer it later; `respond` answers by
 -- method from a table of values or handlers, and records the requests too.
 --
@@ -77,26 +78,6 @@ function mock_client.respond(responses, options)
     end
   end)
   return requests
-end
-
----Answer a queue read with an empty initial state or the supplied host snapshot.
----@param request RecordedRequest
----@param snapshot? {revision?:integer, suspended?:boolean, messages?:table[], control_revision?:integer}
-function mock_client.input_snapshot(request, snapshot)
-  assert(request.spec.method == "session.active.input.get", "expected an input read")
-  assert(request.callback)(vim.tbl_extend("force", { revision = 0, suspended = false, messages = {} }, snapshot or {}))
-end
-
----Acknowledge a specific mutation even if newer requests have already arrived.
----@param request RecordedRequest
----@param revision integer
----@param changes? {upsert?:table[], removed?:string[], error?:string, snapshot?:table}
-function mock_client.input_receipt(request, revision, changes)
-  assert(request.spec.method == "session.active.input.apply", "expected an input mutation")
-  local receipt = vim.tbl_extend("force", {
-    revision = revision, operation_id = assert(request.spec.params.id), upsert = {}, removed = {},
-  }, changes or {})
-  assert(request.callback)(receipt)
 end
 
 ---Decode a fresh copy so a case can supply its own document and session identities.
@@ -208,6 +189,16 @@ local function subscribe(client, document, callback)
   return function() subscription.callback = nil end
 end
 
+---Count active listeners so lifecycle tests can detect a leaked subscription.
+---@return integer
+function Client:subscriber_count()
+  local count = 0
+  for _, subscriber in ipairs(self.subscribers) do
+    if subscriber.callback then count = count + 1 end
+  end
+  return count
+end
+
 ---@param event string
 ---@param payload table
 ---@param session_id? string
@@ -255,8 +246,9 @@ function Client:reconnect()
 end
 
 ---Install after entering a mini.test case. No default RPC responses or domain state.
+---@param options? {wrap_callback?: fun(callback: function): function} Encode document deliveries at the client boundary.
 ---@return ScriptedClient
-function mock_client.new()
+function mock_client.new(options)
   local client = require("forge.client")
   local host = setmetatable({
     requests = {}, routes = {}, subscribers = {}, generation = 1, connected = true,
@@ -275,6 +267,7 @@ function mock_client.new()
   stub(client, "session_events_subscribe", function(callback) return subscribe(host, nil, callback) end)
   stub(client, "document_events_subscribe", function(document, callback) return subscribe(host, document, callback) end)
   stub(client, "request", function(spec, callback, progress)
+    if callback and options and options.wrap_callback then callback = options.wrap_callback(callback) end
     local request = setmetatable({
       id = #host.requests + 1, spec = vim.deepcopy(spec), receive = callback, report = progress,
       completed = false, taken = false,

@@ -9,23 +9,28 @@ local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 ---@return table
 local function table_block()
-  local path = "nvim/lua/forge/tests/fixtures/protocol/mapped-markdown.json"
-  return vim.fn.json_decode(table.concat(vim.fn.readfile(path), "\n"))
+  return mock_client.recording("mapped-markdown.json")
 end
 
 local function open_transcript(document_request)
-  local client = require("forge.client")
-  stub(client, "host_is_accepting", function() return true end)
-  mock_client.respond({
-    ["session.active.document"] = function(spec, reply)
-      local params = spec.params
-      local result = document_request(params)
-      if params.operation == "open" or params.operation == "sync" then
-        result.status = { document = params.document .. ":status", revision = 0, block = {} }
-      end
-      vim.schedule(function() reply(result) end)
-    end,
-  }, { unknown = "record" })
+  local rpc = require("forge.rpc")
+  local mock = mock_client.new()
+  mock:handle(rpc.active.document, function(request)
+    local params = request.spec.params
+    local operation = params.operation
+    local result
+    if operation == "open" or operation == "sync" then
+      result = document_request(params)
+      result.status = { document = params.document .. ":status", revision = 0, block = {} }
+    elseif operation == "node" or operation == "input" then
+      result = document_request(params)
+    elseif operation == "close" or operation == "open_view" or operation == "close_view" or operation == "resize" then
+      result = {}
+    else
+      error("unexpected transcript operation " .. tostring(operation))
+    end
+    vim.schedule(function() request:reply(result) end)
+  end)
   local transcript, window, composer, composer_window = require("forge.views.harness.layout").open("mapped-table")
   local owner = require("forge.views.harness.presentation").open({
     session_id = "mapped-table", transcript_buffer = transcript, transcript_window = window,

@@ -8,7 +8,7 @@ Within the Lua suite, only the provider smoke cases launch Forge. Each selectabl
 
 ## Test layout
 
-Forge keeps its Lua integration suite under `nvim/lua/forge/tests/integration/`. Each top-level case runs in its own Neovim. Choose the area that owns the editor behavior. For example, add Status cases to `views/status/status.test.lua` and client cases to `client/client.test.lua`, relative to that directory. A case that reloads itself in a child Neovim can use a standalone test file in its area.
+Forge keeps its Lua integration suite under `nvim/lua/forge/tests/integration/`. Each top-level case runs in its own Neovim. Choose the area that owns the editor behavior. For example, add Status cases to `views/status/status.test.lua` and client cases to `client/client.test.lua`, relative to that directory.
 
 Every test file ends in `.test.lua` and returns a [mini.test](https://github.com/nvim-mini/mini.test) set. Declare each case at column zero as `T["name"] = function() ... end` for discovery. Load test helpers by repository path at file scope, before changing directory. Keep shared helpers in `tests/support/`, fixture data and manual scripts in `tests/fixtures/`, and notes in `tests/plans/`.
 
@@ -18,9 +18,9 @@ Start each case with the editor state needed for one interaction. Require plugin
 
 Register cleanup from the case body with `MiniTest.finally`. Wrap fallible cleanup in `pcall` because mini.test runs those callbacks without protection. A callback runs when the function that registered it returns, so a callback registered in a setup hook would run before the case starts.
 
-### Child Neovim
+### Editor interaction
 
-A file that must reload itself in a fresh editor starts a child with `MiniTest.new_child_neovim()`, attaches the grid size it needs through `child.api.nvim_ui_attach`, and reads the screen with `child.get_screenshot()`. Start the child with `-u NONE` and put its dependencies on `runtimepath`. A self-relaunching file checks a `vim.g` child flag at the very top, before `require("mini.test")`, runs its child body, and returns; otherwise it builds and returns `T`. The child's dispatch never reads `arg`, which the shard bootstrap owns. On Windows the bootstrap gives each child pipe a process-unique name, because mini.test derives the name from a `tempname()` counter that restarts in every process, and concurrent tests would otherwise connect to each other's children.
+The runner starts each Forge case in a fresh headless Neovim. Do not launch another editor from a test. Feed keys with `support/keymap.lua`, set `vim.o.columns` and `vim.o.lines` for layout cases, and redraw before inspecting screen positions or cells. Keep window and buffer handles local to the fixture.
 
 ### Shared helpers
 
@@ -35,7 +35,8 @@ A file that must reload itself in a fresh editor starts a child with `MiniTest.n
 | `temp.lua` | `directory(label)` and `file(label, lines)` create temporary paths that are deleted when the case ends. |
 | `stub.lua` | `stub(target, key, value)` replaces one field and returns the original. |
 | `notify.lua` | `capture({ min_level, notifications })` records `vim.notify` messages and, optionally, `forge.infra.notifications` reports, and offers `messages()`, `clear()`, and `assert_none()`. |
-| `mock_client.lua` | `record()` keeps every `forge.client.request`, and `respond(responses)` answers by method. Both accept `wrap_callback` and `copy_params`. Use `input_snapshot(request, snapshot)` to answer a queue read and `input_receipt(request, revision, changes)` to acknowledge a specific edit, including a late reply. |
+| `mock_client.lua` | `new()` installs a scripted host for one case. Register bound RPC operations and control delivery with request handles. `recording(name)` reads a fresh protocol payload. See [Control reply timing](#control-reply-timing). |
+| `harness_controller.lua` | `open()` wires the Harness controller to the scripted client. Use `attach()` and `activate()` separately when the case needs state before opening. |
 | `harper_server.lua` | `install()` replaces `vim.lsp.rpc.start` with an in-process Harper server that reports `RepeatedWords` and `SpellCheck` diagnostics, honors linter switches from `workspace/didChangeConfiguration`, and answers code actions, so Harper tests never need an installed `harper-ls`. Configure `harper.cmd = { vim.v.progpath }` so Forge finds an executable. |
 | `plan_review_host.lua` | `start({ lines })` answers PlanReview's host requests with a mock plan host that presents the lines, stores saved annotations, and holds each question until the case calls `answer(index, body)` or `fail(index, message)`. `open()` opens the review through the native controller, so close and reopen cases need no real host. |
 | `git_repository.lua` | `create({ path, branch, bare, files, message })` builds a fixture repository with a fixed identity, and `run(arguments, { text })` fails the case on a nonzero exit. |

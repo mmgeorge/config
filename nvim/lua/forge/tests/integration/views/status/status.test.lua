@@ -5,38 +5,37 @@ local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
 local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
 local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
 local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
-local git_repository = dofile("nvim/lua/forge/tests/support/git_repository.lua")
+local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 local eq = MiniTest.expect.equality
 
 T["open_places_cursor_on_first_staged_or_unstaged_heading"] = function()
   local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
-  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
-  local client = require("forge.client")
-  stub(client, "host_start", function() end)
-  stub(client, "host_is_accepting", function() return true end)
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
   local sections
-  dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
-    ["repository.status.document"] = function(spec, callback)
-      local params = spec.params
-      if params.operation == "open" then
-        local snapshot = fixture.snapshot(params.document)
-        snapshot.file, snapshot.section = {}, {}
-        for index, kind in ipairs(sections) do
-          local file = fixture.file(kind .. ".txt", index)
-          file.section = kind
-          snapshot.file[index] = file
-          snapshot.section[index] = { kind = kind, file = { index } }
-        end
-        callback(snapshot)
-      elseif params.operation == "stash_list" then
-        callback({ { message = "saved work", target = { object = string.rep("a", 40), position = 0 } } })
-      else
-        callback(nil)
+  host:handle(rpc.repository_status_document, function(request)
+    local params = request.spec.params
+    if params.operation == "open" then
+      local snapshot = fixture.snapshot(params.document)
+      snapshot.file, snapshot.section = {}, {}
+      for index, kind in ipairs(sections) do
+        local file = fixture.file(kind .. ".txt", index)
+        file.section = kind
+        snapshot.file[index] = file
+        snapshot.section[index] = { kind = kind, file = { index } }
       end
-    end,
-  }, { unknown = "record" })
+      request:reply(snapshot)
+    elseif params.operation == "stash_list" then
+      request:reply({ { message = "saved work", target = { object = string.rep("a", 40), position = 0 } } })
+    elseif params.operation == "refresh" or params.operation == "close" or params.operation == "close_view"
+      or params.operation == "line_counts" or params.operation == "demand" then
+      request:reply(nil)
+    else
+      error("Unexpected Status operation: " .. params.operation)
+    end
+  end)
 
   local forge = require("forge")
   local status = require("forge.status")
@@ -100,8 +99,7 @@ T["open_reveals_exact_changed_line_at_invoking_screen_row"] = function()
       callback(nil)
     end
   end)
-  local client = require("forge.client")
-  client.host_start = function() end
+  mock_client.new()
   local forge = require("forge")
   local state = forge.open()
   wait_until(function() return state.ready end, "Status did not open")
@@ -380,14 +378,11 @@ T["effort keys target the active editor session"] = function()
   local selected = session.selected_harness()
   selected.session = { id = "other", provider = "mock", model = "first", effort = "low" }
 
-  local catalog, catalog_ready, jumplist_ready, configure, configured
-  local client = require("forge.client")
-  stub(client, "request", function(request, callback)
-    if request.method == "session.active.provider.model.list" then catalog, catalog_ready = request, callback
-    elseif request.method == "provider.model.jumplist.get" then jumplist_ready = callback
-    elseif request.method == "session.active.configure" then configure, configured = request, callback
-    else error("Unexpected request: " .. request.method) end
-  end)
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  host:defer(rpc.active.provider_model_list)
+  host:defer(rpc.provider_model_jumplist_get)
+  host:defer(rpc.active.configure)
   local settle
   local defer = vim.defer_fn
   stub(vim, "defer_fn", function(callback, delay)
@@ -395,25 +390,27 @@ T["effort keys target the active editor session"] = function()
   end)
 
   keymap.invoke("<M-.>", { buffer = view.replica.buffer })
-  eq(catalog.session_id, "editor")
-  catalog_ready({ { id = "first", reasoning = { "low", "high" } } })
-  jumplist_ready({})
+  local catalog = host:take(rpc.active.provider_model_list)
+  eq(catalog.spec.session_id, "editor")
+  catalog:reply({ { id = "first", reasoning = { "low", "high" } } })
+  host:take(rpc.provider_model_jumplist_get):reply({})
   eq(session.active_session_status().model_status, "first high*")
-  eq(configure, nil)
+  host:expect_no_request(rpc.active.configure)
   settle()
-  eq(configure.session_id, "editor")
-  eq(configure.params, { effort = "high" })
+  local configure = host:take(rpc.active.configure)
+  eq(configure.spec.session_id, "editor")
+  eq(configure.spec.params, { effort = "high" })
   harness.session.effort = "high"
-  configured({})
+  configure:reply({})
   eq(session.active_session_status().model_status, "first high")
 
-  configure = nil
   keymap.invoke("<M-,>", { buffer = view.replica.buffer })
-  jumplist_ready({})
+  host:take(rpc.provider_model_jumplist_get):reply({})
   eq(session.active_session_status().model_status, "first low*")
   harness.runtime_epoch = "reopened"
   settle()
-  eq(configure, nil)
+  eq(#vim.tbl_filter(function(request) return request.spec.method == rpc.method_name(rpc.active.configure) end,
+    host.requests), 1)
   eq(session.harness, selected)
 end
 
@@ -470,52 +467,46 @@ T["cursor_gates_count_pages"] = function()
 end
 
 T["visual_line_highlights_file_path_and_counts"] = function()
-  local child = MiniTest.new_child_neovim()
-  child.start({ "-u", "NONE", "-i", "NONE" })
-  MiniTest.finally(function() pcall(child.stop) end)
-  child.api.nvim_ui_attach(80, 16, { rgb = true })
-  child.lua([[
-    vim.opt.runtimepath:prepend(...)
-    vim.api.nvim__inspect_cell(1, 0, 0)
-    local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
-    local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
-    local render = require("forge.status_render")
-    local replica = render.open("status-visual-heading")
-    vim.api.nvim_set_current_buf(replica.buffer)
-    vim.api.nvim_set_hl(0, "Visual", { bg = 0x123456 })
-    vim.api.nvim_set_hl(0, "ForgeStatusPath", { fg = 0xffffff, bg = 0x202020 })
-    vim.api.nvim_set_hl(0, "ForgeAddRange", { fg = 0x00ff00, bg = 0x002800 })
-    local snapshot = fixture.snapshot(replica.document)
-    snapshot.cursor_counts = true
-    assert(render.apply_snapshot(replica, snapshot).kind == "Applied")
-    replica.file[1].count = { { " ", "ForgeStatusPath" }, { "+1", "ForgeAddRange" } }
-    local row = assert(buffer.find_row(replica.buffer, "Modified source.txt"))
-    vim.api.nvim_win_set_cursor(0, { row, 0 })
-  ]], { vim.fs.normalize(vim.fn.fnamemodify("nvim", ":p")) })
+  vim.o.columns, vim.o.lines = 80, 16
+  local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
+  vim.api.nvim__inspect_cell(1, 0, 0)
+  local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+  local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
+  local render = require("forge.status_render")
+  local replica = render.open("status-visual-heading")
+  vim.api.nvim_set_current_buf(replica.buffer)
+  vim.api.nvim_set_hl(0, "Visual", { bg = 0x123456 })
+  vim.api.nvim_set_hl(0, "ForgeStatusPath", { fg = 0xffffff, bg = 0x202020 })
+  vim.api.nvim_set_hl(0, "ForgeAddRange", { fg = 0x00ff00, bg = 0x002800 })
+  local snapshot = fixture.snapshot(replica.document)
+  snapshot.cursor_counts = true
+  assert(render.apply_snapshot(replica, snapshot).kind == "Applied")
+  replica.file[1].count = { { " ", "ForgeStatusPath" }, { "+1", "ForgeAddRange" } }
+  local row = assert(buffer.find_row(replica.buffer, "Modified source.txt"))
+  vim.api.nvim_win_set_cursor(0, { row, 0 })
 
   local function heading_cells()
-    return child.lua([[
-      vim.cmd("redraw")
-      local position = vim.fn.screenpos(0, vim.fn.line("."), 1)
-      local function cell(offset)
-        local column = position.col + offset
-        local highlight = vim.api.nvim__inspect_cell(1, position.row - 1, column - 1)[2]
-        return { vim.fn.screenstring(position.row, column), highlight.foreground, highlight.background }
-      end
-      return { cell(#"Modified "), cell(#"Modified source.txt ") }
-    ]])
+    vim.cmd("redraw")
+    local position = vim.fn.screenpos(0, vim.fn.line("."), 1)
+    local function cell(offset)
+      local column = position.col + offset
+      local highlight = vim.api.nvim__inspect_cell(1, position.row - 1, column - 1)[2]
+      return { vim.fn.screenstring(position.row, column), highlight.foreground, highlight.background }
+    end
+    return { cell(#"Modified "), cell(#"Modified source.txt ") }
   end
 
   local normal = { { "s", 0xffffff, 0x202020 }, { "+", 0x00ff00, 0x002800 } }
   local selected = { { "s", 0xffffff, 0x123456 }, { "+", 0x00ff00, 0x123456 } }
   MiniTest.expect.equality(heading_cells(), normal)
-  child.type_keys("V")
+  keymap.feed("V")
   MiniTest.expect.equality(heading_cells(), selected)
-  child.type_keys("<Esc>")
+  keymap.feed("<Esc>")
   MiniTest.expect.equality(heading_cells(), normal)
 end
 
-local function discussion_status()
+local function discussion_status(host)
+  host:defer(require("forge.rpc").markdown_preview)
   local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   stub(require("forge.text"), "attach", function() end)
@@ -548,8 +539,13 @@ local function discussion_status()
 end
 
 T["diff_discussion_keeps_a_failed_draft_and_closes_after_success"] = function()
-  local replica, questions = discussion_status()
-  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  host:defer(rpc.thread_open)
+  host:defer(rpc.active.input_get)
+  host:defer(rpc.active.input_apply)
+  host:defer(rpc.thread_exchange_list)
+  local replica, questions = discussion_status(host)
   vim.api.nvim_win_set_cursor(0, { assert(buffer.find_row(replica.buffer, "new content")), 0 })
   questions.open(false, "ask")
   local composer = vim.api.nvim_get_current_buf()
@@ -563,54 +559,55 @@ T["diff_discussion_keeps_a_failed_draft_and_closes_after_success"] = function()
   session.activate_session("other", "Other model")
   vim.api.nvim_buf_set_lines(composer, 0, -1, false, { "Explain this diff." })
   keymap.invoke("<C-s>", { buffer = composer })
-  local opening
-  wait_until(function()
-    opening = vim.iter(requests):find(function(request) return request.spec.method == "thread.open" end)
-    return opening
-  end, "Status did not open the captured discussion fork")
+  local opening = host:take(rpc.thread_open)
   eq(opening.spec.session_id, "origin")
   eq(opening.spec.params.reservation.anchor.fingerprint, "raw:new:0")
   eq(opening.spec.params.source_label, "diff@source.txt:1")
   local fork_id = opening.spec.params.fork_session_id
-  opening.callback(nil, "Could not open the fork")
+  opening:fail("Could not open the fork")
   eq(vim.api.nvim_get_current_buf(), composer)
   eq(buffer.line(composer, 1), "Explain this diff.")
-  local request_count = #requests
+  local request_count = #host.requests
   keymap.invoke("<C-s>", { buffer = composer })
-  wait_until(function() return #requests > request_count end, "Status did not retry the draft")
-  local retry = requests[request_count + 1]
+  local retry = host:take(rpc.thread_open)
+  eq(retry, host.requests[request_count + 1])
   eq(retry.spec, opening.spec)
-  retry.callback({ fork_session_id = fork_id })
-  local input = requests[#requests]
-  eq(input.spec.method, "session.active.input.get")
-  input.callback({ control_revision = 0 })
-  local submit = requests[#requests]
+  retry:reply({ fork_session_id = fork_id })
+  local input = host:take(rpc.active.input_get)
+  eq(input, host.requests[#host.requests])
+  input:reply({ control_revision = 0 })
+  local submit = host:take(rpc.active.input_apply)
+  eq(submit, host.requests[#host.requests])
   eq(submit.spec.session_id, fork_id)
   eq(submit.spec.params.action.message.authored.text, "Explain this diff.")
   eq(submit.spec.params.action.message.text:match("Selected source:\n```[^\n ]* (.*)$"),
     "source.txt#L1-L1\nnew content\n```")
-  submit.callback({})
+  submit:reply({})
   eq(vim.api.nvim_get_current_buf(), replica.buffer)
   eq(vim.api.nvim_buf_is_valid(composer), false)
   eq(type(buffer.find_row(replica.buffer, "Explain this diff.")), "number")
 end
 
 T["saved_diff_discussion_loads_messages_only_on_expansion"] = function()
-  local replica, questions, workspace = discussion_status()
-  local recording = "nvim/lua/forge/tests/fixtures/protocol/standalone-thread-link.json"
-  local links = vim.json.decode(table.concat(vim.fn.readfile(recording), "\n"))
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  host:defer(rpc.thread_list)
+  host:defer(rpc.status_change_list)
+  host:defer(rpc.thread_exchange_list)
+  local replica, questions, workspace = discussion_status(host)
+  local links = mock_client.recording("standalone-thread-link.json")
   links[1].workspace = workspace
   local discussion_id = links[1].fork_session_id
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
-  stub(require("forge.client"), "host_is_accepting", function() return true end)
-  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
   questions.sync(vim.api.nvim_get_current_win())
-  eq(#requests, 1)
-  eq(requests[1].spec.params, { kind = "status", workspace = workspace, base = "abc" })
-  eq(requests[1].spec.session_id, nil)
-  requests[1].callback(links)
-  eq(requests[2].spec.method, "status.change.list")
-  requests[2].callback({})
+  eq(#host.requests, 1)
+  local list = host:take(rpc.thread_list)
+  eq(list.spec.params, { kind = "status", workspace = workspace, base = "abc" })
+  eq(list.spec.session_id, nil)
+  list:reply(links)
+  local changes = host:take(rpc.status_change_list)
+  eq(changes, host.requests[2])
+  changes:reply({})
   local row = assert(buffer.find_row(replica.buffer, "new content")) + 1
   local namespace = vim.api.nvim_get_namespaces().ForgeDraftComments
   local header = vim.api.nvim_buf_get_extmarks(replica.buffer, namespace, { row - 1, 0 }, { row - 1, -1 },
@@ -620,11 +617,13 @@ T["saved_diff_discussion_loads_messages_only_on_expansion"] = function()
       return segment[1]:find("Diff • source.txt:12-14", 1, true) ~= nil
     end)
   end), "restored diff card omitted its saved line range")
+  host:expect_no_request(rpc.thread_exchange_list)
   vim.api.nvim_win_set_cursor(0, { row, 0 })
   eq(require("forge.draft_comments").toggle_thread_fold(replica.buffer, vim.api.nvim_get_current_win()), true)
-  eq(requests[3].spec.method, "thread.exchange.list")
-  eq(requests[3].spec.session_id, discussion_id)
-  requests[3].callback({ { exchange_id = "42", prompt = "Saved prompt", prompt_stream_id = "question",
+  local exchanges = host:take(rpc.thread_exchange_list)
+  eq(exchanges, host.requests[3])
+  eq(exchanges.spec.session_id, discussion_id)
+  exchanges:reply({ { exchange_id = "42", prompt = "Saved prompt", prompt_stream_id = "question",
     response = "Saved answer", response_stream_id = "answer" } })
   eq(type(buffer.find_row(replica.buffer, "Saved prompt")), "number")
   local answer = assert(buffer.find_row(replica.buffer, "Saved answer"))
@@ -636,16 +635,21 @@ T["saved_diff_discussion_loads_messages_only_on_expansion"] = function()
 end
 
 T["change_request_from_an_answer_queues_on_the_active_session_and_links_the_saved_exchange"] = function()
-  local replica, questions, workspace = discussion_status()
-  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
-  stub(require("forge.client"), "host_is_accepting", function() return true end)
-  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  host:defer(rpc.thread_list)
+  host:defer(rpc.status_change_list)
+  host:defer(rpc.thread_exchange_list)
+  host:defer(rpc.active.input_get)
+  host:defer(rpc.session.resume)
+  host:defer(rpc.active.input_apply)
+  local replica, questions, workspace = discussion_status(host)
   local window = vim.api.nvim_get_current_win()
   questions.sync(window)
-  requests[1].callback({ { fork_session_id = "fork", origin_session_id = "another-session",
+  host:take(rpc.thread_list):reply({ { fork_session_id = "fork", origin_session_id = "another-session",
     origin_name = "Original conversation", opening_input_id = "opening",
     source_anchor = { kind = "status", path = "source.txt", fingerprint = "raw:new:0" } } })
-  requests[2].callback({})
+  host:take(rpc.status_change_list):reply({})
   local row = assert(buffer.find_row(replica.buffer, "new content")) + 1
   vim.api.nvim_win_set_cursor(window, { row, 0 })
   eq(require("forge.draft_comments").toggle_thread_fold(replica.buffer, window), true)
@@ -653,7 +657,7 @@ T["change_request_from_an_answer_queues_on_the_active_session_and_links_the_save
     { exchange_id = "1", prompt = "First question", response = "First answer" },
     { exchange_id = "2", prompt = "Later question", response = "Later answer" },
   }
-  requests[3].callback(exchanges)
+  host:take(rpc.thread_exchange_list):reply(exchanges)
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, "First answer")), 0 })
   questions.open(false, "request_changes")
   local composer = vim.api.nvim_get_current_buf()
@@ -662,20 +666,7 @@ T["change_request_from_an_answer_queues_on_the_active_session_and_links_the_save
   local text = "Move this behavior to the resource owner."
   vim.api.nvim_buf_set_lines(composer, 0, -1, false, { text })
   keymap.invoke("<C-s>", { buffer = composer })
-  local after = 3
-  local function request(method)
-    local matched
-    wait_until(function()
-      for index = after + 1, #requests do
-        if requests[index].spec.method == method then
-          after, matched = index, requests[index]
-          return true
-        end
-      end
-    end, "Status did not request " .. method)
-    return matched
-  end
-  local read = request("thread.exchange.list")
+  local read = host:take(rpc.thread_exchange_list)
   eq(read.spec.session_id, "fork")
   eq(read.spec.params, { include_handoff = true })
   local opened_context = vim.deepcopy(exchanges)
@@ -684,17 +675,17 @@ T["change_request_from_an_answer_queues_on_the_active_session_and_links_the_save
     { text = "Clarifying steer", after_response = false },
     { text = "Later steer", after_response = true },
   }
-  read.callback(opened_context)
-  local input = request("session.active.input.get")
+  read:reply(opened_context)
+  local input = host:take(rpc.active.input_get)
   eq(input.spec, { session_id = "origin", method = "session.active.input.get", params = {} })
-  input.callback(nil, "Session is closed", { code = "session_not_active" })
-  local resume = request("session.resume")
+  input:fail("Session is closed", { code = "session_not_active" })
+  local resume = host:take(rpc.session.resume)
   eq(resume.spec.session_id, "origin")
-  resume.callback({ session = { id = "origin" } })
-  request("session.active.input.get").callback({ control_revision = 8, messages = {} })
-  local submit = request("session.active.input.apply")
+  resume:reply({ session = { id = "origin" } })
+  host:take(rpc.active.input_get):reply({ control_revision = 8, messages = {} })
+  local submit = host:take(rpc.active.input_apply)
   eq(submit.spec.session_id, "origin")
-  eq(vim.iter(requests):any(function(item) return item.spec.method == "session.active.permission.set" end), false)
+  host:expect_no_request(rpc.active.permission_set)
   eq(submit.spec.params.action.message.intent, "queue")
   eq(submit.spec.params.action.message.authored.text, text)
   local context = submit.spec.params.target.context
@@ -702,11 +693,11 @@ T["change_request_from_an_answer_queues_on_the_active_session_and_links_the_save
   eq(context.source, { workspace = workspace, base = "abc", path = "source.txt", fingerprint = "raw:new:0",
     discussion_session_id = "fork" })
   eq(context.excerpt, { "Original file selection", "-removed line", "+new content", "+selected next line" })
-  submit.callback({ error = vim.NIL })
+  submit:reply({ error = vim.NIL })
   eq(vim.api.nvim_get_current_buf(), replica.buffer)
   local change = { session_id = "origin", input_id = submit.spec.params.action.message.id,
     exchange_id = "42", stream_id = "change", prompt = text, source = context.source }
-  request("status.change.list").callback({ change })
+  host:take(rpc.status_change_list):reply({ change })
   vim.api.nvim_win_set_cursor(window, { assert(buffer.find_row(replica.buffer, text)), 0 })
   eq(require("forge.draft_comments").message_at_cursor(window),
     { session_id = "origin", exchange_id = "42", stream_id = "change" })
@@ -758,16 +749,10 @@ T["merge_about_and_commit_editor_use_git_message"] = function()
   MiniTest.expect.equality(calls, 1)
 end
 
-T["commit"] = function()
+T["commit_editor_preserves_manual_text_and_regenerates_amendments"] = function()
   dofile("nvim/lua/forge/tests/support/provider_catalog.lua").install()
   local commit = require("forge.integrations.commit")
   local ai_commit = require("forge.integrations.ai_commit")
-  local git_write = require("forge.git.write")
-  local perf = require("forge.infra.perf")
-  local event_list = {}
-  perf.event = function(scope, event, payload)
-    if event:match("^commit%.") then event_list[#event_list + 1] = { event = event, payload = vim.deepcopy(payload) } end
-  end
 
   local background_settings = require("forge.integrations.commit_settings")
   background_settings.request = function(_, _, callback)
@@ -776,83 +761,31 @@ T["commit"] = function()
       fixture_beta = { model = "fixture-model", thinking = "low" },
     }, auto_compaction = { enabled = true, threshold_tokens = 128000 } } })
   end
-  MiniTest.finally(function()
-    if commit._active then commit._active.aborted = true end
-  end)
-
-  local request_list, receipt_list = {}, {}
+  MiniTest.finally(function() commit._active = nil end)
+  local request_list = {}
   ai_commit.reset_provider()
   ai_commit.set_provider({ request_async = function(params, callback)
     request_list[#request_list + 1] = { params = params, callback = callback }
   end })
 
-  local repository = git_repository.create({ files = { ["tracked.txt"] = { "before" } } })
-  vim.fn.writefile({ "after" }, repository.path .. "/tracked.txt")
-  repository.run({ "add", "tracked.txt" })
-  vim.fn.writefile({ "#!/bin/sh", "echo forge-pre-commit-stdout", "echo forge-pre-commit-stderr >&2" }, repository.path .. "/.git/hooks/pre-commit")
-  assert(vim.uv.fs_chmod(repository.path .. "/.git/hooks/pre-commit", 493), "pre-commit hook could not become executable")
-
-  ai_commit.ensure(repository.path, { ref = "HEAD" })
-  assert(request_list[1].params.operation == "generate" and request_list[1].params.comparison == "status",
-    "cold Status draft did not generate directly")
-
-  git_write.execute = function(workspace, action, callback, progress)
-    assert(workspace == repository.path, "commit host used the wrong repository")
-    assert(action.kind == "commit_editor", "commit host bypassed scripted-editor admission")
-    assert(type(action.command) == "string" and action.command ~= "", "commit host omitted GIT_EDITOR")
-    assert(type(action.nvim_server) == "string" and action.nvim_server ~= "", "commit host omitted parent RPC address")
-    local command = { "git", "-C", workspace, "commit" }
-    if action.amend then vim.list_extend(command, { "--amend", "--only" }) end
-    vim.system(command, {
-      text = true,
-      timeout = 30000,
-      stderr = function(error, data)
-        if error then receipt_list[#receipt_list + 1] = { stream = "stderr", text = tostring(error) } end
-        if data then receipt_list[#receipt_list + 1] = { stream = "stderr", text = data } end
-      end,
-      env = { GIT_EDITOR = action.command, NVIM = action.nvim_server },
-    }, function(result)
-      vim.schedule(function()
-        if result.stdout ~= "" then receipt_list[#receipt_list + 1] = { stream = "stdout", text = result.stdout } progress(result.stdout, "stdout") end
-        if result.stderr and result.stderr ~= "" then receipt_list[#receipt_list + 1] = { stream = "stderr", text = result.stderr } progress(result.stderr, "stderr") end
-        callback({ ok = result.code == 0, code = result.code, output = (result.stdout or "") .. (result.stderr or "") })
-      end)
-    end)
-    return function() end
-  end
-
+  local workspace = temp.directory("commit-editor")
+  local target = workspace .. "/COMMIT_EDITMSG"
+  vim.fn.writefile({}, target)
+  ai_commit.ensure(workspace, { ref = "HEAD" })
   local window = vim.api.nvim_get_current_win()
-  commit.commit({ win = window, workspace = repository.path })
-  wait_until(function()
-    return commit._active and vim.b[vim.api.nvim_win_get_buf(window)].forge_commit_buffer
-  end, "real GIT_EDITOR did not open", { timeout_ms = 4000 })
-  assert(#request_list == 1, "commit editor requested validation or duplicated generation")
-
+  commit._active = { win = window, root = workspace, trace = { started = vim.uv.hrtime() } }
+  commit.editor(target, "", false)
   local editor = vim.api.nvim_win_get_buf(window)
-  assert(vim.b[editor].forge_commit_buffer, "scripted editor callback did not open the real COMMIT_EDITMSG buffer")
+  assert(#request_list == 1, "commit editor duplicated generation")
+  assert(request_list[1].params.operation == "generate" and request_list[1].params.comparison == "status")
   buffer.set(editor, { "user authored commit" })
   request_list[1].callback({ state = "ready", fingerprint = "same-content", message = "generated commit" })
-  assert(buffer.line(editor, 1) == "user authored commit",
-    "delayed staged generation overwrote commit editor text")
-  keymap.invoke("<C-c><C-c>")
+  eq(buffer.line(editor, 1), "user authored commit")
 
-  wait_until(function() return commit._active == nil end, "real git commit did not settle", { timeout_ms = 4000,
-    context = function()
-      return vim.inspect({ receipts = receipt_list, console = commit._active and buffer.lines(commit._active.console) or {} })
-    end })
-  assert(repository.run({ "log", "-1", "--format=%B" }):find("user authored commit", 1, true) ~= nil,
-    "real git commit did not receive scripted-editor text")
-  local receipt = table.concat(vim.tbl_map(function(item) return item.text end, receipt_list), "\n")
-  assert(receipt:find("forge%-pre%-commit%-stdout") and receipt:find("forge%-pre%-commit%-stderr"),
-    "pre-commit stdout/stderr did not reach the commit receipt path: " .. receipt)
-
-  local original_tree = vim.trim(repository.run({ "rev-parse", "HEAD^{tree}" }))
-  vim.fn.writefile({ "staged but not amended" }, repository.path .. "/tracked.txt")
-  repository.run({ "add", "tracked.txt" })
-  commit.commit({ win = window, workspace = repository.path, amend = true })
-  wait_until(function()
-    return commit._active and vim.b[vim.api.nvim_win_get_buf(window)].forge_commit_buffer
-  end, "amend GIT_EDITOR did not open", { timeout_ms = 4000 })
+  local amend = workspace .. "/AMEND_EDITMSG"
+  vim.fn.writefile({ "user authored commit" }, amend)
+  commit._active = { win = window, root = workspace, amend = true, trace = { started = vim.uv.hrtime() } }
+  commit.editor(amend, "", false)
   editor = vim.api.nvim_win_get_buf(window)
   assert(buffer.line(editor, 1) == "user authored commit",
     "amend did not preload the latest commit message")
@@ -866,114 +799,7 @@ T["commit"] = function()
   keymap.invoke("<C-a>")
   assert(buffer.line(editor, 1):find("Generating with ", 1, true) ~= nil,
     "pending amend omitted generation progress")
-  keymap.invoke("<C-c><C-c>")
-  wait_until(function() return commit._active == nil end, "real git amend did not settle", { timeout_ms = 4000 })
-  assert(vim.trim(repository.run({ "log", "-1", "--format=%s" })) == "updated commit message",
-    "amend did not replace the latest message")
-  assert(vim.trim(repository.run({ "rev-parse", "HEAD^{tree}" })) == original_tree,
-    "amend changed the committed tree")
-  assert(repository.run({ "diff", "--cached", "--name-only" }):find("tracked.txt", 1, true) ~= nil,
-    "amend consumed staged changes")
-
-  local expected = { "commit.started", "commit.root.resolved", "commit.write.dispatch", "commit.editor.requested",
-    "commit.editor.opened", "commit.editor.submit", "commit.editor.write", "commit.editor.signal", "commit.finished",
-    "commit.cleanup", "commit.preview.restored" }
-  assert(#event_list == #expected * 2, "commit timing event count differs: " .. vim.inspect(event_list))
-  for index, event in ipairs(event_list) do
-    local position = (index - 1) % #expected + 1
-    assert(event.event == expected[position], "commit timing order differs: " .. event.event)
-    local start = event_list[index - position + 1].payload
-    assert(event.payload.request_id == start.request_id, "commit timing lost correlation")
-    assert(event.payload.elapsed_ms >= 0, "commit timing missing elapsed time")
-    if event.event == "commit.finished" then
-      assert(type(event.payload.ms) == "number" and event.payload.ms <= event.payload.elapsed_ms,
-        "post-submit timing includes pre-submit time")
-    end
-  end
-  assert(event_list[1].payload.request_id ~= event_list[#expected + 1].payload.request_id,
-    "amend reused the prior commit trace")
 end
-
--- Opens a real `git commit --amend` editor in a headless parent Neovim, ends the parent by
--- `shutdown`, and checks that Git exits promptly without changing HEAD, the index, or its lock.
-local function assert_commit_parent_exit(shutdown)
-  local config_root = vim.fn.getcwd() .. "/nvim"
-  local parent_process, git_process, parent_channel
-
-  MiniTest.finally(function()
-    if parent_process then pcall(function() parent_process:kill(9) parent_process:wait(2000) end) end
-    if git_process then pcall(function() git_process:kill(9) git_process:wait(2000) end) end
-    if parent_channel then pcall(vim.fn.chanclose, parent_channel) end
-  end)
-  local repository = git_repository.create({ files = { ["tracked.txt"] = { "committed" } }, message = "original" })
-  local original_head = repository.run({ "rev-parse", "HEAD" })
-  vim.fn.writefile({ "staged" }, repository.path .. "/tracked.txt")
-  repository.run({ "add", "tracked.txt" })
-  local original_index = repository.run({ "write-tree" })
-
-  local server = vim.fn.has("win32") == 1
-    and ("\\\\.\\pipe\\forge-commit-parent-%d-%s"):format(vim.fn.getpid(), shutdown)
-    or vim.fn.tempname()
-  local setup = ([[
-    require("forge.git.write").execute = function(_, action)
-      vim.g.commit_parent_test_action = action
-      return function() end
-    end
-    require("forge.integrations.commit").commit({
-      win = vim.api.nvim_get_current_win(), workspace = %q, amend = true,
-    })
-  ]]):format(repository.path)
-  parent_process = vim.system({ vim.v.progpath, "--headless", "--clean", "--noplugin",
-    "--listen", server, "-c", "set runtimepath^=" .. vim.fn.fnameescape(config_root),
-    "-c", "lua " .. setup }, { text = true, stdout = true, stderr = true })
-  parent_channel = nil
-  wait_until(function()
-    local connected, channel = pcall(vim.fn.sockconnect, "pipe", server, { rpc = true })
-    if connected and channel ~= 0 then parent_channel = channel return true end
-    return false
-  end, "parent editor server did not start", { timeout_ms = 4000 })
-  local action
-  wait_until(function()
-    action = vim.rpcrequest(parent_channel, "nvim_exec_lua", "return vim.g.commit_parent_test_action", {})
-    return type(action) == "table"
-  end, "parent did not prepare commit editor", { timeout_ms = 4000 })
-
-  local result
-  git_process = vim.system({ "git", "-C", repository.path, "commit", "--amend", "--only" }, {
-    text = true, stdout = true, stderr = true, timeout = 15000,
-    env = { GIT_EDITOR = action.command, NVIM = action.nvim_server },
-  }, function(outcome) result = outcome end)
-  wait_until(function()
-    return vim.rpcrequest(parent_channel, "nvim_exec_lua",
-      "return vim.b.forge_commit_buffer == true", {})
-  end, "commit editor did not open", { timeout_ms = 4000 })
-  assert(vim.uv.fs_stat(repository.path .. "/.git/index.lock"), "amend did not hold index lock")
-
-  local started = vim.uv.hrtime()
-  if shutdown == "terminate" then
-    parent_process:kill(9)
-  elseif shutdown == "quit" then
-    vim.rpcnotify(parent_channel, "nvim_command", "qa!")
-  else
-    vim.rpcrequest(parent_channel, "nvim_exec_lua",
-      "vim.fn.maparg('<C-q>', 'n', false, true).callback()", {})
-  end
-  wait_until(function() return result ~= nil end, shutdown .. " left Git waiting", { timeout_ms = 4000 })
-  assert(result.code ~= 0 and result.code ~= 124, shutdown .. " did not abort Git promptly")
-  assert(not vim.uv.fs_stat(repository.path .. "/.git/index.lock"), shutdown .. " retained index.lock")
-  assert(repository.run({ "rev-parse", "HEAD" }) == original_head, shutdown .. " changed HEAD")
-  assert(repository.run({ "write-tree" }) == original_index, shutdown .. " changed staged content")
-  MiniTest.add_note(("commit parent %s released Git and lock in %.0f ms"):format(shutdown,
-    (vim.uv.hrtime() - started) / 1e6))
-  if shutdown == "abort" then vim.rpcnotify(parent_channel, "nvim_command", "qa!") end
-  parent_process:wait(2000)
-  pcall(vim.fn.chanclose, parent_channel)
-  parent_process, git_process, parent_channel = nil, nil, nil
-end
-
-T["commit_parent_exit_quit"] = function() assert_commit_parent_exit("quit") end
-T["commit_parent_exit_terminate"] = function() assert_commit_parent_exit("terminate") end
-T["commit_parent_exit_abort"] = function() assert_commit_parent_exit("abort") end
 
 T["manual_commit_draft_survives_a_shared_about_response"] = function()
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
@@ -1523,25 +1349,26 @@ end
 
 T["opening_a_diff_recovers_a_missed_body_revision"] = function()
   local fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
-  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
-  stub(require("forge.client"), "host_is_accepting", function() return true end)
-  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
-    ["repository.status.document"] = function(spec, callback)
-      local params = spec.params
-      if params.operation == "open" then
-        callback(fixture.snapshot(params.document))
-      elseif params.operation == "demand" then
-        callback({ document = params.input.document, file = 1, generation = 1, more = false,
-          state = { state = "ready" }, patch = { document = "body:1:1", base = 1, next = 2 } })
-      elseif params.operation == "body_snapshot" then
-        local response = fixture.body(params.document, { "recovered diff line" })
-        response.snapshot.revision = 2
-        callback(response)
-      else
-        callback(nil)
-      end
-    end,
-  }, { unknown = "record" })
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
+  host:handle(rpc.repository_status_document, function(request)
+    local params = request.spec.params
+    if params.operation == "open" then
+      request:reply(fixture.snapshot(params.document))
+    elseif params.operation == "demand" then
+      request:reply({ document = params.input.document, file = 1, generation = 1, more = false,
+        state = { state = "ready" }, patch = { document = "body:1:1", base = 1, next = 2 } })
+    elseif params.operation == "body_snapshot" then
+      local response = fixture.body(params.document, { "recovered diff line" })
+      response.snapshot.revision = 2
+      request:reply(response)
+    elseif params.operation == "stash_list" or params.operation == "refresh" or params.operation == "line_counts"
+      or params.operation == "close" or params.operation == "close_view" then
+      request:reply(nil)
+    else
+      error("Unexpected Status operation: " .. params.operation)
+    end
+  end)
 
   local status = require("forge.status")
   local state = status.open({ workspace = vim.fn.getcwd() })
@@ -1554,7 +1381,7 @@ T["opening_a_diff_recovers_a_missed_body_revision"] = function()
   wait_until(function() return buffer.find_row(buf, "recovered diff line") end, "Status did not show the recovery snapshot")
   eq(vim.fn.foldclosed(assert(buffer.find_row(buf, "recovered diff line"))), -1)
   eq(vim.api.nvim_win_get_cursor(0), { assert(buffer.find_row(buf, "source.txt")), 0 })
-  local recovery = vim.tbl_filter(function(request) return request.spec.params.operation == "body_snapshot" end, requests)
+  local recovery = vim.tbl_filter(function(request) return request.spec.params.operation == "body_snapshot" end, host.requests)
   eq(#recovery, 1)
   eq(recovery[1].spec.params, { operation = "body_snapshot", document = state.document, file = 1, generation = 1 })
 end

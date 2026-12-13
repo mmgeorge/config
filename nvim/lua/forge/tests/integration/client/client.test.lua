@@ -4,6 +4,7 @@ local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
 local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
 local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
 local provider_catalog = dofile("nvim/lua/forge/tests/support/provider_catalog.lua")
 local eq = MiniTest.expect.equality
 
@@ -302,22 +303,13 @@ T["command_reconciliation"] = function()
   pending[1].callback(first)
   assert(continued == 1, "duplicate acknowledgement resumed twice")
 
-  local client = require("forge.client")
   local command = require("forge.command")
-  local generation, requests, outcome, subscribers = 1, {}, {}, {}
-  client.host_get_generation = function() return generation end
-  client.session_events_subscribe = function(callback)
-    subscribers[callback] = true
-    return function() subscribers[callback] = nil end
-  end
+  local broker = mock_client.new()
+  local requests, outcome = {}, {}
   vim.defer_fn = function() error("command recovery installed a polling timer") end
-  local function emit(event, payload)
-    local copied = {}
-    for callback in pairs(subscribers) do copied[#copied+1] = callback end
-    for _, callback in ipairs(copied) do callback(event, payload, "session") end
-  end
+  -- Drive the command transport directly so the same callback can arrive twice.
   local function transport(_, method, params, callback, sending)
-    if sending then sending(generation) end
+    if sending then sending(broker.generation) end
     requests[#requests + 1] = { method = method, params = params, callback = callback }
   end
   command.dispatch(transport, "session", "session.active.rename", { name = "New name" },
@@ -326,16 +318,16 @@ T["command_reconciliation"] = function()
   assert(requests[2].method == "session.active.command.status.get", "unknown delivery replayed the mutation")
   requests[2].callback({ state = "active" })
   assert(#requests == 2 and #outcome == 0, "running work was polled or marked complete")
-  emit("command_completed", { id = requests[1].params._command.id, revision = 3 })
+  broker:publish("command_completed", { id = requests[1].params._command.id, revision = 3 }, "session")
   assert(#requests == 3 and requests[3].method == "session.active.command.status.get")
   requests[3].callback({ state = "completed", response = { result = { name = "New name" } } })
   assert(#outcome == 1 and outcome[1].result.name == "New name")
   requests[1].callback({ name = "New name" })
-  emit("command_completed", { id = requests[1].params._command.id, revision = 3 })
-  assert(#outcome == 1 and #requests == 3 and next(subscribers) == nil, "completed command retained a waiter or replayed")
+  broker:publish("command_completed", { id = requests[1].params._command.id, revision = 3 }, "session")
+  assert(#outcome == 1 and #requests == 3 and broker:subscriber_count() == 0, "completed command retained a waiter or replayed")
   command.dispatch(transport, "session", "session.active.rename", { name = "Uncertain" },
     function(_, failure) outcome[#outcome + 1] = { failure = failure } end)
-  generation = 2
+  broker.generation = 2
   requests[4].callback(nil, "host stopped")
   assert(#requests == 4 and outcome[2].failure:find("Host restarted", 1, true), "host replacement replayed a mutation")
   command.dispatch(transport, "session", "session.active.question.answer", {
@@ -343,7 +335,7 @@ T["command_reconciliation"] = function()
   }, function() end)
   assert(requests[#requests].params._command.id == "question-intent", "question command changed recovery identity")
   requests[#requests].callback({})
-  assert(next(subscribers) == nil)
+  assert(broker:subscriber_count() == 0)
 
   -- A recovered plan mutation may need one readback through its original review route.
   local offset = #requests
@@ -357,18 +349,18 @@ T["command_reconciliation"] = function()
   requests[offset + 3].callback(nil, "lost review response")
   requests[offset + 4].callback({ state = "completed", response = { result = { review_reload_required = true } } })
   assert(#requests == offset + 4 and #reviewed == 1, "review recovery repeated its mutation indefinitely")
-  assert(next(subscribers) == nil, "review recovery retained its subscription")
+  assert(broker:subscriber_count() == 0, "review recovery retained its subscription")
 
   -- Completion arriving during the status read must wake the retained waiter.
   offset = #requests
   local raced = 0
   command.dispatch(transport, "session", "session.active.rename", { name = "Raced" }, function() raced = raced + 1 end)
   requests[offset + 1].callback(nil, "lost response")
-  emit("command_completed", { id = requests[offset + 1].params._command.id, revision = 2 })
+  broker:publish("command_completed", { id = requests[offset + 1].params._command.id, revision = 2 }, "session")
   requests[offset + 2].callback({ state = "active" })
   assert(#requests == offset + 3, "completion raced past the retained waiter")
   requests[offset + 3].callback({ state = "completed", response = { result = {} } })
-  assert(raced == 1 and next(subscribers) == nil)
+  assert(raced == 1 and broker:subscriber_count() == 0)
 end
 
 return T

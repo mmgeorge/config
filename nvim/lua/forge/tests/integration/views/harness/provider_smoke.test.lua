@@ -25,7 +25,9 @@ local function smoke(provider)
     providers = { [provider] = { command = { vim.fn.exepath("node"), peer }, selectable = true } },
   } })
   require("forge.views.harness").open()
-  wait_until(function() return state.ready and state.session end, "Harness did not start",
+  wait_until(function()
+    return state.ready and state.session and state.presentation and state.presentation.ready
+  end, "Harness documents did not open",
     { timeout_ms = 4000, errors = errors })
   MiniTest.expect.equality(state.session.provider, provider)
 

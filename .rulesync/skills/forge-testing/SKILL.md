@@ -22,7 +22,7 @@ Choose one side unless each has a distinct failure to catch. If the assertion on
 
 Do not add Lua unit tests or move a single-function check into an integration file. Keep a regression only if it exercises how real components work together. Skip isolated formatting, state tables, helper permutations, forwarding and assertions that repeat a mock reply.
 
-Use `mini-test` and `neovim-lua-dev`. Add a case to the owning area under `nvim/lua/forge/tests/integration/`. Start at the relevant state with `tests/support/mock_client.lua` or a recording. Drive a real mapping, buffer, view or client boundary. Assert the observable outcome. For example, deliver two preview replies out of order and verify the highlighted session's transcript stays visible. Mock the process when testing the client itself.
+Use `mini-test` and `neovim-lua-dev`. Each case already gets a fresh Neovim. Exercise mappings and inspect the screen in that process. Never launch another Neovim inside a test. Add a case to the owning area under `nvim/lua/forge/tests/integration/`. Start at the relevant state with `tests/support/mock_client.lua` or a recording. Drive a real mapping, buffer, view or client boundary. Assert the observable outcome. For example, deliver two preview replies out of order and verify the highlighted session's transcript stays visible. Mock the process when testing the client itself.
 
 Run editor regressions with `lua-test`. Mock the host, even when the feature crosses the process boundary. Use real Git only to verify Git behavior.
 
@@ -84,7 +84,7 @@ When reviewing old tests, delete obvious construction checks, simple getters, pa
 
 Trace every `serde_json::Value`, including inferred values, aliases, collections and test assertions. Replace known shapes with the production request, response or event type. Pass typed arguments directly to `step::tool` or `call_tool`. Use `query_tool::<T>` when the tool returns a structured reply. For raw model-visible text or refusals, inspect `ToolReply::is_failure()` and `ToolReply::text` from `call_tool`. Keep arbitrary schemas only in tests that exercise generic schema handling. Record the reason for each remaining open payload when reporting a migration.
 
-In Lua production modules, use one `local rpc = require("forge.rpc")` and a named operation such as `rpc.active.stop(session_id, {}, callback)`. In tests, import it once inside the case or an isolation hook. Mock the shared client through `tests/support/mock_client.lua` so the real binding runs. Replacing `package.loaded["forge.client"]` can leave captured references connected to a real host.
+In Lua production modules, use one `local rpc = require("forge.rpc")` and a named operation such as `rpc.active.stop(session_id, {}, callback)`. In tests, import it once inside the case or an isolation hook. Install `mock_client.new()` from `tests/support/mock_client.lua` in the case. Register each RPC with `host:respond`, `host:handle` or `host:defer`. Use `host:take` for delayed responses. Never override `client.request` in a test. Keep the real client for transport tests and mock the process instead. Replacing `package.loaded["forge.client"]` can leave captured references connected to a real host.
 
 ## Exercise the transition
 

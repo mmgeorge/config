@@ -11,15 +11,15 @@ local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
-local function respond(responses, options)
-  responses["thread.list"] = responses["thread.list"] or {}
-  responses["markdown.preview"] = function(spec, reply)
-    local params = spec.params
-    reply({ generation = params.generation,
+local function plan_client()
+  local host = mock_client.new({ wrap_callback = encode_delivery })
+  host:respond("thread.list", {})
+  host:handle("markdown.preview", function(request)
+    local params = request.spec.params
+    request:reply({ generation = params.generation,
       block = { id = params.id, text = vim.split(params.source, "\n", { plain = true }), metadata = {} } })
-  end
-  return mock_client.respond(responses, vim.tbl_extend("force", options or {},
-    { unrecorded = { ["markdown.preview"] = true, ["thread.list"] = true } }))
+  end)
+  return host
 end
 
 T["plan_optimistic_edit"] = function()
@@ -147,13 +147,11 @@ end
 
 T["recovery"] = function()
   local rpc = require("forge.rpc")
-  local client = require("forge.client")
-  local generation = 1
-  client.host_get_generation = function() return generation end
-  client.host_is_accepting = function() return true end
-  local function hold() end
-  local pending = respond({ ["session.active.document"] = hold, ["session.active.plan.changes.request"] = hold },
-    { wrap_callback = encode_delivery, copy_params = true })
+  local host = plan_client()
+  local pending = {}
+  local function hold(request) pending[#pending + 1] = request end
+  host:handle(rpc.active.document, hold)
+  host:handle(rpc.active.plan_changes_request, hold)
   local native_buffer = buffer.scratch(nil, { name = temp.file("review.md") })
   vim.api.nvim_win_set_buf(0, native_buffer)
   vim.bo[native_buffer].bufhidden = "hide"
@@ -169,7 +167,7 @@ T["recovery"] = function()
   end
   local text = {}
   for _, row in ipairs(source) do text[#text + 1] = row.text end
-  pending[1].callback({ saved_source_digest = "saved", annotation = {}, source_row = source,
+  pending[1]:reply({ saved_source_digest = "saved", annotation = {}, source_row = source,
     snapshot = { document = owner.document, revision = 0, block = {
       { id = "plan:source", text = text, metadata = { target = {}, editable_region = {}, decoration = {} } },
     } } })
@@ -190,7 +188,7 @@ T["recovery"] = function()
   owner.saving = true
   vim.cmd("write")
   assert(owner.pending_operation[1] and owner.pending_operation[1].capture[1].source.body == "draft\nλ\r\n")
-  generation = 2
+  host.generation = 2
   require("forge.views.plan_review.native_controller").open(plan)
   assert(#pending == 2)
   assert(vim.deep_equal(buffer.lines(native_buffer), before),
@@ -204,7 +202,7 @@ T["recovery"] = function()
     public_only = true, snapshot = { document = pending[2].spec.params.document, revision = 0, block = {
       { id = "plan:source", text = text, metadata = { target = {}, editable_region = {}, decoration = {} } },
     } } }
-  pending[2].callback(response)
+  pending[2]:reply(response)
   assert(replacement.owner.ready)
   assert(comments.capture(native_buffer)[1].source.body == "newer draft\nλ\r\n",
     "recovery restored an older capture instead of current typing")
@@ -213,21 +211,21 @@ T["recovery"] = function()
   assert(#pending == 3 and pending[3].spec.params.operation == "plan_save_annotations", vim.inspect(pending))
   assert(pending[3].spec.params.annotation[1].source.body == "draft\nλ\r\n",
     "recovery recaptured newer typing for the pending save")
-  pending[3].callback({})
+  pending[3]:reply({})
   assert(comments.capture(native_buffer)[1].source.body == "newer draft\nλ\r\n")
   assert(vim.bo[native_buffer].modified)
 
   local retained_text = buffer.lines(native_buffer)
   local notices = notify.capture()
-  generation = 3
+  host.generation = 3
   require("forge.views.plan_review.native_controller").open(plan)
   assert(#pending == 4)
-  pending[4].callback(nil, "physical source conflict")
+  pending[4]:fail("physical source conflict")
   assert(harness.plan_review == replacement, "failed rebind discarded the retained owner")
   assert(vim.deep_equal(buffer.lines(native_buffer), retained_text), "failed rebind changed draft text")
   assert(vim.bo[native_buffer].modified)
   assert(notices[#notices] and notices[#notices].message:find("physical source conflict", 1, true))
-  generation = 2
+  host.generation = 2
   replacement.owner.annotation_saving, replacement.owner.saving = true, true
   local submitted
   replacement.owner.submit(rpc.active.plan_changes_request, { comment = "Revision requested" }, function(result, failure)
@@ -236,13 +234,13 @@ T["recovery"] = function()
   end)
   assert(replacement.owner.pending_operation[1])
   local frozen = vim.deepcopy(replacement.owner.pending_operation[1].params)
-  generation = 4
+  host.generation = 4
   require("forge.views.plan_review.native_controller").open(plan)
   assert(#pending == 5)
   local submission_owner = harness.plan_review.owner
   local reopened = vim.deepcopy(response)
   reopened.snapshot.document = pending[5].spec.params.document
-  pending[5].callback(reopened)
+  pending[5]:reply(reopened)
   assert(#pending == 6 and pending[6].spec.method == "session.active.plan.changes.request")
   local recovered_submission = pending[6].spec.params
   assert(recovered_submission.review.document == submission_owner.document)
@@ -250,7 +248,7 @@ T["recovery"] = function()
   assert(recovered_submission.review.revision == submission_owner.replica.revision)
   assert(vim.deep_equal(recovered_submission.draft_annotation, frozen.draft_annotation))
   assert(recovered_submission.comment == frozen.comment)
-  pending[6].callback({})
+  pending[6]:reply({})
   assert(submitted and not submission_owner.submission_pending)
   assert(comments.focus(native_buffer, comments.capture(native_buffer)[1].id))
   local closing_row = vim.api.nvim_win_get_cursor(0)[1] - 1
@@ -259,16 +257,14 @@ T["recovery"] = function()
   vim.cmd("write")
   assert(pending[7].spec.params.operation == "plan_save_annotations" and submission_owner.saving)
   vim.api.nvim_buf_delete(native_buffer, { force = true })
-  pending[7].callback({ saved = true })
+  pending[7]:reply({ saved = true })
   assert(not submission_owner.saving,
     "closed review retained a completed annotation save")
   assert(submission_owner.close(), "invalid review buffer prevented owner cleanup")
 end
 
 local function test_plan(version)
-  local client = require("forge.client")
-  client.host_get_generation = function() return 1 end
-  client.host_is_accepting = function() return true end
+  local host = plan_client()
   local state = require("forge.session").harness
   state.session = { id = "tests-session" }
   state.active_plan = { id = "unrelated-current-plan" }
@@ -307,29 +303,34 @@ local function test_plan(version)
     return { version = version, saved_source_digest = "saved:" .. version, annotation = {}, source_row = source,
       snapshot = { document = document, revision = version - 1, block = blocks } }
   end
-  local function hold(request_specification, callback)
-    plan.pending = { method = request_specification.method, params = request_specification.params or {},
-      callback = encode_delivery(callback) }
+  local function hold(request)
+    plan.pending = request
   end
-  local function document(request_specification, callback)
-    local params = request_specification.params or {}
-    callback = encode_delivery(callback)
+  host:handle("session.active.plan.test.delete", hold)
+  host:handle("session.active.plan.entity.rename", hold)
+  host:handle("session.active.document", function(request)
+    local params = request.spec.params
     if params.operation == "plan_action" then
-      callback({ rename = { symbol = "tests", name = heading, existing_names = { heading }, expected_version = version,
-        preview = { { block = heading, column = 0, length = #heading } } } }) return
+      request:reply({ rename = { symbol = "tests", name = heading, existing_names = { heading }, expected_version = version,
+        preview = { { block = heading, column = 0, length = #heading } } } })
+      return
     end
     if params.operation == "plan_save_annotations" then
       assert(params.saved_source_digest == "saved:" .. version, "queued save used a stale source digest")
       assert(params.annotation[1].source.start_line == 1 and params.annotation[1].source.body == "Keep this new feedback",
         "queued save lost or misplaced the newer draft")
+      request:reply({})
+    elseif params.operation == "plan_close" then
+      closed = closed + 1
+      request:reply({})
+    elseif params.operation == "plan_view" then
+      request:reply({})
+    else
+      assert(params.operation == "plan_open", "unexpected plan document operation " .. tostring(params.operation))
+      opened = opened + 1
+      request:reply(presentation(params.document))
     end
-    if params.operation == "plan_close" then closed = closed + 1 end
-    if params.operation ~= "plan_open" then callback({}) return end
-    opened = opened + 1
-    callback(presentation(params.document))
-  end
-  respond({ ["session.active.plan.test.delete"] = hold, ["session.active.plan.entity.rename"] = hold,
-    ["session.active.document"] = document })
+  end)
   local native = require("forge.views.plan_review.native_controller")
   native.open({ id = "plan", state = "awaiting_review", document_version = version,
     working_path = path, review_digest = "digest:" .. version })
@@ -353,11 +354,11 @@ local function test_plan(version)
     if next_heading then
       heading = next_heading
     else
-      tests = vim.list_slice(tests, #plan.pending.params.tests + 1)
+      tests = vim.list_slice(tests, #plan.pending.spec.params.tests + 1)
     end
     local request = plan.pending
     plan.pending = nil
-    request.callback({
+    request:reply({
       plan = { id = "plan", state = "awaiting_review", document_version = version,
         working_path = path, review_digest = "digest:" .. version },
       review = presentation(review.owner.document),
@@ -382,9 +383,9 @@ T["failed_deletion_restores_tests_and_preserves_new_feedback"] = function()
   local review, plan = test_plan(1)
   plan.select()
   keymap.invoke("y")
-  assert(plan.pending and #plan.pending.params.tests == 4)
-  assert(plan.pending.params.expected_version == 1 and plan.pending.params.draft_source_digest == "saved:1")
-  assert(plan.pending.params.tests[1].file == "src/game.rs" and plan.pending.params.tests[3].file == "tests/game.rs",
+  assert(plan.pending and #plan.pending.spec.params.tests == 4)
+  assert(plan.pending.spec.params.expected_version == 1 and plan.pending.spec.params.draft_source_digest == "saved:1")
+  assert(plan.pending.spec.params.tests[1].file == "src/game.rs" and plan.pending.spec.params.tests[3].file == "tests/game.rs",
     "same-name tests from separate files were conflated")
   local original_source = review.owner.source
   local optimistic = buffer.text(review.buf)
@@ -395,7 +396,7 @@ T["failed_deletion_restores_tests_and_preserves_new_feedback"] = function()
   comments.add(review.buf, { id = "rollback-feedback", source_line = 1, body = "Feedback typed while deleting" }, false)
   vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, "Feedback typed while deleting")), 0 })
   local comment_line = vim.api.nvim_get_current_line()
-  plan.pending.callback(nil, "test deletion failed")
+  plan.pending:fail("test deletion failed")
   assert(not require("forge.views.harness.activity").busy(plan.state) and review.owner.attached(), "failed deletion stranded the review")
   assert(comments.capture(review.buf)[1].source.body == "Feedback typed while deleting", "rollback lost newer feedback")
   assert(vim.api.nvim_get_current_line() == comment_line, "rollback moved the current comment cursor")
@@ -443,13 +444,13 @@ T["rename_retries_without_replacing_the_review"] = function()
   local review, plan = test_plan(2)
   local owner = review.owner
   rename_tests(review)
-  assert(plan.pending and plan.pending.method == "session.active.plan.entity.rename" and plan.pending.params.name == "ReviewedTests")
+  assert(plan.pending and plan.pending.spec.method == "session.active.plan.entity.rename" and plan.pending.spec.params.name == "ReviewedTests")
   local namespace = vim.api.nvim_create_namespace("ForgePlanRename")
   local function rename_marks() return vim.api.nvim_buf_get_extmarks(review.buf, namespace, 0, -1, { details = true }) end
   assert(#rename_marks() == 1 and rename_marks()[1][4].virt_text[1][1] == "ReviewedTests",
     "confirmed rename lost its optimistic preview")
   assert(buffer.line(review.buf, 1) == "Tests", "preview mutated canonical rename text")
-  plan.pending.callback(nil, "rename failed")
+  plan.pending:fail("rename failed")
   assert(#rename_marks() == 0 and not require("forge.views.harness.activity").busy(plan.state), "failed rename did not roll back")
   assert(buffer.line(review.buf, 1) == "Tests")
   rename_tests(review)
@@ -473,7 +474,7 @@ T["deleting_last_test_after_rename_queues_feedback_against_latest_revision"] = f
   vim.cmd("normal! V")
   keymap.invoke("j", { mode = "x" })
   keymap.invoke("y")
-  assert(plan.pending and plan.pending.params.expected_version == 3 and plan.pending.params.draft_source_digest == "saved:3",
+  assert(plan.pending and plan.pending.spec.params.expected_version == 3 and plan.pending.spec.params.draft_source_digest == "saved:3",
     "the next deletion used the previous plan revision")
   assert(not buffer.text(review.buf):find("tests/game.rs", 1, true),
     "last test deletion retained its file heading while waiting")
@@ -523,121 +524,102 @@ T["walkthrough head supports a local discussion and plan feedback"] = function()
 end
 
 T["card navigation and native visual selection exclude the frame"] = function()
-  local child = MiniTest.new_child_neovim()
-  child.start({ "-u", "NONE", "-i", "NONE", "--noplugin" })
-  MiniTest.finally(function() pcall(child.stop) end)
-  child.api.nvim_ui_attach(72, 28, { rgb = true })
-  child.lua([[vim.api.nvim__inspect_cell(1, 0, 0)]])
-  child.lua([[
-    local runtime, mini_runtime = ...
-    vim.opt.rtp:prepend(runtime)
-    vim.opt.rtp:prepend(mini_runtime)
-    MiniTest = require("mini.test")
-    dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
-      ["text.initialize"] = function(spec, reply)
-        reply({ profile = spec.params.profile, profile_revision = 1 })
-      end,
-      ["markdown.preview"] = function(spec, reply)
-        local params = spec.params
-        reply({ generation = params.generation,
-          block = { id = params.id, text = vim.split(params.source, "\n", { plain = true }), metadata = {} } })
-      end,
-    })
-    vim.api.nvim_set_hl(0, "Normal", { fg = 0xffffff, bg = 0x000000 })
-    vim.api.nvim_set_hl(0, "Visual", { bg = 0x123456 })
-    local buf, win = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win()
-    require("forge.draft_comments").attach(buf, win, { "plan" }, {
-      { id = "1", source_line = 1, body = "Why café?", replies = {
-        { heading = "Thought for 3 seconds", body_lines = { "Because.", "", "Last line." } },
-      } },
-    }, { markdown = true, popup_input = true })
-    vim.api.nvim_win_set_cursor(win, { 2, 0 })
-  ]], { vim.fs.normalize(vim.fn.fnamemodify("nvim", ":p")),
-    vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(vim.api.nvim_get_runtime_file("lua/mini/test.lua", false)[1]))) })
-  child.api.nvim_win_set_cursor(0, { 3, 0 })
-  local content_column = child.fn.wincol()
-  child.type_keys("j", "0")
-  MiniTest.expect.equality(child.fn.wincol(), content_column)
+  vim.o.columns, vim.o.lines = 72, 28
+  vim.api.nvim__inspect_cell(1, 0, 0)
+  local host = mock_client.new()
+  host:handle("text.initialize", function(request)
+    request:reply({ profile = request.spec.params.profile, profile_revision = 1 })
+  end)
+  host:handle("markdown.preview", function(request)
+    local params = request.spec.params
+    request:reply({ generation = params.generation,
+      block = { id = params.id, text = vim.split(params.source, "\n", { plain = true }), metadata = {} } })
+  end)
+  vim.api.nvim_set_hl(0, "Normal", { fg = 0xffffff, bg = 0x000000 })
+  vim.api.nvim_set_hl(0, "Visual", { bg = 0x123456 })
+  local buf, win = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win()
+  local comments = require("forge.draft_comments")
+  local comment_input = require("forge.shared.comment_input")
+  comments.attach(buf, win, { "plan" }, {
+    { id = "1", source_line = 1, body = "Why café?", replies = {
+      { heading = "Thought for 3 seconds", body_lines = { "Because.", "", "Last line." } },
+    } },
+  }, { markdown = true, popup_input = true })
+  MiniTest.finally(function() pcall(comments.detach, buf) end)
+
+  vim.api.nvim_win_set_cursor(win, { 3, 0 })
+  local content_column = vim.fn.wincol()
+  keymap.feed("j0")
+  MiniTest.expect.equality(vim.fn.wincol(), content_column)
   for _, motion in ipairs({ "h", "l", "$", "0" }) do
-    child.type_keys(motion)
-    MiniTest.expect.equality(child.fn.wincol(), content_column, { fail_reason = "blank row after " .. motion })
+    keymap.feed(motion)
+    MiniTest.expect.equality(vim.fn.wincol(), content_column, { fail_reason = "blank row after " .. motion })
   end
-  child.type_keys("v", "y")
-  MiniTest.expect.equality(child.fn.getreg('"'), "\n")
-  child.type_keys("V", "y")
-  MiniTest.expect.equality(child.fn.getreg('"', 1, true), { "" })
-  child.type_keys("v", "j", "y")
-  MiniTest.expect.equality(child.fn.getreg('"', 1, true), { "", "L" })
-  child.api.nvim_win_set_cursor(0, { 3, 4 })
-  child.type_keys("j", "j")
-  MiniTest.expect.equality(child.api.nvim_win_get_cursor(0), { 5, 4 })
-  MiniTest.expect.equality(child.lua_get("vim.wo.virtualedit"), "")
-  child.type_keys("k", "v")
-  child.lua([[
-    local target = assert(require("forge.draft_comments").input_target(vim.api.nvim_get_current_buf()))
-    require("forge.shared.comment_input").open(target, false, function() end)
-  ]])
-  MiniTest.expect.equality(child.api.nvim_buf_get_lines(0, 0, -1, true), { ">", "", "" })
-  child.type_keys("<C-c>")
-  child.api.nvim_win_set_cursor(0, { 2, 0 })
-  child.type_keys("0", "h")
-  MiniTest.expect.equality(child.api.nvim_win_get_cursor(0), { 2, 0 })
-  child.type_keys("V", "j")
-  local painted = child.lua([[
-    vim.cmd("redraw!")
-    local position = vim.fn.screenpos(vim.api.nvim_get_current_win(), 2, 1)
-    local function cell(line, column)
-      local value = vim.api.nvim__inspect_cell(1, line - 1, column - 1)
-      assert(value and value[2], vim.inspect({ position, line, column, value }))
-      return value
-    end
-    return {
-      body = cell(position.row, position.curscol)[2].background,
-      border = cell(position.row, position.curscol - 2)[2].background == 0x123456,
-      padding = cell(position.row, position.curscol + 12)[2].background == 0x123456,
-      divider = cell(position.row + 1, position.curscol)[2].background == 0x123456,
-    }
-  ]])
+  keymap.feed("vy")
+  MiniTest.expect.equality(vim.fn.getreg('"'), "\n")
+  keymap.feed("Vy")
+  MiniTest.expect.equality(vim.fn.getreg('"', 1, true), { "" })
+  keymap.feed("vjy")
+  MiniTest.expect.equality(vim.fn.getreg('"', 1, true), { "", "L" })
+  vim.api.nvim_win_set_cursor(win, { 3, 4 })
+  keymap.feed("jj")
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(win), { 5, 4 })
+  MiniTest.expect.equality(vim.wo[win].virtualedit, "")
+  keymap.feed("kv")
+  comment_input.open(assert(comments.input_target(buf)), false, function() end)
+  MiniTest.expect.equality(vim.api.nvim_buf_get_lines(0, 0, -1, true), { ">", "", "" })
+  keymap.feed("<C-c>")
+  MiniTest.expect.equality(vim.api.nvim_get_current_win(), win)
+
+  vim.api.nvim_win_set_cursor(win, { 2, 0 })
+  keymap.feed("0h")
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(win), { 2, 0 })
+  keymap.feed("Vj")
+  vim.cmd("redraw!")
+  local position = vim.fn.screenpos(win, 2, 1)
+  local function cell(line, column)
+    local value = vim.api.nvim__inspect_cell(1, line - 1, column - 1)
+    assert(value and value[2], vim.inspect({ position, line, column, value }))
+    return value
+  end
+  local painted = {
+    body = cell(position.row, position.curscol)[2].background,
+    border = cell(position.row, position.curscol - 2)[2].background == 0x123456,
+    padding = cell(position.row, position.curscol + 12)[2].background == 0x123456,
+    divider = cell(position.row + 1, position.curscol)[2].background == 0x123456,
+  }
   MiniTest.expect.equality(painted, { body = 0x123456, border = false, padding = false, divider = false })
-  child.type_keys("y")
-  MiniTest.expect.equality(child.fn.getreg('"', 1, true), { "Why café?", "Because." })
-  child.type_keys("0", "w", "v", "e", "y")
-  MiniTest.expect.equality(child.fn.getreg('"'), "café")
+  keymap.feed("y")
+  MiniTest.expect.equality(vim.fn.getreg('"', 1, true), { "Why café?", "Because." })
+  keymap.feed("0wvey")
+  MiniTest.expect.equality(vim.fn.getreg('"'), "café")
 
   -- A reversed character selection captures exactly its UTF-8 bytes for the popup.
-  child.type_keys("e", "v", "b")
-  child.lua([[
-    local target = assert(require("forge.draft_comments").input_target(vim.api.nvim_get_current_buf()))
-    _G.card_parent = target.window
-    local harness = {
-      session = { id = "review", provider = "mock", model = "mock-model", effort = "high", service_tier = "fast" },
-      model_provider = "mock", model_list = { { id = "mock-model", label = "Review model" } }, capability = {},
-    }
-    require("forge.shared.comment_input").open(target, true, function() end, harness)
-  ]])
-  MiniTest.expect.equality(child.api.nvim_buf_get_lines(0, 0, -1, true), { "> café", "", "" })
-  MiniTest.expect.equality(child.api.nvim_win_get_cursor(0), { 3, 0 })
-  local placement = child.lua([[
-    vim.cmd("redraw!")
-    local last = vim.fn.screenpos(card_parent, 5, 1)
-    local popup = vim.api.nvim_win_get_position(0)
-    local footer = vim.api.nvim__inspect_cell(1, last.row, last.curscol - 3)
-    return { footer[1], popup[1] - last.row, popup[2] - (last.curscol - 3) }
-  ]])
-  MiniTest.expect.equality(placement, { "╰", 1, 0 })
+  keymap.feed("evb")
+  local harness = {
+    session = { id = "review", provider = "mock", model = "mock-model", effort = "high", service_tier = "fast" },
+    model_provider = "mock", model_list = { { id = "mock-model", label = "Review model" } }, capability = {},
+  }
+  comment_input.open(assert(comments.input_target(buf)), true, function() end, harness)
+  MiniTest.expect.equality(vim.api.nvim_buf_get_lines(0, 0, -1, true), { "> café", "", "" })
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(0), { 3, 0 })
+  vim.cmd("redraw!")
+  local last = vim.fn.screenpos(win, 5, 1)
+  local popup = vim.api.nvim_win_get_position(0)
+  local footer = vim.api.nvim__inspect_cell(1, last.row, last.curscol - 3)
+  MiniTest.expect.equality({ footer[1], popup[1] - last.row, popup[2] - (last.curscol - 3) }, { "╰", 1, 0 })
+
   local function painted_header()
-    return child.lua([[
-      vim.cmd("redraw!")
-      local position = vim.fn.screenpos(vim.api.nvim_get_current_win(), 1, 1)
-      local row, column = position.row - 1, position.col - 1
-      local width = vim.api.nvim_win_get_width(0)
-      local chunks = {}
-      for cell = column, column + width + 1 do
-        chunks[#chunks + 1] = vim.fn.screenstring(row, cell)
-      end
-      return { line = table.concat(chunks), width = width,
-        first_body = vim.fn.screenstring(row + 1, column + 1) }
-    ]])
+    vim.cmd("redraw!")
+    local origin = vim.fn.screenpos(vim.api.nvim_get_current_win(), 1, 1)
+    local row, column = origin.row - 1, origin.col - 1
+    local width = vim.api.nvim_win_get_width(0)
+    local chunks = {}
+    for index = column, column + width + 1 do
+      chunks[#chunks + 1] = vim.fn.screenstring(row, index)
+    end
+    return { line = table.concat(chunks), width = width,
+      first_body = vim.fn.screenstring(row + 1, column + 1) }
   end
   local function check_header(header)
     local left, right = "─ Ask ", " 󱐌 Review model high ─"
@@ -647,11 +629,11 @@ T["card navigation and native visual selection exclude the frame"] = function()
   local header = painted_header()
   check_header(header)
   MiniTest.expect.equality(header.first_body, ">")
-  child.api.nvim_ui_try_resize(52, 28)
+  vim.o.columns = 52
   local resized = painted_header()
   assert(resized.width < header.width, "review composer did not resize")
   check_header(resized)
-  child.api.nvim_ui_try_resize(26, 28)
+  vim.o.columns = 26
   local narrow = painted_header()
   assert(vim.startswith(narrow.line, "╭─ Ask ") and vim.endswith(narrow.line, "… ─╮"), narrow.line)
 end
@@ -722,12 +704,12 @@ T["visual S and U prefer selected body rows over their file heading"] = function
   vim.api.nvim_win_set_cursor(review.win, { 2, 0 })
   vim.cmd("normal! V2j")
   keymap.invoke("S", { buffer = review.buf, mode = "x" })
-  MiniTest.expect.equality(host.actions[1].selected_blocks, { a .. ":hunk:1:row:1", b })
+  MiniTest.expect.equality(host.actions[1].spec.params.selected_blocks, { a .. ":hunk:1:row:1", b })
   host.complete_move(1, { 1, 5, 2, 3, 4, 6 })
   vim.api.nvim_win_set_cursor(review.win, { 5, 0 })
   vim.cmd("normal! v2k")
   keymap.invoke("U", { buffer = review.buf, mode = "x" })
-  MiniTest.expect.equality(host.actions[2].selected_blocks, { a .. ":hunk:1:row:1", b })
+  MiniTest.expect.equality(host.actions[2].spec.params.selected_blocks, { a .. ":hunk:1:row:1", b })
   MiniTest.expect.equality(#host.actions, 2)
 end
 
@@ -833,16 +815,10 @@ T["workspace symbol definition opens the file at the symbol and supports jump ba
   end
   stub(vim.lsp, "get_clients", function() return { server } end)
 
-  local fixture = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({ lines = { "Use Health" } })
-  local client = require("forge.client")
-  local request = client.request
-  stub(client, "request", function(spec, reply, progress)
-    if spec.method == "session.active.document" and spec.params.operation == "plan_action"
-      and spec.params.input.action == "jump_entity" then
-      return reply({ workspace_symbol = { name = "Health", workspace = workspace, excluded = {} } })
-    end
-    return request(spec, reply, progress)
-  end)
+  local fixture = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
+    lines = { "Use Health" },
+    workspace_symbol = { name = "Health", workspace = workspace, excluded = {} },
+  })
   local review = fixture.open()
   local origin = { assert(buffer.find_row(review.buf, "Use Health")), 4 }
   vim.api.nvim_win_set_cursor(review.win, origin)
@@ -1020,7 +996,6 @@ T["acceptance questions wait for the Harness tab"] = function()
   local plan_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({
     lines = { "pub fn requested_change();" }, use_harness_controller = true,
   })
-  local client = require("forge.client")
   local state = require("forge.session").harness
   local controller = require("forge.views.harness.controller")
   local picker = require("forge.views.picker")
@@ -1031,18 +1006,10 @@ T["acceptance questions wait for the Harness tab"] = function()
       options = { { label = "Allow" }, { label = "Deny" }, { label = "Ask" } },
     } } },
   } }
-  local receive
-  stub(client, "session_events_subscribe", function(callback) receive = callback return function() end end)
-  local request = client.request
-  stub(client, "request", function(spec, callback, progress)
-    if spec.method == "session.active.state.get" then
-      callback({ session = state.session, status = { kind = "awaiting_input" }, active_elicitation = elicitation })
-    elseif spec.method == "session.active.input.get" then
-      callback({ revision = 0, messages = {}, suspended = false })
-    else
-      return request(spec, callback, progress)
-    end
-  end)
+  plan_host.client:respond("session.active.state.get", {
+    session = state.session, status = { kind = "awaiting_input" }, active_elicitation = elicitation,
+  })
+  plan_host.client:respond("session.active.input.get", { revision = 0, messages = {}, suspended = false })
   stub(controller, "render", function() end)
   stub(require("forge.views.harness.workspace"), "attach", function() end)
   state.transcript_buf = vim.api.nvim_get_current_buf()
@@ -1055,7 +1022,7 @@ T["acceptance questions wait for the Harness tab"] = function()
   keymap.invoke("<CR>", { buffer = vim.api.nvim_get_current_buf(), mode = "i" })
   wait_until(function() return plan_host.requests[1] end, "Plan decision did not submit")
 
-  receive("question", elicitation, state.session.id)
+  plan_host.client:publish("question", elicitation, state.session.id)
   local reconciled = false
   vim.schedule(function() reconciled = true end)
   wait_until(function() return reconciled end, "Question presentation did not settle")

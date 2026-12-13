@@ -3,24 +3,27 @@ local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
 local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
 local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
+local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
 local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 T["model_jumplist"] = function()
+  local rpc = require("forge.rpc")
   local picker = require("forge.views.picker")
   local state = require("forge.views.picker.state")
   local entries = {}
   local chosen
-  dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
-    ["provider.model.pin.list"] = {},
-    ["provider.model.jumplist.get"] = function(_, callback) callback(entries) end,
-    ["provider.model.jumplist.set"] = function(request, callback)
-      eq(request.params.expected, entries)
-      entries = request.params.entries
-      callback(entries)
-    end,
-  })
+  local mock = mock_client.new()
+  mock:respond(rpc.provider_model_pin_list, {})
+  mock:handle(rpc.provider_model_jumplist_get, function(request)
+    request:reply(vim.deepcopy(entries))
+  end)
+  mock:handle(rpc.provider_model_jumplist_set, function(request)
+    eq(request.spec.params.expected, entries)
+    entries = request.spec.params.entries
+    request:reply(vim.deepcopy(entries))
+  end)
   MiniTest.finally(function() pcall(picker.close, false) end)
   require("forge.views.harness.model_jumplist").open({
     host = { window_list = { vim.api.nvim_get_current_win() }, control_win = vim.api.nvim_get_current_win() },
@@ -544,7 +547,8 @@ end
 T["model_reasoning_obeys_updated_keymaps"] = function()
   local picker = setup_picker()
   local host = composer_host()
-  dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({ ["provider.model.pin.list"] = {} })
+  local mock = mock_client.new()
+  mock:respond(require("forge.rpc").provider_model_pin_list, {})
   require("forge.views.harness.model_picker").open({
     provider = "fixture",
     host = host,
@@ -1202,40 +1206,40 @@ local function open_settings()
   local controller = require("forge.views.harness.controller")
   local settings = require("forge.views.harness.settings")
   local background = require("forge.integrations.background_settings")
+  local rpc = require("forge.rpc")
   local state = { session = {
     id = "navigation-session", provider = "fixture_alpha", model = "first", effort = "low", workspace = vim.fn.getcwd(),
   }, capability = { model_selection = true, effort_selection = true, native_compact = true, os_sandbox = true } }
   local host = { window_list = { vim.api.nvim_get_current_win() }, control_win = vim.api.nvim_get_current_win() }
   local preferences = { provider = "fixture_alpha", auto_compaction = { enabled = true, threshold_tokens = 128000 },
     models = { fixture_alpha = { model = "first", thinking = "low" } } }
-  dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
-    ["host.trace.status"] = { level = "none", path = vim.fn.tempname() },
-    ["settings.get"] = { provider_features = {} },
-    ["session.active.provider.model.list"] = {
-      { id = "first", reasoning = { "low", "high" }, default_reasoning = "low" },
-      { id = "second", reasoning = { "low", "high" }, default_reasoning = "low",
-        context_window = { { id = "small" }, { id = "large" } }, default_context_window = "small" },
-    },
-    ["provider.model.jumplist.get"] = function(request, callback)
-      eq(request.params.provider, "fixture_alpha")
-      callback({ { model = "second", effort = "high", service_tier = "default", context_window = "large" } })
-    end,
-    ["provider.model.pin.list"] = function(request, callback)
-      eq(request.params.provider, "fixture_alpha")
-      callback({ "second" })
-    end,
-    ["session.active.agent.model.list"] = function(request, callback)
-      assert(request.params.provider == "fixture_alpha", "Background catalog ignored the saved provider")
-      callback({ capability = {}, models = {
-        { id = "first", reasoning = { "low", "high" }, default_reasoning = "low" },
-        { id = "second", reasoning = { "low", "high" }, default_reasoning = "low" },
-      } })
-    end,
-    ["session.active.configure"] = function(request, callback)
-      state.ask_model = vim.deepcopy(request.params.ask_model)
-      callback({ ask_model = state.ask_model })
-    end,
+  local mock = mock_client.new()
+  mock:respond(rpc.host_trace_status, { level = "none", path = vim.fn.tempname() })
+  mock:respond(rpc.settings_get, { provider_features = {} })
+  mock:respond(rpc.active.provider_model_list, {
+    { id = "first", reasoning = { "low", "high" }, default_reasoning = "low" },
+    { id = "second", reasoning = { "low", "high" }, default_reasoning = "low",
+      context_window = { { id = "small" }, { id = "large" } }, default_context_window = "small" },
   })
+  mock:handle(rpc.provider_model_jumplist_get, function(request)
+    eq(request.spec.params.provider, "fixture_alpha")
+    request:reply({ { model = "second", effort = "high", service_tier = "default", context_window = "large" } })
+  end)
+  mock:handle(rpc.provider_model_pin_list, function(request)
+    eq(request.spec.params.provider, "fixture_alpha")
+    request:reply({ "second" })
+  end)
+  mock:handle(rpc.active.agent_model_list, function(request)
+    assert(request.spec.params.provider == "fixture_alpha", "Background catalog ignored the saved provider")
+    request:reply({ capability = {}, models = {
+      { id = "first", reasoning = { "low", "high" }, default_reasoning = "low" },
+      { id = "second", reasoning = { "low", "high" }, default_reasoning = "low" },
+    } })
+  end)
+  mock:handle(rpc.active.configure, function(request)
+    state.ask_model = vim.deepcopy(request.spec.params.ask_model)
+    request:reply({ ask_model = state.ask_model })
+  end)
   local pending = {}
   stub(controller, "configure", function(params, completed)
     local session_id = state.session.id
@@ -1550,24 +1554,27 @@ T["late_session_preview_keeps_the_highlighted_transcript"] = function()
   vim.o.columns, vim.o.lines = 110, 38
   local picker = setup_picker()
   local session_picker = require("forge.views.harness.session_picker")
+  local rpc = require("forge.rpc")
   local transcript_win = vim.api.nvim_get_current_win()
   local workspace = vim.fn.getcwd()
   local current = { id = "current", name = "Current session", workspace = workspace, active = true }
   require("forge.session").harness.session = current
-  local reply = {}
-  dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
-    ["session.list"] = {
-      current,
-      { id = "first", name = "First saved session", workspace = workspace },
-      { id = "second", name = "Second saved session", workspace = workspace },
-    },
-    ["session.preview"] = function(request, callback) reply[request.params.session_id] = callback end,
+  local preview_by_session = {}
+  local mock = mock_client.new()
+  mock:respond(rpc.session.list, {
+    current,
+    { id = "first", name = "First saved session", workspace = workspace },
+    { id = "second", name = "Second saved session", workspace = workspace },
   })
+  mock:handle(rpc.session.preview, function(request)
+    preview_by_session[request.spec.params.session_id] = request
+  end)
   session_picker.open({ transcript_win = transcript_win, window_list = { transcript_win }, control_win = transcript_win })
   MiniTest.finally(function() pcall(session_picker.close) end)
 
   local function deliver(session_id, text)
-    assert(reply[session_id], "session selection did not request its preview")({
+    local request = assert(preview_by_session[session_id], "session selection did not request its preview")
+    request:reply({
       document = "session-preview", revision = 0,
       block = { { id = session_id, text = { text }, metadata = { decoration = {}, target = {}, editable_region = {} } } },
     })
@@ -1594,22 +1601,26 @@ T["toggling_an_mcp_server_uses_the_selected_scope"] = function()
   vim.o.columns, vim.o.lines = 110, 38
   local picker = setup_picker()
   local provider_picker = require("forge.views.harness.provider_picker")
+  local rpc = require("forge.rpc")
   require("forge.session").harness.session = { id = "mcp-session", provider = "mock", workspace = vim.fn.getcwd() }
   local window = vim.api.nvim_get_current_win()
-  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
+  local mock = mock_client.new()
+  mock:defer(rpc.active.provider_mcp_list)
+  mock:defer(rpc.settings_mcp_set_enabled)
   provider_picker.open_mcp({ host = { window_list = { window }, control_win = window } })
   local global = { name = "fixture", scope = "global", resource_id = "import:global", enabled = false, status = "disabled" }
   local workspace = { name = "fixture", scope = "workspace", resource_id = "import:workspace", enabled = false, status = "disabled" }
-  eq(requests[1].spec.method, "session.active.provider.mcp.list")
-  requests[1].callback({ global, workspace })
+  mock:take(rpc.active.provider_mcp_list):reply({ global, workspace })
 
   local picker_buffer = picker._state_for_test().buf
   keymap.invoke("<Down>", { buffer = picker_buffer })
   keymap.invoke("<Space>", { buffer = picker_buffer })
-  eq(requests[2].spec.method, "settings.mcp.set_enabled")
-  eq(requests[2].spec.params, { name = "fixture", scope = "workspace", resource_id = "import:workspace", enabled = true })
-  requests[2].callback({ name = "fixture", enabled = true })
-  requests[3].callback({ global, vim.tbl_extend("force", workspace, { enabled = true, status = "connected" }) })
+  local toggle = mock:take(rpc.settings_mcp_set_enabled)
+  eq(toggle.spec.params, { name = "fixture", scope = "workspace", resource_id = "import:workspace", enabled = true })
+  toggle:reply({ name = "fixture", enabled = true })
+  mock:take(rpc.active.provider_mcp_list):reply({
+    global, vim.tbl_extend("force", workspace, { enabled = true, status = "connected" }),
+  })
   eq(buffer.find_row(picker_buffer, "Global.*disabled", { pattern = true }) ~= nil, true)
   eq(buffer.find_row(picker_buffer, "Workspace.*connected", { pattern = true }) ~= nil, true)
 end

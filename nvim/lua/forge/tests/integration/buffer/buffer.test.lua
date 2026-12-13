@@ -6,52 +6,42 @@ local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
 local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
 local status_fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
 local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
-local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
 local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
-local function recording(name)
-  return vim.json.decode(table.concat(vim.fn.readfile("nvim/lua/forge/tests/fixtures/protocol/" .. name .. ".json"), "\n"))
-end
-
 T["replaying_a_row_append_preserves_cursor_and_extmark"] = function()
-  stub(require("forge.client"), "host_is_accepting", function() return true end)
+  local rpc = require("forge.rpc")
   local source = require("forge.source_document")
-  local deliver
+  local state
+  MiniTest.finally(function() if state then pcall(source.close, state) end end)
+  local host = mock_client.new()
   local metadata = { target = {}, decoration = {}, editable_region = {} }
-  mock_client.respond({
-    ["repository.source.document"] = function(spec, callback)
-      local params = spec.params
-      if params.operation == "open" then
-        callback({ title = "HEAD", object = "HEAD", more = true, snapshot = {
-          document = params.document, revision = 0,
-          block = { { id = "source", text = { "λ" }, metadata = metadata } },
-        } })
-      elseif params.operation == "demand" then
-        deliver = function()
-          callback({ more = false, patch = {
-            document = params.input.document, base = 0, next = 1, base_rows = 1, next_rows = 2,
-            base_blocks = 1, next_blocks = 1, removed_block = {}, block_edit = {},
-            text_edit = recording("buffer-row-append"),
-            metadata_edit = { { block = "source", row_count = 2, metadata = metadata } },
-          } })
-        end
-      else
-        eq(params.operation, "close")
-        callback({})
-      end
-    end,
-  })
-  local state = source.open({ workspace = vim.fn.getcwd(), path = "append.txt", revision = "HEAD" })
-  MiniTest.finally(function() pcall(source.close, state) end)
-  wait_until(function() return deliver end, "visible source did not request its next rows")
+  host:handle(rpc.repository_source_document, function(request)
+    local params = request.spec.params
+    if params.operation == "open" then
+      request:reply({ title = "HEAD", object = "HEAD", more = true, snapshot = {
+        document = params.document, revision = 0,
+        block = { { id = "source", text = { "λ" }, metadata = metadata } },
+      } })
+    elseif params.operation ~= "demand" then
+      assert(params.operation == "close" or params.operation == "close_view", params.operation)
+      request:reply({})
+    end
+  end)
+  state = source.open({ workspace = vim.fn.getcwd(), path = "append.txt", revision = "HEAD" })
+  local pending = host:take(rpc.repository_source_document)
   local bufnr = vim.api.nvim_get_current_buf()
   eq(buffer.lines(bufnr), { "λ" })
   vim.api.nvim_win_set_cursor(0, { 1, 0 })
   local namespace = vim.api.nvim_create_namespace("forge-test-row-append")
   local mark = vim.api.nvim_buf_set_extmark(bufnr, namespace, 0, 0, { right_gravity = true })
-  deliver()
+  pending:reply({ more = false, patch = {
+    document = pending.spec.params.input.document, base = 0, next = 1, base_rows = 1, next_rows = 2,
+    base_blocks = 1, next_blocks = 1, removed_block = {}, block_edit = {},
+    text_edit = mock_client.recording("buffer-row-append.json"),
+    metadata_edit = { { block = "source", row_count = 2, metadata = metadata } },
+  } })
   wait_until(function() return buffer.line(bufnr, 2) == "next" end, "recorded row append did not render")
   eq(buffer.lines(bufnr), { "λ🦀", "next" })
   eq(vim.api.nvim_win_get_cursor(0), { 1, 0 })
@@ -60,28 +50,28 @@ end
 
 T["saved_diff_controls_preserve_each_split_cursor_during_delivery"] = function()
   vim.o.columns = 160
-  stub(require("forge.client"), "host_is_accepting", function() return true end)
+  local rpc = require("forge.rpc")
   local source = require("forge.source_document")
-  local fixtures = recording("saved-diff-controls")
-  local controls, notices = {}, notify.capture()
-  mock_client.respond({
-    ["session.active.document"] = function(spec, callback)
-      eq(spec.params.operation, "open_diff")
-      fixtures.initial.snapshot.document = spec.params.document
-      callback(fixtures.initial)
-    end,
-    ["repository.source.document"] = function(spec, callback)
-      local params = spec.params
-      if params.operation == "demand" then
-        controls[#controls + 1] = { params = params, reply = callback }
-      else
-        assert(params.operation == "close" or params.operation == "close_view", params.operation)
-        callback({})
-      end
-    end,
-  })
-  local state = source.open_harness_diff({ session_id = "saved-fixture", input = {} })
-  MiniTest.finally(function() pcall(source.close, state) end)
+  local state
+  MiniTest.finally(function() if state then pcall(source.close, state) end end)
+  local host = mock_client.new()
+  local fixtures = mock_client.recording("saved-diff-controls.json")
+  local controls, notices = 0, notify.capture()
+  host:handle(rpc.active.document, function(request)
+    eq(request.spec.params.operation, "open_diff")
+    fixtures.initial.snapshot.document = request.spec.params.document
+    request:reply(fixtures.initial)
+  end)
+  host:handle(rpc.repository_source_document, function(request)
+    local operation = request.spec.params.operation
+    if operation == "demand" then
+      controls = controls + 1
+    else
+      assert(operation == "close" or operation == "close_view", operation)
+      request:reply({})
+    end
+  end)
+  state = source.open_harness_diff({ session_id = "saved-fixture", input = {} })
   local bufnr = state.replica.buffer
   wait_until(function() return vim.api.nvim_get_current_buf() == bufnr end, "saved diff did not open")
   local first = vim.api.nvim_get_current_win()
@@ -93,18 +83,18 @@ T["saved_diff_controls_preserve_each_split_cursor_during_delivery"] = function()
   local revision = fixtures.initial.snapshot.revision
   for index, key in ipairs({ "ox", "ov", "ox", "ov" }) do
     keymap.invoke(key)
-    wait_until(function() return controls[index] end, "missing saved diff control for " .. key)
-    local control, transition = controls[index], fixtures.transition[index]
-    eq(control.params.input.action, transition.action)
-    eq(control.params.input.revision, revision)
+    local control, transition = host:take(rpc.repository_source_document), fixtures.transition[index]
+    local input = control.spec.params.input
+    eq(input.action, transition.action)
+    eq(input.revision, revision)
     if index == 1 then
       keymap.invoke("ov")
       keymap.invoke("ov")
       vim.api.nvim_win_set_cursor(second, { 5, 0 })
     end
     local delivery = transition.delivery
-    if delivery.patch ~= vim.NIL then delivery.patch.document = control.params.input.document end
-    control.reply(delivery)
+    if delivery.patch ~= vim.NIL then delivery.patch.document = input.document end
+    control:reply(delivery)
     wait_until(function() return not state.pending end, "saved diff control did not settle")
     revision = transition.expected.revision
     eq(state.diff_view, delivery.diff_view)
@@ -112,45 +102,35 @@ T["saved_diff_controls_preserve_each_split_cursor_during_delivery"] = function()
     eq(vim.api.nvim_get_current_line(), "+after();")
     eq(buffer.line(bufnr, vim.api.nvim_win_get_cursor(first)[1]), "@@ -20 +20 @@")
   end
-  eq(#controls, 4)
+  eq(controls, 4)
   eq(buffer.lines(bufnr), { "--- a/source.rs", "+++ b/source.rs", "@@ -20 +20 @@", "-before();", "+after();" })
   notices:assert_none()
 end
 
 T["document_host_generation"] = function()
-  local generation, accepting = 1, true
-  local requests = {}
+  local rpc = require("forge.rpc")
+  local host = mock_client.new()
   local notices = notify.capture()
-  local subscription = {}
-  local delayed
-  package.loaded["forge.client"] = {
-    host_get_generation = function() return generation end,
-    host_is_accepting = function() return accepting end,
-    session_events_subscribe = function(callback)
-      subscription[callback] = true
-      return function() subscription[callback] = nil end
-    end,
-    document_events_subscribe = function(document, callback)
-      subscription[document] = callback
-      return function() subscription[document] = nil end
-    end,
-    request = function(request_specification, callback)
-    local method = request_specification.method
-    local params = request_specification.params or {}
-
-      assert(accepting, "document request resurrected a stopped host")
-      requests[#requests + 1] = { method, params.operation }
-      if params.operation == "open" then
-        local snapshot = { document = params.document, revision = 1, block = {
-          { id = "source", text = { "captured source" }, metadata = { target = {}, decoration = {}, editable_region = {} } },
-        } }
-        if method == "repository.status.document" then callback(status_fixture.snapshot(params.document, { revision = 1 }))
-        else callback({ title = "HEAD", object = "HEAD", revision = "HEAD", snapshot = snapshot, more = false }) end
-      elseif params.operation == "refresh" then delayed = callback
-      elseif params.operation == "close_view" then callback(nil)
-      else callback({}) end
-    end,
-  }
+  host:handle(rpc.repository_status_document, function(request)
+    local params = request.spec.params
+    if params.operation == "open" then
+      request:reply(status_fixture.snapshot(params.document, { revision = 1 }))
+    elseif params.operation == "close_view" then
+      request:reply(nil)
+    elseif params.operation ~= "refresh" then
+      assert(params.operation == "stash_list" or params.operation == "close" or params.operation == "demand",
+        params.operation)
+      request:reply({})
+    end
+  end)
+  host:handle(rpc.repository_source_document, function(request)
+    local params = request.spec.params
+    eq(params.operation, "open")
+    local snapshot = { document = params.document, revision = 1, block = {
+      { id = "source", text = { "captured source" }, metadata = { target = {}, decoration = {}, editable_region = {} } },
+    } }
+    request:reply({ title = "HEAD", object = "HEAD", revision = "HEAD", snapshot = snapshot, more = false })
+  end)
   local status = require("forge.status")
   local source = require("forge.source_document")
   local parent = status.open({ workspace = vim.fn.getcwd() })
@@ -159,22 +139,22 @@ T["document_host_generation"] = function()
   local child = source.open({ workspace = vim.fn.getcwd(), path = "history.txt", revision = "HEAD" })
   wait_until(function() return vim.api.nvim_get_current_buf() == child.replica.buffer end,
     "source document did not become the current buffer")
-  accepting = false
-  local before = #requests
+  host:disconnect()
+  local before = #host.requests
   source.close(child)
   wait_until(function() return vim.api.nvim_get_current_buf() == parent.replica.buffer end,
     "closing the source did not redisplay the status document")
   local settled = false
   vim.schedule(function() settled = true end)
   wait_until(function() return settled end, "source close did not settle")
-  assert(#requests == before, "source close or status redisplay contacted a dead host")
+  assert(#host.requests == before, "source close or status redisplay contacted a dead host")
   notices:assert_none()
-  generation, accepting = 2, true
+  host:reconnect()
   status.demand(parent)
   status.refresh(parent)
   wait_until(function() return #notices > 0 end, "stale status refresh did not report the replaced host")
   assert(notices[#notices].message:find("refresh or reopen", 1, true))
-  assert(#requests == before, "stale status request reached the replacement host")
+  assert(#host.requests == before, "stale status request reached the replacement host")
   local notice_count = #notices
   status.action(parent, "open")
   assert(#notices == notice_count + 1 and notices[#notices].message:find("refresh or reopen", 1, true))
@@ -185,79 +165,81 @@ T["document_host_generation"] = function()
     "replacement status document did not apply its snapshot")
   assert(replacement.host_generation == 2)
   status.refresh(replacement)
-  assert(delayed)
-  generation = 3
-  delayed({ document = replacement.document, base = 1, next = 2 })
+  local delayed = host:take(rpc.repository_status_document)
+  eq(delayed.spec.params.operation, "refresh")
+  -- Deliver the old transport's reply after the generation changes.
+  host.generation = 3
+  delayed:reply({ document = replacement.document, base = 1, next = 2 })
   wait_until(function() return not replacement.request_active end, "old-generation refresh response did not settle")
   assert(replacement.replica.revision == 1, "old-generation response modified the replica")
   status.close(replacement)
   wait_until(function() return not replacement.request_active end, "closing the replacement status did not settle")
   local late_source = source.open({ workspace = vim.fn.getcwd(), path = "late.txt", revision = "HEAD" })
-  generation = 4
+  host.generation = 4
   wait_until(function() return not late_source.active end, "late source open did not settle after host collection")
   assert(late_source.replica.status == "Closed", "late source open remained usable after host collection")
-  assert(next(subscription) == nil, "closed status retained its document subscription")
+  assert(not vim.iter(host.subscribers):any(function(subscription) return subscription.callback ~= nil end),
+    "closed status retained its document subscription")
 end
 
 T["visual_line_with_gutter_highlights_wrapped_diff_padding"] = function()
-  local child = MiniTest.new_child_neovim()
-  child.start({ "-u", "NONE", "-i", "NONE" })
-  MiniTest.finally(function() pcall(child.stop) end)
-  child.api.nvim_ui_attach(48, 16, { rgb = true })
-  child.lua([[vim.api.nvim__inspect_cell(1, 0, 0)]])
+  vim.o.columns, vim.o.lines = 48, 16
+  vim.api.nvim__inspect_cell(1, 0, 0)
   local source = "    nested " .. string.rep("word ", 10) .. "tail"
   local prefix = "    8  +    "
-  child.lua([[
-    local runtime, source, prefix = ...
-    vim.opt.rtp:prepend(runtime)
-    local replica = require("forge.buffer")
-    local owner = replica.open("selected-diff")
-    owner.materialized_prefix = true
-    vim.api.nvim_set_current_buf(owner.buffer)
-    vim.wo.number, vim.wo.signcolumn, vim.wo.foldcolumn = false, "no", "0"
-    vim.wo.wrap, vim.wo.linebreak, vim.wo.breakindent = true, true, true
-    vim.wo.breakindentopt = "shift:0"
-    vim.api.nvim_set_hl(0, "Normal", { fg = 0xffffff, bg = 0x000000 })
-    vim.api.nvim_set_hl(0, "Visual", { bg = 0x123456 })
-    vim.api.nvim_set_hl(0, "ForgeAddBg", { bg = 0x002800 })
-    vim.api.nvim_set_hl(0, "ForgeAddLineNr", { fg = 0x00ff00, bg = 0x002800 })
-    local metadata = { target = {}, editable_region = {}, gutter = {}, decoration = {} }
-    for row = 0, 1 do
-      local position = { row = row, column = 0 }
-      metadata.gutter[#metadata.gutter + 1] = { position = position, priority = 100,
-        chunk = { { text = prefix, capture = "ForgeAddLineNr" } } }
-      metadata.decoration[#metadata.decoration + 1] = { capture = "ForgeAddBg", priority = 90,
-        range = { start = position, ["end"] = { row = row + 1, column = 0 } } }
-    end
-    assert(replica.apply_snapshot(owner, { document = owner.document, revision = 1, block = {
-      { id = "source", text = { string.rep(" ", #prefix) .. source, string.rep(" ", #prefix) .. "unselected" },
-        metadata = metadata },
-    } }).kind == "Applied")
-    owner.decoration_location = function(row)
-      local location = replica.locate(owner, row, 0)
-      if location then location.display_indent = #prefix end
-      return location
-    end
-    local commands = require("forge.document_commands")
-    vim.api.nvim_win_set_cursor(0, { 1, #prefix })
-    commands.attach_selection(owner, { normalize = true }).start()
-    assert(vim.deep_equal(commands.selection_lines(owner), { prefix .. source }))
-  ]], { vim.fs.normalize(vim.fn.fnamemodify("nvim", ":p")), source, prefix })
+  local replica = require("forge.buffer")
+  local owner = replica.open("selected-diff")
+  local selection
+  MiniTest.finally(function()
+    pcall(keymap.feed, "<Esc>")
+    if selection then pcall(selection.close) end
+    pcall(replica.close, owner)
+  end)
+  owner.materialized_prefix = true
+  vim.api.nvim_set_current_buf(owner.buffer)
+  vim.wo.number, vim.wo.signcolumn, vim.wo.foldcolumn = false, "no", "0"
+  vim.wo.wrap, vim.wo.linebreak, vim.wo.breakindent = true, true, true
+  vim.wo.breakindentopt = "shift:0"
+  vim.api.nvim_set_hl(0, "Normal", { fg = 0xffffff, bg = 0x000000 })
+  vim.api.nvim_set_hl(0, "Visual", { bg = 0x123456 })
+  vim.api.nvim_set_hl(0, "ForgeAddBg", { bg = 0x002800 })
+  vim.api.nvim_set_hl(0, "ForgeAddLineNr", { fg = 0x00ff00, bg = 0x002800 })
+  local metadata = { target = {}, editable_region = {}, gutter = {}, decoration = {} }
+  for row = 0, 1 do
+    local position = { row = row, column = 0 }
+    metadata.gutter[#metadata.gutter + 1] = { position = position, priority = 100,
+      chunk = { { text = prefix, capture = "ForgeAddLineNr" } } }
+    metadata.decoration[#metadata.decoration + 1] = { capture = "ForgeAddBg", priority = 90,
+      range = { start = position, ["end"] = { row = row + 1, column = 0 } } }
+  end
+  assert(replica.apply_snapshot(owner, { document = owner.document, revision = 1, block = {
+    { id = "source", text = { string.rep(" ", #prefix) .. source, string.rep(" ", #prefix) .. "unselected" },
+      metadata = metadata },
+  } }).kind == "Applied")
+  owner.decoration_location = function(row)
+    local location = replica.locate(owner, row, 0)
+    if location then location.display_indent = #prefix end
+    return location
+  end
+  local commands = require("forge.document_commands")
+  vim.api.nvim_win_set_cursor(0, { 1, #prefix })
+  selection = commands.attach_selection(owner, { normalize = true })
+  selection.start()
+  assert(vim.deep_equal(commands.selection_lines(owner), { prefix .. source }))
+
   local function backgrounds()
-    return child.lua([[
-      vim.cmd("redraw!")
-      local function background(row, column)
-        return vim.api.nvim__inspect_cell(1, row - 1, column - 1)[2].background or -1
-      end
-      return { background(1, 6), background(1, 14), background(1, 18),
-        background(2, 14), background(2, 45), background(3, 14) }
-    ]])
+    vim.cmd("redraw!")
+    local function background(row, column)
+      return vim.api.nvim__inspect_cell(1, row - 1, column - 1)[2].background or -1
+    end
+    return { background(1, 6), background(1, 14), background(1, 18),
+      background(2, 14), background(2, 45), background(3, 14) }
   end
   local visual, added = 0x123456, 0x002800
   MiniTest.expect.equality(backgrounds(), { visual, visual, visual, visual, visual, added })
-  child.type_keys("<Esc>")
+  keymap.feed("<Esc>")
   MiniTest.expect.equality(backgrounds(), { added, added, added, added, added, added })
-  child.type_keys("V")
+  keymap.feed("V")
   local native = backgrounds()
   MiniTest.expect.equality({ native[2], native[3], native[4], native[6] }, { visual, visual, visual, added })
 end
@@ -383,47 +365,45 @@ T["fold_restores_one_prefix_per_source_line"] = function()
     "fold rematerialization lost the shared prefix")
 end
 
+local function screen_line(row, width)
+  local cells = {}
+  for column = 1, width do
+    cells[column] = vim.fn.screenstring(row, column)
+  end
+  return table.concat(cells)
+end
+
 T["wrapped_source_does_not_repeat_line_number"] = function()
-  local runtime = vim.fs.normalize(vim.fn.fnamemodify("nvim", ":p"))
-  local child = MiniTest.new_child_neovim()
-  child.start({ "-u", "NONE", "-i", "NONE" })
-  MiniTest.finally(function() pcall(child.stop) end)
-  child.api.nvim_ui_attach(44, 16, { rgb = true })
-  child.lua([[
-    local runtime = ...
-    vim.opt.rtp:prepend(runtime)
-    vim.o.laststatus, vim.o.showtabline, vim.o.showmode, vim.o.ruler = 0, 0, false, false
-    _G.fixture = require("forge.buffer").open("render-prefix")
-    vim.api.nvim_set_current_buf(fixture.buffer)
-    vim.wo.number, vim.wo.relativenumber, vim.wo.signcolumn, vim.wo.foldcolumn = false, false, "no", "0"
-    vim.wo.linebreak, vim.wo.breakindent = true, true
-    vim.api.nvim_set_hl(0, "Normal", { fg = 0xffffff, bg = 0x000000 })
-    vim.api.nvim_set_hl(0, "DiffAdd", { fg = 0x00ff00, bg = 0x002800 })
-  ]], { runtime })
+  vim.o.columns, vim.o.lines = 44, 16
+  vim.o.laststatus, vim.o.showtabline, vim.o.showmode, vim.o.ruler = 0, 0, false, false
+  local replica = require("forge.buffer")
+  local fixture = replica.open("render-prefix")
+  MiniTest.finally(function() pcall(replica.close, fixture) end)
+  vim.api.nvim_set_current_buf(fixture.buffer)
+  vim.wo.number, vim.wo.relativenumber, vim.wo.signcolumn, vim.wo.foldcolumn = false, false, "no", "0"
+  vim.wo.linebreak, vim.wo.breakindent = true, true
+  vim.api.nvim_set_hl(0, "Normal", { fg = 0xffffff, bg = 0x000000 })
+  vim.api.nvim_set_hl(0, "DiffAdd", { fg = 0x00ff00, bg = 0x002800 })
   for _, width in ipairs({ 32, 60 }) do
-    child.api.nvim_ui_try_resize(width, 16)
+    vim.o.columns = width
     for _, wrapped in ipairs({ false, true }) do
       for _, indent in ipairs({ 2, 4, 6 }) do
-        child.lua([[
-          local indent, wrapped = ...
-          vim.wo.wrap = wrapped
-          local text = { "pub struct Player;", "    nested source line with several words and a long wrapped ending" }
-          local metadata = { target = {}, editable_region = {}, decoration = {},
-            layout = { indent = indent }, gutter = {} }
-          for row = 0, 1 do
-            metadata.gutter[#metadata.gutter + 1] = { position = { row = row, column = 0 }, priority = 100,
-              chunk = { { text = "  8 + ", capture = "DiffAdd" } } }
-            metadata.decoration[#metadata.decoration + 1] = { priority = 90, capture = "DiffAdd",
-              range = { start = { row = row, column = 0 }, ["end"] = { row = row + 1, column = 0 } } }
-          end
-          assert(require("forge.buffer").apply_snapshot(fixture, { document = fixture.document,
-            revision = (fixture.revision or 0) + 1, block = { { id = "source", text = text, metadata = metadata } } }).kind == "Applied")
-          vim.cmd("normal! gg0")
-          vim.cmd("redraw!")
-        ]], { indent, wrapped })
-        local screenshot = child.get_screenshot()
+        vim.wo.wrap = wrapped
+        local text = { "pub struct Player;", "    nested source line with several words and a long wrapped ending" }
+        local metadata = { target = {}, editable_region = {}, decoration = {},
+          layout = { indent = indent }, gutter = {} }
+        for row = 0, 1 do
+          metadata.gutter[#metadata.gutter + 1] = { position = { row = row, column = 0 }, priority = 100,
+            chunk = { { text = "  8 + ", capture = "DiffAdd" } } }
+          metadata.decoration[#metadata.decoration + 1] = { priority = 90, capture = "DiffAdd",
+            range = { start = { row = row, column = 0 }, ["end"] = { row = row + 1, column = 0 } } }
+        end
+        assert(replica.apply_snapshot(fixture, { document = fixture.document,
+          revision = (fixture.revision or 0) + 1, block = { { id = "source", text = text, metadata = metadata } } }).kind == "Applied")
+        vim.cmd("normal! gg0")
+        vim.cmd("redraw!")
         local screen = {}
-        for row = 1, 4 do screen[row] = table.concat(screenshot.text[row]) end
+        for row = 1, 4 do screen[row] = screen_line(row, width) end
         assert(vim.trim(screen[1]) == "8 + pub struct Player;", "gutter split source from indentation: " .. vim.inspect(screen))
         assert(screen[1]:sub(1, indent + 4) == string.rep(" ", indent - 2) .. "  8 + ",
           "outer indentation followed the gutter: " .. screen[1])
@@ -436,66 +416,70 @@ T["wrapped_source_does_not_repeat_line_number"] = function()
 end
 
 T["wrapped_transcript_diff_gutter"] = function()
-  local child = MiniTest.new_child_neovim()
-  child.start({ "-u", "NONE", "-i", "NONE" })
-  MiniTest.finally(function() pcall(child.stop) end)
-  child.api.nvim_ui_attach(56, 16, { rgb = true })
-  child.lua([[
-    vim.opt.rtp:prepend(...)
-    local replica = require("forge.buffer")
-    local layout = require("forge.views.harness.layout")
-    local owner = replica.open("wrapped-transcript-diff")
-    vim.api.nvim_set_current_buf(owner.buffer)
-    layout.configure_transcript_buffer(owner.buffer)
-    vim.wo.number, vim.wo.relativenumber, vim.wo.signcolumn, vim.wo.foldcolumn = false, false, "yes:1", "0"
-    vim.wo.wrap, vim.wo.linebreak, vim.wo.breakindent = true, true, layout.transcript_wrapping.indent
-    vim.wo.breakindentopt = layout.transcript_wrapping.options
-    vim.o.laststatus, vim.o.showtabline, vim.o.showmode, vim.o.ruler = 0, 0, false, false
-    vim.api.nvim_set_hl(0, "Normal", { fg = 0xffffff, bg = 0x000000 })
-    vim.api.nvim_set_hl(0, "ForgeAddLineNr", { fg = 0x00ff00, bg = 0x002800 })
-    vim.api.nvim_set_hl(0, "ForgeAddBg", { bg = 0x002800 })
-    vim.api.nvim_set_hl(0, "ForgeInlineAddBg", { bg = 0x005800 })
-    vim.api.nvim_set_hl(0, "@property.json", { fg = 0xcc55ff })
-    local indent = 8
-    local gutter = "       19  + "
-    local source = "    START " .. string.rep("word ", 17)
-    local line = string.rep(" ", indent + #gutter) .. source
-    local code = indent + #gutter + 4
-    local function span(capture, priority, columns)
-      return { capture = capture, priority = priority,
-        range = { start = { row = 0, column = code }, ["end"] = { row = 0, column = code + columns } } }
-    end
-    assert(replica.apply_snapshot(owner, { document = owner.document, revision = 1, block = {
-      { id = "diff-row", text = { line }, metadata = {
-        target = {}, editable_region = {},
-        layout = { indent = indent + 2, source_indent = indent },
-        gutter = { { placement = "overlay", priority = 100, position = { row = 0, column = indent },
-          chunk = { { text = gutter, capture = "ForgeAddLineNr" } } } },
-        decoration = { { priority = 90, capture = "ForgeAddBg",
-          range = { start = { row = 0, column = indent + #gutter }, ["end"] = { row = 1, column = 0 } } } },
-        visible_decoration = { span("@property.json", 100, #"START"), span("ForgeInlineAddBg", 200, #"START word") },
-      } },
-    } }).kind == "Applied")
-    local commands = require("forge.document_commands")
-    local selection = commands.attach_selection(owner, { normalize = true })
-    vim.api.nvim_win_set_cursor(0, { 1, 0 })
-    selection.start()
-    assert(commands.selection_lines(owner)[1] == string.rep(" ", indent) .. gutter .. source)
-    selection.close()
-    vim.cmd("normal! \27")
-  ]], { vim.fs.normalize(vim.fn.fnamemodify("nvim", ":p")) })
+  vim.o.columns, vim.o.lines = 56, 16
+  local replica = require("forge.buffer")
+  local layout = require("forge.views.harness.layout")
+  local owner = replica.open("wrapped-transcript-diff")
+  local selection
+  MiniTest.finally(function()
+    pcall(keymap.feed, "<Esc>")
+    if selection then pcall(selection.close) end
+    pcall(replica.close, owner)
+  end)
+  vim.api.nvim_set_current_buf(owner.buffer)
+  layout.configure_transcript_buffer(owner.buffer)
+  vim.wo.number, vim.wo.relativenumber, vim.wo.signcolumn, vim.wo.foldcolumn = false, false, "yes:1", "0"
+  vim.wo.wrap, vim.wo.linebreak, vim.wo.breakindent = true, true, layout.transcript_wrapping.indent
+  vim.wo.breakindentopt = layout.transcript_wrapping.options
+  vim.o.laststatus, vim.o.showtabline, vim.o.showmode, vim.o.ruler = 0, 0, false, false
+  vim.api.nvim_set_hl(0, "Normal", { fg = 0xffffff, bg = 0x000000 })
+  vim.api.nvim_set_hl(0, "ForgeAddLineNr", { fg = 0x00ff00, bg = 0x002800 })
+  vim.api.nvim_set_hl(0, "ForgeAddBg", { bg = 0x002800 })
+  vim.api.nvim_set_hl(0, "ForgeInlineAddBg", { bg = 0x005800 })
+  vim.api.nvim_set_hl(0, "@property.json", { fg = 0xcc55ff })
+  local indent = 8
+  local gutter = "       19  + "
+  local source = "    START " .. string.rep("word ", 17)
+  local line = string.rep(" ", indent + #gutter) .. source
+  local code = indent + #gutter + 4
+  local function span(capture, priority, columns)
+    return { capture = capture, priority = priority,
+      range = { start = { row = 0, column = code }, ["end"] = { row = 0, column = code + columns } } }
+  end
+  assert(replica.apply_snapshot(owner, { document = owner.document, revision = 1, block = {
+    { id = "diff-row", text = { line }, metadata = {
+      target = {}, editable_region = {},
+      layout = { indent = indent + 2, source_indent = indent },
+      gutter = { { placement = "overlay", priority = 100, position = { row = 0, column = indent },
+        chunk = { { text = gutter, capture = "ForgeAddLineNr" } } } },
+      decoration = { { priority = 90, capture = "ForgeAddBg",
+        range = { start = { row = 0, column = indent + #gutter }, ["end"] = { row = 1, column = 0 } } } },
+      visible_decoration = { span("@property.json", 100, #"START"), span("ForgeInlineAddBg", 200, #"START word") },
+    } },
+  } }).kind == "Applied")
+  local commands = require("forge.document_commands")
+  selection = commands.attach_selection(owner, { normalize = true })
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  selection.start()
+  assert(commands.selection_lines(owner)[1] == string.rep(" ", indent) .. gutter .. source)
+  selection.close()
+  vim.cmd("normal! \27")
   for _, width in ipairs({ 56, 80 }) do
-    child.api.nvim_ui_try_resize(width, 16)
-    local screen = child.get_screenshot()
-    local first = table.concat(screen.text[1])
-    local continuation = table.concat(screen.text[2])
+    vim.o.columns = width
+    vim.cmd("redraw!")
+    local first = screen_line(1, width)
+    local continuation = screen_line(2, width)
     local code_column = assert(first:find("START", 1, true), first)
     assert(first:find("19  +", 1, true), first)
     assert(continuation:find("word", 1, true) == code_column, first .. "\n" .. continuation)
     assert(not continuation:find("19  +", 1, true), continuation)
-    assert(screen.attr[1][code_column - 1] == screen.attr[2][code_column - 1], "wrapped padding lost its diff background")
-    assert(screen.attr[1][code_column] ~= screen.attr[1][code_column + #"START "], "intraline background hid the syntax color")
-    assert(screen.attr[1][code_column + #"START "] ~= screen.attr[1][code_column + #"START word "], "missing intraline background")
+    local syntax_with_background = vim.fn.screenattr(1, code_column)
+    local intraline_background = vim.fn.screenattr(1, code_column + #"START ")
+    local line_background = vim.fn.screenattr(1, code_column + #"START word ")
+    assert(vim.fn.screenattr(1, code_column - 1) == vim.fn.screenattr(2, code_column - 1),
+      "wrapped padding lost its diff background")
+    assert(syntax_with_background ~= intraline_background, "intraline background hid the syntax color")
+    assert(intraline_background ~= line_background, "missing intraline background")
   end
 end
 

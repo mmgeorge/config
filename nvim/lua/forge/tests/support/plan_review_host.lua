@@ -7,7 +7,7 @@
 -- once with `options.rename`, the host's rename proposal and its preview. Each review decision and
 -- each review edit (`session.active.plan.accept`, `session.active.plan.changes.request`, `session.active.plan.cancel`,
 -- `session.active.plan.check.update`, `session.active.plan.entity.rename`) waits in `requests` until the case
--- answers its callback.
+-- delivers its reply with `complete_request`.
 --
 --   local plan_review_host = dofile("nvim/lua/forge/tests/support/plan_review_host.lua")
 --   local plan_host = plan_review_host.start({ lines = { "pub fn requested_change();" } })
@@ -30,7 +30,8 @@ local plan_review_host = {}
 ---@field open_path? table<string, string> workspace files by their heading block ID
 ---@field file_path? table<integer, string> Canonical paths by file heading or walkthrough row.
 ---@field use_harness_controller? boolean Keep the real Harness controller while mocking host requests.
----@field freshness? fun(spec: table, callback: function)
+---@field freshness? fun(request: ScriptedRequest)
+---@field workspace_symbol? table the workspace symbol query for a `jump_entity` action
 ---@field discussion_links? ForgeInlineThreadLink[]
 ---@field discussion_exchanges? ForgeInlineThreadExchange[]
 ---@field walkthrough? table<integer, {heading: string, body: string}>
@@ -42,9 +43,8 @@ function plan_review_host.start(options)
   local host = { annotation = {}, actions = {}, requests = {}, saves = 0, revision = 0,
     public_only = false, show_tests = false, show_imports = false,
     version = 1 }
-  local client = require("forge.client")
-  stub(client, "host_get_generation", function() return 1 end)
-  stub(client, "host_is_accepting", function() return true end)
+  local client = mock_client.new({ wrap_callback = encode_delivery })
+  host.client = client
   local state = require("forge.session").harness
   state.session = { id = session_id, model = "mock-model", effort = "high" }
   state.transcript_win = vim.api.nvim_get_current_win()
@@ -75,64 +75,65 @@ function plan_review_host.start(options)
       snapshot = { document = document, revision = host.revision, block = block } }
   end
 
-  local handler = {
-    ["thread.list"] = options.discussion_links or {},
-    ["thread.exchange.list"] = options.discussion_exchanges or {},
-    ["thread.open"] = function(spec, callback)
-      host.discussion_opening = spec
-      callback({ fork_session_id = spec.params.fork_session_id })
-    end,
-    ["session.active.input.get"] = { control_revision = 0 },
-    ["session.active.input.apply"] = function(spec, callback)
-      host.discussion_submission = spec
-      callback({})
-    end,
-    ["session.active.plan.freshness"] = options.freshness or { paths = {} },
-    ["markdown.preview"] = function(spec, callback)
-      local params = spec.params
-      local lines, metadata
-      if options.preview then lines, metadata = options.preview(params.source) end
-      callback({ generation = params.generation, block = { id = params.id,
-        text = lines or vim.split(params.source, "\n", { plain = true }), metadata = metadata or {},
-      } })
-    end,
-    ["session.active.document"] = function(spec, callback)
-      local params = spec.params or {}
-      if params.operation == "plan_open" then
-        host.revision = 0
-        callback(presentation(params.document))
-        return
-      end
-      if params.operation == "plan_action" and params.input.action == "rename_entity" and options.rename then
-        callback({ rename = vim.tbl_extend("force", options.rename, { expected_version = host.version }) })
-        return
-      end
-      if params.operation == "plan_action" and params.input.action == "open" and options.open_path then
+  client:respond("thread.list", options.discussion_links or {})
+  client:respond("thread.exchange.list", options.discussion_exchanges or {})
+  client:handle("thread.open", function(request)
+    host.discussion_opening = request.spec
+    request:reply({ fork_session_id = request.spec.params.fork_session_id })
+  end)
+  client:respond("session.active.input.get", { control_revision = 0 })
+  client:handle("session.active.input.apply", function(request)
+    host.discussion_submission = request.spec
+    request:reply({})
+  end)
+  if options.freshness then
+    client:handle("session.active.plan.freshness", options.freshness)
+  else
+    client:respond("session.active.plan.freshness", { paths = {} })
+  end
+  client:handle("markdown.preview", function(request)
+    local params = request.spec.params
+    local lines, metadata
+    if options.preview then lines, metadata = options.preview(params.source) end
+    request:reply({ generation = params.generation, block = { id = params.id,
+      text = lines or vim.split(params.source, "\n", { plain = true }), metadata = metadata or {},
+    } })
+  end)
+  client:handle("session.active.document", function(request)
+    local params = request.spec.params
+    if params.operation == "plan_open" then
+      host.revision = 0
+      request:reply(presentation(params.document))
+    elseif params.operation == "plan_action" then
+      local action = params.input.action
+      if action == "rename_entity" and options.rename then
+        request:reply({ rename = vim.tbl_extend("force", options.rename, { expected_version = host.version }) })
+      elseif action == "open" and options.open_path then
         local path = assert(options.open_path[params.input.block], "unexpected file heading")
-        callback({ source = { path = path, line = 1, column = 0 } })
-        return
+        request:reply({ source = { path = path, line = 1, column = 0 } })
+      elseif action == "jump_entity" and options.workspace_symbol then
+        request:reply({ workspace_symbol = options.workspace_symbol })
+      else
+        assert(action == "toggle_visibility" or action == "toggle_tests" or action == "toggle_imports"
+          or action == "viewed" or action == "unviewed", "unexpected plan action " .. tostring(action))
+        host.actions[#host.actions + 1] = request
       end
-      if params.operation == "plan_action" then
-        assert(params.input.action == "toggle_visibility" or params.input.action == "toggle_tests"
-          or params.input.action == "toggle_imports" or params.input.action == "viewed"
-          or params.input.action == "unviewed", "unexpected plan action " .. tostring(params.input.action))
-        host.actions[#host.actions + 1] = { input = params.input, selected_blocks = params.selected_blocks, callback = callback }
-        return
-      end
-      if params.operation == "plan_close" or params.operation == "plan_view" then callback({}) return end
+    elseif params.operation == "plan_close" or params.operation == "plan_view" then
+      request:reply({})
+    else
       assert(params.operation == "plan_save_annotations", "unexpected plan document operation " .. tostring(params.operation))
       host.annotation = vim.deepcopy(params.annotation)
       host.saves = host.saves + 1
-      callback({ saved = true })
-    end,
-  }
+      request:reply({ saved = true })
+    end
+  end)
+  local function hold_decision(request)
+    host.requests[#host.requests + 1] = request
+  end
   for _, method in ipairs({ "session.active.plan.accept", "session.active.plan.changes.request", "session.active.plan.cancel",
     "session.active.plan.check.update", "session.active.plan.entity.rename" }) do
-    handler[method] = function(spec, callback)
-      host.requests[#host.requests + 1] = { method = method, params = spec.params, callback = callback }
-    end
+    client:handle(method, hold_decision)
   end
-  mock_client.respond(handler, { wrap_callback = encode_delivery, copy_params = true })
 
   ---Opens the review through the native controller and returns `session.harness.plan_review`.
   function host.open()
@@ -145,26 +146,27 @@ function plan_review_host.start(options)
   ---@param index integer
   function host.complete_action(index)
     local pending = assert(host.actions[index], "no plan action " .. index)
-    if pending.input.revision ~= host.revision then
-      pending.callback(nil, "plan review input revision changed")
+    local input = pending.spec.params.input
+    if input.revision ~= host.revision then
+      pending:fail("plan review input revision changed")
       return
     end
-    local field = ({ toggle_visibility = "public_only", toggle_tests = "show_tests", toggle_imports = "show_imports" })[pending.input.action]
+    local field = ({ toggle_visibility = "public_only", toggle_tests = "show_tests", toggle_imports = "show_imports" })[input.action]
     host[field] = not host[field]
     host.revision = host.revision + 1
-    local result = presentation(pending.input.document)
+    local result = presentation(input.document)
     result.patch = {}
-    pending.callback(result)
+    pending:reply(result)
   end
 
   ---Deliver a file move in the supplied block order, retaining canonical source lines.
   function host.complete_move(index, order)
     local pending = assert(host.actions[index])
     host.revision = host.revision + 1
-    local result = presentation(pending.input.document)
+    local result = presentation(pending.spec.params.input.document)
     local blocks = result.snapshot.block
     result.snapshot.block = vim.tbl_map(function(row) return blocks[row] end, order)
-    pending.callback(result)
+    pending:reply(result)
   end
 
   ---Submits a new plan revision with `lines`, as a model revision would: the plan record gets a new
@@ -187,12 +189,13 @@ function plan_review_host.start(options)
   ---@param failure? string
   function host.complete_request(index, failure)
     local pending = assert(host.requests[index], "no plan request " .. index)
-    if failure then pending.callback(nil, failure) return end
-    if pending.method == "session.active.plan.check.update" or pending.method == "session.active.plan.entity.rename" then
-      pending.callback({ plan = host.edit(), review = presentation(pending.params.review.document) })
+    if failure then pending:fail(failure) return end
+    local spec = pending.spec
+    if spec.method == "session.active.plan.check.update" or spec.method == "session.active.plan.entity.rename" then
+      pending:reply({ plan = host.edit(), review = presentation(spec.params.review.document) })
       return
     end
-    pending.callback({ plan = host.plan })
+    pending:reply({ plan = host.plan })
   end
 
   ---Commits a review edit, such as a check toggle or a rename, as the host does: the plan record

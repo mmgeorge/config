@@ -24,32 +24,27 @@ local function mock_running_server(workspace)
 end
 
 local function mock_lsp_host(on_response, on_authorize)
-  local client = require("forge.client")
   local rpc = require("forge.rpc")
-  stub(client, "host_get_generation", function() return 1 end)
-  stub(client, "host_is_accepting", function() return true end)
-  mock_client.respond({
-    [rpc.method_name(rpc.active.lsp_authorize)] = function(spec, callback)
-      local allowed = {}
-      for _, path in ipairs(spec.params.paths) do
-        if on_authorize then on_authorize(path) end
-        allowed[path] = true
-      end
-      callback(allowed)
-    end,
-    [rpc.method_name(rpc.active.lsp_respond)] = function(spec, callback)
-      on_response(spec.params)
-      callback({})
-    end,
-  })
+  local host = mock_client.new()
+  host:handle(rpc.active.lsp_authorize, function(request)
+    local allowed = {}
+    for _, path in ipairs(request.spec.params.paths) do
+      if on_authorize then on_authorize(path) end
+      allowed[path] = true
+    end
+    request:reply(allowed)
+  end)
+  host:handle(rpc.active.lsp_respond, function(request)
+    on_response(request.spec.params)
+    request:reply({})
+  end)
   local bridge = require("forge.lsp.bridge")
   MiniTest.finally(function() pcall(bridge.close) end)
   return bridge
 end
 
 T["recorded_diagnostic_refresh_queries_the_live_buffer_before_collecting_workspace_reports"] = function()
-  local request = vim.json.decode(table.concat(vim.fn.readfile(
-    "nvim/lua/forge/tests/fixtures/protocol/lsp-diagnostic-refresh.json"), "\n"))
+  local request = mock_client.recording("lsp-diagnostic-refresh.json")
   local workspace = temp.directory("diagnostic-refresh")
   request.workspace.path = workspace
   request.diagnostic_paths = vim.tbl_map(function(path)
@@ -93,8 +88,7 @@ T["recorded_diagnostic_refresh_queries_the_live_buffer_before_collecting_workspa
 end
 
 T["recorded_lua_symbol_request_reaches_only_the_configured_server"] = function()
-  local path = "nvim/lua/forge/tests/fixtures/protocol/lsp-lua-selection.json"
-  local request = vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
+  local request = mock_client.recording("lsp-lua-selection.json")
   local workspace = temp.directory("lua-selection")
   request.id, request.workspace, request.arguments.workspace.path = "symbols", workspace, workspace
   local selected = mock_running_server(workspace)

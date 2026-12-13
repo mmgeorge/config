@@ -19,34 +19,34 @@ T["reopening a PR shows Overview and preserves the review summary"] = function()
   local summary = "Saved finding"
   local batched, revision = true, 0
   local metadata = { target = {}, decoration = {}, gutter = {}, fold = {}, editable_region = {} }
-  mock_client.respond({
-    ["github.actor.get"] = { login = "fixture" },
-    ["github.review.document.open"] = { document = document, field = {} },
-    ["github.review.document.header.load"] = {},
-    ["github.review.document.load"] = {},
-    ["github.review.document.view.set"] = vim.NIL,
-    ["github.review.document.close"] = {},
-    ["github.review.document.batch.begin"] = function(_, reply)
-      batched = true
-      reply({ mode = "batched", viewed_file = { "file.lua" },
-        draft = { revision = "r1", summary = summary, comment = {} } })
-    end,
-    ["github.review.document.render"] = function(spec, reply)
-      if spec.params.overview then batched = false end
-      revision = revision + 1
-      local blocks = { { id = "title", text = { "Pull request" }, metadata = metadata } }
-      local fields = {}
-      if batched then
-        local summary_metadata = vim.deepcopy(metadata)
-        summary_metadata.editable_region = { { id = "review_summary", revision = 1, sequence = 1,
-          range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #summary } } } }
-        blocks[#blocks + 1] = { id = "summary", text = { summary }, metadata = summary_metadata }
-        fields[1] = { region = "review_summary", baseline = summary }
-      end
-      reply({ snapshot = { document = document, revision = revision, block = blocks },
-        field = fields, comment = {}, inline_anchor = {} })
-    end,
-  })
+  local github = require("forge.rpc").github
+  local host = mock_client.new()
+  host:respond(github.actor_get, { login = "fixture" })
+  host:respond(github.review_document_open, { document = document, field = {} })
+  host:respond(github.review_document_header_load, {})
+  host:respond(github.review_document_load, {})
+  host:respond(github.review_document_view_set, vim.NIL)
+  host:respond(github.review_document_close, {})
+  host:handle(github.review_document_batch_begin, function(request)
+    batched = true
+    request:reply({ mode = "batched", viewed_file = { "file.lua" },
+      draft = { revision = "r1", summary = summary, comment = {} } })
+  end)
+  host:handle(github.review_document_render, function(request)
+    if request.spec.params.overview then batched = false end
+    revision = revision + 1
+    local blocks = { { id = "title", text = { "Pull request" }, metadata = metadata } }
+    local fields = {}
+    if batched then
+      local summary_metadata = vim.deepcopy(metadata)
+      summary_metadata.editable_region = { { id = "review_summary", revision = 1, sequence = 1,
+        range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #summary } } } }
+      blocks[#blocks + 1] = { id = "summary", text = { summary }, metadata = summary_metadata }
+      fields[1] = { region = "review_summary", baseline = summary }
+    end
+    request:reply({ snapshot = { document = document, revision = revision, block = blocks },
+      field = fields, comment = {}, inline_anchor = {} })
+  end)
   local commands = require("forge.views.commands")
   local review = require("forge.review_document")
   local pr = { number = 9, repo = "owner/project" }
@@ -78,7 +78,7 @@ T["reopening a PR shows Overview and preserves the review summary"] = function()
 end
 
 --- Opens a PR from a fixture and leaves its normal buffer mappings active.
-local function open_review(presentation, routes)
+local function open_review(presentation, configure)
   stub(require("forge.text.service"), "initialize", function() end)
   local markdown = require("forge.description_markdown")
   stub(markdown, "attach", function(options) return { options = options, active = true } end)
@@ -90,18 +90,20 @@ local function open_review(presentation, routes)
     pcall(isolation.drain_scheduled_work)
   end)
   local initial = presentation()
-  mock_client.respond(vim.tbl_extend("force", {
-    ["github.actor.get"] = { login = "viewer" },
-    ["github.review.document.open"] = {
-      document = initial.snapshot.document, diff_view = initial.diff_view, field = initial.field,
-    },
-    ["github.review.document.header.load"] = { ready = true },
-    ["github.review.document.load"] = { diagnostic = {} },
-    ["github.review.document.render"] = function(_, reply) reply(presentation()) end,
-    ["github.review.document.view.set"] = vim.NIL,
-    ["github.review.document.close"] = { closed = true },
-    ["thread.list"] = {},
-  }, routes))
+  local rpc = require("forge.rpc")
+  local github = rpc.github
+  local host = mock_client.new()
+  host:respond(github.actor_get, { login = "viewer" })
+  host:respond(github.review_document_open, {
+    document = initial.snapshot.document, diff_view = initial.diff_view, field = initial.field,
+  })
+  host:respond(github.review_document_header_load, { ready = true })
+  host:respond(github.review_document_load, { diagnostic = {} })
+  host:handle(github.review_document_render, function(request) request:reply(presentation()) end)
+  host:respond(github.review_document_view_set, vim.NIL)
+  host:respond(github.review_document_close, { closed = true })
+  host:respond(rpc.thread_list, {})
+  configure(host, github.review_document_input_apply)
   local errors = {}
   state = require("forge.review_document").open({
     directory = vim.fn.getcwd(), target = { number = 7 },
@@ -110,21 +112,20 @@ local function open_review(presentation, routes)
   wait_until(function()
     return state.view_ready and state.initial_sections_complete and not state.rendering
   end, "review did not open", { errors = errors })
-  return state, errors
+  return state, errors, host
 end
 
 local function replay_diff_controls(recording, expanded_text, commit)
-  local path = "nvim/lua/forge/tests/fixtures/protocol/" .. recording .. ".json"
-  local fixture = vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
+  local fixture = mock_client.recording(recording .. ".json")
   local stage, current = 0, fixture.initial
-  local state, errors = open_review(function() return current end, {
-    ["github.review.document.input.apply"] = function(spec, reply)
+  local state, errors = open_review(function() return current end, function(host, operation)
+    host:handle(operation, function(request)
       local transition = assert(fixture.transition[stage + 1], "unexpected review action")
-      eq(spec.params.input.action, transition.action)
+      eq(request.spec.params.input.action, transition.action)
       stage, current = stage + 1, transition.expected
-      reply(transition.delivery)
-    end,
-  })
+      request:reply(transition.delivery)
+    end)
+  end)
   local replica = state.replica
   local nodes = require("forge.nodes")
   for identity, record in pairs(replica.fold.record) do
@@ -199,20 +200,20 @@ T["a file expansion preserves text and cursor changes made while the diff loads"
     field = { { region = "body", baseline = "Description", revision = 0 } },
     comment = {}, inline_anchor = {},
   }
-  local reply
-  local state, errors = open_review(function() return delivery end, {
-    ["github.review.document.input.apply"] = function(_, callback) reply = callback end,
-  })
+  local operation = require("forge.rpc").github.review_document_input_apply
+  local state, errors, host = open_review(function() return delivery end, function(client)
+    client:defer(operation)
+  end)
   local buf = state.replica.buffer
   vim.api.nvim_win_set_cursor(state.window, { assert(buffer.find_row(buf, "first.ts")), 0 })
   keymap.invoke("<Tab>", { buffer = buf })
-  wait_until(function() return reply ~= nil end, "file expansion did not request a diff", { errors = errors })
+  local pending = host:take(operation)
   vim.api.nvim_win_set_cursor(state.window, { 1, 0 })
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
   vim.api.nvim_buf_set_text(buf, 0, 0, 0, #"Description", { "Description", "Typed while loading" })
   vim.api.nvim_win_set_cursor(state.window, { 2, 7 })
   vim.api.nvim_exec_autocmds("TextChanged", { buffer = buf })
-  reply({ patch = { { document = document, base = 1, next = 2,
+  pending:reply({ patch = { { document = document, base = 1, next = 2,
     base_rows = 2, next_rows = 3, base_blocks = 2, next_blocks = 3,
     text_edit = { { start_row = 2, removed_rows = 0, text = { "+ loaded" } } },
     block_edit = { { start_block = 2, removed_blocks = 0, inserted = { "diff" } } },
@@ -226,15 +227,11 @@ end
 
 --- Attaches a Review document with one published thread on the diff row, without a host.
 local function review_fixture(draft)
-  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
   stub(require("forge.markdown_preview"), "request", function() end)
   local forge_buffer = require("forge.buffer")
   local comments = require("forge.review_comments")
-  local review = require("forge.review_document")
-  local request = {}
-  review._set_runner_for_test(function(method, params, callback)
-    request[#request + 1] = { method = method, params = params, callback = callback }
-  end)
+  local host = mock_client.new()
+  host:defer(require("forge.rpc").github.review_document_batch_draft_apply)
   local function metadata()
     return { target = {}, decoration = {}, visible_decoration = {}, gutter = {}, fold = {}, editable_region = {} }
   end
@@ -258,32 +255,35 @@ local function review_fixture(draft)
     pcall(comments.detach, state)
     pcall(forge_buffer.close, replica)
   end)
-  return state, request, anchor
+  return state, host, anchor
 end
 
 T["review_comments"] = function()
   local review = require("forge.review_document")
   local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
-  local state, request, anchor = review_fixture({ revision = "r1", summary = "", comment = {} })
+  local operation = require("forge.rpc").github.review_document_batch_draft_apply
+  local state, host, anchor = review_fixture({ revision = "r1", summary = "", comment = {} })
   vim.api.nvim_win_set_cursor(state.window, { 2, 0 })
   assert(review.add_comment(state), "C must open the shared composer")
   local composer = vim.api.nvim_get_current_buf()
   assert(vim.bo[composer].filetype == "ForgeReviewCommentInput")
-  assert(#request == 0, "opening the composer must not contact the host")
+  assert(#host.requests == 0, "opening the composer must not contact the host")
   vim.cmd("stopinsert")
   vim.api.nvim_buf_set_lines(composer, 0, -1, false, { "Draft finding" })
   keymap.invoke("<CR>", { buffer = composer })
-  assert(#request == 1 and request[1].method == "github.review.document.batch.draft.apply")
-  MiniTest.expect.equality(request[1].params.revision, "r1")
-  MiniTest.expect.equality(request[1].params.draft.operation, "upsert")
-  MiniTest.expect.equality(request[1].params.draft.text, "Draft finding")
-  assert(vim.deep_equal(request[1].params.draft.anchor, anchor))
-  request[1].callback(nil, "Fixture draft write failed")
+  local request = host:take(operation)
+  eq(#host.requests, 1)
+  local params = request.spec.params
+  MiniTest.expect.equality(params.revision, "r1")
+  MiniTest.expect.equality(params.draft.operation, "upsert")
+  MiniTest.expect.equality(params.draft.text, "Draft finding")
+  assert(vim.deep_equal(params.draft.anchor, anchor))
+  request:fail("Fixture draft write failed")
   wait_until(function() return not state.draft_running end, "failed draft save did not settle")
   assert(vim.api.nvim_get_current_buf() == composer and buffer.line(composer, 1) == "Draft finding",
     "a failed draft save must keep the composer text")
   keymap.invoke("<CR>", { buffer = composer })
-  request[2].callback({ outcome = "saved", comment = 3, draft = { revision = "r2", summary = "",
+  host:take(operation):reply({ outcome = "saved", comment = 3, draft = { revision = "r2", summary = "",
     comment = { { comment = 3, anchor = anchor, text = "Draft finding" } } } })
   wait_until(function() return vim.api.nvim_get_current_buf() == state.replica.buffer end,
     "successful draft save did not close the composer")
@@ -293,12 +293,13 @@ end
 
 T["review_save_keys_save_the_summary_locally"] = function()
   local review = require("forge.review_document")
-  local state, request = review_fixture({ revision = "r1", summary = "", comment = {} })
+  local operation = require("forge.rpc").github.review_document_batch_draft_apply
+  local state, host = review_fixture({ revision = "r1", summary = "", comment = {} })
   state.parked_review_summary = { revision = 0, text = { "Local summary" } }
   assert(review.save(state))
-  MiniTest.expect.equality(#request, 1)
-  MiniTest.expect.equality(request[1].method, "github.review.document.batch.draft.apply")
-  MiniTest.expect.equality(request[1].params.draft, { operation = "summary", text = "Local summary" })
+  local request = host:take(operation)
+  MiniTest.expect.equality(#host.requests, 1)
+  MiniTest.expect.equality(request.spec.params.draft, { operation = "summary", text = "Local summary" })
 end
 
 T["submitted_cards_disappear_after_confirmation"] = function()
@@ -324,48 +325,42 @@ T["draft_card_keeps_its_width_as_the_cursor_moves"] = function()
 end
 
 T["reference_titles_follow_the_cursor"] = function()
-  local child = MiniTest.new_child_neovim()
-  child.start()
-  MiniTest.finally(function() pcall(child.stop) end)
-  child.api.nvim_ui_attach(100, 20, { rgb = true })
-  child.lua([[
-    vim.opt.runtimepath:prepend(vim.fn.getcwd() .. "/nvim")
-    local buffer = require("forge.buffer")
-    local replica = buffer.open("reference-fixture", { editable = {} })
-    local line = "See #4 and #7 or #99 and other/repo#4"
-    local metadata = { editable_region = {}, target = {}, decoration = {}, gutter = {}, fold = {} }
-    local body = vim.deepcopy(metadata)
-    body.editable_region = { { id = "body", revision = 0, sequence = 0,
-      range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #line } } } }
-    assert(buffer.apply_snapshot(replica, { document = "reference-fixture", revision = 1, block = {
-      { id = "body", text = { line }, metadata = body },
-      { id = "diff", text = { "+ #4" }, metadata = metadata },
-    } }).kind == "Applied")
-    vim.api.nvim_win_set_buf(0, replica.buffer)
-    require("forge.review_references").attach({ replica = replica }, function(number)
-      return ({ [4] = "Cached issue", [7] = "Cached pull request" })[number]
-    end)
-    local function screen(row)
-      vim.cmd("redraw!")
-      local settled = false
-      vim.schedule(function() settled = true end)
-      assert(vim.wait(1000, function() return settled end))
-      vim.cmd("redraw!")
-      local screen_row = vim.fn.screenpos(vim.api.nvim_get_current_win(), row, 1).row
-      local cells = {}
-      for column = 1, 100 do cells[column] = vim.fn.screenstring(screen_row, column) end
-      return vim.trim(table.concat(cells))
-    end
-    assert(screen(1) == "See #4 (Cached issue) and #7 (Cached pull request) or #99 and other/repo#4", screen(1))
-    assert(screen(2) == "+ #4", screen(2))
-    vim.api.nvim_win_set_cursor(0, { 1, 5 })
-    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = replica.buffer })
-    assert(screen(1) == "See #4 and #7 (Cached pull request) or #99 and other/repo#4", screen(1))
-    vim.api.nvim_win_set_cursor(0, { 1, 11 })
-    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = replica.buffer })
-    assert(screen(1) == "See #4 (Cached issue) and #7 or #99 and other/repo#4", screen(1))
-    assert(vim.api.nvim_get_current_line() == line and not vim.bo.modified)
-  ]])
+  vim.o.columns, vim.o.lines = 100, 20
+  local buffer = require("forge.buffer")
+  local replica = buffer.open("reference-fixture", { editable = {} })
+  local line = "See #4 and #7 or #99 and other/repo#4"
+  local metadata = { editable_region = {}, target = {}, decoration = {}, gutter = {}, fold = {} }
+  local body = vim.deepcopy(metadata)
+  body.editable_region = { { id = "body", revision = 0, sequence = 0,
+    range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #line } } } }
+  assert(buffer.apply_snapshot(replica, { document = "reference-fixture", revision = 1, block = {
+    { id = "body", text = { line }, metadata = body },
+    { id = "diff", text = { "+ #4" }, metadata = metadata },
+  } }).kind == "Applied")
+  vim.api.nvim_win_set_buf(0, replica.buffer)
+  require("forge.review_references").attach({ replica = replica }, function(number)
+    return ({ [4] = "Cached issue", [7] = "Cached pull request" })[number]
+  end)
+  local function screen(row)
+    vim.cmd("redraw!")
+    local settled = false
+    vim.schedule(function() settled = true end)
+    assert(vim.wait(1000, function() return settled end))
+    vim.cmd("redraw!")
+    local screen_row = vim.fn.screenpos(vim.api.nvim_get_current_win(), row, 1).row
+    local cells = {}
+    for column = 1, 100 do cells[column] = vim.fn.screenstring(screen_row, column) end
+    return vim.trim(table.concat(cells))
+  end
+  assert(screen(1) == "See #4 (Cached issue) and #7 (Cached pull request) or #99 and other/repo#4", screen(1))
+  assert(screen(2) == "+ #4", screen(2))
+  vim.api.nvim_win_set_cursor(0, { 1, 5 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = replica.buffer })
+  assert(screen(1) == "See #4 and #7 (Cached pull request) or #99 and other/repo#4", screen(1))
+  vim.api.nvim_win_set_cursor(0, { 1, 11 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = replica.buffer })
+  assert(screen(1) == "See #4 (Cached issue) and #7 or #99 and other/repo#4", screen(1))
+  assert(vim.api.nvim_get_current_line() == line and not vim.bo.modified)
 end
 
 return T

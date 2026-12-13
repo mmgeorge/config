@@ -162,7 +162,7 @@ Cases that run directly in the test process, without a child, must leave it as t
 - Delete buffers, windows, autocommand groups, and temporary files through `MiniTest.finally` or `post_case`.
 - Prove independence by running each case alone (filter on its description) and the whole file in order; a case that passes alone but fails in sequence depends on a leak.
 
-When a case needs a pristine editor rather than restored state, move it into a child Neovim.
+For Forge, the runner already gives each integration case a fresh editor. Never start another Neovim inside those tests. For other projects that share one process across cases, a child can isolate a test that requires a pristine editor.
 
 ## Diagnosing failures
 

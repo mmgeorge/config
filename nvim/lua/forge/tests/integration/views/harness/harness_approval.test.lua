@@ -1,4 +1,10 @@
-if vim.g.forge_approval_grid then
+local MiniTest = require("mini.test")
+local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
+
+local T = MiniTest.new_set({ hooks = isolation.hooks() })
+
+T["harness_approval"] = function()
+  vim.o.lines = 44
   local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
   local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
   vim.o.columns = 130
@@ -279,24 +285,6 @@ if vim.g.forge_approval_grid then
       assert(table.concat(rendered) == "λ" .. string.rep("x", 200) .. "END", "wrapping must retain every character")
     end
   end
-  return
-end
-
-local MiniTest = require("mini.test")
-local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
-
-local T = MiniTest.new_set({ hooks = isolation.hooks() })
-
-T["harness_approval"] = function()
-  local child = MiniTest.new_child_neovim()
-  child.start({ "-u", "NONE", "-i", "NONE", "--noplugin" })
-  MiniTest.finally(function() pcall(child.stop) end)
-  child.api.nvim_ui_attach(130, 44, { rgb = true })
-  child.lua([[
-    vim.g.forge_approval_grid = true
-    vim.opt.runtimepath:prepend(vim.fn.getcwd() .. '/nvim')
-    dofile('nvim/lua/forge/tests/integration/views/harness/harness_approval.test.lua')
-  ]])
 end
 
 T["check_review_sections_expand_without_approving"] = function()
