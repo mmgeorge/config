@@ -27,8 +27,13 @@ pub(crate) fn interrupt_candidates(
     }
     let intake = admitted.iter().filter(|prompt| prompt.can_steer).map(|prompt| prompt.id.as_str());
     let mut seen = HashSet::new();
+    // Keep the selection stable across receipt acknowledgement. Execution still requires
+    // the exchange to own an accepted steer before it can restart with that input.
+    let candidates = queue.messages.iter()
+        .filter(|message| message.is_pending_steering() || message.is_accepted_user_steer())
+        .map(|message| message.id.as_str());
     unread(exchange)
-        .chain(queued(queue).chain(intake).filter(|id| available(exchange, id)))
+        .chain(candidates.chain(intake).filter(|id| available(exchange, id)))
         .filter(|id| seen.insert(*id))
         .map(|id| Ok(InputId::new(id)?))
         .collect()
@@ -113,6 +118,16 @@ mod tests {
         let before = interrupt_candidates(target, None, &queue, &admitted)?;
         assert_eq!(before.iter().map(InputId::as_str).collect::<Vec<_>>(),
             ["queued", "consumed", "accepted", "admitted"]);
+        // The receipt is selectable while its exchange observation is still queued.
+        // It cannot authorize a restart or a transfer of unsent text on its own.
+        queue.messages[2] = serde_json::from_value(serde_json::json!({
+            "id": "accepted", "text": "same text", "delivery": "accepted",
+            "route": "steering", "submission_id": "accepted-submission"
+        }))?;
+        let receipt = [InputId::new("accepted")?];
+        assert_eq!(interrupt_candidates(target, Some(&exchange), &queue, &admitted)?, before);
+        assert!(interrupt_available(Some(&exchange), &receipt));
+        assert!(!pending_for_restart(scope, &exchange, &queue, &receipt));
         exchange.restore_retained_steering(
             1, "consumed".into(), "same text".into(), InputConsumption::Consumed, 12, None,
         );
@@ -126,6 +141,7 @@ mod tests {
         assert_eq!(selection.iter().map(InputId::as_str).collect::<Vec<_>>(),
             ["accepted", "queued", "admitted"]);
         assert!(interrupt_available(Some(&exchange), &[]));
+        assert!(pending_for_restart(scope, &exchange, &queue, &receipt));
         assert!(pending_for_restart(scope, &exchange, &queue, &selection));
         assert!(!pending_for_restart(scope, &exchange, &queue, &consumed));
         assert!(interrupt_candidates(None, Some(&exchange), &queue, &admitted)?.is_empty());

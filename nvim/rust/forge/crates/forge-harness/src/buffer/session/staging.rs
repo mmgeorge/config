@@ -28,6 +28,7 @@ pub(super) struct Staging {
     inputs_by_exchange: HashMap<String, HashSet<String>>,
     input_owner_count: HashMap<String, usize>,
     waiting_by_exchange: HashMap<String, Vec<WaitingInput>>,
+    steering_order: HashMap<String, usize>,
     retired: HashSet<String>,
     indexed_visibility_changed: bool,
 }
@@ -277,8 +278,7 @@ impl Staging {
         if self.pending == pending {
             return Ok(());
         }
-        let block = self.render(pending.as_ref(), timeline, width)?;
-        status.set_staging(block)?;
+        self.steering_order = self.publish(pending.as_ref(), timeline, width, status)?;
         if let Some(pending) = &pending {
             let ids: HashSet<&str> = pending.input_ids().collect();
             self.retired.retain(|id| ids.contains(id.as_str()));
@@ -290,12 +290,13 @@ impl Staging {
     }
 
     pub(super) fn refresh(
-        &self,
+        &mut self,
         timeline: &TimelineStream,
         width: &WidthProfile,
         status: &mut StatusDocument,
     ) -> Result<()> {
-        status.set_staging(self.render(self.pending.as_ref(), timeline, width)?)
+        self.steering_order = self.publish(self.pending.as_ref(), timeline, width, status)?;
+        Ok(())
     }
 
     fn replace_inputs(
@@ -362,12 +363,14 @@ impl Staging {
         true
     }
 
-    fn render(
+    /// Return the order of the visible IDs only after the status document accepts the rows.
+    fn publish(
         &self,
         pending: Option<&PendingInputRows>,
         timeline: &TimelineStream,
         width: &WidthProfile,
-    ) -> Result<Option<BufferBlock>> {
+        status: &mut StatusDocument,
+    ) -> Result<HashMap<String, usize>> {
         let mut waiting = self
             .waiting_by_exchange
             .iter()
@@ -388,18 +391,33 @@ impl Staging {
         let waiting_rows = waiting
             .into_iter()
             .flat_map(|(_, inputs)| inputs.iter())
-            .map(|input| StagingRow {
-                text: Cow::Borrowed(&input.text),
-                failed: false,
+            .map(|input| {
+                let row = StagingRow {
+                    text: Cow::Borrowed(&input.text),
+                    failed: false,
+                };
+                (Some(input.id.as_str()), row)
             });
         let steering_rows = steering
             .iter()
             .filter(|input| !input.question_reply)
-            .filter_map(|input| self.pending_row(input));
+            .filter_map(|input| Some((input.id.as_deref(), self.pending_row(input)?)));
+        // A later steer can reach the exchange first. Keep already visible IDs in place
+        // across that ownership change and forget them as soon as they leave status.
+        let mut visible = waiting_rows.chain(steering_rows).collect::<Vec<_>>();
+        visible.sort_by_key(|(id, _)| {
+            id.and_then(|id| self.steering_order.get(id).copied())
+                .unwrap_or(usize::MAX)
+        });
+        let order = visible
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (id, _))| id.map(|id| (id.to_owned(), index)))
+            .collect();
         append_section(
             &mut rows,
             "Steering active turn",
-            waiting_rows.chain(steering_rows),
+            visible.into_iter().map(|(_, row)| row),
             width,
             false,
             &mut decoration,
@@ -428,7 +446,8 @@ impl Staging {
             &mut decoration,
         )?;
         if rows.is_empty() {
-            return Ok(None);
+            status.set_staging(None)?;
+            return Ok(order);
         }
         let mut block = BufferBlock {
             id: BlockId(STAGING_BLOCK.into()),
@@ -441,7 +460,8 @@ impl Staging {
             priority: 100,
         });
         block.metadata.decoration.extend(decoration);
-        Ok(Some(block))
+        status.set_staging(Some(block))?;
+        Ok(order)
     }
 
     fn pending_row<'source>(&self, input: &'source PresentedInput) -> Option<StagingRow<'source>> {
@@ -489,9 +509,15 @@ impl PendingInputRows {
                 message.purpose,
                 InputPurpose::Question { .. } | InputPurpose::Clarification { .. }
             );
-            if (!question_reply && !matches!(message.purpose, InputPurpose::User))
-                || message.delivery() == InputDelivery::Accepted
-            {
+            if !question_reply && !matches!(message.purpose, InputPurpose::User) {
+                continue;
+            }
+            // The queue retains an accepted steer until the exchange owns it. pending_row
+            // suppresses the overlap, including a stale receipt after consumption.
+            if message.delivery() == InputDelivery::Accepted {
+                if message.is_accepted_user_steer() {
+                    rows.steering.push(PresentedInput::from_message(message, false));
+                }
                 continue;
             }
             let claimed_steer = message.delivery() == InputDelivery::Delivering

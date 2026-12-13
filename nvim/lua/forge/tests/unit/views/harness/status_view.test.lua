@@ -92,7 +92,7 @@ end
 
 T["check_tree_spinners_share_clock_and_retire_completed_marks"] = function()
   local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
-  local current_time, tick = 0, nil
+  local current_time, tick, period = 0, nil, nil
   local status
   stub(vim.uv, "now", function() return current_time end)
   local new_timer
@@ -101,7 +101,7 @@ T["check_tree_spinners_share_clock_and_retire_completed_marks"] = function()
     return {
       start = function(handle, timeout, interval, callback)
         if not status or status.timer ~= handle then return timer:start(timeout, interval, callback) end
-        tick = callback
+        tick, period = callback, interval
         return 0
       end,
       stop = function() return timer:stop() end,
@@ -148,9 +148,14 @@ T["check_tree_spinners_share_clock_and_retire_completed_marks"] = function()
   eq(initial[2][4].virt_text[1][2], "ForgeStatusHint")
   eq(initial[1][4].virt_text[1][2], "ForgeTimelineStatusSpinner")
   eq(initial[2][4].virt_text[1][1], "◐")
+  eq(period, 64)
+  current_time = 64
+  tick()
+  wait_until(function() return marks()[1][4].virt_text[1][1] == "⠙" end, "status spinner did not advance")
+  eq(marks()[2][4].virt_text[1][1], "◐")
   local text = buffer.lines(status.buffer)
   for index, frame in ipairs({ "◓", "◑", "◒", "◐" }) do
-    current_time = index * 120
+    current_time = index * 128
     tick()
     wait_until(function() return marks()[2][4].virt_text[1][1] == frame end, "circle spinner did not advance")
     eq(marks()[3][4].virt_text[1][1], frame)
@@ -166,7 +171,8 @@ T["check_tree_spinners_share_clock_and_retire_completed_marks"] = function()
   status.snapshot = waiting
   status:render()
   eq(marks()[1][4].virt_text[1][1], "◷")
-  current_time = 600
+  eq(period, 128)
+  current_time = 640
   tick()
   wait_until(function() return marks()[2][4].virt_text[1][1] == "◓" end, "check spinner stopped during a question")
   eq(marks()[1][4].virt_text[1][1], "◷")
@@ -345,14 +351,14 @@ T["timeline_status"] = function()
     return vim.api.nvim_buf_get_extmark_by_id(status.buffer, status.animation_namespace, 1, { details = true })
   end
   eq(spinner.frame_at(0), "⠋")
-  eq(spinner.frame_at(66), "⠋")
-  eq(spinner.frame_at(67), "⠙")
-  eq(spinner.frame_at(600), "⠏")
-  eq(spinner.frame_at(667), "⠋")
+  eq(spinner.frame_at(63), "⠋")
+  eq(spinner.frame_at(64), "⠙")
+  eq(spinner.frame_at(639), "⠏")
+  eq(spinner.frame_at(640), "⠋")
   for _, phase in ipairs({ "Working", "Planning", "Revising plan", "Implementing", "Verifying", "Resolving", "Saving exchange", "Waiting for 2 agents" }) do
     publish(phase, true)
     assert(status.timer and mark()[3].virt_text[1][1] ~= "◷")
-    eq(status.timer:get_repeat(), 67)
+    eq(status.timer:get_repeat(), 64)
   end
   for _, phase in ipairs({ "Paused", "Waiting for your answer", "Waiting for plan review", "Planning stopped", "Saving exchange failed" }) do
     publish(phase, false)

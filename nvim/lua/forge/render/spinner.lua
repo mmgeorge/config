@@ -1,11 +1,11 @@
 local M = {}
 
 M.frame_list = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
---- Target duration of one animation frame in milliseconds (15 frames per second).
-M.frame_interval_ms = 1000 / 15
+--- Target duration of one animation frame in milliseconds.
+M.frame_interval_ms = 64
 --- Clockwise circle frames shared by loading lists and check trees.
 M.circle_frame_list = { "◐", "◓", "◑", "◒" }
-M.circle_frame_interval_ms = 120
+M.circle_frame_interval_ms = 128
 
 ---@param now_ms integer
 ---@return string
@@ -36,8 +36,7 @@ function M.watch(current, update)
     if not current() then stop() return end
     update(M.frame_at(vim.uv.now()))
   end
-  local interval = math.ceil(M.frame_interval_ms)
-  timer:start(interval, interval, vim.schedule_wrap(tick))
+  timer:start(M.frame_interval_ms, M.frame_interval_ms, vim.schedule_wrap(tick))
   tick()
   return stop
 end

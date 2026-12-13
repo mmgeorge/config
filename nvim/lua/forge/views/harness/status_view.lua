@@ -4,7 +4,7 @@
 ---@field composer_window? integer
 ---@field alive fun(): boolean
 ---@field notice fun(message: string)
----@field recover fun(document: table)
+---@field recover? fun(document: table)
 ---@field refresh? fun()
 
 ---@class HarnessStatusView
@@ -102,9 +102,10 @@ function StatusView:pin_view()
   end)
 end
 
+---Validate the hidden native document without changing the split or its resize callbacks.
 ---@param snapshot table
 ---@param done fun(ok: boolean)
-function StatusView:apply(snapshot, done)
+function StatusView:prepare(snapshot, done)
   if self.closed then done(false) return end
   if type(snapshot) ~= "table" or snapshot.document ~= self.options.transcript.document .. ":status" then
     self.options.notice("Harness status response has an invalid document identity")
@@ -112,16 +113,28 @@ function StatusView:apply(snapshot, done)
     return
   end
   if self.snapshot and snapshot.revision < self.snapshot.revision then done(false) return end
-  if self.snapshot and self.native.status == "Applied" and snapshot.revision == self.snapshot.revision then done(true) return end
+  if self.native and self.native.status == "Applied" and snapshot.revision == self.native.revision then done(true) return end
   if not self.native then
     self.native = replica.open(snapshot.document, { filetype = "ForgeHarnessStatus", notice = self.options.notice,
-      recover = function() self.options.recover(self.native) end })
+      recover = function() if self.options.recover then self.options.recover(self.native) end end })
   end
   replica.apply_async(self.native, snapshot, function() return not self.closed and self.options.alive() end, function(result)
-    if result.kind ~= "Applied" then done(false) return end
-    self.snapshot = snapshot
-    self:render()
-    done(true)
+    done(result.kind == "Applied")
+  end)
+end
+
+---@param snapshot table
+function StatusView:publish(snapshot)
+  self.snapshot = snapshot
+  self:render()
+end
+
+---@param snapshot table
+---@param done fun(ok: boolean)
+function StatusView:apply(snapshot, done)
+  self:prepare(snapshot, function(ok)
+    if ok then self:publish(snapshot) end
+    done(ok)
   end)
 end
 
@@ -198,12 +211,13 @@ function StatusView:update_animation()
     -- A tick scheduled before this timer stopped must not overwrite the next state's icon.
     local function draw()
       if self.timer ~= timer or self.closed or self.suspended or not self.options.alive() then return end
-      local frame = spinner.frame_at(vim.uv.now())
+      local now = vim.uv.now()
       if content.animated then
+        local frame = spinner.frame_at(now)
         vim.api.nvim_buf_set_extmark(self.buffer, self.animation_namespace, content.animated + leading_rows, 0,
           { id = 1, virt_text = { { frame, "ForgeTimelineStatusSpinner" } }, virt_text_win_col = 0 })
       end
-      local circle_frame = spinner.circle_frame_at(vim.uv.now())
+      local circle_frame = spinner.circle_frame_at(now)
       for index, marker in ipairs(content.spinners or {}) do
         vim.api.nvim_buf_set_extmark(self.buffer, self.animation_namespace, marker.row + leading_rows, marker.column,
           { id = index + 1, virt_text = { { circle_frame, "ForgeStatusHint" } }, virt_text_pos = "overlay" })
@@ -212,7 +226,7 @@ function StatusView:update_animation()
     end
     self.timer = timer
     draw()
-    local interval = math.ceil(spinner.frame_interval_ms)
+    local interval = content.animated and spinner.frame_interval_ms or spinner.circle_frame_interval_ms
     timer:start(interval, interval, vim.schedule_wrap(draw))
   end
 end

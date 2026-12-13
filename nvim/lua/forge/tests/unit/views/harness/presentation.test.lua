@@ -683,17 +683,25 @@ T["pending_input_is_read_from_the_status_snapshot"] = function()
     { id = "harness:staging", text = { "Steering active turn", "• first direction" },
       metadata = { target = {}, decoration = {}, editable_region = {} } },
   } }
+  local hints = {}
+  local render = owner.status_view.render
+  stub(owner.status_view, "render", function(view, ...)
+    hints[#hints + 1] = owner.can_interrupt_steering
+    return render(view, ...)
+  end)
   requests[2].callback({ patch = {}, status = pending, can_interrupt_steering = true })
   wait_until(function()
     return owner.status_view.snapshot and owner.status_view.snapshot.revision == 1
   end, "the host's pending steering row did not arrive")
   eq(owner.status_view.snapshot.block[1].text[2], "• first direction")
   eq(owner.status_view.content.lines[2], "  • first direction")
+  eq(hints[1], true)
   assert(owner.can_interrupt_steering)
   owner.sync()
   eq(requests[3].spec.params.operation, "sync")
   requests[3].callback({ patch = {}, status = pending })
   wait_until(function() return owner.can_interrupt_steering == false end, "the host did not clear the interrupt hint")
+  eq(hints[#hints], false)
   eq(owner.status_view.snapshot.block[1].text[2], "• first direction")
   assert(owner.close())
 end
@@ -1124,6 +1132,51 @@ local function pending_presentation(fixture_options)
     fixture.document = opening.params.document
   end
   return fixture
+end
+
+T["steering_handoff_publishes_the_final_revision_and_hint_together"] = function()
+  local fixture = pending_presentation()
+  local owner = fixture.owner
+  local status = fixture.document .. ":status"
+  local pending = fixture.snapshot(status, 1)
+  pending.block[1].id = "harness:staging"
+  pending.block[1].text = { "Steering active turn", "• first direction", "• second direction" }
+  owner.sync()
+  fixture.take("sync").callback({ status = pending, can_interrupt_steering = true, patch = {} })
+  wait_until(function() return owner.can_interrupt_steering end, "steering was not staged")
+
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local cooperative = require("forge.cooperative")
+  local checkpoint = cooperative.checkpoint
+  local intermediate
+  stub(cooperative, "checkpoint", function(units)
+    if owner.transcript.revision == 1 then
+      vim.schedule(function() intermediate = owner.transcript.revision end)
+      units = 1024
+    end
+    checkpoint(units)
+  end)
+  local published
+  local render = owner.status_view.render
+  stub(owner.status_view, "render", function(view, ...)
+    if view.snapshot.revision == 2 and not published then
+      published = { owner.transcript.revision, owner.can_interrupt_steering }
+    end
+    return render(view, ...)
+  end)
+  local function patch(base, text)
+    return { document = fixture.document, base = base, next = base + 1,
+      base_rows = 1, next_rows = 1, base_blocks = 1, next_blocks = 1,
+      text_edit = { { start_row = 0, removed_rows = 1, text = { text } } },
+      block_edit = {}, removed_block = {}, metadata_edit = {} }
+  end
+  owner.sync()
+  fixture.take("sync").callback({ status = { document = status, revision = 2, block = {} },
+    patch = { patch(0, "first direction"), patch(1, "first direction and second direction") } })
+  wait_until(function() return not owner.syncing end, "the handoff did not settle")
+  eq(published, { 2, false })
+  eq(buffer.line(fixture.transcript, 1), "first direction and second direction")
+  eq(intermediate == 1, false)
 end
 
 T["open_failure_keeps_composer"] = function()
@@ -1817,16 +1870,29 @@ T["update_scheduling"] = function()
   for _, name in ipairs({ "preflight_ms", "text_ms", "metadata_ms", "view_capture_ms", "view_restore_ms" }) do
     assert(type(measured_patch[name]) == "number", "patch diagnostics omitted " .. name)
   end
+  local status_id = owner.document .. ":status"
+  refresh().callback({ patch = {}, can_interrupt_steering = true,
+    status = { document = status_id, revision = 1, block = {
+      { id = "harness:staging", text = { "Steering active turn", "• recovered" },
+        metadata = { target = {}, decoration = {}, editable_region = {} } },
+    } } })
   local failed_request, previous_notices = refresh(), #notices
   local invalid = patch(1)
   invalid.base = 99
-  failed_request.callback({ patch = { invalid, patch(2) } })
+  local consumed = { document = status_id, revision = 2, block = {} }
+  failed_request.callback({ patch = { invalid, patch(2) }, status = consumed })
   wait_until(function() return not owner.applying end, "failed patch retained an update job")
   assert(owner.transcript.status == "Desynchronized" and #notices == previous_notices + 1, "failed patch was not surfaced")
-  assert(requests[#requests].params.operation == "snapshot", "failed patch did not request recovery")
-  requests[#requests].callback({ document = owner.document, revision = 3,
+  eq(requests[#requests].params.operation, "open")
+  eq(requests[#requests].params.view, owner.view.id)
+  eq(owner.status_view.snapshot.revision, 1)
+  eq(owner.can_interrupt_steering, true)
+  requests[#requests].callback({ transcript = { document = owner.document, revision = 3,
     block = { { id = "body", text = { "recovered" },
-      metadata = { target = {}, decoration = {}, editable_region = {} } } } })
+      metadata = { target = {}, decoration = {}, editable_region = {} } } } },
+    status = consumed })
+  eq(owner.status_view.snapshot.revision, 2)
+  eq(owner.can_interrupt_steering, false)
   assert(owner.transcript.status == "Applied" and owner.transcript.revision == 3,
     "snapshot recovery did not restore the committed document")
   owner.close()

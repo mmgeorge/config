@@ -263,6 +263,13 @@ impl InputMessage {
         }
     }
 
+    /// The receipt can arrive before the exchange publishes the corresponding user input.
+    pub(crate) fn is_accepted_user_steer(&self) -> bool {
+        matches!(self.purpose, InputPurpose::User)
+            && self.delivery() == InputDelivery::Accepted
+            && self.route() == Some(InputRoute::Steering)
+    }
+
     /// Identify a user steer the queue can still retain or return to the next turn.
     pub(crate) fn is_pending_steering(&self) -> bool {
         self.is_direct_prompt()

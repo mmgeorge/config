@@ -1616,10 +1616,11 @@ typed answer while a question needs its own reply, stays in the queue marked fai
 the reason. No turn runs or fails and the provider is not restarted; edit, retry, or
 remove the entry there.
 Pending steering appears above queued follow-ups in the status split, under
-"Steering active turn", from the moment it is sent. Its text stays unchanged while the
-provider takes it; the heading identifies the pending delivery.
-A steered message stays there after the provider accepts it, until the provider reports that the message joined the running turn; it then moves
-into the transcript at that point, before the output that used it. If the exchange ends
+**Steering active turn**, from the moment you send it. Pending steers keep their
+order even if the provider acknowledges them out of order. Each message stays
+there until the provider reports that it joined the running turn. Forge moves
+it into the transcript in the same redraw, before the output that used it.
+If the exchange ends
 without that report, for example after an interruption, the message appears in the
 transcript as the original message. If Harness restarts the exchange, it carries that
 steering in the replacement request without adding a second row. Stopping the

@@ -6577,12 +6577,31 @@ T["steering_waits_for_consumption"] = function()
       and waiting_in_status()
   end, "reopening lost the waiting steer", wait_options)
 
+  -- Let the editor redraw before transcript preparation resumes. A sync may yield here
+  -- even when this small fixture would normally fit in one slice.
+  local samples = {}
+  local replica = require("forge.buffer")
+  local apply_async = replica.apply_async
+  local transcript = session.harness.presentation.transcript
+  stub(replica, "apply_async", function(document, update, alive, done)
+    if document ~= transcript then
+      return apply_async(document, update, alive, done)
+    end
+    vim.schedule(function()
+      local _, copies = (status_text() .. "\n" .. transcript_text()):gsub(vim.pesc(steer_text), "")
+      samples[#samples + 1] = copies
+      apply_async(document, update, alive, done)
+    end)
+  end)
   hold:release()
   mock_response({ operation = "wait", id = "after-consumption" })
   wait_until(function()
     return transcript_text():find(steer_text, 1, true) ~= nil
       and not status_text():find("Steering active turn", 1, true)
   end, "consumption did not move the steer from status into the transcript", wait_options)
+  replica.apply_async = apply_async
+  eq(#samples > 0, true)
+  for _, copies in ipairs(samples) do eq(copies, 1) end
   eq(transcript_text():find("Steering: " .. steer_text, 1, true), nil)
   assert(not transcript_text():find("Short answer", 1, true), "the response preceded its consumed steering")
   mock_response({ operation = "release", id = "after-consumption" })

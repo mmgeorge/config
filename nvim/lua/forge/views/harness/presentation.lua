@@ -12,6 +12,13 @@ local exchange_preview_namespace = vim.api.nvim_create_namespace("forge.harness.
 ---@field show fun(exchange_id: string?, height: integer)
 ---@field close fun()
 
+---Only a change to previously visible staging can withdraw a row from the split.
+local function staging(snapshot)
+  for _, block in ipairs(snapshot and snapshot.block or {}) do
+    if block.id == "harness:staging" then return block end
+  end
+end
+
 -- A displayed transcript synchronizes on every wake: the host's output window already paces
 -- streamed text, and one request in flight absorbs the wakes that arrive during it. A timer here
 -- only added latency, and on Windows a sub-tick delay rounds up to a whole 15.6 ms tick.
@@ -169,7 +176,7 @@ function M.open(options, callback)
     local function complete_request(result, failure, detail)
       local operation = current.params.operation
       local code = detail and detail.code
-      local read = operation == "sync" or operation == "snapshot" or operation == "open"
+      local read = operation == "sync" or operation == "open"
       -- A closed owner requires a new open. Retrying this document could never restore it.
       if (code == "session_not_found" or code == "session_not_active") and not cleanup_request(current.params) then
         owner.session_missing = true
@@ -257,30 +264,9 @@ function M.open(options, callback)
     return semantic or (owner.transcript.revision == captured.revision
       and vim.deep_equal(location.position, captured.position))
   end
-  local function recovery(document)
-    request({ operation = "snapshot", document = document.document }, function(snapshot, failure)
-      if not alive() then return end
-      if failure then fail("Transcript recovery failed: " .. tostring(failure)) return end
-      if document == owner.status_view.native then
-        owner.status_view:apply(snapshot, function(applied)
-          if applied and options.on_update then options.on_update() end
-        end)
-        return
-      end
-      owner.applying = true
-      replica.apply_async(document, snapshot, alive, guard(function(result)
-        owner.applying = false
-        if not alive() then return end
-        if result.kind ~= "Applied" then
-          fail("Harness snapshot could not be adopted: " .. tostring(result.kind))
-        else
-          if snapshot.diff_view and snapshot.diff_view ~= vim.NIL then owner.diff_view = snapshot.diff_view end
-          if options.on_update then options.on_update() end
-        end
-        dispatch_next()
-        if owner.next_timeline then owner.sync() end
-      end))
-    end)
+  local function open_request()
+    return { operation = "open", document = identity, view = owner.view.id,
+      width = require("forge.width").capture(options.transcript_window) }
   end
   local transcript_tick = vim.api.nvim_buf_get_changedtick(options.transcript_buffer)
   local function reject_open(message)
@@ -312,11 +298,10 @@ function M.open(options, callback)
       end
       owner.timeline_navigation = nil
       owner.save_timeline = nil
-    end,
-    recover = function() recovery(owner.transcript) end })
+    end })
   local status_options = {
     transcript = owner.transcript, transcript_window = options.transcript_window,
-    composer_window = options.composer_window, alive = alive, notice = notice, recover = recovery,
+    composer_window = options.composer_window, alive = alive, notice = notice,
     refresh = function() if owner.ready and not owner.closed then owner.sync() end end,
   }
   owner.status_view = require("forge.views.harness.status_view").new(status_options)
@@ -347,8 +332,7 @@ function M.open(options, callback)
   owner.transcript.fold_loading = {}
   owner.view = layout.open_transcript_view(owner.transcript, options.transcript_window)
   owner.views[options.transcript_window] = owner.view
-  request({ operation = "open", document = identity, view = owner.view.id,
-    width = require("forge.width").capture(options.transcript_window) }, function(opened, failure)
+  request(open_request(), function(opened, failure)
     if startup then startup.mark("document.open.received", { error = failure, rust = opened and opened.startup_timing }) end
     if not alive() then
       request({ operation = "close", document = identity }, function() end)
@@ -369,9 +353,9 @@ function M.open(options, callback)
       reject_open("Harness native documents could not be adopted")
       return
     end
+    owner.can_interrupt_steering = opened.can_interrupt_steering == true
     owner.status_view:apply(opened.status, guard(function(applied)
     if not applied then reject_open("Harness status could not be adopted") return end
-    owner.can_interrupt_steering = opened.can_interrupt_steering == true
     owner.ready = true
     owner.status_view:schedule_refresh(opened.activity_due_in_ms)
     response_reveal:publish(owner.transcript, owner.views, true)
@@ -611,8 +595,8 @@ function M.open(options, callback)
     owner.pending, owner.syncing = false, true
     local waiters = sync_waiter_list
     sync_waiter_list = {}
-    request({ operation = "sync", document = identity,
-      revision = owner.transcript.revision }, function(result, failure)
+    local recovering = false
+    local function receive(result, failure)
       if not alive() then owner.syncing = false return end
       if failure then
         owner.syncing = false
@@ -622,11 +606,24 @@ function M.open(options, callback)
       end
       owner.sync_failure = nil
       owner.applying = true
-      -- The elapsed labels follow the clock: the next label refresh is armed from this result and
-      -- its status applies at once, so a large transcript update, such as the reflow each resize
-      -- causes, neither holds a stale label on screen nor postpones the next one.
+      -- Reuse the existing document and view to recover both snapshots under one host
+      -- lock. A standalone snapshot can put the two sides of a transfer out of step.
+      local function recover()
+        owner.applying = false
+        reject_openings()
+        if recovering then fail("Harness snapshots could not be adopted") return end
+        recovering = true
+        request(open_request(), receive)
+      end
+      -- Arm the next elapsed label immediately, including during a long transcript reflow.
       owner.status_view:schedule_refresh(result.activity_due_in_ms)
-      local status_applied, transcript_settled
+      local can_interrupt = result.can_interrupt_steering == true
+      local hint_changed = owner.can_interrupt_steering ~= can_interrupt
+      local function publish_status()
+        if not hint_changed and owner.status_view.snapshot.revision == result.status.revision then return end
+        owner.can_interrupt_steering = can_interrupt
+        owner.status_view:publish(result.status)
+      end
       local function complete()
         owner.applying, owner.syncing = false, false
         local speed = type(result.exchange_speed) == "string" and result.exchange_speed or nil
@@ -664,42 +661,47 @@ function M.open(options, callback)
         owner.observe_sections()
         if options.on_update then options.on_update(speed_changed) end
         response_reveal:publish(owner.transcript, owner.views,
-          exchange_preview_update ~= nil or switched_timeline or focused_exchange ~= nil or not status_applied,
+          exchange_preview_update ~= nil or switched_timeline or focused_exchange ~= nil,
           owner.status_view:handoff())
         for _, waiter in ipairs(waiters) do waiter() end
         if result.syntax_pending then owner.highlight() end
         if owner.pending then owner.sync() end
         dispatch_next()
       end
-      local function complete_status()
-        transcript_settled = true
-        if status_applied ~= nil then complete() end
-      end
-      owner.status_view:apply(result.status, guard(function(applied)
-        status_applied = applied
-        if applied then owner.can_interrupt_steering = result.can_interrupt_steering == true end
-        if transcript_settled then complete() end
-      end))
-      local snapshot = type(result.snapshot) == "table" and result.snapshot or nil
-      local update = snapshot or { patch = result.patch or {} }
-      if not snapshot and #update.patch == 0 then
-        owner.transcript.before_commit()
-        complete_status()
-        return
-      end
-      if not snapshot and #update.patch == 1 then update = update.patch[1] end
-      replica.apply_async(owner.transcript, update, alive, guard(function(applied)
-          if not alive() then owner.applying, owner.syncing = false, false return end
-          if applied.kind ~= "Applied" then
-            owner.applying, owner.syncing = false, false
-            reject_openings()
-            recovery(owner.transcript)
-            dispatch_next()
-            return
+      owner.status_view:prepare(result.status, guard(function(prepared)
+        if not prepared then recover() return end
+        local snapshot = result.transcript or (type(result.snapshot) == "table" and result.snapshot or nil)
+        local patches = result.patch or {}
+        if not snapshot and #patches == 0 then
+          owner.transcript.before_commit()
+          publish_status()
+          complete()
+          return
+        end
+        -- A label or an unchanged staging block can draw during transcript preparation.
+        -- A withdrawn row belongs to the final revision of this sync. Keep the old status
+        -- and hint live until the transcript commit, including across cooperative yields.
+        local previous = staging(owner.status_view.snapshot)
+        local transfer = recovering or (previous and (hint_changed or not vim.deep_equal(previous, staging(result.status))))
+        if not transfer then publish_status() end
+        local update = snapshot or patches[1]
+        if not snapshot and not transfer and #patches > 1 then update = { patch = patches } end
+        replica.apply_async(owner.transcript, update, alive, guard(function(applied)
+          -- Only the final revision has matching status. A catch-up containing a transfer
+          -- must not redraw between its first visible edit and that final revision.
+          if transfer and not snapshot then
+            for index = 2, #patches do
+              if applied.kind ~= "Applied" then break end
+              applied = replica.apply_patch(owner.transcript, patches[index])
+            end
           end
-          complete_status()
+          if applied.kind ~= "Applied" then recover() return end
+          if transfer then publish_status() end
+          complete()
+        end))
       end))
-    end)
+    end
+    request({ operation = "sync", document = identity, revision = owner.transcript.revision }, receive)
   end
 
   flush_diff = function()

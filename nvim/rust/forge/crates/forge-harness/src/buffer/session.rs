@@ -11599,26 +11599,52 @@ mod tests {
                 transcript.matches(steer).count(),
             ))
         };
-        let staged = || {
-            vec![StagedInput::Message {
-                id: "steer".into(),
+        let staged = |id: &str, text: &str| {
+            StagedInput::Message {
+                id: id.into(),
                 content: StagedContent::Message,
-                text: steer.into(),
+                text: text.into(),
                 failed: false,
                 failure_notice: None,
-            }]
+            }
         };
 
         set_staging(
             &mut owner,
             &document,
             Vec::new(),
-            staged(),
+            vec![staged("prior", "first direction"), staged("steer", steer)],
             None,
             &Default::default(),
         )?;
         assert_eq!(visible(&owner)?, (1, 0));
         let clean_revision = owner.snapshot(&document)?.revision;
+        // Receipt settlement can lead the broker's exchange projection by a sync.
+        let accepted = crate::input::InputSnapshot {
+            messages: vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": "prior", "text": "first direction", "delivery": "delivering",
+                    "route": "steering"
+                }))?,
+                serde_json::from_value(serde_json::json!({
+                    "id": "steer", "text": steer, "delivery": "accepted",
+                    "route": "steering", "submission_id": "steer-submission"
+                }))?,
+            ],
+            ..Default::default()
+        };
+        owner.replace_pending_input(
+            Vec::new(),
+            &accepted,
+            None,
+            Some(address.scope.exchange_id.clone()),
+        )?;
+        assert_eq!(visible(&owner)?, (1, 0), "receipt preceded the exchange");
+        let before = text(owner.sync(&document, clean_revision)?.status);
+        assert!(
+            before.find("first direction").context("earlier steer")?
+                < before.find(steer).context("accepted steer")?
+        );
         let retained = owner
             .timeline
             .projected_exchange(0, &exchange.id)
@@ -11661,6 +11687,7 @@ mod tests {
         );
         assert!(serde_json::to_value(entry)?.get("accepted_input").is_none());
         assert_eq!(owner.snapshot(&document)?.revision, clean_revision);
+        assert_eq!(text(owner.sync(&document, clean_revision)?.status), before);
         assert!(owner.sync(&document, clean_revision)?.can_interrupt_steering);
         assert_eq!(
             owner
@@ -11688,13 +11715,11 @@ mod tests {
             (1, 0),
             "acknowledgement duplicated or dropped"
         );
-        set_staging(
-            &mut owner,
-            &document,
+        owner.replace_pending_input(
             Vec::new(),
-            Vec::new(),
-            None,
             &Default::default(),
+            None,
+            Some(address.scope.exchange_id.clone()),
         )?;
         assert_eq!(
             visible(&owner)?,
