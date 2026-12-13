@@ -1,5 +1,7 @@
 # Errors
 
+Avoid `anyhow` because it hides error classification from callers. When callers need to distinguish failures, expose concrete error variants they can match exhaustively without downcasting or parsing messages.
+
 Match the library's existing error stack (`thiserror` if any existing error uses it, otherwise `Facet`). Facet serialization does not override existing `thiserror` errors.
 
 ## Stack shapes
