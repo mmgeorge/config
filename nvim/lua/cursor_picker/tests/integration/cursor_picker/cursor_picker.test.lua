@@ -2,7 +2,7 @@ local MiniTest = require("mini.test")
 local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
 local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
 local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
-local host = dofile("nvim/lua/forge/tests/support/host.lua")
+local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
 local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 local harper_server = dofile("nvim/lua/forge/tests/support/harper_server.lua")
 local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
@@ -39,9 +39,8 @@ T["native code actions encode the cursor and execute the selected spelling comma
   equal(executed, { "replace", buffer, buffer })
 end
 
--- requires-forge-host
 T["Harper applies a suggestion after the picker returns to the Harness composer"] = function()
-  local workspace = host.start({ config = true }).data
+  local workspace = temp.directory("picker")
   local errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
   harper_server.install()
   stub(require("forge.text.wordlist"), "harper_dictionary", function(_, callback)
@@ -53,14 +52,9 @@ T["Harper applies a suggestion after the picker returns to the Harness composer"
     text_correction = { enabled = false },
     harper = { enabled = true, cmd = { vim.v.progpath }, disabled_rules = false },
   })
-  stub(require("forge.harness.provider_preference"), "load", function() return "mock" end)
-  vim.fn.chdir(workspace)
-  require("forge.views.harness").open()
-  local state = require("forge.session").harness
-  wait_until(function() return state.ready and state.session and state.presentation and state.presentation.ready end,
-    "Harness did not start", { timeout_ms = 4000 })
-  vim.api.nvim_set_current_win(state.composer_win)
-  local buffer = state.composer_buf
+  local _, _, buffer, window = require("forge.views.harness.layout").open("picker")
+  vim.api.nvim_set_current_win(window)
+  require("forge.text.harper").attach(buffer, { kind = "prose", root = workspace })
   vim.api.nvim_buf_set_lines(buffer, 0, -1, false, { "Fix the the typo." })
   vim.api.nvim_win_set_cursor(0, { 1, 5 })
   wait_until(function() return #vim.diagnostic.get(buffer) > 0 end, "Missing Harper diagnostic")

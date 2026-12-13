@@ -12,9 +12,11 @@ pub(super) async fn execute(
         .checks
         .as_ref()
         .context("check tools require an authenticated root interaction")?;
-    let message = scope.invoke(NAME, invocation.arguments).await?;
+    let message = scope
+        .invoke(NAME, invocation.request.deserializer())
+        .await?;
     Ok(crate::tools::ControlToolResult {
-        invocation: None,
+        effect: None,
         message,
     })
 }

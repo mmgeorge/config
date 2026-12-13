@@ -45,11 +45,7 @@ impl PlanAnalysisCache {
         runtime: Option<Arc<forge_syntax::syntax::SourceAnalysis>>,
     ) -> Self {
         Self {
-            declarations: Arc::new(DeclarationCache::new(
-                super::diagnostics(trace),
-                session,
-                runtime,
-            )),
+            declarations: Arc::new(DeclarationCache::new(trace, session, runtime)),
             ..Self::default()
         }
     }

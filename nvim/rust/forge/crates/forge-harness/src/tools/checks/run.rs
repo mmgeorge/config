@@ -16,10 +16,10 @@ pub(super) async fn execute(
         .call_id
         .context("check_run requires authenticated tool-call identity")?;
     let message = scope
-        .invoke_with_identity(NAME, invocation.arguments, identity)
+        .invoke_with_identity(NAME, invocation.request.deserializer(), identity)
         .await?;
     Ok(crate::tools::ControlToolResult {
-        invocation: None,
+        effect: None,
         message,
     })
 }

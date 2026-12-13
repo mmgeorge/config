@@ -1,7 +1,7 @@
 use std::future::Future;
 
 use github_copilot_sdk::Client;
-use serde_json::Value;
+use github_copilot_sdk::rpc::{EventLogReadRequest, EventsAgentScope};
 
 /// Observe an SDK operation without inspecting its request, response, or error.
 pub(super) trait SdkRequest<Reply, Error>:
@@ -25,12 +25,28 @@ pub(super) struct SessionRequest<'a> {
     pub session_id: &'a str,
 }
 
-/// Encode method parameters at the raw SDK boundary and trace the native method.
-pub(super) async fn call(
+/// Fork and repair need every persisted event from every agent to follow parent IDs.
+pub(super) fn history_page(cursor: Option<String>) -> EventLogReadRequest {
+    EventLogReadRequest {
+        cursor,
+        agent_scope: Some(EventsAgentScope::All),
+        include_ephemeral: Some(false),
+        types: Some("*".into()),
+        wait_ms: Some(0),
+        ..Default::default()
+    }
+}
+
+/// Keep transport failures distinct from acknowledgements with an invalid payload.
+pub(super) async fn call<Response: serde::de::DeserializeOwned>(
     client: &Client,
     method: &'static str,
     params: Option<impl serde::Serialize>,
-) -> github_copilot_sdk::Result<Value> {
+) -> github_copilot_sdk::Result<serde_json::Result<Response>> {
     let params = params.map(serde_json::to_value).transpose()?;
-    client.call(method, params).trace_request(method).await
+    client
+        .call(method, params)
+        .trace_request(method)
+        .await
+        .map(serde_json::from_value)
 }

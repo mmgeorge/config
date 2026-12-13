@@ -5,11 +5,28 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
+#[derive(Clone, Debug, serde::Deserialize, Serialize)]
+#[serde(untagged)]
+enum RequestId {
+    Number(serde_json::Number),
+    Text(String),
+}
+
+#[derive(Serialize)]
+pub(crate) struct Empty {}
+
+/// A complete serialized payload ready for Content-Length framing.
+pub(crate) struct Outbound(Vec<u8>);
+
+fn outbound(message: impl Serialize) -> Outbound {
+    Outbound(serde_json::to_vec(&message).expect("fixture native message serializes"))
+}
+
 /// Capture SDK framing once and decode each method's own parameters on demand.
 #[derive(Clone, Debug, serde::Deserialize)]
 pub(crate) struct Request {
     #[serde(default)]
-    id: Value,
+    id: Option<RequestId>,
     pub(crate) method: String,
     #[serde(default)]
     params: Value,
@@ -59,14 +76,14 @@ impl SdkPeer {
 
     /// Publish a native notification that no request of the adapter prompts, as Copilot does
     /// when it starts a turn it accepted earlier.
-    pub(super) async fn notify(&self, notification: &Value) {
+    pub(super) async fn notify(&self, notification: &Outbound) {
         write_frame(&mut *self.writer.lock().await, notification).await;
     }
 }
 
 /// Connect a native peer to the SDK transport.
 pub(super) fn streams(
-    mut handler: impl FnMut(&Request) -> Vec<Value> + Send + 'static,
+    mut handler: impl FnMut(&Request) -> Vec<Outbound> + Send + 'static,
 ) -> (DuplexStream, DuplexStream, SdkPeer) {
     let (client_writer, mut peer_reader) = tokio::io::duplex(64 * 1024);
     let (peer_writer, client_reader) = tokio::io::duplex(64 * 1024);
@@ -97,28 +114,28 @@ pub(super) fn streams(
 }
 
 /// Write one complete native frame atomically across scripted replies and delayed notifications.
-async fn write_frame(writer: &mut DuplexStream, value: &Value) {
-    let body = serde_json::to_vec(value).expect("fixture native value serializes");
+async fn write_frame(writer: &mut DuplexStream, frame: &Outbound) {
+    let body = &frame.0;
     writer
         .write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
         .await
         .expect("fixture peer writes header");
     writer
-        .write_all(&body)
+        .write_all(body)
         .await
         .expect("fixture peer writes value");
     writer.flush().await.expect("fixture peer flushes value");
 }
 
 /// Preserve the real SDK request identity when acknowledging its native operation.
-pub(super) fn response(request: &Request, result: Value) -> Value {
+pub(super) fn response(request: &Request, result: impl Serialize) -> Outbound {
     #[derive(Serialize)]
-    struct Response<'a> {
+    struct Response<'a, T> {
         jsonrpc: &'static str,
-        id: &'a Value,
-        result: Value,
+        id: &'a Option<RequestId>,
+        result: T,
     }
-    encode(Response {
+    outbound(Response {
         jsonrpc: "2.0",
         id: &request.id,
         result,
@@ -131,7 +148,12 @@ pub(crate) fn encode(message: impl Serialize) -> Value {
 }
 
 /// Answer a request with a native JSON-RPC failure.
-pub(crate) fn failure(request: &Request, code: i32, message: &str, token: Option<&str>) -> Value {
+pub(crate) fn failure(
+    request: &Request,
+    code: i32,
+    message: &str,
+    token: Option<&str>,
+) -> Outbound {
     #[derive(Serialize)]
     struct ErrorData<'a> {
         token: &'a str,
@@ -146,10 +168,10 @@ pub(crate) fn failure(request: &Request, code: i32, message: &str, token: Option
     #[derive(Serialize)]
     struct Failure<'a> {
         jsonrpc: &'static str,
-        id: &'a Value,
+        id: &'a Option<RequestId>,
         error: RpcError<'a>,
     }
-    encode(Failure {
+    outbound(Failure {
         jsonrpc: "2.0",
         id: &request.id,
         error: RpcError {
@@ -164,10 +186,10 @@ pub(crate) fn failure(request: &Request, code: i32, message: &str, token: Option
 pub(crate) fn notification(
     session_id: &str,
     id: &str,
-    parent: Value,
+    parent: Option<&str>,
     kind: &str,
-    data: Value,
-) -> Value {
+    data: impl Serialize,
+) -> Outbound {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Params<'a> {
@@ -180,15 +202,8 @@ pub(crate) fn notification(
         method: &'static str,
         params: Params<'a>,
     }
-    let event = event(
-        id,
-        parent.as_str(),
-        None,
-        kind,
-        "2026-11-02T00:00:00Z",
-        data,
-    );
-    encode(Notification {
+    let event = event(id, parent, None, kind, "2026-11-02T00:00:00Z", data);
+    outbound(Notification {
         jsonrpc: "2.0",
         method: "session.event",
         params: Params { session_id, event },
@@ -202,7 +217,7 @@ pub(crate) fn event(
     agent_id: Option<&str>,
     kind: &str,
     timestamp: &str,
-    data: Value,
+    data: impl Serialize,
 ) -> github_copilot_sdk::SessionEvent {
     github_copilot_sdk::SessionEvent {
         id: id.into(),
@@ -213,21 +228,24 @@ pub(crate) fn event(
         debug_cli_received_at_ms: None,
         debug_ws_forwarded_at_ms: None,
         event_type: kind.into(),
-        data,
+        data: encode(data),
     }
 }
 
 /// Encode a successful native setup operation.
-pub(crate) fn success() -> Value {
+pub(crate) fn success() -> impl Serialize {
     #[derive(Serialize)]
     struct Success {
         success: bool,
     }
-    encode(Success { success: true })
+    Success { success: true }
 }
 
 /// Identify the session that the peer created or resumed.
-pub(crate) fn opened(request: &Request, workspace_path: Option<std::path::PathBuf>) -> Value {
+pub(crate) fn opened(
+    request: &Request,
+    workspace_path: Option<std::path::PathBuf>,
+) -> impl Serialize {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Session<'a> {
@@ -235,24 +253,27 @@ pub(crate) fn opened(request: &Request, workspace_path: Option<std::path::PathBu
         #[serde(skip_serializing_if = "Option::is_none")]
         workspace_path: Option<std::path::PathBuf>,
     }
-    encode(Session {
+    Session {
         session_id: request.session_id(),
         workspace_path,
-    })
+    }
 }
 
 /// Identify a native turn in the session event chain.
-pub(crate) fn turn(turn_id: &str) -> Value {
+pub(crate) fn turn(turn_id: &str) -> impl Serialize {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Turn<'a> {
         turn_id: &'a str,
     }
-    encode(Turn { turn_id })
+    Turn { turn_id }
 }
 
 /// Capture a native message acknowledgement or its user event.
-pub(crate) fn message(message_id: &str, turn_id: Option<&str>) -> Value {
+pub(crate) fn message<'input>(
+    message_id: &'input str,
+    turn_id: Option<&'input str>,
+) -> impl Serialize {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Message<'a> {
@@ -260,14 +281,14 @@ pub(crate) fn message(message_id: &str, turn_id: Option<&str>) -> Value {
         #[serde(skip_serializing_if = "Option::is_none")]
         turn_id: Option<&'a str>,
     }
-    encode(Message {
+    Message {
         message_id,
         turn_id,
-    })
+    }
 }
 
 /// Capture the model's final message.
-pub(crate) fn answer(message_id: &str, content: &str) -> Value {
+pub(crate) fn answer<'input>(message_id: &'input str, content: &'input str) -> impl Serialize {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Answer<'a> {
@@ -275,15 +296,15 @@ pub(crate) fn answer(message_id: &str, content: &str) -> Value {
         content: &'a str,
         phase: &'static str,
     }
-    encode(Answer {
+    Answer {
         message_id,
         content,
         phase: "final_answer",
-    })
+    }
 }
 
 /// Report Copilot's token counts before compaction.
-pub(crate) fn compaction_start() -> Value {
+pub(crate) fn compaction_start() -> impl Serialize {
     #[derive(serde::Serialize)]
     #[serde(rename_all = "camelCase")]
     struct CompactionStart {
@@ -291,15 +312,15 @@ pub(crate) fn compaction_start() -> Value {
         system_tokens: u64,
         tool_definitions_tokens: u64,
     }
-    encode(CompactionStart {
+    CompactionStart {
         conversation_tokens: 649,
         system_tokens: 9196,
         tool_definitions_tokens: 42201,
-    })
+    }
 }
 
 /// Report token counts after a successful compaction.
-pub(crate) fn compaction_complete() -> Value {
+pub(crate) fn compaction_complete() -> impl Serialize {
     #[derive(serde::Serialize)]
     #[serde(rename_all = "camelCase")]
     struct CompactionComplete {
@@ -307,39 +328,39 @@ pub(crate) fn compaction_complete() -> Value {
         pre_compaction_tokens: u64,
         post_compaction_tokens: u64,
     }
-    encode(CompactionComplete {
+    CompactionComplete {
         success: true,
         pre_compaction_tokens: 52049,
         post_compaction_tokens: 52024,
-    })
+    }
 }
 
 /// Report a supported native version.
-pub(crate) fn status() -> Value {
+pub(crate) fn status() -> impl Serialize {
     #[derive(serde::Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Status<'a> {
         version: &'a str,
     }
-    encode(Status { version: "1.0.103" })
+    Status { version: "1.0.103" }
 }
 
 /// Advertise one model without negotiated capabilities.
-pub(crate) fn models() -> Value {
+pub(crate) fn models() -> impl Serialize {
     use github_copilot_sdk::rpc;
     let auto = rpc::Model {
         id: "auto".into(),
         name: "Auto".into(),
         ..Default::default()
     };
-    encode(rpc::ModelsListResult {
+    rpc::ModelsListResult {
         models: vec![auto],
         ..Default::default()
-    })
+    }
 }
 
 /// Supply the automatic model and an alternative for a session model change.
-pub(crate) fn selection() -> Value {
+pub(crate) fn selection() -> impl Serialize {
     use github_copilot_sdk::rpc;
     let auto = rpc::Model {
         id: "auto".into(),
@@ -361,20 +382,20 @@ pub(crate) fn selection() -> Value {
         name: "Alternate".into(),
         ..Default::default()
     };
-    encode(rpc::ModelsListResult {
+    rpc::ModelsListResult {
         models: vec![auto, alternate],
         ..Default::default()
-    })
+    }
 }
 
 /// Confirm the identifier of a newly forked session.
-pub(crate) fn fork(session_id: &str) -> Value {
+pub(crate) fn fork(session_id: &str) -> impl Serialize {
     #[derive(serde::Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Session<'a> {
         session_id: &'a str,
     }
-    encode(Session { session_id })
+    Session { session_id }
 }
 
 /// Read one framed SDK request and distinguish collection from a truncated frame.

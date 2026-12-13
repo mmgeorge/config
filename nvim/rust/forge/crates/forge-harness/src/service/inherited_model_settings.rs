@@ -79,17 +79,14 @@ impl SessionController {
                             reason: format!("{error:#}"),
                         },
                     );
-                    SessionEvent {
-                        session_id: session_id.clone(),
-                        event: "provider_event".into(),
-                        payload: ProviderNotice::error(
-                            format!(
-                                "The saved model settings do not match the provider's model list: \
+                    ProviderNotice::error(
+                        format!(
+                            "The saved model settings do not match the provider's model list: \
                              {error:#}. Choose a model with /model."
-                            ),
-                            None,
                         ),
-                    }
+                        None,
+                    )
+                    .event(session_id.clone())
                 }
             };
             if let Err(publication) = controller.publications.publish(event, Some(&sink)) {

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 mod retention;
 pub use retention::retain;
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 /// Captures checkout conversion without retaining mutable repository configuration.
 pub struct CheckoutRule {
     /// Expands LF to CRLF for text content.
@@ -22,7 +22,7 @@ pub struct CheckoutRule {
     pub unsupported: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 /// Identifies existing committed content and its working-tree representation.
 pub struct BaseFile {
     /// Git object identity, including the repository's hash format.

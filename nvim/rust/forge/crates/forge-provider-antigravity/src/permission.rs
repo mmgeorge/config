@@ -28,6 +28,11 @@ struct WrappedTool<'a> {
     tool_name: &'a str,
 }
 
+#[derive(Deserialize)]
+struct ArgumentLocation<'a> {
+    path: &'a str,
+}
+
 /// Distinct aliases can coexist. Never drop a path by decoding one alias over another.
 #[derive(Deserialize, Default)]
 struct FileArguments<'a> {
@@ -41,7 +46,7 @@ struct FileArguments<'a> {
     #[serde(rename = "TargetFile")]
     target_file: Option<&'a str>,
     #[serde(borrow)]
-    locations: Option<Vec<wire::Location<'a>>>,
+    locations: Option<Vec<ArgumentLocation<'a>>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -103,7 +108,9 @@ enum FileOperation {
 }
 
 /// Encode a one-time choice or cancel without granting authority.
-pub(super) fn permission_reply(selection: Option<&str>) -> Value {
+pub(super) fn permission_reply(
+    selection: Option<&str>,
+) -> agent_client_protocol::schema::v1::RequestPermissionResponse {
     use agent_client_protocol::schema::v1::{
         RequestPermissionOutcome, RequestPermissionResponse, SelectedPermissionOutcome,
     };
@@ -113,8 +120,7 @@ pub(super) fn permission_reply(selection: Option<&str>) -> Value {
         }
         None => RequestPermissionOutcome::Cancelled,
     };
-    serde_json::to_value(RequestPermissionResponse::new(outcome))
-        .expect("ACP permission outcomes contain only strings")
+    RequestPermissionResponse::new(outcome)
 }
 
 /// Resolve a complete ACP tool snapshot into shared permission targets.
@@ -180,21 +186,11 @@ fn bundled_mcp_target(
     input: &Value,
     server_names: &[String],
 ) -> anyhow::Result<Option<PermissionTarget>> {
-    #[derive(Deserialize)]
-    struct Metadata<'a> {
-        #[serde(borrow)]
-        mcp: Option<Identity<'a>>,
-    }
-    #[derive(Deserialize)]
-    struct Identity<'a> {
-        server: &'a str,
-        tool: &'a str,
-    }
-    anyhow::ensure!(
-        tool.meta.is_null() || tool.meta.is_object(),
-        "ACP tool metadata must be an object"
-    );
-    let metadata = Option::<Metadata>::deserialize(&tool.meta)
+    let metadata = tool
+        .meta
+        .as_ref()
+        .map(wire::Reported::checked)
+        .transpose()
         .context("ACP tool metadata must be an object")?;
     let name = tool.name.as_deref();
     anyhow::ensure!(
@@ -202,14 +198,14 @@ fn bundled_mcp_target(
         "ACP tool name is invalid"
     );
     let structured = metadata
-        .and_then(|metadata| metadata.mcp)
+        .and_then(|metadata| metadata.mcp.as_ref().and_then(Option::as_ref))
         .map(|identity| {
             anyhow::ensure!(
                 !identity.server.trim().is_empty(),
                 "ACP MCP server is missing"
             );
             anyhow::ensure!(!identity.tool.trim().is_empty(), "ACP MCP tool is missing");
-            Ok::<_, anyhow::Error>((identity.server, identity.tool))
+            Ok::<_, anyhow::Error>((identity.server.as_str(), identity.tool.as_str()))
         })
         .transpose()?;
     let bundled = if name == Some("call_mcp_tool") {
@@ -360,17 +356,19 @@ fn reported_paths<'tool>(
     input: &FileArguments<'tool>,
 ) -> anyhow::Result<BTreeSet<&'tool str>> {
     let mut paths = BTreeSet::new();
-    for location in
-        optional_array(&tool.locations).context("ACP tool locations must be an array")?
-    {
-        paths.insert(nonempty_path(wire::Location::deserialize(location)?.path)?);
+    for location in tool.locations.iter().map(wire::Reported::checked) {
+        for row in location.context("ACP tool locations must be an array")? {
+            paths.insert(nonempty_path(&row.checked()?.path)?);
+        }
     }
     for location in input.locations.iter().flatten() {
         paths.insert(nonempty_path(location.path)?);
     }
-    for content in optional_array(&tool.content).context("ACP tool content must be an array")? {
-        if let wire::Block::Diff { path, .. } = wire::Block::deserialize(content)? {
-            paths.insert(nonempty_path(path)?);
+    for content in tool.content.iter().map(wire::Reported::checked) {
+        for row in content.context("ACP tool content must be an array")? {
+            if let wire::Block::Diff { path, .. } = row.checked()? {
+                paths.insert(nonempty_path(path)?);
+            }
         }
     }
     Ok(paths)
@@ -396,17 +394,6 @@ fn argument_paths<'a>(fields: &FileArguments<'a>) -> anyhow::Result<BTreeSet<&'a
 
 fn path_fields<const N: usize>(paths: [Option<&str>; N]) -> anyhow::Result<BTreeSet<&str>> {
     paths.into_iter().flatten().map(nonempty_path).collect()
-}
-
-/// Read an optional collection without dropping malformed evidence.
-fn optional_array(value: &Value) -> anyhow::Result<&[Value]> {
-    if value.is_null() {
-        return Ok(&[]);
-    }
-    value
-        .as_array()
-        .map(Vec::as_slice)
-        .context("expected an array")
 }
 
 /// Normalize a native tool that carries no file, command, network, or MCP target.
@@ -481,20 +468,15 @@ mod tests {
         tool_name: Option<&'a str>,
     }
 
-    fn metadata(server: &str, tool: &str) -> Value {
-        #[derive(Serialize)]
-        struct Metadata<'a> {
-            mcp: Identity<'a>,
-        }
-        #[derive(Serialize)]
-        struct Identity<'a> {
-            server: &'a str,
-            tool: &'a str,
-        }
-        to_value(Metadata {
-            mcp: Identity { server, tool },
-        })
-        .unwrap()
+    fn metadata(server: &str, tool: &str) -> Option<wire::Reported<wire::ToolMetadata>> {
+        Some(wire::Reported::Valid(wire::ToolMetadata {
+            mcp: Some(Some(wire::Identity {
+                server: server.into(),
+                tool: tool.into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }))
     }
 
     fn move_tool(destination_path: Option<&str>) -> wire::Tool {
@@ -525,12 +507,20 @@ mod tests {
     #[test]
     fn includes_every_location_and_diff_path_and_rejects_partial_targets() -> anyhow::Result<()> {
         let mut tool = file_tool(Some("move"));
-        tool.locations = to_value([wire::Location { path: "before.rs" }])?;
-        tool.content = to_value([wire::Block::Diff {
-            path: "after.rs",
-            old_text: None,
-            new_text: None,
-        }])?;
+        tool.locations = Some(wire::Reported::Valid(vec![wire::Reported::Valid(
+            wire::Location {
+                path: "before.rs".into(),
+                ..Default::default()
+            },
+        )]));
+        tool.content = Some(wire::Reported::Valid(vec![wire::Reported::Valid(
+            wire::Block::Diff {
+                path: "after.rs".into(),
+                extensions: Default::default(),
+                old_text: None,
+                new_text: None,
+            },
+        )]));
         let request = permission_request(
             ProviderKind::Antigravity,
             &tool,
@@ -545,10 +535,13 @@ mod tests {
             path: "after.rs".into()
         }));
         let mut partial = file_tool(Some("edit"));
-        partial.locations = to_value((
-            wire::Location { path: "valid" },
-            crate::support::peer::Empty {},
-        ))?;
+        partial.locations = Some(wire::Reported::Valid(vec![
+            wire::Reported::Valid(wire::Location {
+                path: "valid".into(),
+                ..Default::default()
+            }),
+            wire::Reported::Malformed(to_value(crate::support::peer::Empty {})?),
+        ]));
         assert!(
             permission_request(
                 ProviderKind::Antigravity,
@@ -609,7 +602,7 @@ mod tests {
         let server_names = vec!["project_tools".into(), "other_tools".into()];
         let mut tool = named_tool("mcp_project_tools_read_item");
         for invalid in [
-            "unstructured metadata".into(),
+            Some(wire::Reported::Malformed("unstructured metadata".into())),
             metadata("other_tools", "read_item"),
         ] {
             tool.meta = invalid;
@@ -629,8 +622,8 @@ mod tests {
     fn wrapped_mcp_calls_reject_unknown_and_conflicting_identities() {
         let server_names = [HOST_TOOL_SERVER.into(), "project_tools".into()];
         for (server_name, tool_name, meta) in [
-            ("project_tools", None, Value::Null),
-            ("disabled", Some("read_item"), Value::Null),
+            ("project_tools", None, None),
+            ("disabled", Some("read_item"), None),
             (
                 "project_tools",
                 Some("read_item"),
@@ -662,9 +655,16 @@ mod tests {
     fn move_requires_both_endpoints_and_permissions_cover_every_path() {
         let mut location = wire::Tool::default();
         location.kind = Some("move".into());
-        location.locations = to_value([wire::Location { path: "before.txt" }]).unwrap();
+        location.locations = Some(wire::Reported::Valid(vec![wire::Reported::Valid(
+            wire::Location {
+                path: "before.txt".into(),
+                ..Default::default()
+            },
+        )]));
         let mut malformed = file_tool(Some("edit"));
-        malformed.content = to_value(crate::support::peer::Empty {}).unwrap();
+        malformed.content = Some(wire::Reported::Malformed(
+            to_value(crate::support::peer::Empty {}).unwrap(),
+        ));
         for tool in [location, move_tool(None), malformed] {
             assert!(
                 permission_request(

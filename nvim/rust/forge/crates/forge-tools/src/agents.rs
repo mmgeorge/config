@@ -1,6 +1,14 @@
 use crate::ControlToolDefinition;
 use crate::schema::{Schema, choices, integer, strict_object_input_schema, string_schema};
 
+/// Restrict child admission to the profiles captured for this turn.
+#[derive(Clone, serde::Serialize)]
+pub struct ProfileSchema {
+    pub r#type: &'static str,
+    pub r#enum: Vec<String>,
+    pub description: String,
+}
+
 pub const ACTIVITY: &str = "agent_activity";
 pub const FOLLOWUP: &str = "agent_followup";
 pub const INTERRUPT: &str = "agent_interrupt";
@@ -13,7 +21,7 @@ pub const TOOL_OUTPUT: &str = "agent_tool_output";
 pub(crate) const TOOLSET: &str = "agent_*";
 
 /// List the agents tools in presentation order.
-pub(crate) fn definitions(profile: Option<serde_json::Value>) -> Vec<ControlToolDefinition> {
+pub(crate) fn definitions(profile: Option<ProfileSchema>) -> Vec<ControlToolDefinition> {
     vec![
         spawn(profile),
         send(),
@@ -53,7 +61,8 @@ fn activity() -> ControlToolDefinition {
                 ("limit", integer(Some(1), Some(20), None)),
             ],
             &["target"],
-        ),
+        )
+        .into_schema(),
     }
 }
 
@@ -67,7 +76,8 @@ fn followup() -> ControlToolDefinition {
         input_schema: strict_object_input_schema(
             vec![("target", string_schema()), ("message", string_schema())],
             &["target", "message"],
-        ),
+        )
+        .into_schema(),
     }
 }
 
@@ -77,7 +87,8 @@ fn interrupt() -> ControlToolDefinition {
         name: INTERRUPT,
         description: "Interrupt one child and cancel its queued follow-ups. Retains its identity, history, and \
                 informational inbox. Execution capacity remains reserved until cleanup settles.",
-        input_schema: strict_object_input_schema(vec![("target", string_schema())], &["target"]),
+        input_schema: strict_object_input_schema(vec![("target", string_schema())], &["target"])
+            .into_schema(),
     }
 }
 
@@ -91,7 +102,8 @@ fn list() -> ControlToolDefinition {
                 timeline when Session history is enabled, pass agent.id as session_id to \
                 harness_session_exchange_list, then pass that same session_id and the selected exchange_id \
                 to harness_session_exchange. The child's agent.session_id identifies the root session.",
-        input_schema: strict_object_input_schema(vec![("path_prefix", string_schema())], &[]),
+        input_schema: strict_object_input_schema(vec![("path_prefix", string_schema())], &[])
+            .into_schema(),
     }
 }
 
@@ -106,12 +118,13 @@ fn send() -> ControlToolDefinition {
         input_schema: strict_object_input_schema(
             vec![("target", string_schema()), ("message", string_schema())],
             &["target", "message"],
-        ),
+        )
+        .into_schema(),
     }
 }
 
 /// Describe the agent_spawn tool and its accepted inputs.
-fn spawn(profile: Option<serde_json::Value>) -> ControlToolDefinition {
+fn spawn(profile: Option<ProfileSchema>) -> ControlToolDefinition {
     ControlToolDefinition {
         name: SPAWN,
         description: "Start a child using a profile and an assignment. The profile owns provider, \
@@ -126,13 +139,14 @@ fn spawn(profile: Option<serde_json::Value>) -> ControlToolDefinition {
             vec![
                 (
                     "profile",
-                    profile.map(Schema::Generated).unwrap_or_else(string_schema),
+                    profile.map(Schema::Profile).unwrap_or_else(string_schema),
                 ),
                 ("access", choices(&["read", "write"], None)),
                 ("text", string_schema()),
             ],
             &["text"],
-        ),
+        )
+        .into_schema(),
     }
 }
 
@@ -151,6 +165,7 @@ fn tool_output() -> ControlToolDefinition {
                 ("limit", integer(Some(1), Some(32000), None)),
             ],
             &["call_ref"],
-        ),
+        )
+        .into_schema(),
     }
 }

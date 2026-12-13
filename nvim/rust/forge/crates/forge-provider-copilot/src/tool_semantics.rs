@@ -1,4 +1,5 @@
 use forge_provider_api::tool::ToolSemantics;
+use forge_provider_runtime::tool_display::ReadArguments;
 use serde_json::Value;
 
 /// Classify native parser input before choosing its canonical item start.
@@ -98,9 +99,12 @@ pub fn normalize_invocation(
             shell,
             directory,
         };
-    } else if let Some((title, semantics)) =
-        forge_provider_runtime::tool_display::read_tool(&name, arguments, directory, workspace)
-    {
+    } else if let Some((title, semantics)) = forge_provider_runtime::tool_display::read_tool(
+        &name,
+        ReadArguments::decode(arguments),
+        directory,
+        workspace,
+    ) {
         if let Some(title) = title {
             invocation.title = title;
         }

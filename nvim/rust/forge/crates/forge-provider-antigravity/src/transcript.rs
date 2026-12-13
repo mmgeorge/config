@@ -11,13 +11,22 @@ pub(super) struct TranscriptCursor {
     offset: u64,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+enum TranscriptContent {
+    Text(String),
+    #[default]
+    Null,
+    Other(IgnoredAny),
+}
+
 #[derive(Deserialize)]
 struct TranscriptEntry<'line> {
     #[serde(rename = "type")]
     kind: &'line str,
     status: &'line str,
     #[serde(default)]
-    content: serde_json::Value,
+    content: TranscriptContent,
     tool_calls: Option<Vec<IgnoredAny>>,
 }
 
@@ -85,7 +94,7 @@ impl TranscriptCursor {
                     TranscriptEntry {
                         kind: "USER_INPUT",
                         status: "DONE",
-                        content: serde_json::Value::String(_),
+                        content: TranscriptContent::Text(_),
                         ..
                     }
                 )
@@ -162,10 +171,10 @@ impl TranscriptReplies {
         }
         let has_tool_calls = entry.tool_calls.is_some_and(|calls| !calls.is_empty());
         match (entry.kind, entry.status, entry.content, has_tool_calls) {
-            ("USER_INPUT", "DONE", serde_json::Value::String(_), false) => {
+            ("USER_INPUT", "DONE", TranscriptContent::Text(_), false) => {
                 self.awaiting_reply = true;
             }
-            ("PLANNER_RESPONSE", "DONE", serde_json::Value::String(reply), false) => {
+            ("PLANNER_RESPONSE", "DONE", TranscriptContent::Text(reply), false) => {
                 if reply.is_empty() {
                     return;
                 }
@@ -180,7 +189,7 @@ impl TranscriptReplies {
             ("ERROR_MESSAGE", "DONE", _, _) => self.trailing_error = true,
             // Resume can write an internal system reminder between the input and the reply.
             ("SYSTEM_MESSAGE", "DONE", _, false)
-            | ("PLANNER_RESPONSE", "DONE", serde_json::Value::Null, false) => {}
+            | ("PLANNER_RESPONSE", "DONE", TranscriptContent::Null, false) => {}
             _ => *self = Self::default(),
         }
     }

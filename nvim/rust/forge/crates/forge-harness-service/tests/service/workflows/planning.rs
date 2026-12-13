@@ -102,8 +102,9 @@ async fn a_stale_acceptance_reports_the_conflict_and_withdraws_questions() -> Re
     struct AwaitingAnswer {
         question_set: String,
     }
-    let pending_set =
-        AwaitingAnswer::deserialize(error.data.as_ref().context("missing question identity")?)?;
+    let pending_set = error
+        .details::<AwaitingAnswer>()?
+        .context("missing question identity")?;
     assert_eq!(pending_set.question_set, questions.question_set.id);
     std::fs::create_dir_all(test.state.path().join("src"))?;
     std::fs::write(
@@ -216,13 +217,13 @@ async fn failed_draft_retries_and_review_survives_idle_stop_and_restart() -> Res
     options.session_id = Some(session);
     let snapshot = reopened.open_session(1, options).await?;
     assert_eq!(
-        forge_harness::protocol::session::SessionSnapshot::deserialize(
-            snapshot.result().context("failed to reopen")?,
-        )?
-        .session
-        .active_task
-        .context("missing planning task")?
-        .status(),
+        snapshot
+            .decode_result::<forge_harness::protocol::session::SessionSnapshot>()?
+            .context("failed to reopen")?
+            .session
+            .active_task
+            .context("missing planning task")?
+            .status(),
         TaskStatus::Waiting
     );
     reopened.sessions.shutdown(Duration::from_secs(5)).await

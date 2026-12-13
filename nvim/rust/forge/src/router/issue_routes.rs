@@ -57,7 +57,7 @@ enum IssueRequest {
 }
 
 pub(super) async fn route(host: &ForgeRuntime, request: Request) -> Result<Response> {
-    Ok(match serde_json::from_value(request.params)? {
+    Ok(match request.decode_params()? {
         IssueRequest::Open {
             document,
             database,

@@ -152,50 +152,33 @@ impl HarnessBroker {
         Ok(true)
     }
 
-    pub(super) async fn project_checks(
-        &mut self,
-        method: RuntimeMethod,
-        params: Value,
-    ) -> Result<(Value, Vec<SessionEvent>)> {
+    pub(super) fn check_catalog(&self) -> Result<crate::checks::tools::Catalog> {
         let task_id = self
             .task_controller
             .current()?
             .filter(|task| !task.status().terminal())
             .map(|task| task.id.as_str().to_owned());
-        let result = match method {
-            RuntimeMethod::SessionCheckList => self.check_runner.catalog(task_id.as_deref())?,
-            RuntimeMethod::SessionCheckStatus => {
-                #[derive(Deserialize)]
-                struct CheckStatus {
-                    run_id: String,
-                    #[serde(default, deserialize_with = "parameter_hint")]
-                    wait_for_completion: bool,
-                    #[serde(default, deserialize_with = "parameter_hint")]
-                    wait_ms: Option<u64>,
-                }
-                let CheckStatus {
-                    run_id,
-                    wait_for_completion,
-                    wait_ms,
-                } = serde_json::from_value(params)?;
-                let wait_ms = wait_ms.unwrap_or(if wait_for_completion { 60000 } else { 0 });
-                serde_json::to_value(
-                    self.check_runner
-                        .status(&run_id, wait_ms, wait_for_completion)
-                        .await?,
-                )?
-            }
-            _ => anyhow::bail!("unknown checks operation"),
-        };
-        Ok((result, Vec::new()))
+        self.check_runner.catalog(task_id.as_deref())
+    }
+    pub(super) async fn check_status(
+        &mut self,
+        request: CheckStatus,
+    ) -> Result<crate::checks::CheckRun> {
+        let wait_ms = request.wait_ms.unwrap_or(if request.wait_for_completion {
+            60000
+        } else {
+            0
+        });
+        self.check_runner
+            .status(&request.run_id, wait_ms, request.wait_for_completion)
+            .await
     }
 
     /// Delete one definition through the shared check configuration writer.
     pub(super) async fn delete_check(
         &mut self,
-        params: Value,
-    ) -> Result<(Value, Vec<SessionEvent>)> {
-        let request: crate::protocol::settings::DeleteCheck = serde_json::from_value(params)?;
+        request: crate::protocol::settings::DeleteCheck,
+    ) -> Result<crate::checks::tools::Catalog> {
         let result = self
             .check_runner
             .edit_definition(
@@ -205,6 +188,14 @@ impl HarnessBroker {
                 self.event_sink.as_ref(),
             )
             .await?;
-        Ok((result, Vec::new()))
+        Ok(result)
     }
+}
+#[derive(Deserialize)]
+pub(super) struct CheckStatus {
+    run_id: String,
+    #[serde(default, deserialize_with = "parameter_hint")]
+    wait_for_completion: bool,
+    #[serde(default, deserialize_with = "parameter_hint")]
+    wait_ms: Option<u64>,
 }

@@ -53,15 +53,12 @@ impl ObservedAgentKey {
     }
 }
 
-/// Reject an invalid native-child snapshot or failed exchange comparison.
+/// Reject an invalid native-child snapshot.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ObservedAgentError {
     /// The observation does not belong to its registered original agent and parent.
     #[error("observed native child ownership conflicts with its registered association")]
     Ownership,
-    /// Stored exchange content could not be serialized for comparison.
-    #[error("observed native child exchange could not be encoded")]
-    Encoding(#[source] serde_json::Error),
 }
 
 /// Retain the child identity and replay boundary independently of its history.
@@ -93,8 +90,21 @@ pub struct ObservedAgent {
     history: ObservedAgentHistory,
 }
 
+impl PartialEq for ObservedAgent {
+    /// Compare published fields independently of resident state.
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            head,
+            exchanges,
+            exchange_index: _,
+            history,
+        } = self;
+        *head == other.head && *exchanges == other.exchanges && *history == other.history
+    }
+}
+
 /// Keep ancillary observations distinct from the child header in decoded payloads.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub(crate) struct ObservedAgentHistory {
     #[serde(default)]
     thread_events: Vec<ObservedThreadEvent>,
@@ -215,10 +225,7 @@ impl ObservedAgent {
         if let Some(questions) = questions.take() {
             questions.apply(&mut replacement);
         }
-        if current
-            .projected_json_eq(&replacement)
-            .map_err(ObservedAgentError::Encoding)?
-        {
+        if *current == replacement {
             current.metrics.user_wait_resume = replacement.metrics.user_wait_resume;
             return Ok(Some(false));
         }
@@ -372,7 +379,7 @@ struct ObservedPublication {
 }
 
 /// Retain host-policy history without granting adapter publication or managed task authority.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub(crate) struct ObservedHostEvent {
     pub(crate) scope: EventScope,
     pub(crate) event: crate::provider::HostEvent,
@@ -384,6 +391,39 @@ pub(crate) struct ObservedHostEvent {
 pub(crate) struct ObservedThreadEvent {
     sequence: EventSequence,
     event: ThreadEvent,
+}
+
+impl PartialEq for ObservedThreadEvent {
+    /// The provider's live error explanation is absent from published history.
+    fn eq(&self, other: &Self) -> bool {
+        self.sequence == other.sequence
+            && match (&self.event, &other.event) {
+                (
+                    ThreadEvent::Error { error: left, .. },
+                    ThreadEvent::Error { error: right, .. },
+                ) => left == right,
+                (ThreadEvent::IdentityResolved(left), ThreadEvent::IdentityResolved(right)) => {
+                    left == right
+                }
+                (ThreadEvent::ContextUsage(left), ThreadEvent::ContextUsage(right)) => {
+                    left == right
+                }
+                (ThreadEvent::TerminalsUpdated(left), ThreadEvent::TerminalsUpdated(right)) => {
+                    left == right
+                }
+                (
+                    ThreadEvent::CompactionUpdated {
+                        turn_id,
+                        compaction,
+                    },
+                    ThreadEvent::CompactionUpdated {
+                        turn_id: other_turn,
+                        compaction: other_compaction,
+                    },
+                ) => turn_id == other_turn && compaction == other_compaction,
+                _ => false,
+            }
+    }
 }
 
 #[derive(Deserialize)]

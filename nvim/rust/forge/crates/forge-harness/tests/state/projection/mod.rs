@@ -15,9 +15,9 @@ use forge_harness::{
 };
 use std::collections::HashMap;
 
-/// Persist one instruction row per turn and show its full navigation path.
+/// Project one instruction row per turn and show its full navigation path.
 #[test]
-fn instruction_reads_render_paths_and_preserve_navigation_after_reload() -> anyhow::Result<()> {
+fn instruction_reads_render_paths_and_preserve_navigation() -> anyhow::Result<()> {
     let mut exchange = forge_exchange::test_support::running_exchange("instruction-timeline");
     let address = forge_exchange::turn::test_support::address(&exchange, "turn");
     exchange.start_turn(address.clone(), 0)?;
@@ -31,7 +31,6 @@ fn instruction_reads_render_paths_and_preserve_navigation_after_reload() -> anyh
     );
     assert!(exchange.observe_event(&event, 1)?);
     assert!(!exchange.observe_event(&event, 1)?);
-    let exchange: Exchange = serde_json::from_value(serde_json::to_value(&exchange)?)?;
     let mut display = forge_harness::buffer::identity::DisplayRegistry::default();
     let projected = project(
         ProjectionSource::Exchange(&exchange),

@@ -34,16 +34,13 @@ fn main() -> Result<()> {
         .context("diagnostic exchange is missing")?;
     let encoded = serde_json::to_string(&exchange)?;
     println!("payload_bytes={}", encoded.len());
-    measure("serialize_value", || {
-        Ok(black_box(serde_json::to_value(&exchange)?))
-    })?;
     measure("serialize_string", || {
         Ok(black_box(serde_json::to_string(&exchange)?))
     })?;
-    measure("parse_value", || {
-        Ok(black_box(serde_json::from_str::<serde_json::Value>(
-            &encoded,
-        )?))
+    measure("parse_exchange", || {
+        Ok(black_box(serde_json::from_str::<
+            forge_harness::exchange::Exchange,
+        >(&encoded)?))
     })?;
     measure("load_exchange", || {
         Ok(black_box(

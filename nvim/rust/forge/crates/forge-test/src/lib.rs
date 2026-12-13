@@ -116,7 +116,7 @@ pub async fn response_for(
 ) -> Result<Response> {
     loop {
         let frame = output.recv().await?.context("response stream closed")?;
-        if let Message::Response(response) = serde_json::from_slice(frame.bytes())?
+        if let Message::Response(response) = frame.decode()?
             && response.id == id
         {
             return Ok(response);

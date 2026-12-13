@@ -28,7 +28,11 @@ pub(super) fn save(
             "invalid provider default"
         );
     }
-    settings.save_provider(revision, provider, &serde_json::to_value(patch)?)?;
+    settings.save_provider(
+        revision,
+        provider,
+        &crate::settings::ProviderPreferences::from(patch),
+    )?;
     Ok(())
 }
 

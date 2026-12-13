@@ -3,7 +3,6 @@
 use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::{PlanId, TaskCommandFailure};
 use crate::{
@@ -363,9 +362,9 @@ impl ReviewFingerprint {
         plan.review
             .as_ref()
             .map(|review| {
-                let encoded =
-                    serde_json::to_vec(review).map_err(|_| TaskCommandFailure::StateUnavailable)?;
-                Ok(Self(Sha256::digest(encoded).into()))
+                forge_plan::digest_serialized_bytes(review)
+                    .map(Self)
+                    .map_err(|_| TaskCommandFailure::StateUnavailable)
             })
             .transpose()
     }

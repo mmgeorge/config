@@ -37,14 +37,8 @@ def repository_relative [entry: string] {
   if $parts.case == null { $relative } else { $"($relative)::($parts.case)" }
 }
 
-# Every plugin keeps its tests in `nvim/lua/<plugin>/tests/`, split by scope, and both halves mirror
-# the plugin's source tree. A unit test covers one source file: `forge/views/status/status_context.lua`
-# is tested by `forge/tests/unit/views/status/status_context.test.lua`. An integration test drives
-# several modules, the Forge host, or Git, and is a case in the file named after the source area it
-# exercises, such as `forge/tests/integration/views/status/status.test.lua`. Every test entry point
-# ends in `.test.lua`; `support/`, `fixtures/`, and `plans/` beside `unit/` and `integration/` hold
-# helpers, data, and notes that never run as tests. Tests that launch the Forge host assume that
-# `rust-build` has produced a current executable.
+# Forge uses integration cases. Other plugins can also keep mirrored unit files.
+# Helpers and recorded payloads stay outside both discovery trees.
 def is_unit_test_path [relative: string] {
   $relative =~ '^nvim/lua/[^/]+/tests/unit/.+\.test\.lua$'
 }
@@ -100,9 +94,8 @@ def all_fixture_list [] {
 }
 
 # The test directories a directory selects. A directory inside a `tests/` tree selects itself. A
-# source directory selects its mirrors under `tests/unit/` and `tests/integration/`, so
-# `nvim/lua/forge/lsp` selects `forge/tests/unit/lsp` and `forge/tests/integration/lsp`, and a
-# plugin root selects its whole `tests/` directory.
+# source directory selects matching integration and unit directories where present.
+# A plugin root selects its whole tests directory.
 def mirrored_test_directory_list [directory: string] {
   if $directory == "nvim/lua" { return ["nvim/lua"] }
   if (is_test_tree_path $"($directory)/") { return [$directory] }
@@ -151,31 +144,6 @@ def suite_fixture_list [suite: string] {
   }
 }
 
-# Resolve one command-line argument: a test file, a source file (its unit test), a directory, or a
-# test name, each optionally followed by `::case`. A test name selects every test file with that
-# name, so `client` runs both `unit/client.test.lua` and `integration/client/client.test.lua`.
-def resolve_argument [argument: string] {
-  let parts = split_fixture_entry $argument
-  let directory = test_directory $parts.path
-  if $directory != null {
-    if $parts.case != null { error make {msg: $"A directory takes no case: ($argument)"} }
-    return (directory_fixture_list (mirrored_test_directory_list $directory))
-  }
-  let paths = if ($parts.path | path exists) {
-    let relative = repository_relative $parts.path
-    let unit_test = unit_test_for_source $relative
-    [(if (is_fixture_path $relative) or $unit_test == null { $relative } else { $unit_test })]
-  } else {
-    let candidates = fixture_file_list | where {|file| (fixture_name $file) == $parts.path }
-    if ($candidates | is-empty) { error make {msg: $"No Lua test, directory, or test name matches ($parts.path)"} }
-    $candidates
-  }
-  if $parts.case == null { return $paths }
-  let matching = $paths | where {|path| $parts.case in (case_name_list $path) }
-  if ($matching | is-empty) { error make {msg: $"Unknown case: ($argument)"} }
-  $matching | each {|path| $"($path)::($parts.case)" }
-}
-
 # The integration area that covers a source file: the nearest mirrored integration directory of
 # the file's own directory or an ancestor, where a top-level module's area is the directory named
 # after it. Null when the plugin has no such directory.
@@ -190,6 +158,39 @@ def integration_area_for_source [relative: string] {
   }
   $candidates | where {|directory| ($directory | path type) == "dir" } | get 0?
 }
+
+# Resolve an optional ::case against the selected test files. For a source without
+# a mirrored unit file, use its nearest integration area.
+def resolve_argument [argument: string] {
+  let parts = split_fixture_entry $argument
+  let directory = test_directory $parts.path
+  if $directory != null {
+    if $parts.case != null { error make {msg: $"A directory takes no case: ($argument)"} }
+    return (directory_fixture_list (mirrored_test_directory_list $directory))
+  }
+  let paths = if ($parts.path | path exists) {
+    let relative = repository_relative $parts.path
+    let unit_test = unit_test_for_source $relative
+    if (is_fixture_path $relative) or $unit_test == null {
+      [$relative]
+    } else if ($unit_test | path exists) {
+      [$unit_test]
+    } else {
+      let area = integration_area_for_source $relative
+      if $area == null { error make {msg: $"No Lua test area covers ($relative)"} }
+      fixture_file_list | where {|file| $file | str starts-with $"($area)/" }
+    }
+  } else {
+    let candidates = fixture_file_list | where {|file| (fixture_name $file) == $parts.path }
+    if ($candidates | is-empty) { error make {msg: $"No Lua test, directory, or test name matches ($parts.path)"} }
+    $candidates
+  }
+  if $parts.case == null { return $paths }
+  let matching = $paths | where {|path| $parts.case in (case_name_list $path) }
+  if ($matching | is-empty) { error make {msg: $"Unknown case: ($argument)"} }
+  $matching | each {|path| $"($path)::($parts.case)" }
+}
+
 
 # Map changed repository paths to the fixtures that cover them. A changed test file runs itself. A
 # changed Lua source file runs its mirrored unit test and its integration area, or its plugin's
@@ -458,11 +459,11 @@ def default_jobs [] {
 # Run Forge Lua tests in parallel, each case under a five-second deadline.
 #
 # Positional arguments select tests; with none, `--suite` selects them. Each argument is one of:
-#   a test file        nvim/lua/forge/tests/unit/client.test.lua
-#   a test name        client: every file named client.test.lua, unit and integration
-#   one case           client::admission_queue, or a test file path followed by ::case
-#   a source file      nvim/lua/forge/client.lua: its mirrored unit test
-#   a directory        nvim/lua/forge/lsp: the unit and integration mirrors of a source directory,
+#   a test file        nvim/lua/forge/tests/integration/client/client.test.lua
+#   a test name        client selects every file named client.test.lua
+#   one case           client::publication_replay, or a test file path followed by ::case
+#   a source file      nvim/lua/forge/client.lua selects its integration area
+#   a directory        nvim/lua/forge/lsp selects the matching test directories
 #                      or any directory under a plugin's tests/
 # `--filter` then keeps only the cases whose `path::case` entry matches a regular expression, so
 # `--filter rename` runs every case whose file or case name mentions renaming, and
@@ -471,7 +472,7 @@ def default_jobs [] {
 #
 # Examples:
 #   nu .forge/checks/lua-tests.nu                                     every test
-#   nu .forge/checks/lua-tests.nu client::admission_queue             one case
+#   nu .forge/checks/lua-tests.nu client::publication_replay             one case
 #   nu .forge/checks/lua-tests.nu --suite status                      a source area's unit and integration tests
 #   nu .forge/checks/lua-tests.nu --filter 'harper|wordlist'          every matching case in the repository
 #   nu .forge/checks/lua-tests.nu --affected nvim/lua/forge/client.lua  tests covering changed paths

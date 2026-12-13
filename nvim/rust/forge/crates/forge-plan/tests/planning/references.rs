@@ -30,7 +30,7 @@ fn reviewer_renames_keep_walkthrough_type_and_method_anchors() -> anyhow::Result
     let artifact = forge_plan::PlanArtifact::Walkthrough;
     design.artifact_text.insert(
         artifact.path().into(),
-        serde_json::to_string(&design.document.walkthrough)?,
+        forge_plan::design_artifact_text(artifact, &plan.title, &design)?,
     );
     plan.design = Some(design);
     let workspace = std::path::Path::new("");
@@ -48,8 +48,7 @@ fn reviewer_renames_keep_walkthrough_type_and_method_anchors() -> anyhow::Result
         plan = index.renamed(&plan, identity, new_name)?;
         let design = plan.design.as_ref().unwrap();
         assert!(!design.artifact_text.contains_key(artifact.path()));
-        let text = forge_plan::design_artifact_text(artifact, &plan.title, design)?;
-        let steps: Vec<forge_plan::DesignWalkthroughComment> = serde_json::from_str(&text)?;
+        let steps = &design.document.walkthrough;
         assert!(
             steps
                 .iter()

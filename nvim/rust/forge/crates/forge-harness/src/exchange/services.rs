@@ -70,12 +70,13 @@ impl OwnerServices {
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                 .refresh_settled_task_notice_exchanges(&store, &exchange_ids)?;
             if !patch.is_empty() {
-                self.publications
-                    .publish_batch(vec![forge_protocol::message::SessionEvent {
-                        session_id: session_id.to_owned(),
-                        event: "document_changed".into(),
-                        payload: patch.notification(),
-                    }])?;
+                self.publications.publish_batch(vec![
+                    forge_protocol::message::SessionEvent::new(
+                        session_id.to_owned(),
+                        forge_protocol::contract::SessionEventName::DocumentChanged,
+                        patch.notification(),
+                    )?,
+                ])?;
             }
             Ok(())
         })();

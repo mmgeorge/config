@@ -74,7 +74,7 @@ pub fn retain_plan_answer(
     connection: &Connection,
     session_id: &str,
     operation: &str,
-    encoded: String,
+    request: &impl serde::Serialize,
     result: &impl serde::Serialize,
 ) -> Result<()> {
     require_transaction(connection)?;
@@ -84,7 +84,7 @@ pub fn retain_plan_answer(
         params![
             session_id,
             format!("plan-question-answer:{operation}"),
-            encoded,
+            serde_json::to_string(request)?,
             serde_json::to_string(result)?
         ],
     )?;

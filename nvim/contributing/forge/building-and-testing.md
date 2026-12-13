@@ -78,9 +78,10 @@ To hold or cancel an explicit command check, use `Test::new().checks(["first"]).
 Use `test.checks.started("first").await?` to select the admitted command by name and send its exit code through `exit`. Leave admission, cancellation, collection
 and delivery to the real supervisor. Never run a configured command in a test.
 
-Lua tests that launch Forge require a current executable. Run `lua-host-test`
-after the final build. Forge does not start the build implicitly. `lua-test`
-runs without a host build and can be used during implementation.
+Run `lua-test` during editor development. The suite runs without a host build.
+For a smoke run, finish `rust-build` and run `lua-host-test`. This check
+exercises one Neovim-to-host interaction per selectable provider using
+scripted offline peers. See [Editor tests](editor-tests.md#run-a-provider-smoke-test).
 
 For a known Rust case, give `rust-test` its exact case ID. The package name
 identifies a library test, as in `forge-harness broker::test::provider_retry_remains_resident_and_publishes_only_its_status`.

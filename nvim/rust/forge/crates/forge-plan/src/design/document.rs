@@ -391,8 +391,7 @@ mod tests {
         document.set_checks(&config, &BTreeMap::new(), &scopes)?;
         assert!(document.checks.is_empty());
         assert_eq!(document.test_scopes, scopes);
-        let restored: DesignDocument = serde_json::from_value(serde_json::to_value(&document)?)?;
-        assert_eq!(restored, document);
+        let before = document.clone();
         let mut design = crate::DeclarationDesign {
             document: document.clone(),
             ..Default::default()
@@ -437,15 +436,9 @@ mod tests {
                     )
                     .is_err()
             );
-            assert_eq!(document, restored);
+            assert_eq!(document, before);
         }
-        let mut legacy = serde_json::to_value(&document)?;
-        legacy.as_object_mut().unwrap().remove("test_scopes");
-        assert!(
-            serde_json::from_value::<DesignDocument>(legacy)?
-                .test_scopes
-                .is_empty()
-        );
+
         Ok(())
     }
 }

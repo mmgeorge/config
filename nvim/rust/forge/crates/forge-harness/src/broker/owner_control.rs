@@ -330,7 +330,7 @@ impl HarnessBroker {
                 },
             );
             events.push(self.event(
-                "session_changed",
+                forge_protocol::contract::SessionEventName::SessionChanged,
                 SessionChanged {
                     snapshot: &self.observer.publish_resident(self)?,
                 },
@@ -360,7 +360,7 @@ impl HarnessBroker {
                 }
                 self.save_session_completion_metadata()?;
                 events.push(self.event(
-                    "exchange_complete",
+                    forge_protocol::contract::SessionEventName::ExchangeComplete,
                     ExchangeStatus {
                         id: &exchange.id,
                         state: exchange.state(),
@@ -445,9 +445,15 @@ impl HarnessBroker {
             Some(patch) => patch,
             None => self.reconcile_committed_live_interaction(parked)?,
         };
-        events.push(self.event("input_changed", update)?);
+        events.push(self.event(
+            forge_protocol::contract::SessionEventName::InputChanged,
+            update,
+        )?);
         if !patch.is_empty() {
-            events.push(self.event("document_changed", patch.notification())?);
+            events.push(self.event(
+                forge_protocol::contract::SessionEventName::DocumentChanged,
+                patch.notification(),
+            )?);
         }
         Ok(events)
     }
@@ -526,7 +532,7 @@ impl HarnessBroker {
                 })?;
                 self.interrupt_chat_questions(&exchange.id)?;
                 events.push(self.event(
-                    "exchange_complete",
+                    forge_protocol::contract::SessionEventName::ExchangeComplete,
                     ExchangeStatus {
                         id: &exchange.id,
                         state: exchange.state(),
@@ -539,7 +545,10 @@ impl HarnessBroker {
                 }
                 let patch = self.present_admitted_interaction(exchange)?;
                 if !patch.is_empty() {
-                    events.push(self.event("document_changed", patch.notification())?);
+                    events.push(self.event(
+                        forge_protocol::contract::SessionEventName::DocumentChanged,
+                        patch.notification(),
+                    )?);
                 }
                 CancellationOutcome::Cancelled {
                     exchange: exchange_id.clone().into(),
@@ -567,7 +576,10 @@ impl HarnessBroker {
     ) -> Result<()> {
         let patch = self.present_live_retraction(exchange)?;
         if !patch.is_empty() {
-            events.push(self.event("document_changed", patch.notification())?);
+            events.push(self.event(
+                forge_protocol::contract::SessionEventName::DocumentChanged,
+                patch.notification(),
+            )?);
         }
         Ok(())
     }
@@ -716,7 +728,7 @@ impl HarnessBroker {
             );
         }
         events.push(self.event(
-            "session_changed",
+            forge_protocol::contract::SessionEventName::SessionChanged,
             SessionChanged {
                 snapshot: &self.observer.publish_resident(self)?,
             },
@@ -782,7 +794,10 @@ impl HarnessBroker {
         Ok(if patch.is_empty() {
             Vec::new()
         } else {
-            vec![self.event("document_changed", patch.notification())?]
+            vec![self.event(
+                forge_protocol::contract::SessionEventName::DocumentChanged,
+                patch.notification(),
+            )?]
         })
     }
 
@@ -896,9 +911,9 @@ impl HarnessBroker {
         }
         events.push(self.event(
             if finished {
-                "exchange_complete"
+                forge_protocol::contract::SessionEventName::ExchangeComplete
             } else {
-                "exchange_updated"
+                forge_protocol::contract::SessionEventName::ExchangeUpdated
             },
             ExchangeStatus {
                 id: &exchange.id,
@@ -944,7 +959,10 @@ impl HarnessBroker {
         if patch.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(vec![self.event("document_changed", patch.notification())?])
+        Ok(vec![self.event(
+            forge_protocol::contract::SessionEventName::DocumentChanged,
+            patch.notification(),
+        )?])
     }
 
     /// Capture the unfinished exchange before collecting work for a task mutation.

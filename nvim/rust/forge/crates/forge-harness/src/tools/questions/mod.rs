@@ -5,7 +5,6 @@ mod revise;
 mod state;
 mod withdraw;
 
-pub use ask::question_ask_waits;
 pub(in crate::tools) use ask::{Answers, prepare_wait};
 pub(in crate::tools) use catalog::{execute, record};
 pub(crate) use forge_tools::questions::is_tool;

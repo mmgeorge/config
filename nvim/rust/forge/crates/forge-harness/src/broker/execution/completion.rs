@@ -58,7 +58,7 @@ impl HarnessBroker {
                 self.store
                     .settle_interaction_question(&candidate, None, now)?;
                 events.push(self.event(
-                    "question_answered",
+                    forge_protocol::contract::SessionEventName::QuestionAnswered,
                     QuestionAnswered {
                         exchange_id: &candidate.id,
                         question: &elicitation.question_set,
@@ -164,7 +164,7 @@ impl HarnessBroker {
                                 created_at_ms: now,
                             };
                             let event = self.event(
-                                "plan_question_answered",
+                                forge_protocol::contract::SessionEventName::PlanQuestionAnswered,
                                 PlanLifecycle {
                                     plan: Some(&plan),
                                     lifecycle: Some(&lifecycle),
@@ -262,13 +262,13 @@ impl HarnessBroker {
         let patch = self.reconcile_after_dispatch()?;
         let id = admission.request.id;
         let (response, events) = match result {
-            Ok((value, events)) => (Response::success(id, value)?, events),
+            Ok((value, events)) => (PreparedResponse::Success(id, value), events),
             Err(error) => (
-                Response::failure(
+                PreparedResponse::Failure(Response::failure(
                     id,
                     crate::broker::request_failure_code(&error),
                     crate::storage::error_message(&error),
-                ),
+                )),
                 Vec::new(),
             ),
         };
@@ -276,7 +276,7 @@ impl HarnessBroker {
             submission_update,
             AppliedProviderEvent::Timeline(patch),
         ]))?;
-        admission.command_response = Some(DispatchResult {
+        admission.command_response = Some(ForegroundResult {
             response,
             event: Vec::new(),
         });

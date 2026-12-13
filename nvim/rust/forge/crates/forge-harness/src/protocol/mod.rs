@@ -15,9 +15,20 @@ pub mod thread;
 pub use crate::task::command::{CommandCompletionState, SessionCommand, TaskReceipt};
 pub use method::RuntimeMethod;
 
-pub(crate) fn validate_root_control(value: Option<&serde_json::Value>) -> anyhow::Result<()> {
+/// The presence of any non-null target disqualifies a root-only control.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct RootTarget {}
+
+impl<'de> serde::Deserialize<'de> for RootTarget {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        <serde::de::IgnoredAny as serde::Deserialize>::deserialize(deserializer)?;
+        Ok(Self {})
+    }
+}
+
+pub(crate) fn validate_root_control(value: Option<&RootTarget>) -> anyhow::Result<()> {
     anyhow::ensure!(
-        value.is_none_or(serde_json::Value::is_null),
+        value.is_none(),
         "Root turn controls cannot address provider child threads. Use agent.message or agent.interrupt with a Harness child identity"
     );
     Ok(())

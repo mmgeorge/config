@@ -62,8 +62,9 @@ async fn failed_deletion_evicts_the_stopping_controller() -> Result<()> {
         .dispatch(Some(source.clone()), delete(3)?, &sink)
         .await?;
     let reply = response_for(&mut output, 3).await?;
-    let result: DeletedSession =
-        serde::Deserialize::deserialize(reply.result().expect("expected successful deletion"))?;
+    let result: DeletedSession = reply
+        .decode_result()?
+        .expect("expected successful deletion");
     assert_eq!(result.deleted, target);
     service.shutdown(Duration::from_secs(5)).await?;
     Ok(())

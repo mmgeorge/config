@@ -74,14 +74,13 @@ async fn open_root_binding_through_prompt(
     let prior_exchange_count = store.list_exchange_metadata(session)?.len();
     prompt::apply(
         controller,
-        Request {
-            id: 1,
-            method: "session.active.prompt.submit".into(),
-            params: serde_json::to_value(crate::protocol::input::SubmitPrompt::identified(
+        forge_protocol::RpcRequest::into_request(
+            crate::protocol::input::SubmitPrompt::identified(
                 operation_id,
                 "Open the native binding",
-            )?)?,
-        },
+            )?,
+            1,
+        )?,
         message_sink,
     )
     .await?;
@@ -215,13 +214,13 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
     // Publication delivery can still flush the first prompt's retained frames, which do not
     // need the broker; only the fixture's own observations must wait for its release.
     while let Ok(frame) = output.try_recv() {
-        let event: Value = serde_json::from_slice(frame.bytes())?;
-        let fixture_diagnostic = event["payload"]["text"]
-            .as_str()
-            .is_some_and(|text| text.starts_with("observation-"));
+        let message: forge_protocol::message::Message = frame.decode()?;
+        let fixture_diagnostic = matches!(&message, forge_protocol::message::Message::Event(event)
+            if super::tests::output::diagnostic(event).is_some_and(|error| error.text.starts_with("observation-")));
         assert!(
-            !fixture_diagnostic && !event.to_string().contains("\"durable-observation\""),
-            "observations published before broker release: {event}"
+            !fixture_diagnostic
+                && !std::str::from_utf8(frame.bytes())?.contains("\"durable-observation\""),
+            "observations published before broker release: {message:?}"
         );
     }
     drop(broker_guard);
@@ -233,24 +232,22 @@ async fn session_observation_intake_does_not_block_on_foreground_broker() -> Res
                 .recv()
                 .await?
                 .context("session observation output closed")?;
-            let event: Value = serde_json::from_slice(frame.bytes())?;
-            if event["event"] != "provider_event" {
+            let forge_protocol::message::Message::Event(event) = frame.decode()? else {
+                continue;
+            };
+            if event.event != "provider_event" {
                 continue;
             }
-            assert_eq!(event["session_id"], session_id);
-            // Provider initialization can publish runtime metadata before the
-            // fixture diagnostics; only diagnostic updates carry data.
-            if event["payload"]["kind"] != "error" {
+            assert_eq!(event.session_id, session_id);
+            let Some(error) = super::tests::output::diagnostic(&event) else {
                 continue;
-            }
+            };
             assert_eq!(
-                event["payload"]["data"]["kind"], "unknown",
-                "unexpected provider error: {event}"
+                error.data.as_ref().map(|data| data.kind.as_str()),
+                Some("unknown"),
+                "unexpected provider error: {error:?}"
             );
-            assert_eq!(
-                event["payload"]["text"],
-                format!("observation-{expected_sequence}")
-            );
+            assert_eq!(error.text, format!("observation-{expected_sequence}"));
             expected_sequence += 1;
         }
         Ok::<_, anyhow::Error>(())
@@ -514,7 +511,7 @@ struct BackgroundTerminalFixture {
     calls: tokio::sync::mpsc::UnboundedReceiver<crate::provider::InvocationScope>,
     sink: forge_protocol::outbound::MessageSender,
     reader: tokio::task::JoinHandle<Result<()>>,
-    errors: Arc<std::sync::Mutex<Vec<Value>>>,
+    errors: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl BackgroundTerminalFixture {
@@ -591,12 +588,21 @@ impl BackgroundTerminalFixture {
         let reported_errors = errors.clone();
         let reader = tokio::spawn(async move {
             while let Some(frame) = output.recv().await? {
-                let message: Value = serde_json::from_slice(frame.bytes())?;
-                if message["error"].is_object() || message["payload"]["kind"] == "error" {
+                use forge_protocol::message::Message;
+                let error = match frame.decode()? {
+                    Message::Response(response) => {
+                        response.error().map(|error| format!("{error:?}"))
+                    }
+                    Message::Event(event) => {
+                        super::tests::output::diagnostic(&event).map(|error| format!("{error:?}"))
+                    }
+                    Message::RequestEvent(_) | Message::DocumentEvent(_) => None,
+                };
+                if let Some(error) = error {
                     reported_errors
                         .lock()
                         .expect("fixture error list")
-                        .push(message);
+                        .push(error);
                 }
             }
             Ok(())

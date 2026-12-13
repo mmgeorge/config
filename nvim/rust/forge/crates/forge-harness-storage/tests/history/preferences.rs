@@ -95,10 +95,7 @@ fn model_jumplist_preserves_order_and_rejects_stale_edits() -> Result<()> {
         ],
     };
     let saved = list.replace(change.replacement()?)?;
-    forge_test_support::protocol::assert_matches_recording(
-        "model-jumplist.json",
-        &serde_json::to_value(&saved)?,
-    );
+    forge_test_support::protocol::assert_matches_recording("model-jumplist.json", &saved);
     assert!(list.replace(change.replacement()?).is_err());
     assert_eq!(list.load()?, saved);
     assert!(ModelJumplist::new(root.path(), "other")?.load()?.is_empty());

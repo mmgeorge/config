@@ -111,7 +111,7 @@ impl BrokerProcess {
     }
 
     fn request(&mut self, request: impl serde::Serialize) {
-        serde_json::to_writer(&mut self.stdin, &request).unwrap();
+        forge_protocol::codec::to_writer(&mut self.stdin, &request).unwrap();
         self.stdin.write_all(b"\n").unwrap();
         self.stdin.flush().unwrap();
     }
@@ -136,11 +136,11 @@ impl BrokerProcess {
             .recv()
             .expect("broker did not produce a JSONL message within 30 seconds")
             .unwrap();
-        let message = serde_json::from_str(&line).unwrap();
+        let message = forge_protocol::codec::from_str(&line).unwrap();
         self.consumed_bytes += line.len() + 1;
         self.consumed_frames += 1;
         let credit = credit(self.consumed_bytes, self.consumed_frames);
-        let encoded = serde_json::to_string(&credit).unwrap() + "\n";
+        let encoded = forge_protocol::codec::to_string(&credit).unwrap() + "\n";
         let _ = self.stdin.write_all(encoded.as_bytes());
         let _ = self.stdin.flush();
         message
@@ -310,7 +310,7 @@ fn verify_background_failure_logs(
     let contents = std::fs::read_to_string(path).unwrap();
     let records = contents
         .lines()
-        .map(|line| serde_json::from_str::<BackgroundTrace>(line).unwrap())
+        .map(|line| forge_protocol::codec::from_str::<BackgroundTrace>(line).unwrap())
         .collect::<Vec<_>>();
     for request_id in [41, 43] {
         let (session_id, failure) = records
@@ -399,7 +399,7 @@ fn shutdown_cancels_all_sessions_before_its_terminal_response() {
     let contents = std::fs::read_to_string(path).unwrap();
     let records = contents
         .lines()
-        .map(|line| serde_json::from_str::<HostTrace>(line).unwrap())
+        .map(|line| forge_protocol::codec::from_str::<HostTrace>(line).unwrap())
         .collect::<Vec<_>>();
     assert!(records.iter().any(|record| record.event == "ipc.started"
         && record.payload.method.as_deref() == Some("session.active.prompt.submit")));
@@ -455,12 +455,12 @@ fn leased_session_reads_committed_history_and_resumes_after_release() {
         }
         let error = response.error().unwrap();
         assert_eq!(error.code, "session_lease_conflict");
-        let conflict: Conflict = serde_json::from_value(error.data.clone().unwrap()).unwrap();
+        let conflict: Conflict = error.details().unwrap().unwrap();
         assert_eq!(conflict.session_id, owner_session_id);
     };
     assert_conflict(blocked.read_response(3));
     blocked.request(start(4, "blocked", true, None));
-    assert!(blocked.read_response(4).result().is_some());
+    assert!(blocked.read_response(4).is_success());
     let resume = |id| {
         routed(
             id,

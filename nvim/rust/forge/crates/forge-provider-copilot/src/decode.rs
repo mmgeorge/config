@@ -2,7 +2,6 @@ use forge_provider_api::change::{ProviderChangeKind, ProviderChangeSet, Provider
 use forge_provider_api::{Todo, TodoStatus};
 use forge_provider_runtime::error::now_ms;
 use github_copilot_sdk::SessionEvent;
-use serde_json::Value;
 
 pub fn decode_compaction(
     event: &SessionEvent,
@@ -105,49 +104,48 @@ pub fn decode_compaction(
     }
 }
 
-pub fn provider_change_set(data: &Value) -> ProviderChangeSet {
-    use super::wire::Row;
+use super::wire::Row;
 
-    type ChangeList = Vec<Row<Change>>;
+type ChangeList = Vec<Row<Change>>;
 
-    // A present but malformed list still overrides the nested result.
-    fn present_changes<'de, D: serde::Deserializer<'de>>(
-        input: D,
-    ) -> Result<Option<ChangeList>, D::Error> {
-        Ok(Some(super::wire::optional(input)?.unwrap_or_default()))
-    }
+// A present but malformed list still overrides the nested result.
+fn present_changes<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<ChangeList>, D::Error> {
+    Ok(Some(super::wire::optional(input)?.unwrap_or_default()))
+}
 
-    #[derive(Default, serde::Deserialize)]
-    #[serde(default)]
-    struct Changes {
-        #[serde(deserialize_with = "present_changes")]
-        changes: Option<ChangeList>,
-        #[serde(deserialize_with = "super::wire::optional")]
-        result: Option<ResultChanges>,
-    }
-    #[derive(serde::Deserialize)]
-    struct ResultChanges {
-        changes: ChangeList,
-    }
-    #[derive(Default, serde::Deserialize)]
-    #[serde(default, rename_all = "camelCase")]
-    struct Change {
-        #[serde(deserialize_with = "super::wire::optional")]
-        path: Option<String>,
-        #[serde(deserialize_with = "super::wire::optional")]
-        file_path: Option<String>,
-        #[serde(deserialize_with = "super::wire::optional")]
-        kind: Option<String>,
-        #[serde(deserialize_with = "super::wire::optional")]
-        move_path: Option<String>,
-        #[serde(deserialize_with = "super::wire::optional")]
-        new_path: Option<String>,
-        #[serde(deserialize_with = "super::wire::optional")]
-        diff: Option<String>,
-        #[serde(deserialize_with = "super::wire::optional")]
-        patch: Option<String>,
-    }
-    let envelope: Changes = super::wire::fields(data);
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct Changes {
+    #[serde(deserialize_with = "present_changes")]
+    changes: Option<ChangeList>,
+    #[serde(deserialize_with = "super::wire::optional")]
+    result: Option<ResultChanges>,
+}
+#[derive(serde::Deserialize)]
+struct ResultChanges {
+    changes: ChangeList,
+}
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Change {
+    #[serde(deserialize_with = "super::wire::optional")]
+    path: Option<String>,
+    #[serde(deserialize_with = "super::wire::optional")]
+    file_path: Option<String>,
+    #[serde(deserialize_with = "super::wire::optional")]
+    kind: Option<String>,
+    #[serde(deserialize_with = "super::wire::optional")]
+    move_path: Option<String>,
+    #[serde(deserialize_with = "super::wire::optional")]
+    new_path: Option<String>,
+    #[serde(deserialize_with = "super::wire::optional")]
+    diff: Option<String>,
+    #[serde(deserialize_with = "super::wire::optional")]
+    patch: Option<String>,
+}
+pub(super) fn provider_change_set(envelope: Changes) -> ProviderChangeSet {
     let rows = envelope
         .changes
         .or_else(|| envelope.result.map(|result| result.changes));
@@ -228,21 +226,20 @@ mod tests {
     #[test]
     fn todos_require_complete_ordered_rows() {
         use forge_provider_api::{Todo, TodoStatus};
-        let decode = |rows| super::todos(serde_json::from_value(rows).unwrap());
-        #[derive(serde::Serialize)]
-        struct Row {
-            id: &'static str,
-            title: &'static str,
-            status: &'static str,
-        }
-        let row = |id, title, status| Row { id, title, status };
-        let rows = crate::test_peer::encode([
-            row("a", "Repeat", "completed"),
-            row("b", "Repeat", "in_progress"),
-            row("c", "Next", "pending"),
-        ]);
+        use github_copilot_sdk::rpc::PlanSqlTodosRow;
+        let row = |id: &str, title: &str, status: &str| PlanSqlTodosRow {
+            id: Some(id.to_owned()),
+            title: Some(title.to_owned()),
+            status: Some(status.to_owned()),
+            ..Default::default()
+        };
+        let first = row("a", "Repeat", "completed");
         assert_eq!(
-            decode(rows.clone()),
+            super::todos(vec![
+                first.clone(),
+                row("b", "Repeat", "in_progress"),
+                row("c", "Next", "pending"),
+            ]),
             Some(vec![
                 Todo {
                     text: "Repeat".into(),
@@ -258,21 +255,9 @@ mod tests {
                 },
             ])
         );
-        assert_eq!(
-            decode(serde_json::Value::Array(Vec::new())),
-            Some(Vec::new())
-        );
-        assert_eq!(
-            decode(crate::test_peer::encode([
-                &rows[0],
-                &serde_json::Value::Object(Default::default())
-            ])),
-            None
-        );
-        assert_eq!(
-            decode(crate::test_peer::encode([row("", "Next", "invalid")])),
-            None
-        );
+        assert_eq!(super::todos(Vec::new()), Some(Vec::new()));
+        assert_eq!(super::todos(vec![first, PlanSqlTodosRow::default()]), None);
+        assert_eq!(super::todos(vec![row("", "Next", "invalid")]), None);
     }
 
     /// Distinguish Harness and Copilot denials from ordinary command failures.
@@ -307,7 +292,7 @@ mod tests {
         ] {
             let completion = crate::fixture::failed("call", code, Some(message), None);
             assert_eq!(
-                super::denial_reason(&crate::wire::fields(&completion)),
+                super::denial_reason(&crate::wire::fields(&crate::test_peer::encode(completion))),
                 reason,
                 "{message}"
             );

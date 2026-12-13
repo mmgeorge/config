@@ -3,9 +3,9 @@ use crate::plan::resolution_deadline::{LIMIT, ResolutionDeadline};
 use crate::plan::submission_trace::{SubmissionLog, measure, observe};
 use crate::plan::{PlanState, render_plan, validate_workspace_references};
 use crate::tools::error::ToolContext;
+use crate::tools::runtime::ControlEffect;
+use forge_tools::plan::Replay;
 pub(super) use forge_tools::plan::SUBMIT as NAME;
-use forge_tools::plan::{Replay, Submit};
-use std::sync::Arc;
 
 /// Execute plan_submit within the current turn authority.
 pub(super) async fn execute(
@@ -19,14 +19,13 @@ pub(super) async fn execute(
         runtime.context.submission_log.clone(),
         call.as_ref().map(|id| id.as_str()),
         deadline,
-        Box::pin(submit(runtime, invocation, output, deadline)),
+        Box::pin(submit(runtime, output, deadline)),
     )
     .await
 }
 
 async fn submit(
     runtime: &mut crate::tools::runtime::ControlToolRuntime,
-    mut invocation: crate::tools::ControlToolInvocation,
     output: crate::provider::ProviderCompletion,
     deadline: ResolutionDeadline,
 ) -> crate::tools::ToolResult<crate::tools::ControlToolResult> {
@@ -104,19 +103,19 @@ async fn submit(
                     },
                 )
                 .await?;
-            let message = if response["approved_for_close"] == true {
+            let (revision, approved) = response
+                .submission()
+                .context("missing plan submission reply")?;
+            let message = if approved {
                 format!(
                     "Submitted revision {}. Automatic acceptance recorded the decision. End this turn.",
-                    response["submitted_revision"]
+                    revision
                 )
             } else {
-                format!(
-                    "Submitted revision {} for review. End this turn.",
-                    response["submitted_revision"]
-                )
+                format!("Submitted revision {} for review. End this turn.", revision)
             };
             return Ok(crate::tools::ControlToolResult {
-                invocation: None,
+                effect: None,
                 message,
             });
         }
@@ -152,12 +151,11 @@ async fn submit(
         let snapshot = measure("tool.seal_snapshot", None, || {
             authoring.snapshot_save(&document)
         })?;
-        invocation.arguments =
-            replay_arguments(submission, original.version, Some(snapshot), deadline)?;
+        let effect = submission_effect(submission, original.version, Some(snapshot), deadline)?;
         runtime.plan_document = Some(document);
         runtime.context.plan_state = Some(PlanState::AwaitingReview);
         return Ok(crate::tools::ControlToolResult {
-            invocation: Some(invocation),
+            effect: Some(effect),
             message: format!(
                 "Submitted revision {} for review. End this turn.{}",
                 runtime
@@ -191,7 +189,7 @@ async fn submit(
         submission.plan_id == document.plan_id,
         "submitted plan id does not match the active plan"
     );
-    // Harness owns the submitted version: the recorded invocation names the version this turn
+    // Harness owns the submitted version: the submission names the version this turn
     // validated, and the broker's compare-and-swap rejects a document that changed after it.
     if let Some(design) = &document.design {
         let workspace = runtime
@@ -216,7 +214,7 @@ async fn submit(
         let mut submitted = document.clone();
         submitted.design = Some(design.into_design());
         submitted.validate_for_submission()?;
-        invocation.arguments = replay_arguments(submission, document.version, None, deadline)?;
+        let effect = submission_effect(submission, document.version, None, deadline)?;
         runtime.plan_document = Some(submitted);
         runtime.context.plan_state = Some(PlanState::AwaitingReview);
         let mut message = runtime.plan_version_message("Declaration design submitted for review");
@@ -227,7 +225,7 @@ async fn submit(
             ));
         }
         return Ok(crate::tools::ControlToolResult {
-            invocation: Some(invocation),
+            effect: Some(effect),
             message,
         });
     }
@@ -239,30 +237,25 @@ async fn submit(
         .context("plan submission has no workspace root")?;
     validate_workspace_references(document, workspace_root)?;
     render_plan(document)?;
-    invocation.arguments = replay_arguments(submission, document.version, None, deadline)?;
+    let effect = submission_effect(submission, document.version, None, deadline)?;
     runtime.plan_document = Some(document.clone());
     runtime.context.plan_state = Some(PlanState::AwaitingReview);
     Ok(crate::tools::ControlToolResult {
-        invocation: Some(invocation),
+        effect: Some(effect),
         message: runtime.plan_version_message("Plan passed canonical submission validation"),
     })
 }
 
-fn replay_arguments(
-    submission: crate::provider::PlanSubmitRequest,
+fn submission_effect(
+    mut submission: crate::provider::PlanSubmitRequest,
     version: u64,
     authoring_snapshot: Option<String>,
     deadline: ResolutionDeadline,
-) -> crate::tools::ToolResult<Arc<serde_json::Value>> {
-    Ok(Arc::new(serde_json::to_value(Replay {
-        submission: Submit {
-            plan_id: submission.plan_id,
-            reason: submission.reason,
-        },
-        authoring_snapshot,
-        expected_version: Some(version),
-        resolution_remaining: Some(deadline.remaining()?),
-    })?))
+) -> crate::tools::ToolResult<ControlEffect> {
+    submission.expected_version = version;
+    submission.authoring_snapshot = authoring_snapshot;
+    submission.resolution_remaining = Some(deadline.remaining()?);
+    Ok(ControlEffect::PlanSubmission(submission))
 }
 
 /// Refresh stale baselines and return differences to the planner before publishing a revision.
@@ -315,7 +308,7 @@ async fn refresh_baselines(
         )
     };
     Ok(crate::tools::ControlToolResult {
-        invocation: None,
+        effect: None,
         message,
     })
 }

@@ -8,7 +8,6 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use forge_protocol::message::{Request, Response};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 /// Proves that a caller owns this session's provider execution slot.
@@ -153,8 +152,7 @@ pub struct CommandIdentity {
 
 struct CommandRecord {
     attempt: uuid::Uuid,
-    method: String,
-    params: Value,
+    request: Request,
     response: Option<Response>,
     running: bool,
 }
@@ -211,7 +209,8 @@ impl SessionCoordinator {
             .map_err(|_| anyhow::anyhow!("command receipt lock poisoned"))?;
         if let Some(existing) = record.get(&identity.id) {
             ensure!(
-                existing.method == request.method && existing.params == request.params,
+                existing.request.method == request.method
+                    && existing.request.params == request.params,
                 "command identity was reused for a different intent"
             );
             if existing
@@ -231,8 +230,7 @@ impl SessionCoordinator {
             identity.id.clone(),
             CommandRecord {
                 attempt,
-                method: request.method.clone(),
-                params: request.params.clone(),
+                request: request.clone(),
                 response: None,
                 running: true,
             },
@@ -299,9 +297,9 @@ impl Drop for CommandLease {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[derive(Serialize)]
-    struct Conflict {
-        owner: &'static str,
+    #[derive(Serialize, Deserialize)]
+    struct Conflict<'a> {
+        owner: &'a str,
     }
 
     #[derive(Deserialize)]
@@ -318,11 +316,7 @@ mod tests {
             id: "apply".into(),
             runtime_epoch: None,
         };
-        let mut request = Request {
-            id: 1,
-            method: "session.example".into(),
-            params: Value::Null,
-        };
+        let mut request = Request::new(1, "session.example", ())?;
         let CommandAdmission::Execute(first) = coordinator.admit(&identity, &request)? else {
             panic!("fresh command must execute");
         };
@@ -336,16 +330,12 @@ mod tests {
         coordinator.complete(&identity.id, first.attempt, &Response::success(1, ())?)?;
         let status = coordinator.status_response(&identity.id, 3)?;
         assert!(matches!(
-            Receipt::deserialize(status.result().unwrap())?,
+            status.decode_result::<Receipt>()?.unwrap(),
             Receipt::Running
         ));
 
-        let failure = Response::failure_with_data(
-            2,
-            "conflict",
-            "lease held",
-            serde_json::to_value(Conflict { owner: "a" })?,
-        );
+        let failure =
+            Response::failure_with_details(2, "conflict", "lease held", Conflict { owner: "a" })?;
         coordinator.complete(&identity.id, retry.attempt, &failure)?;
         coordinator.complete(&identity.id, retry.attempt, &Response::success(2, ())?)?;
 
@@ -355,8 +345,7 @@ mod tests {
         };
         assert_eq!(replay.id, 4);
         let status = coordinator.status_response(&identity.id, 5)?;
-        let Receipt::Completed { response } = Receipt::deserialize(status.result().unwrap())?
-        else {
+        let Receipt::Completed { response } = status.decode_result::<Receipt>()?.unwrap() else {
             panic!("completed command must retain its receipt")
         };
         assert_eq!(response.id, 2);
@@ -364,7 +353,13 @@ mod tests {
             let error = response.error().context("missing conflict")?;
             assert_eq!(error.code, "conflict");
             assert_eq!(error.message, "lease held");
-            assert_eq!(error.data, failure.error().unwrap().data);
+            assert_eq!(
+                error
+                    .details::<Conflict>()?
+                    .context("missing lease holder")?
+                    .owner,
+                "a"
+            );
         }
         Ok(())
     }

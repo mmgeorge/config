@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use super::wire::{Identity, Row, Text, ToolEvent, ToolRequest, Usage, fields};
 use github_copilot_sdk::SessionEvent;
-use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::hash::{Hash, Hasher};
 
 use forge_provider_api::progress::TurnProgress;
 use forge_provider_api::turn::TurnOutcome;
@@ -57,6 +58,61 @@ struct NativeTurn {
     writer: AdapterActivityWriter,
 }
 
+/// Process-local replay evidence. Hash SDK data structurally so object order is irrelevant.
+/// Retaining the full payload here duplicates every streamed event for the life of the turn.
+#[derive(PartialEq, Eq)]
+pub(super) struct ReplayDigest([u8; 32]);
+
+impl ReplayDigest {
+    pub(super) fn payload(event: &SessionEvent) -> Self {
+        Self::capture(&event.data)
+    }
+
+    fn event(event: &SessionEvent) -> Self {
+        let SessionEvent {
+            id,
+            timestamp,
+            parent_id,
+            ephemeral,
+            agent_id,
+            debug_cli_received_at_ms,
+            debug_ws_forwarded_at_ms,
+            event_type,
+            data,
+        } = event;
+        Self::capture(&(
+            id,
+            timestamp,
+            parent_id,
+            ephemeral,
+            agent_id,
+            debug_cli_received_at_ms,
+            debug_ws_forwarded_at_ms,
+            event_type,
+            data,
+        ))
+    }
+
+    fn capture(content: &impl Hash) -> Self {
+        struct ReplayHasher(Sha256);
+
+        impl Hasher for ReplayHasher {
+            fn write(&mut self, bytes: &[u8]) {
+                self.0.update(bytes);
+            }
+
+            fn finish(&self) -> u64 {
+                let digest = self.0.clone().finalize();
+                u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 has 32 bytes"))
+            }
+        }
+
+        let mut hasher = ReplayHasher(Sha256::new());
+        content.hash(&mut hasher);
+        Self(hasher.0.finalize().into())
+    }
+}
+
 struct NativeTool {
     address: ItemAddress,
     kind: NativeToolKind,
@@ -65,7 +121,7 @@ struct NativeTool {
     finished: bool,
     output_sequence: Option<u64>,
     output_chunks: HashMap<u64, String>,
-    final_native: Option<Value>,
+    final_native: Option<ReplayDigest>,
     has_changes: bool,
 }
 
@@ -94,7 +150,7 @@ pub struct CopilotEventDecoder {
     reasoning_address: HashMap<(String, String), ItemAddress>,
     tool: HashMap<(String, String), NativeTool>,
     pending_input: HashMap<(String, String), String>,
-    observed: HashMap<String, Value>,
+    observed: HashMap<String, ReplayDigest>,
     pending_todos: bool,
     settlement: Option<TurnOutcome>,
     pending_model: HashMap<String, String>,
@@ -339,8 +395,7 @@ impl CopilotEventDecoder {
         if event.agent_id.is_some() || event.event_type.starts_with("subagent.") {
             return Ok(());
         }
-        let snapshot = serde_json::to_value(event)
-            .map_err(|_| Self::protocol("native event could not be retained"))?;
+        let snapshot = ReplayDigest::event(event);
         if let Some(previous) = self.observed.get(&event.id) {
             if previous != &snapshot {
                 return Err(Self::protocol(
@@ -355,7 +410,7 @@ impl CopilotEventDecoder {
         if event.event_type == "session.error" {
             sink.send_wait(super::error::session_error(
                 sink.scope().thread_id().clone(),
-                &event.data,
+                fields(&event.data),
             ))
             .await?;
             self.observed.insert(event.id.clone(), snapshot);
@@ -1055,7 +1110,7 @@ impl CopilotEventDecoder {
                 .await?;
                 tool.started = true;
             }
-            let changes = super::decode::provider_change_set(&event.data);
+            let changes = super::decode::provider_change_set(fields(&event.data));
             if !changes.is_empty() {
                 tool.has_changes = true;
                 sink.send_wait(tool.address.clone().activity(ItemEvent::Tool {
@@ -1067,7 +1122,7 @@ impl CopilotEventDecoder {
         }
         let complete = event.event_type == "tool.execution_complete";
         if complete && let Some(previous) = &tool.final_native {
-            if previous != &event.data {
+            if previous != &ReplayDigest::payload(event) {
                 return Err(Self::protocol(
                     "tool completion replay conflicts with retained result",
                 ));
@@ -1100,7 +1155,7 @@ impl CopilotEventDecoder {
                 .or(detail.chunk)
                 .map(str::to_owned)
         };
-        let mut changes = super::decode::provider_change_set(&event.data);
+        let mut changes = super::decode::provider_change_set(fields(&event.data));
         if complete
             && succeeded
             && changes.is_empty()
@@ -1224,7 +1279,7 @@ impl CopilotEventDecoder {
                 sink.send_wait(read).await?;
             }
             tool.finished = true;
-            tool.final_native = Some(event.data.clone());
+            tool.final_native = Some(ReplayDigest::payload(event));
         }
         Ok(())
     }
@@ -1616,7 +1671,7 @@ mod native_agent_replay_tests {
         parent: &str,
         kind: &str,
         agent: Option<&str>,
-        data: Value,
+        data: impl serde::Serialize,
     ) -> SessionEvent {
         crate::test_peer::event(
             id,
@@ -1667,9 +1722,7 @@ mod native_agent_replay_tests {
                 "plan_capture_file",
                 Some(crate::fixture::path("file/query.rs")),
             );
-            decoder
-                .request_tool("native", fields(&request), &writer)
-                .await?;
+            decoder.request_tool("native", request, &writer).await?;
             let event = native(
                 call,
                 "start",
@@ -1736,10 +1789,8 @@ mod native_agent_replay_tests {
         decoder.decode(&start, &mut output, &writer).await?;
         while stream.try_next()?.is_some() {}
 
-        let request = crate::fixture::tool(CALL, "custom_tool", None);
-        decoder
-            .request_tool("native", fields(&request), &writer)
-            .await?;
+        let request = crate::fixture::tool(CALL, "custom_tool", None::<()>);
+        decoder.request_tool("native", request, &writer).await?;
         let started = stream.try_next()?.expect("tool start");
         let forge_provider_api::ProviderEvent::Item {
             item_id,
@@ -1751,16 +1802,14 @@ mod native_agent_replay_tests {
         };
         assert!(before.arguments.value().is_null());
 
-        let request = crate::fixture::tool(
-            CALL,
-            "custom_tool",
-            Some(Value::from(
-                serde_json::to_string(&crate::fixture::query("new")).unwrap(),
-            )),
-        );
-        decoder
-            .request_tool("native", fields(&request), &writer)
-            .await?;
+        let request = || {
+            crate::fixture::tool(
+                CALL,
+                "custom_tool",
+                Some(serde_json::to_string(&crate::fixture::query("new")).unwrap()),
+            )
+        };
+        decoder.request_tool("native", request(), &writer).await?;
         let updated = stream.try_next()?.expect("descriptor update");
         let forge_provider_api::ProviderEvent::Item {
             item_id: updated_item,
@@ -1774,20 +1823,18 @@ mod native_agent_replay_tests {
             panic!("expected descriptor update");
         };
         assert_eq!(updated_item, item_id);
-        assert_eq!(descriptor.arguments.value(), &crate::fixture::query("new"));
-        decoder
-            .request_tool("native", fields(&request), &writer)
-            .await?;
+        assert_eq!(
+            descriptor.arguments.value(),
+            &crate::test_peer::encode(crate::fixture::query("new"))
+        );
+        decoder.request_tool("native", request(), &writer).await?;
         assert!(stream.try_next()?.is_none());
         Ok(())
     }
 
     /// Interleave a parent tool with a search agent's own turn and context event.
     fn search_subagent() -> Vec<SessionEvent> {
-        use crate::{
-            fixture,
-            test_peer::{encode, turn},
-        };
+        use crate::{fixture, test_peer::turn};
         use github_copilot_sdk::session_events::{SessionUsageInfoData, SubagentCompletedData};
         let child = Some(CALL);
         vec![
@@ -1860,11 +1907,11 @@ mod native_agent_replay_tests {
                 "child-start",
                 "session.usage_info",
                 child,
-                encode(SessionUsageInfoData {
+                SessionUsageInfoData {
                     current_tokens: 4096,
                     token_limit: 128000,
                     ..Default::default()
-                }),
+                },
             ),
             native(
                 "child-request",
@@ -1878,7 +1925,7 @@ mod native_agent_replay_tests {
                 "child-request",
                 "tool.execution_start",
                 child,
-                fixture::started("call_grep", "grep", None),
+                fixture::started("call_grep", "grep", None::<()>),
             ),
             native(
                 "grep-done",
@@ -1906,12 +1953,12 @@ mod native_agent_replay_tests {
                 "child-end",
                 "subagent.completed",
                 child,
-                encode(SubagentCompletedData {
+                SubagentCompletedData {
                     tool_call_id: CALL.into(),
                     agent_name: "search".into(),
                     agent_display_name: "Search".into(),
                     ..Default::default()
-                }),
+                },
             ),
             native(
                 "search-done",

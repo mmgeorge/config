@@ -21,7 +21,7 @@ use forge_test::Test;
 use forge_test::provider::step::{
     barrier, collection_barrier, commentary, read_file, response, tool,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 #[tokio::test]
 async fn live_and_saved_thought_omit_reasoning_and_native_child_output() -> Result<()> {
@@ -213,7 +213,7 @@ async fn collect_goal(
         GoalReport::Complete { .. } => "goal_complete",
         GoalReport::Blocked { .. } => "goal_blocked",
     };
-    let request = tool(method, serde_json::to_value(report)?);
+    let request = tool(method, report);
     let mut test = Test::new().await?;
     let expected = if terminal == TestPromptTerminal::Cancelled {
         ExchangeState::Interrupted
@@ -374,11 +374,11 @@ async fn opens_saved_managed_child_after_main_timeline_refresh() -> Result<()> {
     test.provider()
         .turn([tool(
             "agent_spawn",
-            serde_json::to_value(forge_harness::agent::SpawnAgentRequest {
+            forge_harness::agent::SpawnAgentRequest {
                 profile: Some("worker".into()),
                 text: "Inspect the entry point.".into(),
                 access: None,
-            })?,
+            },
         )])
         .await?;
     let parent = test.chat("Delegate an investigation.").await?;
@@ -410,12 +410,11 @@ async fn opens_saved_managed_child_after_main_timeline_refresh() -> Result<()> {
     let action = transcript
         .activate(&main, &format!("{agents}:{}", child.id))
         .await?;
-    #[derive(Deserialize)]
-    #[serde(tag = "kind", rename_all = "snake_case")]
-    enum Selection {
-        AgentExchange { exchange_id: String },
-    }
-    let Selection::AgentExchange { exchange_id } = action;
+    let forge_harness::buffer::projection::TranscriptAction::AgentExchange { exchange_id, .. } =
+        action
+    else {
+        anyhow::bail!("expected an agent exchange link")
+    };
     assert_eq!(exchange_id, child.id);
     let prompt = format!("{}:prompt", child.id);
     let shows_child = |frame: &BufferSnapshot| frame.block.iter().any(|block| block.id.0 == prompt);

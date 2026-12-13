@@ -1,21 +1,24 @@
 local MiniTest = require("mini.test")
 local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
-local host = dofile("nvim/lua/forge/tests/support/host.lua")
 local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
-local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
--- requires-forge-host
-T["cache counts are available before opening a session"] = function()
-  host.start({ config = true })
-  local errors = notify.capture({ min_level = vim.log.levels.ERROR })
+T["cache_refresh_ignores_replies_after_refresh_or_close"] = function()
+  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
+  local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
+  local notices = notify.capture()
   local id = require("forge.views.cache").open()
-  wait_until(function()
-    return buffer.text(id):find("Root trees", 1, true) ~= nil
-  end, "missing host cache counts", { errors = errors })
-  MiniTest.expect.equality(buffer.text(id):match("Presentations%s+(%d+)"), "0")
-  MiniTest.expect.equality(buffer.text(id):match("Repositories%s+(%d+)"), "0")
+  local path = "nvim/lua/forge/tests/fixtures/protocol/cache-usage.json"
+  keymap.invoke("r", { buffer = id })
+  requests[2].callback(vim.json.decode(table.concat(vim.fn.readfile(path), "\n")))
+  requests[1].callback(nil, "obsolete")
+  MiniTest.expect.equality(buffer.find_row(id, "Root trees") ~= nil, true)
+  keymap.invoke("r", { buffer = id })
+  keymap.invoke("q", { buffer = id })
+  requests[3].callback(nil, "closed")
+  MiniTest.expect.equality(vim.api.nvim_buf_is_valid(id), false)
+  notices:assert_none()
 end
 
 return T

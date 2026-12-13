@@ -3,36 +3,64 @@ local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
 local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
 local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
-local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
+local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+local provider_catalog = dofile("nvim/lua/forge/tests/support/provider_catalog.lua")
+local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
+
+---@param on_request fun(request: { id: integer, method: string, params: table })
+local function mock_host(on_request)
+  local client = require("forge.client")
+  local host = { launches = 0 }
+  local protocol_version = require("forge.protocol").VERSION
+  stub(require("forge.builder"), "ensure", function(callback)
+    callback({ ok = true, path = "client-fixture" })
+  end)
+  MiniTest.finally(function() pcall(client._host_reset_for_test) end)
+  client._host_set_launcher_for_test(function(_, options, on_exit)
+    local exited = false
+    local function exit(result)
+      if exited then return end
+      exited = true
+      on_exit(result)
+    end
+    host.launches = host.launches + 1
+    host.exit = exit
+    host.stdout = function(chunk) options.stdout(nil, chunk) end
+    host.emit = function(message) host.stdout(vim.json.encode(message) .. "\n") end
+    return {
+      write = function(_, encoded)
+        if exited then return end
+        local request = vim.json.decode(encoded)
+        if request.method == "host.initialize" then
+          host.emit({ id = request.id, result = { protocol_version = protocol_version } })
+        elseif request.method == "provider.registry.list" then
+          host.emit({ id = request.id, result = provider_catalog.registry() })
+        elseif request.method == "settings.provider.get" or request.method == "session.initialize" then
+          host.emit({ id = request.id, result = {} })
+        elseif request.method == "host.trace.configure" then
+          host.emit({ id = request.id, result = { level = "none" } })
+        elseif request.method == "host.shutdown" then
+          vim.schedule(function() exit({ code = 0 }) end)
+        elseif request.method ~= "host.transport.consumed" then
+          on_request(request)
+        end
+      end,
+    }
+  end)
+  return host
+end
 
 T["publication_replay"] = function()
   local client = require("forge.client")
   local snapshot = require("forge.views.harness.snapshot")
-  local builder = require("forge.builder")
   local received = {}
-  local emit
-  builder.ensure = function(callback) callback({ ok = true, path = "publication-fixture" }) end
-  local errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
-  MiniTest.finally(function() pcall(client._host_reset_for_test) end)
-  client._host_reset_for_test()
-  client._host_set_launcher_for_test(function(_, options, on_exit)
-    emit = function(message) options.stdout(nil, vim.json.encode(message) .. "\n") end
-    return {
-      write = function(_, encoded)
-        local request = vim.json.decode(encoded)
-        if request.method == "host.initialize" then
-          emit({ id = request.id, result = { protocol_version = require("forge.protocol").VERSION } })
-        elseif request.method == "host.trace.configure" then
-          emit({ id = request.id, result = { level = "none" } })
-        elseif request.method == "host.shutdown" then
-          vim.schedule(function() on_exit({ code = 0 }) end)
-        end
-      end,
-      kill = function() end,
-    }
+  local snapshot_request
+  local host = mock_host(function(request)
+    if request.method == "session.active.state.get" then snapshot_request = request end
   end)
+  local errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
   local function event(sequence, name, payload, session_id)
     payload = payload or { revision = sequence }
     payload._publication = { sequence = sequence }
@@ -56,6 +84,7 @@ T["publication_replay"] = function()
   local ready = false
   client.host_start(function(_, error) assert(not error) ready = true end)
   wait_until(function() return ready end, "mock host did not finish starting")
+  local emit = host.emit
   client.session_events_subscribe(function(name, payload, session_id)
     received[#received + 1] = { name = name, sequence = payload._publication and payload._publication.sequence,
       session_id = session_id }
@@ -72,7 +101,18 @@ T["publication_replay"] = function()
   assert(deliver(state, page(state, 2, 5, { event(5) })))
   assert(#received == 1, "later initial page replayed history or hid a new live event")
   local completion = event(7, "command_completed", { id = "missed-command", revision = 1 })
-  assert(deliver(state, page(state, 3, 7, { event(6), completion })))
+  local consumed
+  require("forge.rpc").active.state_get(state.session.id, {}, function(result, failure)
+    -- A consumer can discard a stale snapshot. The receipt must reach its subscribers either way.
+    consumed = { sequence = received[2] and received[2].sequence, has_result = result ~= nil, failure = failure }
+  end)
+  wait_until(function() return snapshot_request or consumed end, "mock host did not receive the snapshot request")
+  assert(snapshot_request, consumed and consumed.failure)
+  host.emit({ id = snapshot_request.id, result = page(state, 3, 7, { event(6), completion }) })
+  wait_until(function() return consumed end, "snapshot callback did not run")
+  eq(consumed.failure, nil)
+  eq(consumed.has_result, true)
+  eq(consumed.sequence, 7)
   assert(#received == 2 and received[2].sequence == 7 and received[2].name == "command_completed",
     "live/page duplication or missed command completion recovery failed")
   emit(completion)
@@ -151,6 +191,68 @@ T["publication_replay"] = function()
   MiniTest.expect.equality(errors:messages(), { "viewed session failure" })
   MiniTest.expect.equality(received[11].name, "state_invalidated")
   MiniTest.expect.equality(#received, 11)
+end
+
+T["multipart_reply_waits_for_completion_without_blocking_other_requests"] = function()
+  local client = require("forge.client")
+  local requests, replies = {}, {}
+  local host = mock_host(function(request) requests[#requests + 1] = request.id end)
+  for index = 1, 2 do
+    client.request({ method = "repository.status.document", params = {} }, function(result, failure)
+      replies[#replies + 1] = { index = index, result = result, failure = failure }
+    end)
+  end
+  wait_until(function() return #requests == 2 end, "mock host did not receive both status requests")
+
+  local body = { text = '日本語 "quote"\\\nnext line' }
+  local message = vim.json.encode({ id = requests[1], result = body })
+  local split = assert(message:find("日本語", 1, true)) - 1
+  for sequence, chunk in ipairs({ message:sub(1, split), message:sub(split + 1) }) do
+    host.emit({ request_id = requests[1], event = "result.part", payload = {
+      sequence = sequence - 1, part_count = 2, total_bytes = #message, payload = chunk,
+    } })
+  end
+  host.emit({ id = requests[2], result = { revision = 2 } })
+  wait_until(function() return #replies > 0 end, "an incomplete transfer blocked an independent reply")
+  eq(replies, { { index = 2, result = { revision = 2 } } })
+
+  local completion = { request_id = requests[1], event = "result.complete",
+    payload = { part_count = 2, total_bytes = #message } }
+  host.emit(completion)
+  host.emit(completion)
+  wait_until(function() return #replies >= 2 end, "completed transfer did not reach the callback")
+  isolation.drain_scheduled_work()
+  eq(replies, { { index = 2, result = { revision = 2 } }, { index = 1, result = body } })
+end
+
+T["host_exit_mid_frame_releases_pending_requests_and_allows_restart"] = function()
+  local client = require("forge.client")
+  local diagnostics = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
+  local request
+  local host = mock_host(function(received) request = received end)
+  local stopped, outcome
+  client.session_events_subscribe(function(event)
+    if event == "host_stopped" then stopped = true end
+  end)
+  client.request({ method = "repository.status.document", params = {} }, function(_, failure, detail)
+    outcome = { code = detail and detail.code, failure = failure, stopped = stopped }
+  end)
+  wait_until(function() return request or outcome end, "mock host did not receive the status request")
+  assert(request, outcome and outcome.failure)
+  host.stdout('{"id":')
+  host.exit({ code = 0 })
+  wait_until(function() return outcome end, "host exit left the status request pending")
+  eq(outcome.code, "outcome_unknown")
+  eq(outcome.stopped, true)
+  eq(vim.iter(diagnostics:messages()):any(function(message)
+    return message:find("ended inside a frame", 1, true) ~= nil
+  end), true)
+
+  local restarted
+  client.host_start(function(result, failure) restarted = { result = result, failure = failure } end)
+  wait_until(function() return restarted end, "replacement host did not complete its handshake")
+  eq(restarted.failure, nil)
+  eq(host.launches, 2)
 end
 
 T["command_reconciliation"] = function()
@@ -267,60 +369,6 @@ T["command_reconciliation"] = function()
   assert(#requests == offset + 3, "completion raced past the retained waiter")
   requests[offset + 3].callback({ state = "completed", response = { result = {} } })
   assert(raced == 1 and next(subscribers) == nil)
-end
-
--- requires-forge-host
-T["receive_initialize"] = function()
-  local executable = require("forge.builder").binary_path()
-  assert(vim.fn.executable(executable) == 1, "build the Forge host before running this fixture")
-
-  local protocol = require("forge.protocol")
-  local receive = require("forge.receive")
-  local data_root = temp.directory("data")
-
-  local function initialize_host(attempt)
-    local process, initialized, exited = nil, false, nil
-    local consumed_bytes, consumed_frames = 0, 0
-    local receiver = receive.new({
-      decode = protocol.decode_message,
-      dispatch = function(message)
-        if message.id == 1 then
-          assert(not message.error, vim.inspect(message.error))
-          initialized = true
-          process:write(protocol.encode_request(2, "host.shutdown", {}))
-          process:write(nil)
-        end
-      end,
-      consumed = function(bytes, frames)
-        consumed_bytes, consumed_frames = consumed_bytes + bytes, consumed_frames + frames
-        process:write(protocol.encode_request(0, "host.transport.consumed", {
-          bytes = consumed_bytes,
-          frames = consumed_frames,
-        }))
-      end,
-      finished = function(result) exited = result end,
-    })
-    process = vim.system({ executable }, {
-      text = true,
-      stdin = true,
-      stdout = function(_, chunk)
-        if chunk then receive.push(receiver, chunk) end
-      end,
-      stderr = function() end,
-    }, function(result)
-      receive.finish(receiver, result)
-    end)
-    process:write(protocol.encode_request(1, "host.initialize", {
-      protocol_version = protocol.VERSION,
-      recovery_directory = vim.fs.joinpath(data_root, "forge", "recovery", "github", "v1"),
-      status_ignored_directory = vim.fs.joinpath(data_root, "forge", "status-ignored"),
-    }))
-    wait_until(function() return initialized and exited ~= nil end,
-      "receive lifecycle did not finish on attempt " .. attempt, { timeout_ms = 3000 })
-    assert(exited.code == 0, "receive lifecycle exited unexpectedly: " .. vim.inspect(exited))
-  end
-
-  for attempt = 1, 10 do initialize_host(attempt) end
 end
 
 return T

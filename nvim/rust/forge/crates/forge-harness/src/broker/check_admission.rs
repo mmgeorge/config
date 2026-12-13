@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, ensure};
 
+use super::CommandReply;
 use super::{AutomaticCheckStatus, CheckSettlement};
 use super::{
     Exchange, ExchangeState, HarnessBroker, SessionEvent, TurnCancellationSignal, TurnCancelled,
@@ -14,8 +15,6 @@ use crate::checks::{
     AutomaticChecks, CheckRun, CheckState, CheckSupervisor, PreparedCheckRun, RunRequest,
 };
 use crate::provider::InvocationScope;
-use serde::Deserialize;
-use serde_json::Value;
 
 /// Own the inputs needed to refresh check discovery without borrowing broker state.
 pub(crate) struct AutomaticCheckRefresh {
@@ -61,12 +60,12 @@ pub(crate) struct AutomaticCheckTransaction {
     foreground_finalizing: bool,
     automatic: AutomaticChecks,
     change_owner: String,
-    result: (Value, Vec<SessionEvent>),
+    result: (CommandReply, Vec<SessionEvent>),
 }
 
 /// Route an automatic check phase without retaining a broker borrow.
 pub(crate) enum AutomaticCheckAction {
-    Finish((Value, Vec<SessionEvent>)),
+    Finish((CommandReply, Vec<SessionEvent>)),
     /// Drain reopened execution evidence and refresh host prerequisites before recapturing.
     Revalidate,
     Refresh(AutomaticCheckRefresh),
@@ -74,7 +73,7 @@ pub(crate) enum AutomaticCheckAction {
     /// Deliver a blocked-check diagnostic before returning the completed result.
     Publish {
         update: Box<super::publication::SessionUpdate>,
-        result: (Value, Vec<SessionEvent>),
+        result: (CommandReply, Vec<SessionEvent>),
     },
     Repair {
         prompt: forge_provider_api::forge::CheckRepair,
@@ -90,17 +89,11 @@ impl HarnessBroker {
         {
             return Ok(true);
         }
-        #[derive(Deserialize)]
-        struct Configuration {
-            configured: bool,
-            error: Option<String>,
-        }
-        let configuration: Configuration =
-            serde_json::from_value(self.check_runner.catalog(None)?)?;
+        let configuration = self.check_runner.catalog(None)?;
         ensure!(
             !configuration.configured,
             "Automatic checks could not load configuration: {}",
-            serde_json::to_string(&configuration.error)?
+            serde_json::to_string(&configuration.error())?
         );
         Ok(false)
     }
@@ -117,7 +110,7 @@ impl HarnessBroker {
     pub(crate) fn take_automatic_check_result(
         &self,
         tx: &mut AutomaticCheckTransaction,
-    ) -> (Value, Vec<SessionEvent>) {
+    ) -> (CommandReply, Vec<SessionEvent>) {
         std::mem::take(&mut tx.result)
     }
 
@@ -139,7 +132,7 @@ impl HarnessBroker {
     /// Select and capture automatic completion checks after their host prerequisites settle.
     pub(crate) fn begin_automatic_checks(
         &mut self,
-        result: (Value, Vec<SessionEvent>),
+        result: (CommandReply, Vec<SessionEvent>),
         mode: crate::provider::PromptMode,
         exchange_id: Option<&str>,
     ) -> Result<(Option<AutomaticCheckTransaction>, AutomaticCheckAction)> {
@@ -153,7 +146,7 @@ impl HarnessBroker {
     /// Reserve checks inside the foreground settlement while its exchange remains finalizing.
     pub(crate) fn begin_foreground_automatic_checks(
         &mut self,
-        result: (Value, Vec<SessionEvent>),
+        result: (CommandReply, Vec<SessionEvent>),
         mode: crate::provider::PromptMode,
         exchange: &Exchange,
     ) -> Result<(Option<AutomaticCheckTransaction>, AutomaticCheckAction)> {
@@ -162,7 +155,7 @@ impl HarnessBroker {
 
     fn begin_automatic_checks_for(
         &mut self,
-        mut result: (Value, Vec<SessionEvent>),
+        mut result: (CommandReply, Vec<SessionEvent>),
         mode: crate::provider::PromptMode,
         interaction: Option<&Exchange>,
         foreground_finalizing: bool,
@@ -207,7 +200,10 @@ impl HarnessBroker {
         {
             automatic.pending = true;
             automatic.save()?;
-            result.0 = CheckSettlement::Deferred.attach(&result.0)?;
+            CheckSettlement::Deferred {
+                checks_deferred: true,
+            }
+            .attach(&mut result.0)?;
             return Ok((None, AutomaticCheckAction::Finish(result)));
         }
         let refresh = self.capture_automatic_check(interaction)?;
@@ -316,11 +312,13 @@ impl HarnessBroker {
         }
         let repair = tx.automatic.observe(&run)?;
         if matches!(run.state, CheckState::Stopped | CheckState::ExecutionError) {
-            tx.result.0 = CheckSettlement::Finished(AutomaticCheckStatus::Running {
-                run_id: &run.id,
-                state: run.state,
-            })
-            .attach(&tx.result.0)?;
+            CheckSettlement::Finished {
+                automatic_checks: AutomaticCheckStatus::Running {
+                    run_id: run.id.to_string(),
+                    state: run.state,
+                },
+            }
+            .attach(&mut tx.result.0)?;
             return Ok(AutomaticCheckAction::Finish(std::mem::take(&mut tx.result)));
         }
         if let Some(reason) = &tx.automatic.blocked {
@@ -338,11 +336,13 @@ impl HarnessBroker {
                     native_scope: forge_provider_api::WarningScope::Provider,
                 },
             };
-            tx.result.0 = CheckSettlement::Finished(AutomaticCheckStatus::Blocked {
-                run_id: &run.id,
-                blocked: reason,
-            })
-            .attach(&tx.result.0)?;
+            CheckSettlement::Finished {
+                automatic_checks: AutomaticCheckStatus::Blocked {
+                    run_id: run.id.to_string(),
+                    blocked: reason.to_owned(),
+                },
+            }
+            .attach(&mut tx.result.0)?;
             if self.event_sink.is_some() {
                 return Ok(AutomaticCheckAction::Publish {
                     update: Box::new(update),
@@ -350,18 +350,20 @@ impl HarnessBroker {
                 });
             }
             tx.result.1.push(self.event(
-                "provider_event",
-                super::publication::encode_session_update(&update)?,
+                forge_protocol::contract::SessionEventName::ProviderEvent,
+                &update,
             )?);
             return Ok(AutomaticCheckAction::Finish(std::mem::take(&mut tx.result)));
         }
         let Some(prompt) = repair else {
             self.observer.completion_queue.finish()?;
-            tx.result.0 = CheckSettlement::Finished(AutomaticCheckStatus::Running {
-                run_id: &run.id,
-                state: run.state,
-            })
-            .attach(&tx.result.0)?;
+            CheckSettlement::Finished {
+                automatic_checks: AutomaticCheckStatus::Running {
+                    run_id: run.id.to_string(),
+                    state: run.state,
+                },
+            }
+            .attach(&mut tx.result.0)?;
             return Ok(AutomaticCheckAction::Finish(std::mem::take(&mut tx.result)));
         };
         Ok(AutomaticCheckAction::Repair {
@@ -375,20 +377,12 @@ impl HarnessBroker {
         &mut self,
         tx: &mut AutomaticCheckTransaction,
         latest: &Exchange,
-        repaired: (Value, Vec<SessionEvent>),
+        repaired: (CommandReply, Vec<SessionEvent>),
     ) -> Result<AutomaticCheckAction> {
-        #[derive(Deserialize)]
-        struct RepairResponse {
-            exchange: RepairedExchange,
-        }
-        #[derive(Deserialize)]
-        struct RepairedExchange {
-            id: String,
-        }
-        let repair_id = RepairResponse::deserialize(&repaired.0)
-            .context("automatic repair response is missing its exchange")?
-            .exchange
-            .id;
+        let repair_id = repaired
+            .0
+            .exchange_id()
+            .context("automatic repair response is missing its exchange")?;
         ensure!(
             latest.id == repair_id && latest.check_owner.as_deref() == Some(&tx.change_owner),
             "automatic repair owner changed"
@@ -745,7 +739,7 @@ mod tests {
         }
         let verified = (|| -> Result<()> {
             let (transaction, action) = broker.begin_foreground_automatic_checks(
-                (Value::Object(Default::default()), Vec::new()),
+                (CommandReply::Empty, Vec::new()),
                 crate::provider::PromptMode::Chat,
                 &exchange,
             )?;

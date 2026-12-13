@@ -10,14 +10,14 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RestorePath {
     pub path: String,
     pub before: Option<CheckpointFile>,
     pub after: Option<CheckpointFile>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RestorePreview {
     pub id: String,
     pub session_id: String,
@@ -257,7 +257,7 @@ fn journal_path(objects: &ObjectStore, session: &str) -> PathBuf {
         .join("journal.json")
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 pub struct RestoreProgress {
     pub preview_id: String,
     pub session_id: String,

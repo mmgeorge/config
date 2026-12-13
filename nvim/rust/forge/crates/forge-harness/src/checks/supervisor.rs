@@ -875,7 +875,7 @@ impl CheckSupervisor {
             shell,
             executable: shell.executable().ok(),
             workspace: self.workspace.to_string_lossy().into_owned(),
-            environment_digest: crate::plan::digest(&serde_json::to_vec(
+            environment_digest: forge_plan::digest_serialized(
                 &std::env::vars_os()
                     .map(|(key, value)| {
                         (
@@ -884,7 +884,7 @@ impl CheckSupervisor {
                         )
                     })
                     .collect::<BTreeMap<_, _>>(),
-            )?),
+            )?,
             started_at_ms: now_ms(),
             completed_at_ms: None,
             cancelled_inputs: None,

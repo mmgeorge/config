@@ -155,9 +155,10 @@ impl TaskCommandRun {
             "plan_acceptance:{}",
             self.command.record.request.id.as_str()
         );
-        let owner = if store.terminal_disposition(session_id, &request_id)?
-            == Some(TerminalDisposition::Pending)
-        {
+        let owner = if matches!(
+            store.terminal_disposition(session_id, &request_id)?,
+            Some(TerminalDisposition::Pending)
+        ) {
             store.task_terminal_notice_owner(session_id, &request_id)?
         } else {
             None
@@ -754,10 +755,15 @@ impl TaskCommandRun {
                             change.effects.continuation_guard.push(request.clone());
                         }
                         if let Some(receipt) = &change.effects.terminal_commit
-                            && store
-                                .terminal_disposition(services.observer.session_id(), &receipt.id)
-                                .map_err(OperationFailure::Domain)?
-                                == Some(crate::storage::TerminalDisposition::Pending)
+                            && matches!(
+                                store
+                                    .terminal_disposition(
+                                        services.observer.session_id(),
+                                        &receipt.id
+                                    )
+                                    .map_err(OperationFailure::Domain)?,
+                                Some(crate::storage::TerminalDisposition::Pending)
+                            )
                         {
                             acceptance_owner = store
                                 .task_terminal_notice_owner(
@@ -1161,8 +1167,14 @@ impl TaskCommandRun {
                                 &format!("plan_acceptance:{}", original.as_str()),
                             )
                             .map_err(OperationFailure::Domain)?;
-                        let Some(crate::storage::TerminalDisposition::Committed { result }) =
-                            receipt
+                        let Some(crate::storage::TerminalDisposition::Committed {
+                            result:
+                                crate::storage::TerminalResult::ApprovedExecution {
+                                    execution_task_id,
+                                    revision,
+                                    ..
+                                },
+                        }) = receipt
                         else {
                             return Err(rejected(TaskCommandFailure::Changed));
                         };
@@ -1170,8 +1182,8 @@ impl TaskCommandRun {
                             &task.workflow,
                             crate::task::WorkflowSnapshot::Implement { execution }
                                 if execution.record.plan_id == selection.source().id().as_str()
-                                    && result["execution_task_id"].as_str() == Some(task.id.as_str())
-                                    && result["revision"].as_u64() == Some(u64::from(execution.record.revision))
+                                    && execution_task_id == task.id
+                                    && revision == Some(execution.record.revision)
                         )).ok_or_else(|| rejected(TaskCommandFailure::Changed))?;
                         Ok(TaskCommandOutcome::ExecutionUpdated {
                             task: super::command::TaskSelection::capture(task),
@@ -1544,8 +1556,9 @@ impl TaskCommandRun {
                     .map_err(|error| TaskCommandFailure::preparation(&error))?;
                 effects.terminal_commit = Some(crate::storage::TerminalCommit {
                     id: acceptance_id,
-                    result: serde_json::to_value(crate::storage::PlanAcceptance { approved: true })
-                        .expect("plan acceptance is serializable"),
+                    result: crate::storage::TerminalResult::PlanAcceptance(
+                        crate::storage::PlanAcceptance { approved: true },
+                    ),
                 });
                 let change = crate::broker::plan_entry::PreparedTaskChange {
                     change: crate::task::TaskChange::prepared(current.as_ref(), task),

@@ -30,7 +30,12 @@ pub fn provider_visible(kind: &str) -> bool {
 }
 
 /// Rejects unknown event variants and missing fields before serialization.
-pub fn validate(channel: &str, name: &str, payload: &Value) -> Result<(), String> {
+pub fn validate(channel: &str, name: &str, payload: impl serde::Serialize) -> Result<(), String> {
+    let payload = serde_json::to_value(payload).map_err(|error| error.to_string())?;
+    validate_payload(channel, name, &payload)
+}
+
+pub(crate) fn validate_payload(channel: &str, name: &str, payload: &Value) -> Result<(), String> {
     let events = match channel {
         "session" => SESSION,
         "provider" => PROVIDER,
@@ -59,7 +64,7 @@ pub fn validate(channel: &str, name: &str, payload: &Value) -> Result<(), String
         }
     }
     if channel == "session" && name == "provider_event" {
-        validate(
+        validate_payload(
             "provider",
             payload["kind"].as_str().unwrap_or_default(),
             payload,

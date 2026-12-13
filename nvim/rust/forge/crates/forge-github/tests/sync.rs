@@ -396,10 +396,17 @@ fn remote_identity_normalizes_components_and_rejects_path_or_url_injection() {
     ] {
         assert!(GithubRepositoryId::new(host, owner, name).is_err());
     }
-    assert!(
-        serde_json::from_str::<GithubRepositoryId>(
-            r#"{"hostname":"github.com","owner":"owner","name":"../repo"}"#
-        )
-        .is_err()
-    );
+    #[derive(serde::Serialize)]
+    struct InvalidIdentity {
+        hostname: &'static str,
+        owner: &'static str,
+        name: &'static str,
+    }
+    let input = serde_json::to_vec(&InvalidIdentity {
+        hostname: "github.com",
+        owner: "owner",
+        name: "../repo",
+    })
+    .unwrap();
+    assert!(serde_json::from_slice::<GithubRepositoryId>(&input).is_err());
 }

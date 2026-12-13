@@ -421,19 +421,17 @@ impl CommandQueue {
         let Some(publications) = &self.publications else {
             return;
         };
-        if let Err(error) =
-            publications.publish_batch(vec![forge_protocol::message::SessionEvent {
-                session_id: session.into(),
-                event: "command_completed".into(),
-                payload: serde_json::to_value(
-                    crate::exchange::notification::Notification::Command {
-                        id: record.request.id.as_str(),
-                        revision: record.state.revision(),
-                    },
-                )
-                .expect("session notification is serializable"),
-            }])
-        {
+        if let Err(error) = publications.publish_batch(vec![
+            forge_protocol::message::SessionEvent::new(
+                session.into(),
+                forge_protocol::contract::SessionEventName::CommandCompleted,
+                crate::exchange::notification::Notification::Command {
+                    id: record.request.id.as_str(),
+                    revision: record.state.revision(),
+                },
+            )
+            .expect("session notification is serializable"),
+        ]) {
             trace.record(
                 session,
                 "exchange.command.notification_failed",

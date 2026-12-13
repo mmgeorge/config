@@ -100,15 +100,14 @@ pub(super) async fn apply(
     match result {
         Ok(result) => {
             let body = match &result.outcome {
-                CommandOutcome::Agent(outcome) => agent_response(outcome)?,
-                CommandOutcome::Rollback(outcome) => rollback_response(outcome)?,
+                CommandOutcome::Agent(outcome) => OwnerReply::Agent(agent_response(outcome)),
+                CommandOutcome::Rollback(outcome) => rollback_response(outcome),
                 _ => anyhow::bail!("owner returned a different command family"),
             };
-            Ok(CommandReply::Completed(CommandCompletion {
-                id: result.id.as_str().to_owned(),
+            Ok(CommandReply::Completed(Box::new(CommandCompletion {
                 body,
-                receipt: serde_json::to_value(&result)?,
-            }))
+                command_result: result,
+            })))
         }
         Err(error) => Ok(CommandReply::Rejected {
             code: error.code(),
@@ -276,23 +275,7 @@ async fn capture_rollback(
             );
             let latest = match input.latest_exchange_id {
                 Some(latest) => latest,
-                None => {
-                    let history = controller
-                        .observer
-                        .query(
-                            RuntimeMethod::SessionExchangeList,
-                            serde_json::to_value(crate::protocol::history::ListExchanges {})?,
-                        )?
-                        .context("exchange history is unavailable")?;
-                    #[derive(Deserialize)]
-                    struct ExchangeIdentity {
-                        id: String,
-                    }
-                    serde_json::from_value::<Vec<ExchangeIdentity>>(history)?
-                        .pop()
-                        .context("exchange history is empty")?
-                        .id
-                }
+                None => controller.observer.latest_rollback_exchange()?,
             };
             Ok(RollbackCommand::Prepare(RollbackSelection::new(
                 input.exchange_id,
@@ -433,35 +416,51 @@ fn rollback_matches(
     })
 }
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(super) enum OwnerReply {
+    Agent(AgentReply),
+    Preview(RestorePreview),
+    Restored(RestoreResult),
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(super) enum AgentReply {
+    Admission(Box<Admission>),
+    Message(crate::agent::AgentMessage),
+    Interrupted(Interrupted),
+}
+
 /// Preserve legacy child response bodies while adding the durable command receipt.
-pub(super) fn agent_response(outcome: &AgentOutcome) -> Result<Value> {
-    Ok(match outcome {
-        AgentOutcome::Admitted { agent, task } => serde_json::to_value(Admission { agent, task })?,
-        AgentOutcome::Message { message, .. } => serde_json::to_value(message)?,
-        AgentOutcome::Interrupted { targets } => serde_json::to_value(Interrupted {
+pub(super) fn agent_response(outcome: &AgentOutcome) -> AgentReply {
+    match outcome {
+        AgentOutcome::Admitted { agent, task } => AgentReply::Admission(Box::new(Admission {
+            agent: agent.as_ref().clone(),
+            task: task.as_ref().clone(),
+        })),
+        AgentOutcome::Message { message, .. } => AgentReply::Message(message.clone()),
+        AgentOutcome::Interrupted { targets } => AgentReply::Interrupted(Interrupted {
             interrupted: true,
             targets: targets.clone(),
-        })?,
-    })
+        }),
+    }
 }
 
 /// Preserve preview pagination and restore completion fields expected by existing clients.
-fn rollback_response(outcome: &RollbackOutcome) -> serde_json::Result<Value> {
+fn rollback_response(outcome: &RollbackOutcome) -> OwnerReply {
     match outcome {
         RollbackOutcome::Prepared {
             token,
             files,
             warnings,
         } => {
-            let preview_id = match token {
-                PreparedRollbackToken::Workspace { preview_id, .. } => preview_id,
-                PreparedRollbackToken::Conversation { .. } => {
-                    unreachable!("only workspace preparation returns a preview")
-                }
+            let PreparedRollbackToken::Workspace { preview_id, .. } = token else {
+                unreachable!("only workspace preparation returns a preview")
             };
-            serde_json::to_value(RestorePreview::page(preview_id, *files, warnings, 0))
+            OwnerReply::Preview(RestorePreview::page(preview_id, *files, warnings, 0))
         }
-        RollbackOutcome::Restored => serde_json::to_value(RestoreResult { restored: true }),
+        RollbackOutcome::Restored => OwnerReply::Restored(RestoreResult { restored: true }),
     }
 }
 

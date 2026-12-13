@@ -385,8 +385,10 @@ impl ExchangeDriver {
                     *services.catalog.write().await = *catalog;
                 }
                 if stop == Some(StopCollection::Terminated) {
-                    let payload = match &cleanup {
-                        Ok(()) => crate::broker::publication::encode_session_update(
+                    let event = match &cleanup {
+                        Ok(()) => forge_protocol::message::SessionEvent::new(
+                            session_id.clone(),
+                            forge_protocol::contract::SessionEventName::ProviderEvent,
                             &crate::broker::publication::SessionUpdate::Terminals {
                                 inventory:
                                     forge_provider_api::terminal::TerminalInventory::observed(
@@ -395,7 +397,9 @@ impl ExchangeDriver {
                             },
                         )
                         .expect("terminal notification is serializable"),
-                        Err(error) => serde_json::to_value(
+                        Err(error) => forge_protocol::message::SessionEvent::new(
+                            session_id.clone(),
+                            forge_protocol::contract::SessionEventName::ProviderEvent,
                             crate::exchange::notification::ProviderDiagnostic {
                                 code: Some("stop_cleanup_failed"),
                                 text: &format!(
@@ -405,11 +409,6 @@ impl ExchangeDriver {
                             },
                         )
                         .expect("provider diagnostic is serializable"),
-                    };
-                    let event = forge_protocol::message::SessionEvent {
-                        session_id: session_id.clone(),
-                        event: "provider_event".into(),
-                        payload,
                     };
                     if let Err(error) = services
                         .publications
@@ -479,18 +478,16 @@ impl ExchangeDriver {
                             step,
                         );
                     }
-                    let event = forge_protocol::message::SessionEvent {
-                        session_id: session_id.clone(),
-                        event: "provider_event".into(),
-                        payload: serde_json::to_value(
-                            crate::exchange::notification::ProviderDiagnostic {
-                                code: Some(code),
-                                text: &reason,
-                                data: Some(crate::exchange::notification::Severity::Error),
-                            },
-                        )
-                        .expect("provider diagnostic is serializable"),
-                    };
+                    let event = forge_protocol::message::SessionEvent::new(
+                        session_id.clone(),
+                        forge_protocol::contract::SessionEventName::ProviderEvent,
+                        crate::exchange::notification::ProviderDiagnostic {
+                            code: Some(code),
+                            text: &reason,
+                            data: Some(crate::exchange::notification::Severity::Error),
+                        },
+                    )
+                    .expect("provider diagnostic is serializable");
                     if let Err(error) = services
                         .publications
                         .publish(event, state.command_messages.as_ref())

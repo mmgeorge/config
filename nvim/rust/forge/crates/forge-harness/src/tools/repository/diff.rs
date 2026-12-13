@@ -12,9 +12,5 @@ pub(super) async fn execute(
         .repository
         .as_ref()
         .context("repository inspection requires an authenticated active interaction")?;
-    let message = scope.invoke(NAME, invocation.arguments).await?;
-    Ok(crate::tools::ControlToolResult {
-        invocation: None,
-        message,
-    })
+    Ok(scope.invoke(NAME, &invocation).await?)
 }

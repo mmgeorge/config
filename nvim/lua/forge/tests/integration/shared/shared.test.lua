@@ -1,35 +1,52 @@
 local MiniTest = require("mini.test")
 local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
-local host = dofile("nvim/lua/forge/tests/support/host.lua")
-local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
-local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
 local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
+local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
+local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
 local equal = MiniTest.expect.equality
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
--- requires-forge-host
-T["prompt deletion uses native character deletion outside an accepted path"] = function()
-  local workspace = temp.directory("prompt-deletion")
-  host.start({ config = true })
-  require("forge").setup({
-    harness = { provider = "mock" },
-    keymaps = { harness = { delete_completed_path = "q" } },
-  })
-  stub(require("forge.harness.provider_preference"), "load", function() return "mock" end)
-  vim.fn.chdir(workspace)
-  require("forge.views.harness").open()
-  local state = require("forge.session").harness
-  wait_until(function() return state.ready and state.session and state.presentation and state.presentation.ready end,
-    "Harness did not start", { timeout_ms = 4000 })
-  vim.api.nvim_set_current_win(state.composer_win)
-  vim.api.nvim_buf_set_lines(state.composer_buf, 0, -1, false, { "café!" })
-  vim.api.nvim_win_set_cursor(0, { 1, 3 })
-  keymap.feed("<Esc>q")
-  equal(vim.api.nvim_get_current_line(), "caf!")
-  keymap.feed('0"a2q')
-  equal(vim.api.nvim_get_current_line(), "f!")
-  equal(vim.fn.getreg("a"), "ca")
+local function open_suggestion_source(lines)
+  local workspace = temp.directory("suggestion")
+  local path = vim.fs.joinpath(workspace, "source.lua")
+  assert(vim.fn.writefile(lines, path) == 0)
+  vim.cmd.edit(vim.fn.fnameescape(path))
+  local edit = {
+    path = "source.lua", first_line = 1, original = { "local value = 1", "return value" },
+    start_line = 1, end_line = 1, replacement = { "local value = 2" },
+  }
+  return workspace, vim.api.nvim_get_current_buf(), edit
+end
+
+T["confirmed suggestion relocates the captured span and is undoable"] = function()
+  local original = { "-- inserted since capture", "local value = 1", "return value" }
+  local workspace, source, edit = open_suggestion_source(original)
+  local suggestion = require("forge.shared.suggestion")
+
+  suggestion.confirm_apply(workspace, edit)
+  equal(vim.bo.filetype, "ForgeConfirm")
+  keymap.invoke("n")
+  equal(buffer.lines(source), original)
+
+  suggestion.confirm_apply(workspace, edit)
+  keymap.invoke("y")
+  equal(vim.api.nvim_get_current_buf(), source)
+  equal(buffer.lines(source), { "-- inserted since capture", "local value = 2", "return value" })
+  vim.cmd.undo()
+  equal(buffer.lines(source), original)
+end
+
+T["suggestion confirmation refuses edits made while the popup is open"] = function()
+  local workspace, source, edit = open_suggestion_source({ "local value = 1", "return value" })
+  local alerts = notify.capture({ min_level = vim.log.levels.WARN, notifications = true })
+  require("forge.shared.suggestion").confirm_apply(workspace, edit)
+  vim.api.nvim_buf_set_lines(source, 0, 1, false, { "local value = 3" })
+
+  keymap.invoke("y")
+  equal(vim.api.nvim_get_current_buf(), source)
+  equal(buffer.lines(source), { "local value = 3", "return value" })
+  equal(alerts:messages(), { "The selected lines changed in source.lua" })
 end
 
 return T

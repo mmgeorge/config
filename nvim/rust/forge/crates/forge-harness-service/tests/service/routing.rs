@@ -28,8 +28,7 @@ async fn saved_history_does_not_require_an_open_conversation() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let host = service();
     let opened = host.open_session(1, initialize(&fixture)?).await?;
-    let snapshot: SessionSnapshot =
-        serde_json::from_value(opened.result().context("session did not open")?.clone())?;
+    let snapshot: SessionSnapshot = opened.decode_result()?.context("session did not open")?;
     let id = snapshot.session.id;
     host.sessions.shutdown(Duration::from_secs(2)).await?;
     let reader = service();
@@ -135,7 +134,7 @@ async fn task_alias_reuses_the_command_identity() -> Result<()> {
     let normalized = request.params.clone();
     host.normalize_request(None, &mut request).await?;
     assert_eq!(request.params, normalized);
-    let intent: Normalized = serde_json::from_value(normalized)?;
+    let intent: Normalized = request.decode_params()?;
     assert_eq!(intent.operation_id, "pause-task");
     assert_eq!(intent.action, "pause");
     assert_eq!(intent.command.id, "pause-task");
@@ -251,16 +250,13 @@ async fn lsp_callbacks_enforce_session_and_request_ownership() -> Result<()> {
     );
     let callback = async {
         #[derive(Deserialize)]
-        #[serde(tag = "event", content = "payload")]
-        enum Callback {
-            #[serde(rename = "lsp.request")]
-            Request { id: String },
+        struct Callback {
+            id: String,
         }
-        let event = test
+        let Callback { id } = test
             .client
-            .wait_for_frame(|frame| Callback::deserialize(frame).is_ok())
+            .wait_for_event::<Callback>(|event, _| event == "lsp.request")
             .await?;
-        let Callback::Request { id } = serde_json::from_value(event)?;
         let session = Some(test.session.as_str());
         let path = path.to_string_lossy().into_owned();
         let paths = Authorize {

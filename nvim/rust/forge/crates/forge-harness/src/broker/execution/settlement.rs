@@ -21,9 +21,9 @@ pub(crate) struct ForegroundFinalization {
     closing_checkpoint: Option<checkpoint_settlement::FinalCheckpointResult>,
     closing_outcome: Option<crate::exchange::ExchangeOutcome>,
     waiting_for_deliverables: bool,
-    check_result: Option<(Value, Vec<SessionEvent>)>,
+    check_result: Option<(CommandReply, Vec<SessionEvent>)>,
     auto_compaction_job: Option<compaction::CompactionJob>,
-    pub(crate) prepared_response: Option<Response>,
+    pub(crate) prepared_response: Option<PreparedResponse>,
     pub(crate) pending_check_action: Option<check_admission::AutomaticCheckAction>,
     check_continuation_requested: bool,
     pub(crate) clarification_request: Option<ProviderRequest>,
@@ -262,8 +262,10 @@ impl ForegroundFinalization {
             {
                 let patch = broker.present_clock_stop(exchange)?;
                 if !patch.is_empty() {
-                    self.events
-                        .push(broker.event("document_changed", patch.notification())?);
+                    self.events.push(broker.event(
+                        forge_protocol::contract::SessionEventName::DocumentChanged,
+                        patch.notification(),
+                    )?);
                 }
             }
         }
@@ -279,8 +281,10 @@ impl ForegroundFinalization {
             // The open exchange owns delivery while the completed turn releases execution.
             let patch = broker.present_clock_stop(exchange)?;
             if !patch.is_empty() {
-                self.events
-                    .push(broker.event("document_changed", patch.notification())?);
+                self.events.push(broker.event(
+                    forge_protocol::contract::SessionEventName::DocumentChanged,
+                    patch.notification(),
+                )?);
             }
             self.waiting_for_deliverables = true;
             self.phase = FinalizationPhase::Checks;
@@ -372,8 +376,10 @@ impl ForegroundFinalization {
             exchange.retire_responses_through(replaced);
             let patch = broker.reconcile_committed_live_interaction(exchange)?;
             if !patch.is_empty() {
-                self.events
-                    .push(broker.event("document_changed", patch.notification())?);
+                self.events.push(broker.event(
+                    forge_protocol::contract::SessionEventName::DocumentChanged,
+                    patch.notification(),
+                )?);
             }
         }
         broker.save_session_completion_metadata()?;
@@ -1207,7 +1213,7 @@ impl HarnessBroker {
                         .as_mut()
                         .context("automatic compaction result is missing")?;
                     events.push(self.event(
-                        "background_error",
+                        forge_protocol::contract::SessionEventName::BackgroundError,
                         FailureTrace {
                             error: format!("Automatic compaction failed: {error:#}"),
                         },
@@ -1312,19 +1318,22 @@ impl HarnessBroker {
                                         pending.request_id(),
                                         &reason,
                                     )?;
-                                    admission.events.push(self.event("provider_event", {
-                                        #[derive(Serialize)]
-                                        struct CompletionRefused<'a> {
-                                            kind: &'static str,
-                                            code: &'static str,
-                                            text: &'a str,
-                                        }
-                                        CompletionRefused {
-                                            kind: "error",
-                                            code: "plan_completion_refused",
-                                            text: &reason,
-                                        }
-                                    })?);
+                                    admission.events.push(self.event(
+                                        forge_protocol::contract::SessionEventName::ProviderEvent,
+                                        {
+                                            #[derive(Serialize)]
+                                            struct CompletionRefused<'a> {
+                                                kind: &'static str,
+                                                code: &'static str,
+                                                text: &'a str,
+                                            }
+                                            CompletionRefused {
+                                                kind: "error",
+                                                code: "plan_completion_refused",
+                                                text: &reason,
+                                            }
+                                        },
+                                    )?);
                                     None
                                 }
                             }
@@ -1383,22 +1392,17 @@ impl HarnessBroker {
                         }
                     }
                     admission.events.push(self.event(
-                        "exchange_complete",
+                        forge_protocol::contract::SessionEventName::ExchangeComplete,
                         ExchangeStatus {
                             id: &interaction.record().id,
                             state: interaction.record().state(),
                         },
                     )?);
-                    if let Some(response) = finalization.prepared_response.as_mut()
-                        && let Some(mut result) = response.result().cloned()
+                    if let Some(PreparedResponse::Success(_, CommandReply::Prompt(receipt))) =
+                        finalization.prepared_response.as_mut()
                     {
-                        if let Some(state) = result.pointer_mut("/exchange/state") {
-                            *state = serde_json::to_value(interaction.record().state())?;
-                        }
-                        if let Some(session) = result.get_mut("session") {
-                            *session = serde_json::to_value(self.resident_session_view()?)?;
-                        }
-                        *response = Response::success(response.id, result)?;
+                        receipt.exchange.state = interaction.record().state();
+                        receipt.session = self.resident_session_view()?;
                     }
                 }
                 settlement_stage("prepared_response");
@@ -1458,7 +1462,7 @@ impl HarnessBroker {
                     )?;
                 }
                 drop(admission);
-                *dispatch = TurnTransaction::Done(DispatchResult {
+                *dispatch = TurnTransaction::Done(ForegroundResult {
                     response,
                     event: events,
                 });
@@ -1673,27 +1677,22 @@ impl HarnessBroker {
             finalization.admission_postprocessed = true;
         }
         let interaction = transaction.state.interaction.record();
-        #[derive(Serialize)]
-        struct SettledExchange<'a> {
-            exchange: ExchangeStatus<'a>,
-            session: HarnessSession,
-            capability: &'a ProviderCapability,
-        }
-        let value = serde_json::to_value(SettledExchange {
-            exchange: ExchangeStatus {
-                id: &interaction.id,
+        let value = CommandReply::Prompt(Box::new(PromptReceipt {
+            exchange: SettledExchange {
+                id: interaction.id.clone(),
                 state: interaction.state(),
             },
             session: self.resident_session_view()?,
-            capability: &self.capability,
-        })?;
+            capability: self.capability.clone(),
+            checks: None,
+        }));
         let mut events = std::mem::take(&mut finalization.events);
         if !finalization.exchange_event_published && !finalization.exchange_event_staged {
             events.push(self.event(
                 if interaction.awaiting_input() || !interaction.is_finished() {
-                    "exchange_updated"
+                    forge_protocol::contract::SessionEventName::ExchangeUpdated
                 } else {
-                    "exchange_complete"
+                    forge_protocol::contract::SessionEventName::ExchangeComplete
                 },
                 ExchangeStatus {
                     id: &interaction.id,
@@ -1959,7 +1958,7 @@ impl HarnessBroker {
         &mut self,
         finalization: &mut ForegroundFinalization,
         request_id: u64,
-        mut result: (Value, Vec<SessionEvent>),
+        mut result: (CommandReply, Vec<SessionEvent>),
     ) -> Result<ForegroundAction> {
         if finalization.mode != PromptMode::Background
             && finalization.collection.is_none()
@@ -1979,7 +1978,7 @@ impl HarnessBroker {
                 }
                 Ok(None) => {}
                 Err(error) => result.1.push(self.event(
-                    "background_error",
+                    forge_protocol::contract::SessionEventName::BackgroundError,
                     FailureTrace {
                         error: format!("Automatic compaction failed: {error:#}"),
                     },
@@ -1993,12 +1992,16 @@ impl HarnessBroker {
         &mut self,
         finalization: &mut ForegroundFinalization,
         request_id: u64,
-        (value, mut events): (Value, Vec<SessionEvent>),
+        (value, mut events): (CommandReply, Vec<SessionEvent>),
     ) -> Result<ForegroundAction> {
         self.refresh_input_schedule()?;
         self.active_wait_projection = None;
         let response = if matches!(finalization.outcome, Err(ProviderError::Interrupted)) {
-            Response::failure(request_id, "turn_interrupted", "Provider turn interrupted")
+            PreparedResponse::Failure(Response::failure(
+                request_id,
+                "turn_interrupted",
+                "Provider turn interrupted",
+            ))
         } else if matches!(finalization.outcome, Err(ProviderError::Cancelled)) {
             let message = if finalization.collection == Some(ForegroundCollection::Restart) {
                 "Turn interrupted to apply configuration"
@@ -2010,9 +2013,9 @@ impl HarnessBroker {
             } else {
                 "turn_cancelled"
             };
-            Response::failure(request_id, code, message)
+            PreparedResponse::Failure(Response::failure(request_id, code, message))
         } else {
-            Response::success(request_id, value)?
+            PreparedResponse::Success(request_id, value)
         };
         self.timeline_reconciled_after_dispatch = false;
         let patch = match self.owner_current_exchange()? {
@@ -2131,7 +2134,7 @@ impl HarnessBroker {
         };
         let job = execution::plan_effect::PlanSubmissionJob {
             log: crate::plan::submission_trace::SubmissionLog::new(
-                crate::plan::diagnostics(self.trace.clone()),
+                self.trace.clone(),
                 &self.session.id,
                 &plan.id,
             ),
@@ -2363,17 +2366,18 @@ impl HarnessBroker {
                 .store
                 .terminal_disposition(&self.session.id, &control.request_id)?
             {
-                Some(crate::storage::TerminalDisposition::Committed { result }) => {
-                    let (_, _, goal): (
-                        crate::task::GoalSnapshot,
-                        crate::goal::ContinuationDecision,
-                        crate::goal::GoalRecord,
-                    ) = serde_json::from_value(result)?;
+                Some(crate::storage::TerminalDisposition::Committed {
+                    result: crate::storage::TerminalResult::Goal(result),
+                }) => {
+                    let (_, _, goal) = *result;
                     finalization.settlement.reconcile_terminal_effect(
                         id,
                         Some(crate::provider::session_execution::HostEffectOutput {
                             nodes: Vec::new(),
-                            events: vec![self.event("goal_changed", goal)?],
+                            events: vec![self.event(
+                                forge_protocol::contract::SessionEventName::GoalChanged,
+                                goal,
+                            )?],
                             elicitation: None,
                             awaiting_input: false,
                             publication_drained: false,
@@ -2785,11 +2789,11 @@ mod cancellation_tests {
 
         let (publication, _updates) = publication::channel();
         let TurnTransaction::Admitting(mut admission) = broker.begin_foreground_dispatch(
-            Request {
-                id: 1,
-                method: "session.active.prompt.submit".into(),
-                params: serde_json::to_value(PromptParameters { text: "finish" })?,
-            },
+            Request::new(
+                1,
+                "session.active.prompt.submit",
+                PromptParameters { text: "finish" },
+            )?,
             publication,
         )?
         else {
@@ -2975,11 +2979,11 @@ mod cancellation_tests {
         broker.checkpoint = None;
         let (publication, _updates) = publication::channel();
         let TurnTransaction::Admitting(admission) = broker.begin_foreground_dispatch(
-            Request {
-                id: 1,
-                method: "session.active.prompt.submit".into(),
-                params: serde_json::to_value(PromptParameters { text: "finish" })?,
-            },
+            Request::new(
+                1,
+                "session.active.prompt.submit",
+                PromptParameters { text: "finish" },
+            )?,
             publication,
         )?
         else {
@@ -3028,7 +3032,7 @@ mod cancellation_tests {
             )),
         );
         finalization.phase = FinalizationPhase::AutoCompactionStart;
-        finalization.check_result = Some((Value::Null, Vec::new()));
+        finalization.check_result = Some((CommandReply::Empty, Vec::new()));
         broker.capability.native_compact = true;
         broker.session.provider_session_id = Some("fixture-history".into());
         let (job, _) = broker.prepare_owned_compaction(

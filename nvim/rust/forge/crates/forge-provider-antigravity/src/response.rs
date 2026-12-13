@@ -6,16 +6,16 @@ struct Report {
     usage: Option<Counts>,
 }
 
-#[derive(Default, Deserialize, serde::Serialize)]
+#[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Counts {
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "count")]
+    #[serde(deserialize_with = "count")]
     input_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "count")]
+    #[serde(deserialize_with = "count")]
     cached_read_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "count")]
+    #[serde(deserialize_with = "count")]
     output_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "count")]
+    #[serde(deserialize_with = "count")]
     thought_tokens: Option<u64>,
 }
 
@@ -48,8 +48,7 @@ pub(super) struct NativePromptUsage {
 
 impl NativePromptUsage {
     /// Read the reply's `usage` object, or nothing when it reports no count.
-    fn parse(value: &Value) -> Option<Self> {
-        let usage = Report::deserialize(value).ok()?.usage?;
+    fn parse(usage: Counts) -> Option<Self> {
         // Antigravity 1.5 reports uncached input, but already includes thoughts in output.
         // Keep an unreported or unrepresentable total unknown.
         let cached_input = usage.cached_read_tokens;
@@ -93,10 +92,15 @@ impl NativePromptEnd {
         observed_order: u64,
     ) -> Result<Self, serde_json::Error> {
         Ok(Self {
-            outcome: prompt_outcome(value)?,
+            outcome: prompt_outcome(
+                agent_client_protocol::schema::v1::PromptResponse::deserialize(value)?.stop_reason,
+            )?,
             completed_at_ms,
             observed_order,
-            usage: NativePromptUsage::parse(value),
+            usage: Report::deserialize(value)
+                .ok()
+                .and_then(|report| report.usage)
+                .and_then(NativePromptUsage::parse),
         })
     }
 
@@ -124,12 +128,13 @@ impl NativePromptEnd {
 }
 
 /// Decode known ACP stop reasons without treating missing or unknown values as success.
-pub(crate) fn prompt_outcome(value: &Value) -> Result<PromptOutcome, serde_json::Error> {
+fn prompt_outcome(
+    reason: agent_client_protocol::schema::v1::StopReason,
+) -> Result<PromptOutcome, serde_json::Error> {
     use agent_client_protocol::schema::v1::StopReason;
     use serde::de::Error as _;
 
-    let response = agent_client_protocol::schema::v1::PromptResponse::deserialize(value)?;
-    match response.stop_reason {
+    match reason {
         StopReason::Cancelled => Ok(PromptOutcome::Cancelled),
         StopReason::EndTurn => Ok(PromptOutcome::Completed(
             forge_provider_api::turn::TurnCompletionReason::Normal,
@@ -152,33 +157,18 @@ pub(crate) fn prompt_outcome(value: &Value) -> Result<PromptOutcome, serde_json:
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn completed(usage: Option<Counts>) -> Value {
-        #[derive(serde::Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Completion {
-            stop_reason: agent_client_protocol::schema::v1::StopReason,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            usage: Option<Counts>,
-        }
-        serde_json::to_value(Completion {
-            stop_reason: agent_client_protocol::schema::v1::StopReason::EndTurn,
-            usage,
-        })
-        .unwrap()
-    }
 
     /// Include cached reads once even when they exceed fresh input, and omit usage on handoff.
     #[test]
     fn prompt_reply_usage_maps_antigravity_counts() {
-        let reply = completed(Some(Counts {
+        let reply = Counts {
             input_tokens: Some(110731),
             cached_read_tokens: Some(265687),
             output_tokens: Some(4494),
             thought_tokens: Some(2587),
-        }));
-        let end = NativePromptEnd::parse(&reply, 1, 0).unwrap();
+        };
         assert_eq!(
-            end.usage().map(NativePromptUsage::tokens),
+            NativePromptUsage::parse(reply).map(NativePromptUsage::tokens),
             Some(forge_provider_api::usage::TokenUsage {
                 input: Some(376418),
                 cached_input: Some(265687),
@@ -186,27 +176,17 @@ mod tests {
                 output: Some(4494),
             })
         );
-        let partial = completed(Some(Counts {
+        let partial = Counts {
             output_tokens: Some(7),
             ..Counts::default()
-        }));
+        };
         assert_eq!(
-            NativePromptEnd::parse(&partial, 1, 0)
-                .unwrap()
-                .usage()
-                .map(NativePromptUsage::tokens),
+            NativePromptUsage::parse(partial).map(NativePromptUsage::tokens),
             Some(forge_provider_api::usage::TokenUsage {
                 output: Some(7),
                 ..Default::default()
             })
         );
-        for handoff in [completed(None), completed(Some(Counts::default()))] {
-            assert!(
-                NativePromptEnd::parse(&handoff, 1, 0)
-                    .unwrap()
-                    .usage()
-                    .is_none()
-            );
-        }
+        assert!(NativePromptUsage::parse(Counts::default()).is_none());
     }
 }

@@ -1,16 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use serde::Deserialize;
-use serde_json::Value;
-
-use super::decode::{NativeAddress, NativeField};
-
-#[derive(Deserialize)]
-struct Notification<'a> {
-    method: Option<&'a str>,
-    #[serde(borrow)]
-    params: Option<NativeAddress<'a>>,
-}
+use super::decode::{NativeAddress, NativeAgentLifecycle, NativeField};
 
 /// Track child ownership only after Codex reports a trusted parent relationship.
 #[derive(Default)]
@@ -35,11 +25,13 @@ impl ObservedTurn {
 
 impl DescendantTracker {
     /// Retain early turns but admit a child only through an explicit trusted relationship.
-    pub(super) fn observe(&mut self, message: &Value, parent_thread: &str) {
-        let Ok(notification) = Notification::deserialize(message) else {
-            return;
-        };
-        let params = notification.params.unwrap_or_default();
+    pub(super) fn observe(
+        &mut self,
+        method: &str,
+        params: &NativeAddress<'_>,
+        lifecycle_list: Vec<NativeAgentLifecycle>,
+        parent_thread: &str,
+    ) {
         let thread_id = params
             .thread_fields()
             .into_iter()
@@ -50,12 +42,12 @@ impl DescendantTracker {
         if let (Some(thread), Some(turn)) = (thread_id, turn_id)
             && thread != parent_thread
         {
-            match notification.method {
-                Some("turn/started") => {
+            match method {
+                "turn/started" => {
                     self.observed_turn
                         .insert(thread.into(), ObservedTurn::Active(turn.into()));
                 }
-                Some("turn/completed")
+                "turn/completed"
                     if self
                         .observed_turn
                         .get(thread)
@@ -68,13 +60,6 @@ impl DescendantTracker {
             }
         }
 
-        // Malformed collaboration items cannot establish ownership.
-        let lifecycle_list = super::decode::agent_lifecycle_list(
-            message,
-            notification.method.unwrap_or_default(),
-            &params,
-        )
-        .unwrap_or_default();
         for lifecycle in lifecycle_list {
             if !lifecycle
                 .parent_thread_id
@@ -120,7 +105,7 @@ impl DescendantTracker {
             }
         }
 
-        if notification.method == Some("turn/started")
+        if method == "turn/started"
             && let (Some(thread), Some(turn)) = (thread_id, turn_id)
             && thread != parent_thread
             && self.owned_thread.contains(thread)
@@ -128,7 +113,7 @@ impl DescendantTracker {
             self.active_turn_by_thread
                 .insert(thread.into(), Some(turn.into()));
         }
-        if notification.method == Some("turn/completed")
+        if method == "turn/completed"
             && let Some(thread) = thread_id.filter(|thread| *thread != parent_thread)
             && self
                 .active_turn_by_thread

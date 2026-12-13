@@ -11,7 +11,7 @@ pub(super) async fn respond_plan_freshness(
     sink: &MessageSender,
 ) -> Result<()> {
     use crate::protocol::plan::{PlanFreshness, StalePaths};
-    let PlanFreshness { plan_id, digest } = serde_json::from_value(request.params)?;
+    let PlanFreshness { plan_id, digest } = request.decode_params()?;
     let observer = controller.observer.clone();
     let paths =
         tokio::task::spawn_blocking(move || observer.plan_review_stale_paths(&plan_id, &digest))
@@ -236,22 +236,22 @@ async fn apply_owned_command(
                 let response = match &error {
                     ExecuteCommandError::Failed(CommandFailure::Task(
                         TaskCommandFailure::PreparationRefused { stale_paths, .. },
-                    )) if !stale_paths.is_empty() => Response::failure_with_data(
+                    )) if !stale_paths.is_empty() => Response::failure_with_details(
                         request_id,
                         error.code(),
                         error.to_string(),
-                        serde_json::to_value(crate::protocol::plan::StalePaths {
+                        crate::protocol::plan::StalePaths {
                             paths: stale_paths.clone(),
-                        })?,
-                    ),
+                        },
+                    )?,
                     ExecuteCommandError::Failed(CommandFailure::Task(
                         TaskCommandFailure::AwaitingAnswer { question_set },
-                    )) => Response::failure_with_data(
+                    )) => Response::failure_with_details(
                         request_id,
                         error.code(),
                         error.to_string(),
-                        serde_json::to_value(AwaitingAnswer { question_set })?,
-                    ),
+                        AwaitingAnswer { question_set },
+                    )?,
                     _ => Response::failure(request_id, error.code(), error.to_string()),
                 };
                 sink.send_control_response(response).await?;
@@ -277,9 +277,10 @@ pub(super) async fn apply_continuation(
     if request.method != "session.active.question.continue" {
         return Ok(false);
     }
-    let mut intent: ContinueQuestion = serde_json::from_value(request.params.clone())?;
+    let mut intent: ContinueQuestion = request.decode_params()?;
     if intent.operation_id.is_none() {
-        intent.operation_id = OperationIdentity::deserialize(&request.params)
+        intent.operation_id = request
+            .decode_params::<OperationIdentity>()
             .ok()
             .and_then(OperationIdentity::id);
     }
@@ -605,7 +606,8 @@ async fn apply_plan_edit_inner(
     };
     let intent = decode_plan_edit(request)?;
     let id = CommandId::new(
-        OperationIdentity::deserialize(&request.params)
+        request
+            .decode_params::<OperationIdentity>()
             .ok()
             .and_then(OperationIdentity::id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
@@ -651,11 +653,14 @@ async fn apply_plan_edit_inner(
                 review_document: Option<forge_buffer::identity::DocumentId>,
             }
             let refresh = if let Some(syntax) = syntax
-                && let Some(document) =
-                    ReviewPresentation::deserialize(&request.params)?.review_document
+                && let Some(document) = request
+                    .decode_params::<ReviewPresentation>()?
+                    .review_document
             {
                 match refresh_edited_review(controller, &result, &document, syntax).await {
-                    Ok(review) => ReviewRefresh::Updated { review },
+                    Ok(review) => ReviewRefresh::Updated {
+                        review: Box::new(review),
+                    },
                     Err(error) => ReviewRefresh::Reload {
                         review_reload_required: true,
                         review_error: Some(format!(
@@ -752,7 +757,7 @@ fn decode_plan_edit(request: &Request) -> Result<crate::exchange::command::PlanE
         invocations,
         enabled,
         test_scopes,
-    } = serde_json::from_value(request.params.clone())?;
+    } = request.decode_params()?;
     let change = match request.method.as_str() {
         "session.active.plan.entity.rename" => PlanEditChange::RenameEntity {
             target: match symbol {
@@ -796,7 +801,8 @@ pub(super) async fn normalize_review_retry(
     use crate::exchange::command::{
         Command, CommandId, PlanEditChange, PlanEntitySelection, TaskCommand,
     };
-    let Some(id) = OperationIdentity::deserialize(&request.params)
+    let Some(id) = request
+        .decode_params::<OperationIdentity>()
         .ok()
         .and_then(OperationIdentity::id)
     else {
@@ -871,35 +877,18 @@ pub(super) async fn normalize_review_retry(
         request.method == method,
         "command identity was reused for a different review action"
     );
-    #[derive(Deserialize)]
-    struct ReviewRetryRequest {
-        #[serde(rename = "draft_annotation")]
-        _annotation: Option<serde::de::IgnoredAny>,
-        #[serde(rename = "draft_source_digest")]
-        _digest: Option<serde::de::IgnoredAny>,
-        #[serde(flatten)]
-        parameters: Value,
-    }
-    #[derive(serde::Serialize)]
-    struct Retry<'a> {
-        #[serde(flatten)]
-        original: RetainedReview<'a>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        review_document: Option<forge_buffer::identity::DocumentId>,
-        // Explicit caller values take precedence so conflicting retries are rejected.
-        #[serde(flatten)]
-        parameters: Value,
-    }
-    let ReviewRequest {
-        review, parameters, ..
-    } = serde_json::from_value(std::mem::take(&mut request.params))
+    let ReviewRequest { review } = request
+        .decode_params()
         .context("review request requires an object")?;
-    let ReviewRetryRequest { parameters, .. } = serde_json::from_value(parameters)?;
-    request.params = serde_json::to_value(Retry {
-        original,
-        review_document: review.map(|presentation| presentation.document),
-        parameters,
-    })?;
+    request.detach_review();
+    request.discard_review_draft();
+    request.bind_review(
+        ReviewedCommand {
+            selection: original,
+            review_document: review.map(|presentation| presentation.document),
+        },
+        forge_protocol::message::ReviewSource::Retained,
+    )?;
     Ok(true)
 }
 
@@ -909,7 +898,7 @@ async fn refresh_edited_review(
     result: &crate::exchange::command::CommandResult,
     document: &forge_buffer::identity::DocumentId,
     syntax: &Arc<SourceAnalysis>,
-) -> Result<Value> {
+) -> Result<forge_plan_review::review_document::ReviewDelivery> {
     let crate::exchange::command::CommandOutcome::Task(
         crate::exchange::command::TaskCommandOutcome::PlanEdited {
             source: selected,

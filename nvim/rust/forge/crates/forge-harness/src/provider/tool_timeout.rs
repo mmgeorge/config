@@ -376,9 +376,11 @@ impl ToolWatchdog {
                     title.clone_from(&descriptor.title);
                 }
                 state.tools.entry(address).or_insert_with(|| {
-                    if descriptor.name == "question_ask"
-                        && crate::tools::question_ask_waits(descriptor.arguments.value(), self.mode)
-                    {
+                    if crate::tools::waits_for_answer(
+                        &descriptor.name,
+                        descriptor.arguments.value(),
+                        self.mode,
+                    ) {
                         ToolDeadline::UserInput
                     } else if descriptor.name == "check_discover" {
                         ToolDeadline::CheckDiscovery
@@ -832,13 +834,13 @@ mod tests {
     fn requested(
         address: &ToolAddress,
         kind: TestTool,
-        arguments: serde_json::Value,
+        arguments: InspectableArguments,
     ) -> HarnessEvent {
         let descriptor = ToolDescriptor {
             semantics: Default::default(),
             name: address.item_id.to_string(),
             title: address.item_id.to_string(),
-            arguments: InspectableArguments::new(arguments),
+            arguments,
         };
         item(
             address,
@@ -894,15 +896,12 @@ mod tests {
         }
     }
 
-    #[derive(serde::Serialize)]
-    struct NoArguments {}
-
     /// Start a command the way Codex does: announced and running before its approval opens.
     fn start_command(watchdog: &ToolWatchdog, command: &ToolAddress) -> Result<()> {
         watchdog.observe(&requested(
             command,
             TestTool::Command,
-            serde_json::to_value(NoArguments {})?,
+            InspectableArguments::empty(),
         ))?;
         watchdog.observe(&item(
             command,
@@ -920,7 +919,7 @@ mod tests {
         planning.observe(&requested(
             &question,
             TestTool::Tool,
-            serde_json::to_value(NoArguments {})?,
+            InspectableArguments::empty(),
         ))?;
         tokio::time::advance(Duration::from_secs(10)).await;
         let pending = std::pin::pin!(planning.expired());
@@ -932,7 +931,7 @@ mod tests {
         chat.observe(&requested(
             &question,
             TestTool::Tool,
-            serde_json::to_value(NoArguments {})?,
+            InspectableArguments::empty(),
         ))?;
         tokio::time::advance(Duration::from_secs(2)).await;
         assert_eq!(chat.expired().await?.unwrap().address, question);
@@ -946,10 +945,13 @@ mod tests {
             check: &'a str,
         }
         for (name, arguments) in [
-            ("question_ask", serde_json::to_value(Ask { wait: true })?),
+            (
+                "question_ask",
+                InspectableArguments::capture(Ask { wait: true })?,
+            ),
             (
                 "check_discover",
-                serde_json::to_value(Discover { check: "unit" })?,
+                InspectableArguments::capture(Discover { check: "unit" })?,
             ),
         ] {
             let managed = address(name);

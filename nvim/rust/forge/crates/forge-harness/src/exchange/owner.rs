@@ -78,10 +78,10 @@ impl CommandIntake {
             Command::Input(super::command::InputCommand::Submit(input))
                 if messages.is_some() && !admission.completed =>
             {
-                Some(forge_protocol::message::SessionEvent {
-                    session_id: self.session_id.clone(),
-                    event: "input_received".into(),
-                    payload: serde_json::to_value(
+                Some(
+                    forge_protocol::message::SessionEvent::new(
+                        self.session_id.clone(),
+                        forge_protocol::contract::SessionEventName::InputReceived,
                         crate::exchange::notification::Notification::Input {
                             operation_id: request.id.as_str(),
                             id: input.id.as_str(),
@@ -89,7 +89,7 @@ impl CommandIntake {
                         },
                     )
                     .expect("session notification is serializable"),
-                })
+                )
             }
             _ => None,
         };

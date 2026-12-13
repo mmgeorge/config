@@ -8,18 +8,20 @@
 
 use super::tool_targets::{self, HOST_TOOL_SERVER, ToolKind};
 use super::transport::{FrameHandler, TransportFailure};
-use super::wire::content::{ContentBlock, ToolResultBlock, ToolUseBlock, Usage, UserContent};
+use super::wire::content::{
+    ContentBlock, ToolInput, ToolResultBlock, ToolUseBlock, Usage, UserContent,
+};
 use super::wire::control::{CanUseTool, InboundControl, InboundControlRequest, PermissionDecision};
-use super::wire::control::{HookEvent, HookReply};
+use super::wire::control::{ControlReply, HookEvent, HookReply};
 use super::wire::stdout::{
     AssistantFrame, CommandLifecycleFrame, CommandState, CompactBoundaryFrame, CompactMetadata,
-    ResultFrame, StatusFrame, StdoutFrame, StreamDelta, StreamEvent, SystemFrame, UserFrame,
+    ResultFrame, StatusFrame, StdoutFrame, StreamDelta, StreamEvent, SystemFrame, ToolUseResult,
+    UserFrame,
 };
 use async_trait::async_trait;
 use forge_provider_api::permissions::{PermissionRequest, PermissionResponse, PermissionSubject};
 use forge_provider_api::*;
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms, provider_failure};
-use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1735,7 +1737,7 @@ impl ClaudeSessionState {
         &self,
         request: InboundControlRequest,
         cancelled: CancellationToken,
-    ) -> Result<Value, String> {
+    ) -> Result<ControlReply, String> {
         match request.request {
             InboundControl::CanUseTool(permission) => {
                 let tool_use_id = permission.tool_use_id.clone();
@@ -1747,22 +1749,24 @@ impl ClaudeSessionState {
                         interrupt: true,
                         tool_use_id,
                     });
-                serde_json::to_value(decision).map_err(|error| error.to_string())
+                Ok(ControlReply::Permission(decision))
             }
             InboundControl::McpMessage {
                 server_name,
                 message,
-            } if server_name == HOST_TOOL_SERVER => Ok(self.host_tool(message).await),
+            } if server_name == HOST_TOOL_SERVER => Ok(ControlReply::Mcp(
+                self.host_tool(message.unwrap_or_default()).await,
+            )),
             InboundControl::McpMessage { server_name, .. } => Err(format!(
                 "Forge serves no SDK MCP server named {server_name}"
             )),
             InboundControl::HookCallback { callback_id, input } => {
                 let _callback = self.callback_work.read().await;
-                if callback_id == "forge-instructions"
-                    && let Ok(HookEvent::InstructionsLoaded {
+                if callback_id.as_deref() == Some("forge-instructions")
+                    && let Some(HookEvent::InstructionsLoaded {
                         file_path,
                         prompt_id,
-                    }) = serde_json::from_value(input)
+                    }) = input
                 {
                     let authority = self
                         .active
@@ -1792,8 +1796,7 @@ impl ClaudeSessionState {
                         }
                     }
                 }
-                serde_json::to_value(HookReply { r#continue: true })
-                    .map_err(|error| error.to_string())
+                Ok(ControlReply::Hook(HookReply { r#continue: true }))
             }
             InboundControl::Other { subtype } => {
                 Err(format!("Unsupported control request subtype: {subtype}"))
@@ -1847,7 +1850,7 @@ impl ClaudeSessionState {
                 reason: permission.decision_reason.or(permission.description),
                 target_list: tool_targets::permission_targets(
                     &permission.tool_name,
-                    &permission.input,
+                    &ToolInput::read(&permission.input),
                     permission.blocked_path.as_deref(),
                 ),
             };
@@ -1922,19 +1925,12 @@ impl ClaudeSessionState {
     }
 
     /// Answer one MCP message for the Harness control tool server.
-    async fn host_tool(&self, message: Value) -> Value {
+    async fn host_tool(&self, message: super::host_tools::Request) -> super::host_tools::Envelope {
         let tools = self.host_tools.lock_unpoisoned().clone();
         match super::host_tools::handle(message, &tools) {
             super::host_tools::HostToolMessage::Immediate(response) => response,
-            super::host_tools::HostToolMessage::Call {
-                id,
-                name,
-                arguments,
-                tool_use_id,
-            } => {
-                let outcome = self
-                    .call_host_tool(&tools, name, arguments, tool_use_id)
-                    .await;
+            super::host_tools::HostToolMessage::Call { id, call } => {
+                let outcome = self.call_host_tool(&tools, call).await;
                 super::host_tools::call_result(id, outcome)
             }
         }
@@ -1943,10 +1939,9 @@ impl ClaudeSessionState {
     async fn call_host_tool(
         &self,
         tools: &[control::ControlToolDefinition],
-        name: String,
-        arguments: Value,
-        tool_use_id: Option<String>,
+        call: super::host_tools::Call,
     ) -> Result<String, String> {
+        let name = call.name();
         if !tools.iter().any(|tool| tool.name == name) {
             return Err(format!("Tool {name} is not available in this turn"));
         }
@@ -1967,7 +1962,7 @@ impl ClaudeSessionState {
             )
         };
         let _callback = self.callback_work.read().await;
-        let item_id = match tool_use_id.as_deref() {
+        let item_id = match call.tool_use_id() {
             Some(id) => self
                 .decoder
                 .lock()
@@ -1977,16 +1972,7 @@ impl ClaudeSessionState {
                 .map(|tool| tool.item_id.clone()),
             None => None,
         };
-        let id = control::ToolCallId::new(
-            tool_use_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-        )
-        .map_err(|error| error.to_string())?;
-        let call = control::ToolCall {
-            id,
-            item_id,
-            name,
-            arguments: arguments.into(),
-        };
+        let call = call.into_invocation(item_id)?;
         tokio::select! {
             biased;
             _ = revocation.cancelled() => Err("The Forge turn ended".to_owned()),
@@ -2029,7 +2015,7 @@ impl FrameHandler for ClaudeSessionState {
         &self,
         request: InboundControlRequest,
         cancelled: CancellationToken,
-    ) -> Result<Value, String> {
+    ) -> Result<ControlReply, String> {
         self.handle_control(request, cancelled).await
     }
 
@@ -2213,9 +2199,19 @@ fn start_tool(
         return Ok(Vec::new());
     }
     let kind = tool_targets::tool_kind(&tool.name);
-    let (title, semantics) = tool_targets::semantics(&tool.name, &tool.input);
+    let name = tool_targets::display_name(&tool.name);
+    let (title, semantics) =
+        tool_targets::builtin_semantics(&tool.name, &ToolInput::read(&tool.input)).unwrap_or_else(
+            || {
+                (
+                    forge_provider_runtime::tool_display::call_title(name, &tool.input)
+                        .unwrap_or_else(|| tool.name.clone()),
+                    tool::ToolSemantics::Other,
+                )
+            },
+        );
     let descriptor = ToolDescriptor {
-        name: tool_targets::display_name(&tool.name).to_owned(),
+        name: name.to_owned(),
         title,
         semantics,
         arguments: InspectableArguments::new(tool.input),
@@ -2248,7 +2244,7 @@ fn finish_tool(
     address: &TurnAddress,
     turn_progress: TurnProgress,
     result: ToolResultBlock,
-    tool_use_result: Option<&Value>,
+    tool_use_result: Option<&ToolUseResult>,
 ) -> (Vec<AdapterActivity>, bool) {
     let Some(tool) = decoder.tools.get_mut(&result.tool_use_id) else {
         return (Vec::new(), false);
@@ -2345,43 +2341,41 @@ fn without_cwd_reset(mut output: String) -> String {
 }
 
 /// Convert a `Write` or `Edit` result into a unified diff.
-fn file_changes(result: &Value) -> ProviderChangeSet {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct FileChange<'a> {
-        file_path: &'a str,
-        #[serde(borrow, default, deserialize_with = "super::wire::optional_text")]
-        original_file: Option<&'a str>,
-        #[serde(borrow, default, deserialize_with = "super::wire::optional_text")]
-        content: Option<&'a str>,
-        #[serde(borrow, default, deserialize_with = "super::wire::optional_text")]
-        old_string: Option<&'a str>,
-        #[serde(borrow, default, deserialize_with = "super::wire::optional_text")]
-        new_string: Option<&'a str>,
-        #[serde(default, deserialize_with = "super::wire::optional_field")]
-        replace_all: Option<bool>,
-    }
-    let Ok(change) = <FileChange as serde::Deserialize>::deserialize(result) else {
-        return ProviderChangeSet::default();
+fn file_changes(result: &ToolUseResult) -> ProviderChangeSet {
+    use std::borrow::Cow;
+    let (path, before, after) = match result {
+        ToolUseResult::Write {
+            file_path,
+            original_file,
+            content,
+        } => (
+            file_path.as_str(),
+            original_file.as_deref(),
+            Cow::Borrowed(content.as_str()),
+        ),
+        ToolUseResult::Edit {
+            file_path,
+            original_file,
+            old_string,
+            new_string,
+            replace_all,
+        } => {
+            let updated = if *replace_all == Some(true) {
+                original_file.replace(old_string, new_string)
+            } else {
+                original_file.replacen(old_string, new_string, 1)
+            };
+            (
+                file_path.as_str(),
+                Some(original_file.as_str()),
+                Cow::Owned(updated),
+            )
+        }
+        ToolUseResult::Other(_) => return ProviderChangeSet::default(),
     };
-    let path = change.file_path;
     if path.is_empty() {
         return ProviderChangeSet::default();
     }
-    let before = change.original_file;
-    let after = if let Some(content) = change.content {
-        content.to_owned()
-    } else if let (Some(original), Some(old), Some(new)) =
-        (before, change.old_string, change.new_string)
-    {
-        if change.replace_all == Some(true) {
-            original.replace(old, new)
-        } else {
-            original.replacen(old, new, 1)
-        }
-    } else {
-        return ProviderChangeSet::default();
-    };
     let kind = if before.is_none() {
         ProviderChangeKind::Add
     } else {
@@ -2390,7 +2384,7 @@ fn file_changes(result: &Value) -> ProviderChangeSet {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
     let diff = similar::TextDiff::configure()
         .deadline(deadline)
-        .diff_lines(before.unwrap_or_default(), &after)
+        .diff_lines(before.unwrap_or_default(), after.as_ref())
         .unified_diff()
         .context_radius(3)
         .header(if before.is_none() { "/dev/null" } else { path }, path)

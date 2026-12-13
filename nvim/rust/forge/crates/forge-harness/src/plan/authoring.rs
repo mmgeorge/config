@@ -841,7 +841,7 @@ impl PlanFileStore {
         document: &PlanDocument,
     ) -> Result<String> {
         self.authoring_require_current(session_id, document)?;
-        let fingerprint = super::digest(&super::codec::to_vec(document)?);
+        let fingerprint = forge_plan::digest_serialized(document)?;
         let directory = self
             .plan_dir(session_id, &document.plan_id)
             .join("authoring-snapshots")
@@ -905,8 +905,7 @@ impl PlanFileStore {
             .join("document.json");
         let document: PlanDocument = super::codec::from_slice(&fs::read(path)?)?;
         ensure!(
-            document.plan_id == plan_id
-                && super::digest(&super::codec::to_vec(&document)?) == fingerprint,
+            document.plan_id == plan_id && forge_plan::digest_serialized(&document)? == fingerprint,
             "authoring snapshot belongs to another submission"
         );
         self.authoring_require_current(session_id, &document)?;
@@ -1102,9 +1101,7 @@ fn authoring_fingerprint(
             (path, text)
         })
         .collect::<BTreeMap<_, _>>();
-    Ok(super::digest(&super::codec::to_vec(&(
-        &authored, baseline,
-    ))?))
+    Ok(forge_plan::digest_serialized(&(&authored, baseline))?)
 }
 
 /// Render only authored inputs, preserving text overrides and keeping host data outside the draft.

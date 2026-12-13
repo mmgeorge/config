@@ -2,10 +2,24 @@ mod advertisement;
 mod compact;
 mod lsp;
 
-use forge_tools::{ArgumentError, Catalog, Eligibility, decode_arguments, validate_arguments};
-use serde::Serialize;
-use serde_json::to_value;
+use forge_provider_api::control::{ToolCall, ToolCallId};
+use forge_tools::{ArgumentError, Catalog, Eligibility, ToolRequest, decode_arguments};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+fn tool_call(name: &str, arguments: impl Serialize) -> ToolCall {
+    ToolCall::new(ToolCallId::new("test").unwrap(), name, arguments).unwrap()
+}
+
+#[derive(Deserialize)]
+struct Schema<Properties> {
+    properties: Properties,
+}
+
+#[derive(Deserialize)]
+struct Property {
+    r#type: String,
+}
 
 /// Verify that dispatch-only fields cannot be supplied by the active agent.
 #[test]
@@ -31,9 +45,10 @@ fn spawn_accepts_only_assignment_profile_and_access() {
         profile: None,
         history: Some("fork"),
     };
-    validate_arguments(forge_tools::agents::SPAWN, &to_value(valid).unwrap()).unwrap();
-    let error =
-        validate_arguments(forge_tools::agents::SPAWN, &to_value(invalid).unwrap()).unwrap_err();
+    let valid = tool_call(forge_tools::agents::SPAWN, valid);
+    let invalid = tool_call(forge_tools::agents::SPAWN, invalid);
+    ToolRequest::from(valid).validate().unwrap();
+    let error = ToolRequest::from(invalid).validate().unwrap_err();
     let ArgumentError::Invalid(error) = error else {
         panic!("expected schema diagnostics");
     };
@@ -47,7 +62,10 @@ fn spawn_accepts_only_assignment_profile_and_access() {
 
 #[test]
 fn decoding_reports_the_invalid_array_index() {
-    let error = decode_arguments::<Vec<u32>>(&to_value((1, "bad")).unwrap()).unwrap_err();
+    let arguments = serde::de::value::SeqDeserializer::<_, serde::de::value::Error>::new(
+        [1u16, 256].into_iter(),
+    );
+    let error = decode_arguments::<Vec<u8>>(arguments).unwrap_err();
     assert!(error.to_string().ends_with("at JSON path [1]"));
 }
 
@@ -74,16 +92,11 @@ fn child_catalog_excludes_mutations_and_parent_controls() {
 /// Keep profile-specific schemas and workflow authority local to one advertisement.
 #[test]
 fn root_catalog_preserves_task_and_profile_eligibility() {
-    #[derive(Serialize)]
-    #[serde(tag = "type", rename = "string")]
-    struct Profile {
-        #[serde(rename = "enum")]
-        choices: [&'static str; 1],
-    }
-    let profile = to_value(Profile {
-        choices: ["reader"],
-    })
-    .unwrap();
+    let profile = forge_tools::agents::ProfileSchema {
+        r#type: "string",
+        r#enum: vec!["reader".into()],
+        description: "Read only".into(),
+    };
     let root = Catalog.available(
         Eligibility {
             root: true,
@@ -105,13 +118,34 @@ fn root_catalog_preserves_task_and_profile_eligibility() {
     );
     assert!(names.contains("harness_config") && !names.contains("harness_session_list"));
     let spawn = root.iter().find(|tool| tool.name == "agent_spawn").unwrap();
-    assert_eq!(spawn.input_schema["properties"]["profile"], profile);
+    #[derive(Deserialize)]
+    struct Spawn {
+        profile: Profile,
+    }
+
+    #[derive(Deserialize)]
+    struct Profile {
+        r#type: String,
+        r#enum: Option<Vec<String>>,
+        description: Option<String>,
+    }
+
+    let scoped = Schema::<Spawn>::deserialize(spawn.input_schema.as_value())
+        .unwrap()
+        .properties
+        .profile;
+    assert_eq!(scoped.r#type, profile.r#type);
+    assert_eq!(scoped.r#enum, Some(profile.r#enum));
+    assert_eq!(scoped.description, Some(profile.description));
     let original = Catalog
         .definition_list()
         .into_iter()
         .find(|tool| tool.name == "agent_spawn")
         .unwrap();
-    let original = &original.input_schema["properties"]["profile"];
-    assert_eq!(original["type"], "string");
-    assert!(original.get("enum").is_none());
+    let original = Schema::<Spawn>::deserialize(original.input_schema.as_value())
+        .unwrap()
+        .properties
+        .profile;
+    assert_eq!(original.r#type, "string");
+    assert!(original.r#enum.is_none());
 }

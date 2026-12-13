@@ -3,7 +3,7 @@ use super::permission::permission_reply;
 use super::tool_semantics::{ToolKind, normalize_descriptor};
 use super::wire;
 use super::{AcpConnectionError, AcpHandler};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use forge_provider_api::permissions::{PermissionResponse, ScopedPermissions};
 use forge_provider_api::*;
@@ -1005,13 +1005,13 @@ impl AcpSessionState {
     }
 
     /// Bind a native permission decision to its original request and invocation.
-    async fn authorize(&self, parameter: Value) -> Result<Value> {
+    async fn authorize(
+        &self,
+        request: wire::Permission,
+    ) -> Result<agent_client_protocol::schema::v1::RequestPermissionResponse> {
         if !self.is_admitting() {
             return Ok(permission_reply(None));
         }
-        let Ok(request) = serde_json::from_value::<wire::Permission>(parameter) else {
-            return Ok(permission_reply(None));
-        };
         let Some(options) = super::permission::OncePermissionOptions::parse(&request.options)
         else {
             return Ok(permission_reply(None));
@@ -1154,36 +1154,38 @@ impl AcpSessionState {
 }
 
 impl AcpSessionState {
-    async fn handle_notification(&self, method: &str, parameter: Value) -> Result<()> {
-        if method != "session/update" {
-            return Ok(());
-        }
-        let parameter: wire::Notification = serde_json::from_value(parameter)?;
-        let session_id = parameter.session_id.as_str();
-        let update = &parameter.update;
-        let kind = wire::Update::deserialize(update)
-            .map(|event| event.session_update)
-            .unwrap_or_default();
+    async fn admit_update(&self, session_id: &str, kind: &wire::UpdateKind) -> Result<bool> {
+        use wire::UpdateKind;
         if !self.has_observation_context().await
             && !matches!(
                 kind,
-                "available_commands_update" | "config_option_update" | "current_mode_update"
+                UpdateKind::AvailableCommandsUpdate
+                    | UpdateKind::ConfigOptionUpdate
+                    | UpdateKind::CurrentModeUpdate
             )
             && !(self.operation.read().await.is_some()
                 && matches!(
                     kind,
-                    "compaction_update" | "compaction_summary_chunk" | "usage_update"
+                    UpdateKind::CompactionUpdate
+                        | UpdateKind::CompactionSummaryChunk
+                        | UpdateKind::UsageUpdate
                 ))
         {
-            return Ok(());
+            return Ok(false);
         }
         if !self.is_root(session_id).await
-            || matches!(kind, "subagent_spawned" | "subagent_state_update")
+            || matches!(
+                kind,
+                UpdateKind::SubagentSpawned | UpdateKind::SubagentStateUpdate
+            )
         {
-            return Ok(());
+            return Ok(false);
         }
         let starts_unowned_work = self.active.read().await.is_none()
-            && matches!(kind, "agent_message_chunk" | "agent_thought_chunk" | "plan");
+            && matches!(
+                kind,
+                UpdateKind::AgentMessageChunk | UpdateKind::AgentThoughtChunk | UpdateKind::Plan
+            );
         if starts_unowned_work {
             return Err(ProviderError::Observation(
                 forge_provider_api::lifecycle::ObservationFailure::LifecycleUnavailable,
@@ -1192,22 +1194,25 @@ impl AcpSessionState {
         }
         // Each model reply ends with `usage_update`; a steer is read by the reply after it.
         match kind {
-            "agent_message_chunk" | "agent_thought_chunk" | "tool_call" => {
+            UpdateKind::AgentMessageChunk
+            | UpdateKind::AgentThoughtChunk
+            | UpdateKind::ToolCall => {
                 self.release_steers_before_output().await?;
             }
-            "usage_update" => self.observe_reply_end(),
+            UpdateKind::UsageUpdate => self.observe_reply_end(),
             _ => {}
         }
-        match kind {
-            "available_commands_update" => self.publish_capabilities().await,
-            "config_option_update" => {
-                let catalog: super::wire::Catalog = serde::Deserialize::deserialize(update)?;
-                self.update_options(catalog.config_options).await;
+        Ok(true)
+    }
+
+    async fn apply_update(&self, session_id: &str, update: wire::SessionUpdate<'_>) -> Result<()> {
+        use wire::SessionUpdate;
+        match update {
+            SessionUpdate::AvailableCommands => self.publish_capabilities().await,
+            SessionUpdate::Configuration(catalog) => {
+                self.update_options(catalog.config_options).await
             }
-            "plan" => {}
-            "agent_message_chunk" | "agent_thought_chunk" => {
-                let thought = kind == "agent_thought_chunk";
-                let chunk = wire::Chunk::deserialize(update).unwrap_or_default();
+            SessionUpdate::Message { thought, chunk } => {
                 let text = chunk
                     .content
                     .and_then(|content| content.text)
@@ -1220,13 +1225,12 @@ impl AcpSessionState {
                 )
                 .await?;
             }
-            "tool_call" | "tool_call_update" => {
-                self.observe_tool(session_id, serde_json::from_value(parameter.update)?)
-                    .await?;
-            }
-            "compaction_update" => {
+            SessionUpdate::Tool(tool) => self.observe_tool(session_id, *tool).await?,
+            SessionUpdate::Compaction(metadata) => {
                 let thread_id = self.event_scope().await?.thread_id().clone();
-                if let Some(mut compaction) = normalize_compaction(update, thread_id.as_str()) {
+                if let Some(mut compaction) =
+                    metadata.and_then(|update| normalize_compaction(update, thread_id.as_str()))
+                {
                     compaction.manual |= self.operation.read().await.is_some();
                     let mut compaction_map = self.compaction.lock().await;
                     if let Some(previous) = compaction_map.get(&compaction.id) {
@@ -1255,8 +1259,7 @@ impl AcpSessionState {
                     .await?;
                 }
             }
-            "compaction_summary_chunk" => {
-                let chunk = wire::Chunk::deserialize(update).unwrap_or_default();
+            SessionUpdate::Summary(chunk) => {
                 if let (Some(id), Some(text)) = (
                     chunk.compaction_id,
                     chunk.content.and_then(|content| content.text),
@@ -1278,9 +1281,8 @@ impl AcpSessionState {
                     }
                 }
             }
-            "usage_update" => {
+            SessionUpdate::Usage(window) => {
                 let thread_id = self.event_scope().await?.thread_id().clone();
-                let window = wire::Window::deserialize(update).unwrap_or_default();
                 if let Some(context) = window.used.zip(window.size).and_then(|(used, size)| {
                     forge_provider_api::context::ContextUsage::reported(used, size)
                 }) {
@@ -1292,21 +1294,15 @@ impl AcpSessionState {
                     .await?;
                 }
             }
-            // Mode and session-title metadata have no normalized event. A live user chunk does not
-            // say which submission it repeats, so it cannot report consumption; the adapter places
-            // steers itself (see `SteerConsumption`), and Harness already holds the accepted text.
-            "current_mode_update" | "session_info_update" | "user_message_chunk" => {}
-            // Advertising `session.notices` makes agents send status such as MCP startup
-            // failures as notices instead of bold text inside the assistant's answer.
-            "notice" => self.notice(update).await?,
-            other => self.unsupported_update(other).await?,
+            SessionUpdate::Ignored => {}
+            SessionUpdate::Notice(notice) => self.notice(notice).await?,
+            SessionUpdate::Unsupported(kind) => self.unsupported_update(&kind).await?,
         }
         Ok(())
     }
 
     /// Surface an agent notice as a nonfatal warning at its originating thread.
-    async fn notice(&self, update: &Value) -> Result<()> {
-        let notice = wire::Notice::deserialize(update).unwrap_or_default();
+    async fn notice(&self, notice: wire::Notice<'_>) -> Result<()> {
         let title = notice.title.unwrap_or_default().trim();
         let description = notice.description.unwrap_or_default().trim();
         let text = match (title.is_empty(), description.is_empty()) {
@@ -1588,25 +1584,15 @@ impl AcpSessionState {
         );
         Ok((item_id, initial_kind, true))
     }
-
-    async fn handle_request(&self, method: &str, parameter: Value) -> Result<Value> {
-        match method {
-            "session/request_permission" => self.authorize(parameter).await,
-            _ => bail!("unsupported ACP client request: {method}"),
-        }
-    }
 }
 
 fn tool_output(update: &wire::Tool) -> Result<Option<String>> {
-    let text = update
-        .content
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|block| match wire::Block::deserialize(block).ok()? {
+    let text = wire::display_rows(&update.content)
+        .filter_map(|block| match block {
             wire::Block::Content {
-                content: Some(body),
-            } if body.kind == "text" => body.text,
+                content: Some(Some(body)),
+                ..
+            } if body.kind == "text" => body.text.as_ref().and_then(|text| text.as_deref()),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -1633,20 +1619,20 @@ fn tool_output(update: &wire::Tool) -> Result<Option<String>> {
 
 fn file_changes(update: &wire::Tool) -> ProviderChangeSet {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-    let file: Vec<_> = update
-        .content
-        .as_array()
-        .into_iter()
-        .flatten()
+    let file: Vec<_> = wire::display_rows(&update.content)
         .filter_map(|content| {
             let wire::Block::Diff {
                 path,
-                new_text: Some(after),
+                new_text: Some(Some(after)),
                 old_text: before,
-            } = wire::Block::deserialize(content).ok()?
+                ..
+            } = content
             else {
                 return None;
             };
+            let path = path.as_str();
+            let after = after.as_str();
+            let before = before.as_ref().and_then(|text| text.as_deref());
             if path.is_empty() {
                 return None;
             }
@@ -1683,8 +1669,7 @@ fn file_changes(update: &wire::Tool) -> ProviderChangeSet {
 }
 
 /// Normalize optional compaction evidence without exposing native error text.
-fn normalize_compaction(update: &Value, thread_id: &str) -> Option<Compaction> {
-    let update = wire::Compaction::deserialize(update).ok()?;
+fn normalize_compaction(update: wire::Compaction<'_>, thread_id: &str) -> Option<Compaction> {
     let id = update.compaction_id;
     if id.trim().is_empty() {
         return None;
@@ -1743,8 +1728,25 @@ fn normalize_compaction(update: &Value, thread_id: &str) -> Option<Compaction> {
 
 #[async_trait]
 impl AcpHandler for AcpSessionState {
-    async fn notification(&self, method: &str, parameter: Value) -> Result<(), AcpConnectionError> {
-        match self.handle_notification(method, parameter).await {
+    async fn notification(
+        &self,
+        method: &str,
+        parameter: &Value,
+    ) -> Result<(), AcpConnectionError> {
+        if method != "session/update" {
+            return Ok(());
+        }
+        let observation: Result<()> = async {
+            let wire::Notification { session_id, kind } =
+                wire::Notification::deserialize(parameter)?;
+            if self.admit_update(&session_id, &kind).await? {
+                self.apply_update(&session_id, kind.decode(parameter)?)
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+        match observation {
             Ok(()) => Ok(()),
             Err(error) => {
                 let observation = match error.downcast_ref::<ProviderError>() {
@@ -1760,8 +1762,19 @@ impl AcpHandler for AcpSessionState {
             }
         }
     }
-    async fn request(&self, method: &str, parameter: Value) -> Result<Value, AcpConnectionError> {
-        match self.handle_request(method, parameter).await {
+    async fn request(
+        &self,
+        request: wire::ClientRequest,
+    ) -> Result<agent_client_protocol::schema::v1::RequestPermissionResponse, AcpConnectionError>
+    {
+        let response = match request {
+            wire::ClientRequest::Permission(request) => self.authorize(*request).await,
+            wire::ClientRequest::MalformedPermission => Ok(permission_reply(None)),
+            wire::ClientRequest::Unsupported => {
+                Err(anyhow::anyhow!("unsupported ACP client request"))
+            }
+        };
+        match response {
             Ok(response) => Ok(response),
             Err(_) => {
                 let cause = provider_failure(ProviderFailureKind::Protocol);
@@ -1896,7 +1909,7 @@ impl AcpSessionState {
 /// Merge present tool fields and distinguish replaced output from omitted result fields.
 fn merge_tool_snapshot(snapshot: &mut wire::Tool, update: wire::Tool) -> Result<AcpToolPatch> {
     let changed = |next: &Value, previous: &Value| !next.is_null() && next != previous;
-    let content_changed = changed(&update.content, &snapshot.content);
+    let content_changed = update.content.is_some() && update.content != snapshot.content;
     let output_changed = content_changed || changed(&update.raw_output, &snapshot.raw_output);
     let kind_changed = update.kind.is_some() && update.kind != snapshot.kind;
     let changes_changed = content_changed || kind_changed;
@@ -1904,7 +1917,7 @@ fn merge_tool_snapshot(snapshot: &mut wire::Tool, update: wire::Tool) -> Result<
         descriptor_changed: kind_changed
             || update.title.is_some() && update.title != snapshot.title
             || update.name.is_some() && update.name != snapshot.name
-            || changed(&update.locations, &snapshot.locations)
+            || update.locations.is_some() && update.locations != snapshot.locations
             || changed(&update.raw_input, &snapshot.raw_input),
         output_changed,
         previous_output: if output_changed {
@@ -1914,14 +1927,8 @@ fn merge_tool_snapshot(snapshot: &mut wire::Tool, update: wire::Tool) -> Result<
         },
         changes_changed,
         had_diff: changes_changed
-            && snapshot.content.as_array().is_some_and(|content| {
-                content.iter().any(|block| {
-                    matches!(
-                        wire::Block::deserialize(block),
-                        Ok(wire::Block::Diff { .. })
-                    )
-                })
-            }),
+            && wire::display_rows(&snapshot.content)
+                .any(|block| matches!(block, wire::Block::Diff { .. })),
     };
     snapshot.merge(update);
     Ok(patch)

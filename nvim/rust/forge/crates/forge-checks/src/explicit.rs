@@ -86,7 +86,7 @@ struct RawDefinition {
     before: Vec<BeforeCommand>,
     #[serde(rename = "ignore", default)]
     #[schemars(skip)]
-    _legacy_ignore: Option<serde_json::Value>,
+    _legacy_ignore: Option<serde::de::IgnoredAny>,
     command: Option<Command>,
     builtin: Option<Builtin>,
 }
@@ -243,30 +243,22 @@ impl BeforeCommand {
 }
 
 /// Decode saved definitions without rewriting old or unsupported documents.
-pub fn definitions(document: &serde_json::Value) -> Result<Vec<Definition>> {
-    let Some(value) = document.get("checks") else {
-        return Ok(Vec::new());
-    };
-    if value.is_object() {
-        return Err(OutdatedChecksFormat.into());
-    }
-    let entries = value.as_array().context("checks must be a list")?;
+pub fn definitions(document: &super::config::CheckDocument) -> Result<Vec<Definition>> {
+    let entries = document.checks.entries()?;
+    validate_definitions(entries)?;
+    Ok(entries.to_vec())
+}
+
+pub fn validate_definitions(entries: &[Definition]) -> Result<()> {
     let mut names = BTreeSet::new();
-    entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            let label = entry.get("name").and_then(serde_json::Value::as_str);
-            let definition: Definition = serde_json::from_value(entry.clone())
-                .with_context(|| format!("checks[{index}] ({label:?})"))?;
-            ensure!(
-                names.insert(definition.name.clone()),
-                "duplicate check name: {}",
-                definition.name
-            );
-            Ok(definition)
-        })
-        .collect()
+    for definition in entries {
+        ensure!(
+            names.insert(definition.name()),
+            "duplicate check name: {}",
+            definition.name()
+        );
+    }
+    Ok(())
 }
 
 /// Validate tool input and bind explicit scopes inside the approved repository.

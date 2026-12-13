@@ -15,7 +15,7 @@ pub fn tool_list(
         .map(|definition| {
             Tool::new(definition.name)
                 .with_description(definition.description)
-                .with_parameters(definition.input_schema)
+                .with_parameters(definition.input_schema.to_value())
                 .with_skip_permission(true)
                 .with_handler(handler.clone())
         })

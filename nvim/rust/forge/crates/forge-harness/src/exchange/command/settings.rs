@@ -102,7 +102,7 @@ impl forge_protocol::RpcRequest for ConfigureSession {
 }
 
 /// Retain an explicit, nonempty settings patch without caller-selected restart authority.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(try_from = "SettingsFields", into = "SettingsFields")]
 pub(crate) struct SessionConfigurationPatch(SettingsFields);
 
@@ -344,7 +344,7 @@ pub(crate) enum SettingsPatchError {
 macro_rules! catalog_selection {
     ($name:ident, $description:literal) => {
         #[doc = $description]
-        #[derive(Clone, Debug, Deserialize, Serialize)]
+        #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
         #[serde(try_from = "String", into = "String")]
         pub(crate) struct $name(pub(crate) String);
 
@@ -383,7 +383,7 @@ catalog_selection!(
 );
 
 /// Retain a validated override for future review-question interactions, independent of root execution.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(try_from = "QuestionModelFields")]
 pub(crate) struct QuestionModelSelection {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -439,7 +439,7 @@ struct QuestionModelFields {
 }
 
 /// Decode only supported settings; restart/resume and native payloads are never accepted.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct SettingsFields {
     #[serde(

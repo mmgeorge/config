@@ -51,10 +51,10 @@ impl SessionFixture {
         session: Option<String>,
         request: crate::buffer::session::PresentationRequest,
         _sink: &MessageSender,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<super::super::DocumentReply> {
         let document = self.0.document(session).await?;
         if let Some(result) = document.update_diff(&request).await? {
-            return Ok(result);
+            return Ok(super::super::DocumentReply::Diff(result));
         }
         document.render(request).await
     }
@@ -68,18 +68,16 @@ impl SessionFixture {
         let question = if request.method == "session.active.question.answer_batch" {
             Some(prepare_batch(&mut request)?)
         } else {
-            if request.params.get("operation_id").is_none()
-                && let Some(id) = request
-                    .params
-                    .pointer("/_command/id")
-                    .and_then(serde_json::Value::as_str)
+            if let Ok(identity) =
+                <super::super::OperationIdentity as serde::Deserialize>::deserialize(
+                    &request.params,
+                )
+                && identity.operation_id.is_none()
+                && let Some(command) = identity.command
             {
-                request.params["operation_id"] = serde_json::Value::String(id.to_owned());
+                super::super::identify_operation(&mut request, &command.id)?;
             }
-            if let Some(mut task) = super::super::task_request(&request)? {
-                if let Some(identity) = request.params.get("_command") {
-                    task.params["_command"] = identity.clone();
-                }
+            if let Some(task) = super::super::task_request(&request)? {
                 request = task;
             }
             None
@@ -98,9 +96,10 @@ impl SessionFixture {
         let owner = self.0.prepare_owner(session.as_deref(), &request).await?;
         if request.method == "session.preview" {
             let history = self.0.history(sink).await?;
-            let preview = history.preview(request.id, request.params).await?;
-            sink.send_response(Response::success(request.id, preview)?)
+            let preview = history
+                .preview(request.id, request.decode_params()?)
                 .await?;
+            sink.send_response(preview).await?;
             return Ok(());
         }
         if let Some(reply) =

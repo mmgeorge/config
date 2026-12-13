@@ -1,6 +1,5 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 /// Supported project language families, independent of configured server names.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -15,7 +14,7 @@ enum WorkspaceLanguage {
 }
 
 /// Select one project directory and its language family.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(try_from = "WorkspaceSelectionWire")]
 pub struct WorkspaceSelection {
     /// Project directory, relative to the repository until authorization.
@@ -163,10 +162,16 @@ impl Target {
         }
     }
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Arguments {
     pub operation: Operation,
+    #[serde(flatten)]
+    pub input: Query,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Query {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceSelection>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -217,46 +222,25 @@ pub struct Arguments {
     pub severity: Option<String>,
 }
 
-impl Arguments {
-    pub fn parse(name: &str, value: impl std::borrow::Borrow<Value>) -> Result<Self> {
-        ensure!(super::is_tool(name), "unknown LSP tool");
-        let object = value
-            .borrow()
-            .as_object()
-            .ok_or_else(|| anyhow::anyhow!("arguments must be an object"))?;
-        ensure!(
-            !object.contains_key("operation"),
-            "operation is selected by the tool name"
-        );
-        let operation: Operation =
-            Deserialize::deserialize(serde::de::value::StrDeserializer::<serde_json::Error>::new(
-                name.trim_start_matches("lsp_"),
-            ))?;
-        let operation = serde_json::to_value(operation)?;
-        let fields = std::iter::once(("operation", &operation))
-            .chain(object.iter().map(|(field, value)| (field.as_str(), value)));
-        let mut arguments = Self::deserialize(serde::de::value::MapDeserializer::<
-            _,
-            serde_json::Error,
-        >::new(fields))?;
-        arguments.validate()?;
-        if arguments.path.is_none()
-            && matches!(
-                arguments.operation,
-                Operation::Overview | Operation::SourceSymbols
-            )
-            && !(arguments.operation == Operation::Symbols && arguments.query.is_some())
+impl Query {
+    pub(crate) fn select(mut self, operation: Operation) -> Result<Arguments> {
+        self.validate(operation)?;
+        if self.path.is_none()
+            && matches!(operation, Operation::Overview | Operation::SourceSymbols)
         {
-            arguments.path = Some(".".into());
+            self.path = Some(".".into());
         }
-        Ok(arguments)
+        Ok(Arguments {
+            operation,
+            input: self,
+        })
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, operation: Operation) -> Result<()> {
         let needs_workspace = !matches!(
-            self.operation,
+            operation,
             Operation::Overview | Operation::SourceSymbols | Operation::WorkspaceList
-        ) && !(self.operation == Operation::Context
+        ) && !(operation == Operation::Context
             && self.path.is_some()
             && self.include.as_ref().is_none_or(Vec::is_empty));
         ensure!(
@@ -266,17 +250,17 @@ impl Arguments {
         ensure!(
             self.workspace.is_none()
                 || !matches!(
-                    self.operation,
+                    operation,
                     Operation::Overview | Operation::SourceSymbols | Operation::WorkspaceList
                 ),
             "source-only tools do not accept workspace selection"
         );
         ensure!(
-            self.operation != Operation::Symbols || self.query.is_some(),
+            operation != Operation::Symbols || self.query.is_some(),
             "symbols requires query"
         );
         let position = matches!(
-            self.operation,
+            operation,
             Operation::Definition | Operation::Context | Operation::References | Operation::Calls
         );
         if position {
@@ -292,7 +276,7 @@ impl Arguments {
                 "this tool does not accept a target"
             );
         }
-        if self.operation == Operation::Paths {
+        if operation == Operation::Paths {
             ensure!(self.from.is_some(), "paths requires from");
             ensure!(self.to.is_some(), "paths requires to");
             ensure!(
@@ -338,14 +322,11 @@ impl Arguments {
         );
         ensure!(
             self.query.is_none()
-                || matches!(
-                    self.operation,
-                    Operation::Symbols | Operation::SourceSymbols
-                ),
+                || matches!(operation, Operation::Symbols | Operation::SourceSymbols),
             "query only applies to symbols"
         );
         ensure!(
-            if self.operation == Operation::Calls {
+            if operation == Operation::Calls {
                 matches!(self.direction.as_deref(), Some("incoming" | "outgoing"))
             } else {
                 self.direction.is_none()
@@ -354,7 +335,7 @@ impl Arguments {
         );
         ensure!(
             self.kind.is_none()
-                || self.operation == Operation::Definition
+                || operation == Operation::Definition
                     && matches!(
                         self.kind.as_deref(),
                         Some("definition" | "type" | "implementation")
@@ -373,33 +354,28 @@ impl Arguments {
         ensure!(
             self.depth.is_none_or(|value| value <= 8)
                 && (self.depth.is_none()
-                    || matches!(
-                        self.operation,
-                        Operation::Overview | Operation::SourceSymbols
-                    )),
+                    || matches!(operation, Operation::Overview | Operation::SourceSymbols)),
             "depth must be 0-8 for directory tools"
         );
         ensure!(
             self.declaration_depth
                 .is_none_or(|value| (1..=8).contains(&value))
-                && (self.declaration_depth.is_none() || self.operation == Operation::Overview),
+                && (self.declaration_depth.is_none() || operation == Operation::Overview),
             "declaration_depth must be 1-8 for overview"
         );
         ensure!(
             self.visibility.is_none()
-                || matches!(
-                    self.operation,
-                    Operation::Overview | Operation::SourceSymbols
-                ) && matches!(
-                    self.visibility.as_deref(),
-                    Some("all" | "public" | "internal" | "private")
-                ),
+                || matches!(operation, Operation::Overview | Operation::SourceSymbols)
+                    && matches!(
+                        self.visibility.as_deref(),
+                        Some("all" | "public" | "internal" | "private")
+                    ),
             "invalid visibility filter"
         );
         ensure!(
             self.scope.is_none()
                 || matches!(
-                    self.operation,
+                    operation,
                     Operation::Symbols
                         | Operation::References
                         | Operation::Calls
@@ -408,7 +384,7 @@ impl Arguments {
             "invalid scope filter"
         );
         ensure!(
-            self.include_declaration.is_none() || self.operation == Operation::References,
+            self.include_declaration.is_none() || operation == Operation::References,
             "include_declaration only applies to references"
         );
         ensure!(
@@ -417,17 +393,17 @@ impl Arguments {
                     value.as_str(),
                     "references" | "callers" | "callees" | "implementations"
                 )))
-                && (self.include.is_none() || self.operation == Operation::Context),
+                && (self.include.is_none() || operation == Operation::Context),
             "invalid context relationships"
         );
         ensure!(
             self.start_line.is_none_or(|value| value > 0)
-                && (self.start_line.is_none() || self.operation == Operation::Context),
+                && (self.start_line.is_none() || operation == Operation::Context),
             "start_line only applies to context"
         );
         ensure!(
             self.severity.is_none()
-                || self.operation == Operation::Diagnostics
+                || operation == Operation::Diagnostics
                     && matches!(
                         self.severity.as_deref(),
                         Some("all" | "error" | "warning" | "information" | "hint")
@@ -435,12 +411,12 @@ impl Arguments {
             "invalid diagnostics severity"
         );
         ensure!(
-            !matches!(self.operation, Operation::Context | Operation::Status)
+            !matches!(operation, Operation::Context | Operation::Status)
                 || self.limit.is_none() && self.offset.is_none(),
             "this tool does not accept list pagination"
         );
         ensure!(
-            self.operation != Operation::Status || self.token_budget.is_none(),
+            operation != Operation::Status || self.token_budget.is_none(),
             "status has no content budget"
         );
         Ok(())

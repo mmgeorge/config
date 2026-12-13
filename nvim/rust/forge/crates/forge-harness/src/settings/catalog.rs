@@ -43,6 +43,29 @@ impl SkillResource {
             .context("skill frontmatter closing delimiter missing")?;
         let metadata: SkillMetadata = serde_yaml_ng::from_str(header)
             .with_context(|| format!("skill frontmatter invalid: {}", source.display()))?;
+        Self::from_metadata(source, metadata, scope, namespace)
+    }
+
+    pub(crate) fn in_memory(source: &Path, name: String) -> Result<Self> {
+        Self::from_metadata(
+            source,
+            SkillMetadata {
+                name,
+                description: String::new(),
+                targets: Vec::new(),
+                user_invocable: invocable(),
+            },
+            Some(ResourceScope::Workspace),
+            "memory",
+        )
+    }
+
+    fn from_metadata(
+        source: &Path,
+        metadata: SkillMetadata,
+        scope: Option<ResourceScope>,
+        namespace: &str,
+    ) -> Result<Self> {
         ensure!(
             !metadata.name.is_empty()
                 && metadata.name.chars().all(
@@ -221,7 +244,6 @@ impl ServerResource {
 
     /// Resolve only the selected launch, using one native snapshot for its secret references.
     fn resolve(&self) -> Result<ResolvedLaunch> {
-        let mut native = NativeValues::default();
         let environment_variable = |name: &str| {
             std::env::var(name)
                 .with_context(|| format!("MCP {} requires environment variable {name}", self.name))
@@ -230,35 +252,20 @@ impl ServerResource {
         let mut headers = BTreeMap::new();
         let (url, header_variables, bearer) = match &self.definition {
             ServerDefinition::Imported(server) => {
-                native.validate(&self.name, server)?;
+                let native = NativeValues::load(&self.name, server)?;
                 for name in &server.environment {
                     environment.insert(name.clone(), environment_variable(name)?);
                 }
-                for (name, reference) in server.native_env.iter().flatten() {
-                    environment.insert(name.clone(), native.resolve(reference)?);
+                environment.extend(native.environment);
+                if let ImportedTransport::Stdio { command, .. } = &server.transport {
+                    return Ok(ResolvedLaunch::Stdio {
+                        command: command.clone(),
+                        argument: native.arguments,
+                        environment,
+                    });
                 }
-                let url = match &server.transport {
-                    ImportedTransport::Stdio {
-                        command,
-                        native_args,
-                        ..
-                    } => {
-                        let argument = native_args
-                            .iter()
-                            .map(|reference| native.resolve(reference))
-                            .collect::<Result<_>>()?;
-                        return Ok(ResolvedLaunch::Stdio {
-                            command: command.clone(),
-                            argument,
-                            environment,
-                        });
-                    }
-                    ImportedTransport::Http { native_url }
-                    | ImportedTransport::Sse { native_url } => native.resolve(native_url)?,
-                };
-                for (name, reference) in server.native_headers.iter().flatten() {
-                    headers.insert(name.clone(), native.resolve(reference)?);
-                }
+                let url = native.url.context("HTTP MCP URL missing")?;
+                headers.extend(native.headers);
                 (
                     url,
                     server.env_http_headers.as_ref(),

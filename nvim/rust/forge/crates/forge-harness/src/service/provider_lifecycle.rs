@@ -229,11 +229,7 @@ impl SessionController {
                 );
                 // Keep startup collection independent of a disconnected or saturated UI.
                 if let Err(publication) = controller.publications.publish(
-                    SessionEvent {
-                        session_id: session_id.clone(),
-                        event: "provider_event".into(),
-                        payload: ProviderNotice::error(message.clone(), None),
-                    },
+                    ProviderNotice::error(message.clone(), None).event(session_id.clone()),
                     Some(&sink),
                 ) {
                     controller.trace.record(
@@ -377,17 +373,14 @@ impl SessionController {
                 controller
                     .publications
                     .publish(
-                        SessionEvent {
-                            session_id,
-                            event: "provider_event".into(),
-                            payload: ProviderNotice::error(
-                                format!(
-                                    "Session observation failed: {}",
-                                    crate::storage::error_message(error)
-                                ),
-                                None,
+                        ProviderNotice::error(
+                            format!(
+                                "Session observation failed: {}",
+                                crate::storage::error_message(error)
                             ),
-                        },
+                            None,
+                        )
+                        .event(session_id),
                         messages.as_ref(),
                     )
                     .context("retain provider observation failure")?;

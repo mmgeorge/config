@@ -28,6 +28,15 @@ pub fn digest(content: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(content))
 }
+
+/// Hash the compact JSON representation directly to preserve existing identities.
+fn digest_serialized(value: &impl serde::Serialize) -> serde_json::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, value)?;
+    Ok(hex::encode(digest.finalize()))
+}
+
 /// Compare existing workspace directories by their filesystem identity path.
 pub fn same_workspace(left: &str, right: &str) -> bool {
     if left == right {

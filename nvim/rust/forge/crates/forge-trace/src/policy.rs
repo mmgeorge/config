@@ -207,33 +207,3 @@ pub(super) fn diagnostic_field(key: &str) -> bool {
             | "message_finals"
     )
 }
-
-/// Filter a retained record to public diagnostic metadata.
-pub fn inspection_record(record: &Value) -> Value {
-    let mut payload = inspection_metadata(&record["payload"]);
-    for (name, pointer) in [("data", "/payload/data"), ("params", "/payload/params")] {
-        if let Some(value) = record.pointer(pointer) {
-            let metadata = inspection_metadata(value);
-            if !metadata.is_empty() {
-                payload.insert(name.into(), Value::Object(metadata));
-            }
-        }
-    }
-    let mut inspected = serde_json::Map::new();
-    for field in ["timestamp_ms", "session_id", "event"] {
-        inspected.insert(field.into(), record[field].clone());
-    }
-    inspected.insert("payload".into(), Value::Object(payload));
-    Value::Object(inspected)
-}
-
-/// Exclude private bodies and nested values from an inspection payload.
-fn inspection_metadata(value: &Value) -> serde_json::Map<String, Value> {
-    value
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(key, value)| diagnostic_field(key) && !value.is_object() && !value.is_array())
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
-}

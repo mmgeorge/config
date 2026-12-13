@@ -9,7 +9,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 /// Orders visible exchange content independently of provider execution boundaries.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExchangeEntry {
     Commentary { commentary: Commentary },
@@ -31,14 +31,28 @@ pub struct Commentary {
     pub check: Vec<Arc<crate::checks::CheckRun>>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+impl PartialEq for Commentary {
+    /// Compare published fields independently of resident state.
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            id,
+            source,
+            tool,
+            tool_group_by_turn: _,
+            check,
+        } = self;
+        *id == other.id && *source == other.source && *tool == other.tool && *check == other.check
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CommentarySource {
     Provider { turn_id: String, message_id: String },
     Initial { anchor: String },
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct CommentaryTools {
     pub turn_id: String,
     pub store: ToolStore,
@@ -133,6 +147,13 @@ impl EntryList {
         if let Some(entry) = self.ordered.remove(position) {
             self.by_id.remove(entry.id());
         }
+    }
+}
+
+impl PartialEq for EntryList {
+    /// Compare source order independently of the backing slots and lookup indexes.
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
     }
 }
 
@@ -1814,10 +1835,7 @@ impl Exchange {
                 .find(|check| check.id == run.id)
                 .expect("indexed check");
             ensure!(previous.owner == run.owner, "check ownership cannot change");
-            if Arc::ptr_eq(previous, &run)
-                || forge_protocol::codec::to_value(previous.as_ref())?
-                    == forge_protocol::codec::to_value(run.as_ref())?
-            {
+            if Arc::ptr_eq(previous, &run) || previous.as_ref() == run.as_ref() {
                 return Ok(false);
             }
             *previous = run;

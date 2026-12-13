@@ -2,7 +2,57 @@ use forge_provider_api::access::DirectoryOperation;
 use forge_provider_api::permissions::PermissionTarget;
 use forge_shell::shell::CommandShell;
 use serde::{Deserialize, de::IgnoredAny};
-use serde_json::Value;
+/// Project independent path, shell and permission evidence from one native request.
+/// Each untagged projection reads named fields only, so positional arrays cannot authorize work.
+#[derive(Default, Deserialize)]
+pub struct PermissionInput {
+    #[serde(flatten)]
+    shell: Option<Shell>,
+    #[serde(flatten)]
+    file: Option<FileArgument>,
+    #[serde(flatten)]
+    request: Option<PermissionRequest>,
+}
+
+impl PermissionInput {
+    pub fn shell(&self) -> Option<CommandShell> {
+        let executable = match self.shell.as_ref()? {
+            Shell::Explicit {
+                shell: Field::Present(name),
+            }
+            | Shell::Executable { shell_path: name } => name,
+            Shell::Explicit { .. } => return None,
+        };
+        Some(CommandShell::from_executable(executable))
+    }
+
+    pub fn path(self) -> Option<String> {
+        let path = match self.file? {
+            FileArgument::Path { path }
+            | FileArgument::Name { name: path }
+            | FileArgument::FileName { file_name: path }
+            | FileArgument::Location { location: path }
+            | FileArgument::FilePath { file_path: path }
+            | FileArgument::File {
+                file: NestedFile::Location { path },
+            } => path,
+        };
+        (!path.trim().is_empty()).then_some(path)
+    }
+
+    pub fn targets(self) -> Vec<PermissionTarget> {
+        let shell = self.shell();
+        match self.request {
+            Some(PermissionRequest::Tool {
+                call: Field::Present(call),
+            }) => vec![call.target(shell)],
+            Some(PermissionRequest::Access {
+                permissions: Permissions::Access { files, network },
+            }) => access_targets(files, network),
+            _ => vec![PermissionTarget::Unknown],
+        }
+    }
+}
 
 /// An explicit invalid operation must survive alongside valid targets.
 #[derive(Default, Deserialize)]
@@ -29,15 +79,8 @@ enum Shell {
     },
 }
 
-pub fn provider_shell(params: &Value) -> Option<CommandShell> {
-    let executable = match Shell::deserialize(params).ok()? {
-        Shell::Explicit {
-            shell: Field::Present(name),
-        }
-        | Shell::Executable { shell_path: name } => name,
-        Shell::Explicit { .. } => return None,
-    };
-    Some(CommandShell::from_executable(&executable))
+pub fn provider_shell<'de>(params: impl serde::Deserializer<'de>) -> Option<CommandShell> {
+    PermissionInput::deserialize(params).ok()?.shell()
 }
 
 #[derive(Deserialize)]
@@ -71,18 +114,8 @@ enum NestedFile {
     Location { path: String },
 }
 
-pub fn provider_path(params: &Value) -> Option<String> {
-    let path = match FileArgument::deserialize(params).ok()? {
-        FileArgument::Path { path }
-        | FileArgument::Name { name: path }
-        | FileArgument::FileName { file_name: path }
-        | FileArgument::Location { location: path }
-        | FileArgument::FilePath { file_path: path }
-        | FileArgument::File {
-            file: NestedFile::Location { path },
-        } => path,
-    };
-    (!path.trim().is_empty()).then_some(path)
+pub fn provider_path<'de>(params: impl serde::Deserializer<'de>) -> Option<String> {
+    PermissionInput::deserialize(params).ok()?.path()
 }
 
 #[derive(Deserialize)]
@@ -139,7 +172,7 @@ enum McpInput {
 }
 
 impl ToolCall {
-    fn target(self, params: &Value) -> PermissionTarget {
+    fn target(self, shell: Option<CommandShell>) -> PermissionTarget {
         match self {
             Self::Read | Self::Search => PermissionTarget::UnknownFile {
                 operation: DirectoryOperation::Read,
@@ -149,10 +182,7 @@ impl ToolCall {
             },
             Self::Execute {
                 raw_input: CommandInput::Text(command) | CommandInput::Command { command },
-            } if !command.trim().is_empty() => PermissionTarget::Command {
-                command,
-                shell: provider_shell(params),
-            },
+            } if !command.trim().is_empty() => PermissionTarget::Command { command, shell },
             Self::Fetch {
                 raw_input: NetworkInput::Fetch { url },
             } if !url.trim().is_empty() => PermissionTarget::Network { target: url },
@@ -196,16 +226,15 @@ enum Network {
 }
 
 /// Decode structured operation fields without using display text as authorization evidence.
-pub fn normalize_permission_payload(params: &Value) -> Vec<PermissionTarget> {
-    let (files, network) = match PermissionRequest::deserialize(params) {
-        Ok(PermissionRequest::Tool {
-            call: Field::Present(call),
-        }) => return vec![call.target(params)],
-        Ok(PermissionRequest::Access {
-            permissions: Permissions::Access { files, network },
-        }) => (files, network),
-        _ => return vec![PermissionTarget::Unknown],
-    };
+pub fn normalize_permission_payload<'de>(
+    params: impl serde::Deserializer<'de>,
+) -> Vec<PermissionTarget> {
+    PermissionInput::deserialize(params)
+        .unwrap_or_default()
+        .targets()
+}
+
+fn access_targets(files: Field<FileSystem>, network: Option<Network>) -> Vec<PermissionTarget> {
     let mut targets = Vec::new();
     if let Field::Present(FileSystem::Paths { read, write }) = files {
         for (operation, paths) in [

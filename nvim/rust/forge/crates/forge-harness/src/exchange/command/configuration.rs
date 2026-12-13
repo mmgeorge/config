@@ -5,7 +5,7 @@ use crate::session::InputTimeout;
 use serde::{Deserialize, Serialize};
 
 /// Change session policy through the same FIFO as input and exchange controls.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "change", content = "selection", rename_all = "snake_case")]
 pub(crate) enum ConfigurationChange {
     /// Commit validated model, resource, and host settings under owner-selected transition policy.
@@ -19,7 +19,7 @@ pub(crate) enum ConfigurationChange {
 }
 
 /// Set a host permission without conflating it with an answer to a pending approval.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "permission", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum PermissionChange {
     /// Authorize or forbid editing project check definitions in this session.
@@ -33,7 +33,7 @@ pub(crate) enum PermissionChange {
 }
 
 /// Retain a nonempty patch to the inherited automatic-check admission policy.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(try_from = "CheckPreferenceFields")]
 pub(crate) struct CheckPreferencesUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -207,7 +207,7 @@ struct StoredCheckOverrides {
 }
 
 /// Retain at least one validated timeout change; omitted fields preserve inherited policy.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(try_from = "ConfigureTimeouts")]
 pub(crate) struct InputTimeoutConfiguration {
     #[serde(skip_serializing_if = "Option::is_none")]

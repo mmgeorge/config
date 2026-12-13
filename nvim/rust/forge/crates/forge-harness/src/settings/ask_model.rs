@@ -84,11 +84,9 @@ impl super::SettingsSnapshot {
     /// Read provider-local Ask settings, defaulting older records to the planning model.
     pub(crate) fn ask_model(&self) -> anyhow::Result<AskModel> {
         self.provider
-            .get("ask_model")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map(|value| value.unwrap_or_default())
+            .as_ref()
+            .and_then(|provider| provider.ask_model.clone())
+            .unwrap_or_else(|| Some(AskModel::default()))
             .context("read Ask model settings")
     }
 }

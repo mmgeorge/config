@@ -28,7 +28,7 @@ pub struct PlanAnalysisCache {
     analysis: Mutex<AnalysisStore>,
     runtime: Option<Arc<forge_syntax::syntax::SourceAnalysis>>,
     inputs: Mutex<Entries<Input, Arc<Observed>>>,
-    trace: Option<(Arc<dyn crate::diagnostics::PlanTrace>, String)>,
+    trace: Option<(Arc<forge_trace::TraceStore>, String)>,
 }
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
@@ -110,7 +110,7 @@ impl PlanAnalysisCache {
     }
 
     pub fn new(
-        trace: Arc<dyn crate::diagnostics::PlanTrace>,
+        trace: Arc<forge_trace::TraceStore>,
         session: String,
         runtime: Option<Arc<forge_syntax::syntax::SourceAnalysis>>,
     ) -> Self {
@@ -151,9 +151,7 @@ impl PlanAnalysisCache {
     }
 
     pub fn log(&self, kind: &str, path: &str, hit: bool, started: Instant) {
-        if let Some((trace, session)) = &self.trace
-            && trace.is_enabled()
-        {
+        if let Some((trace, session)) = &self.trace {
             #[derive(serde::Serialize)]
             struct Lookup<'a> {
                 kind: &'a str,
@@ -161,16 +159,15 @@ impl PlanAnalysisCache {
                 cached: bool,
                 duration_ms: f64,
             }
-            trace.record_ref(
+            trace.record(
                 session,
                 "plan.cache.lookup",
-                &serde_json::to_value(Lookup {
+                Lookup {
                     kind,
                     stage_item: path,
                     cached: hit,
                     duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-                })
-                .expect("serialize cache lookup"),
+                },
             );
         }
     }

@@ -331,23 +331,51 @@ pub fn load_preference<T: serde::de::DeserializeOwned>(
     let Some(raw) = raw else {
         return Ok(None);
     };
-    let payload: serde_json::Value =
+    #[derive(serde::Deserialize)]
+    struct Header {
+        format_version: u32,
+    }
+    let header: Header =
         forge_protocol::codec::from_str(&raw).context("decode Harness storage payload")?;
     anyhow::ensure!(
-        payload["format_version"] == PREFERENCE_FORMAT_VERSION,
+        header.format_version == PREFERENCE_FORMAT_VERSION,
         "unsupported saved workspace preference format"
     );
-    let preference = payload
-        .get("preference")
-        .filter(|preference| preference.is_object())
-        .context("saved workspace preference is not an object")?;
-    Ok(Some(serde_json::from_value(preference.clone())?))
+    let saved: SavedPreference<T> =
+        forge_protocol::codec::from_str(&raw).context("decode saved workspace preference")?;
+    Ok(Some(saved.preference))
 }
 
-#[derive(serde::Serialize)]
-struct SavedPreference<'a, Preference> {
+fn preference_object<'de, D, T>(input: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    struct Object<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a saved workspace preference object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    input.deserialize_map(Object(std::marker::PhantomData))
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct SavedPreference<Preference> {
     format_version: u32,
-    preference: &'a Preference,
+    #[serde(
+        deserialize_with = "preference_object",
+        bound(deserialize = "Preference: serde::Deserialize<'de>")
+    )]
+    preference: Preference,
 }
 
 fn write_preference(

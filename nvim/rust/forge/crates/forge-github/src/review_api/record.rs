@@ -91,18 +91,18 @@ pub struct HeadCommit {
     pub committed_at: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct RequestedReviewers {
     pub users: Vec<RequestedUser>,
     pub teams: Vec<RequestedTeam>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct RequestedUser {
     pub login: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct RequestedTeam {
     pub slug: String,
 }

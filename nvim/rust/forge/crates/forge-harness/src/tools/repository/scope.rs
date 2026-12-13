@@ -4,6 +4,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use crate::tools::ControlToolResult;
 use anyhow::{Context, Result, ensure};
 use forge_diff::engine::{DiffEngine, DiffRequest};
 use forge_git::RepositoryPath;
@@ -13,8 +14,6 @@ use forge_git::snapshot::{ChangeKind, HeadState, PathRecord, PathState};
 use forge_git::store::RepositoryStore;
 use forge_syntax::source::{Representation, SourcePair, SourceVersion};
 use forge_syntax::workers::WorkPriority;
-use serde::Deserialize;
-use serde_json::Value;
 
 #[derive(serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -256,8 +255,8 @@ impl RepositoryToolScope {
     pub(crate) async fn invoke(
         &self,
         name: &str,
-        arguments: impl std::borrow::Borrow<Value>,
-    ) -> Result<String> {
+        invocation: &crate::tools::ControlToolInvocation,
+    ) -> Result<ControlToolResult> {
         self.check()?;
         ensure!(
             matches!(
@@ -289,7 +288,11 @@ impl RepositoryToolScope {
                 == PermissionDecision::Allow,
             "active policy does not authorize repository inspection"
         );
-        let input = Inspection::deserialize(arguments.borrow())?;
+        let input = invocation.request.decode()?;
+        self.read(name, input).await
+    }
+
+    async fn read(&self, name: &str, input: Inspection) -> Result<ControlToolResult> {
         let selected_path = input
             .path_hex
             .as_deref()
@@ -347,7 +350,7 @@ impl RepositoryToolScope {
                 fresh_observation: true,
             };
             let capacity = MAX_REPLY_BYTES
-                .saturating_sub(serde_json::to_vec(&page(&[], Some(selected.len())))?.len() + 1);
+                .saturating_sub(forge_tools::encoded_size(&page(&[], Some(selected.len())))? + 1);
             for observed in selected.iter().skip(input.offset).take(limit) {
                 self.authorize(&repository, &observed.change.path).await?;
                 if let PathState::Tracked {
@@ -377,15 +380,15 @@ impl RepositoryToolScope {
             self.check()?;
             let end = (input.offset + result.len()).min(selected.len());
             let value = page(&result, (end < selected.len()).then_some(end));
-            Ok::<_, anyhow::Error>(serde_json::to_string(&value)?)
+            Ok::<_, anyhow::Error>(ControlToolResult::structured(value)?)
         };
         self.collect(operation).await
     }
 
     async fn collect(
         &self,
-        operation: impl std::future::Future<Output = Result<String>>,
-    ) -> Result<String> {
+        operation: impl std::future::Future<Output = Result<ControlToolResult>>,
+    ) -> Result<ControlToolResult> {
         self.check()?;
         let result = tokio::time::timeout(std::time::Duration::from_secs(30), operation)
             .await
@@ -556,7 +559,7 @@ fn append_record(
     record: RepositoryRecord,
     capacity: usize,
 ) -> Result<bool> {
-    let bytes = serde_json::to_vec(&record)?.len();
+    let bytes = forge_tools::encoded_size(&record)?;
     if !records.is_empty() && bytes > capacity.saturating_sub(*retained + 1) {
         return Ok(false);
     }

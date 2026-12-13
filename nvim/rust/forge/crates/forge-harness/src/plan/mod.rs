@@ -1304,7 +1304,7 @@ impl PlanFileStore {
             "plan version changed before check selection"
         );
         anyhow::ensure!(
-            digest(&crate::plan::codec::to_vec(&document)?) == expected_digest,
+            forge_plan::digest_serialized(&document)? == expected_digest,
             "plan changed before check selection"
         );
         let original = document.clone();
@@ -1595,22 +1595,4 @@ fn write_bytes_atomically(path: &Path, value: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&temporary);
     }
     result
-}
-
-struct PlanDiagnostics(std::sync::Arc<forge_trace::TraceStore>);
-
-/// Forward planning events to the session trace without exposing its writer or lifetime.
-pub(crate) fn diagnostics(
-    trace: std::sync::Arc<forge_trace::TraceStore>,
-) -> std::sync::Arc<dyn forge_plan::diagnostics::PlanTrace> {
-    std::sync::Arc::new(PlanDiagnostics(trace))
-}
-
-impl forge_plan::diagnostics::PlanTrace for PlanDiagnostics {
-    fn is_enabled(&self) -> bool {
-        self.0.is_enabled()
-    }
-    fn record_ref(&self, session: &str, event: &str, payload: &serde_json::Value) {
-        self.0.record_ref(session, event, payload)
-    }
 }

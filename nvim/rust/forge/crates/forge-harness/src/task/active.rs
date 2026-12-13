@@ -369,7 +369,7 @@ pub enum WorkflowSnapshot {
     Implement { execution: Box<ExecutionSnapshot> },
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct GoalSnapshot {
     pub objective: String,
     pub state: GoalState,

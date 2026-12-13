@@ -1,5 +1,7 @@
 use super::logs::LogSnapshot;
+use crate::tools::ControlToolResult;
 use anyhow::{Context, Result, ensure};
+use forge_tools::session::Inspection;
 use serde_json::value::RawValue;
 
 #[derive(serde::Serialize)]
@@ -11,6 +13,9 @@ struct RecordFragment<'a> {
     next_cursor: Option<String>,
 }
 
+/// Replay complete records directly from the immutable snapshot. Inspection tools
+/// share the file framing but each writes different typed records, and cursor
+/// positions address bytes in those exact encodings.
 #[derive(serde::Serialize)]
 struct RecordPage<'a> {
     items: Vec<&'a RawValue>,
@@ -27,7 +32,8 @@ const PAGE_BYTES: usize = 24 * 1024;
 pub(super) struct InspectionPage {
     file: BufWriter<tempfile::NamedTempFile>,
     log: Option<LogPages>,
-    pub(super) identity: String,
+    pub(super) tool: String,
+    pub(super) query: Inspection,
     pub(super) workspace: Vec<String>,
 }
 
@@ -40,11 +46,12 @@ struct LogPages {
 
 impl InspectionPage {
     /// Create a buffered snapshot without issuing one file write per JSON token.
-    pub(super) fn new(identity: String) -> Result<Self> {
+    pub(super) fn new(tool: &str, query: Inspection) -> Result<Self> {
         Ok(Self {
             file: BufWriter::new(tempfile::NamedTempFile::new()?),
             log: None,
-            identity,
+            tool: tool.into(),
+            query,
             workspace: Vec::new(),
         })
     }
@@ -60,7 +67,7 @@ impl InspectionPage {
 
     /// Append one complete record without truncating its contents.
     pub(super) fn push(&mut self, value: impl serde::Serialize) -> Result<()> {
-        serde_json::to_writer(&mut self.file, &value)?;
+        crate::codec::to_writer(&mut self.file, &value)?;
         self.file.write_all(b"\n")?;
         Ok(())
     }
@@ -71,7 +78,7 @@ impl InspectionPage {
         id: &str,
         offset: u64,
         mut check_active: impl FnMut() -> Result<()>,
-    ) -> Result<String> {
+    ) -> Result<ControlToolResult> {
         self.file.flush()?;
         let mut length = self.file.get_ref().as_file().metadata()?.len();
         ensure!(offset <= length, "inspection cursor exceeds snapshot");
@@ -89,7 +96,7 @@ impl InspectionPage {
                 let Some(record) = log.snapshot.next(&mut check_active)? else {
                     break;
                 };
-                serde_json::to_writer(&mut self.file, &forge_trace::inspection_record(&record))?;
+                crate::codec::to_writer(&mut self.file, &record)?;
                 self.file.write_all(b"\n")?;
             }
             log.snapshot.prepare_next(&mut check_active)?;
@@ -146,7 +153,7 @@ impl InspectionPage {
         if continuing || (!text.is_empty() && !text.contains('\n')) {
             let fragment_end = text.find('\n').map_or(text.len(), |position| position + 1);
             let next = offset + fragment_end as u64;
-            return Ok(serde_json::to_string(&RecordFragment {
+            return Ok(ControlToolResult::structured(RecordFragment {
                 fragment: &text[..fragment_end],
                 encoding: "json-record",
                 record_complete: text[..fragment_end].ends_with('\n'),
@@ -162,7 +169,7 @@ impl InspectionPage {
             items.push(serde_json::from_str::<&RawValue>(line)?);
             position += line.len() as u64;
         }
-        Ok(serde_json::to_string(&RecordPage {
+        Ok(ControlToolResult::structured(RecordPage {
             items,
             next_cursor: (position < length || unread).then(|| format!("{id}:{position}")),
         })?)

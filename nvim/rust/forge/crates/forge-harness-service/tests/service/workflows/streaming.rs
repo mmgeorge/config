@@ -64,12 +64,8 @@ fn fenced_response() -> [TestPromptStep; 8] {
     ]
 }
 
-#[derive(serde::Deserialize)]
-struct TranscriptSync {
-    syntax_pending: bool,
-    snapshot: Option<BufferSnapshot>,
-    patch: Vec<forge_buffer::patch::BufferPatch>,
-}
+type TranscriptSync =
+    forge_harness::buffer::session::PresentationSync<forge_buffer::patch::BufferPatch>;
 
 async fn sync_transcript(test: &Test, snapshot: &BufferSnapshot) -> Result<TranscriptSync> {
     let reply = Box::pin(test.client.service.document(
@@ -81,7 +77,7 @@ async fn sync_transcript(test: &Test, snapshot: &BufferSnapshot) -> Result<Trans
         &test.client.sink,
     ))
     .await?;
-    Ok(serde_json::from_value(reply)?)
+    reply.into_sync()
 }
 
 fn code_block(snapshot: &BufferSnapshot) -> Option<&forge_buffer::block::BufferBlock> {

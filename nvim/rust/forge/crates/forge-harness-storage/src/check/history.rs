@@ -18,11 +18,21 @@ pub fn decode_saved_record(
     version: u32,
     directory_name: &str,
 ) -> Result<Option<CheckRun>> {
-    let value: serde_json::Value = forge_protocol::codec::from_slice(bytes)?;
-    if value["version"] != version {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Header {
+        Versioned { version: u32 },
+        Other(serde::de::IgnoredAny),
+    }
+    #[derive(Deserialize)]
+    struct SavedRecord {
+        run: CheckRun,
+    }
+    let header: Header = forge_protocol::codec::from_slice(bytes)?;
+    if !matches!(header, Header::Versioned { version: saved } if saved == version) {
         return Ok(None);
     }
-    let run: CheckRun = forge_protocol::codec::from_value(value["run"].clone())?;
+    let SavedRecord { run } = forge_protocol::codec::from_slice(bytes)?;
     ensure!(
         directory_name == run.id,
         "check history identity differs from its directory"

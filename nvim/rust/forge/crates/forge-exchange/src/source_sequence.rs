@@ -645,6 +645,13 @@ impl DoubleEndedIterator for SourceIter<'_> {
 
 impl ExactSizeIterator for SourceIter<'_> {}
 
+impl PartialEq for SourceSequence {
+    /// Compare source order independently of the backing slots and lookup indexes.
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
 impl Serialize for SourceSequence {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_seq(self.iter())

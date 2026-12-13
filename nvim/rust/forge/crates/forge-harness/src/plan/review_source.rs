@@ -144,9 +144,8 @@ impl PlanFileStore {
             document.plan_id == plan_id,
             "reviewed plan identity changed"
         );
-        let canonical = super::codec::to_vec(&document)?;
         anyhow::ensure!(
-            digest(&canonical) == expected_digest,
+            forge_plan::digest_serialized(&document)? == expected_digest,
             "working plan changed after review"
         );
         let physical = read_source(&directory.join("working.md"))?;
@@ -158,7 +157,7 @@ impl PlanFileStore {
             if submitted != working {
                 let submitted: PlanDocument = super::codec::from_slice(&submitted)?;
                 anyhow::ensure!(
-                    super::codec::to_vec(&submitted)? == canonical,
+                    forge_plan::digest_serialized(&submitted)? == expected_digest,
                     "submitted plan bytes changed after review"
                 );
             }

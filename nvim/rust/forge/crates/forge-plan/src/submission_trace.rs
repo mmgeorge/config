@@ -1,7 +1,6 @@
 //! Attribute submission latency to processing stages without recording authored content.
 
 use super::resolution_deadline::ResolutionDeadline;
-use crate::diagnostics::PlanTrace;
 
 use std::{future::Future, sync::Arc};
 use tokio::time::Instant;
@@ -10,17 +9,44 @@ tokio::task_local! {
     static ATTEMPT: Attempt;
 }
 
+/// A stage observation contains timings and identifiers only.
+#[derive(serde::Serialize)]
+pub struct SubmissionStage {
+    pub plan_id: String,
+    pub operation_id: String,
+    pub phase: &'static str,
+    pub stage_item: Option<String>,
+    pub status: &'static str,
+    pub duration_ms: f64,
+    pub remaining_ms: f64,
+}
+
+/// Receive submission timings without exposing the trace writer or its storage format.
+pub trait SubmissionObserver: Send + Sync {
+    fn is_enabled(&self) -> bool;
+    fn observe(&self, session: &str, stage: SubmissionStage);
+}
+
+impl SubmissionObserver for forge_trace::TraceStore {
+    fn is_enabled(&self) -> bool {
+        forge_trace::TraceStore::is_enabled(self)
+    }
+    fn observe(&self, session: &str, stage: SubmissionStage) {
+        self.record(session, "plan.submit.stage", stage);
+    }
+}
+
 /// Bind diagnostics to the broker's plan and session, independently of tool arguments.
 #[derive(Clone)]
 pub struct SubmissionLog {
-    store: Arc<dyn PlanTrace>,
+    store: Arc<dyn SubmissionObserver>,
     session: String,
     plan: String,
 }
 
 impl SubmissionLog {
     /// Select the session log for a plan's automatic processing.
-    pub fn new(store: Arc<dyn PlanTrace>, session: &str, plan: &str) -> Self {
+    pub fn new(store: Arc<dyn SubmissionObserver>, session: &str, plan: &str) -> Self {
         Self {
             store,
             session: session.into(),
@@ -89,26 +115,15 @@ impl<'item> Stage<'item> {
             .ok()
     }
 
-    fn record(&self, status: &str) {
+    fn record(&self, status: &'static str) {
         let attempt = &self.attempt;
-        #[derive(serde::Serialize)]
-        struct SubmissionStage<'a> {
-            plan_id: &'a str,
-            operation_id: &'a str,
-            phase: &'a str,
-            stage_item: Option<&'a str>,
-            status: &'a str,
-            duration_ms: f64,
-            remaining_ms: f64,
-        }
-        attempt.log.store.record_ref(
+        attempt.log.store.observe(
             &attempt.log.session,
-            "plan.submit.stage",
-            &serde_json::to_value(SubmissionStage {
-                plan_id: &attempt.log.plan,
-                operation_id: &attempt.id,
+            SubmissionStage {
+                plan_id: attempt.log.plan.clone(),
+                operation_id: attempt.id.clone(),
                 phase: self.phase,
-                stage_item: self.item,
+                stage_item: self.item.map(str::to_owned),
                 status,
                 duration_ms: self.started.elapsed().as_secs_f64() * 1000.0,
                 remaining_ms: attempt
@@ -117,8 +132,7 @@ impl<'item> Stage<'item> {
                     .unwrap_or_default()
                     .as_secs_f64()
                     * 1000.0,
-            })
-            .expect("serialize submission stage"),
+            },
         );
     }
 

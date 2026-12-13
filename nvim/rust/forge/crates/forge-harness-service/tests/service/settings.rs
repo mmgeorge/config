@@ -128,8 +128,9 @@ async fn defaults_configured_before_opening_apply_to_the_first_session() -> Resu
     let sessions = client.rpc(None, ListSessions::all()).await?;
     assert!(sessions.is_empty());
     let opened = host.open_session(2, initialize(&fixture)?).await?;
-    let initial: forge_harness::protocol::session::SessionSnapshot =
-        serde_json::from_value(opened.result().context("missing initial snapshot")?.clone())?;
+    let initial: forge_harness::protocol::session::SessionSnapshot = opened
+        .decode_result()?
+        .context("missing initial snapshot")?;
     assert_eq!(initial.subagent_limit, 12);
     assert_eq!(initial.show_token_usage, Some(false));
     assert_eq!(initial.session.approval_mode, ApprovalMode::Deny);

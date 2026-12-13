@@ -1,6 +1,6 @@
 pub(super) mod bootstrap;
 mod compaction;
-mod output;
+pub(super) mod output;
 mod owner_cancel;
 mod owner_fixture;
 mod owner_storage_failure;
@@ -24,9 +24,10 @@ async fn direct_document_changes_share_the_idle_session_batch() -> Result<()> {
     let opened = service
         .open_session(1, initialize(&fixture, "mock"))
         .await?;
-    let session = opened.result().context("session response missing")?["session"]["id"]
-        .as_str()
-        .context("session identity missing")?;
+    let opened = opened
+        .decode_result::<crate::protocol::session::SessionSnapshot>()?
+        .context("session response missing")?;
+    let session = opened.session.id.as_str();
     let controller = service.registry().await?.resolve(session).await?;
     let (sink, mut output) = forge_protocol::outbound::channel();
     controller
@@ -39,14 +40,14 @@ async fn direct_document_changes_share_the_idle_session_batch() -> Result<()> {
     for revision in [4, 5] {
         controller
             .publish_request_event(
-                SessionEvent {
-                    session_id: session.to_owned(),
-                    event: "document_changed".into(),
-                    payload: serde_json::to_value(DocumentChange {
+                SessionEvent::new(
+                    session.to_owned(),
+                    forge_protocol::contract::SessionEventName::DocumentChanged,
+                    DocumentChange {
                         session_id: session,
                         revision,
-                    })?,
-                },
+                    },
+                )?,
                 &sink,
             )
             .await?;
@@ -56,28 +57,29 @@ async fn direct_document_changes_share_the_idle_session_batch() -> Result<()> {
     }
     tokio::time::advance(Duration::from_millis(23)).await;
     while let Ok(frame) = output.try_recv() {
-        let event: Value = serde_json::from_slice(frame.bytes())?;
-        assert_ne!(event["event"], "document_changed", "early wake: {event}");
+        let event: SessionEvent = frame.decode()?;
+        assert_ne!(event.event, "document_changed", "early wake: {event:?}");
     }
 
     let event = tokio::time::timeout(Duration::from_millis(3), async {
         loop {
             let frame = output.recv().await?.context("visual publisher closed")?;
-            let event: Value = serde_json::from_slice(frame.bytes())?;
-            if event["event"] == "document_changed" {
+            let event: SessionEvent = frame.decode()?;
+            if event.event == "document_changed" {
                 return Ok::<_, anyhow::Error>(event);
             }
         }
     })
     .await??;
     assert!((Duration::from_millis(64)..=Duration::from_millis(65)).contains(&started.elapsed()));
-    assert_eq!(event["payload"]["revision"], 5);
+    #[derive(Deserialize)]
+    struct Change {
+        revision: u64,
+    }
+    assert_eq!(event.decode_payload::<Change>()?.revision, 5);
     while let Ok(frame) = output.try_recv() {
-        let event: Value = serde_json::from_slice(frame.bytes())?;
-        assert_ne!(
-            event["event"], "document_changed",
-            "duplicate wake: {event}"
-        );
+        let event: SessionEvent = frame.decode()?;
+        assert_ne!(event.event, "document_changed", "duplicate wake: {event:?}");
     }
 
     tokio::time::resume();
@@ -182,16 +184,12 @@ async fn context_inspection_server_catalog_requires_sampled_binding() -> Result<
     let query = |id, params| {
         service.dispatch(
             Some(session_id.clone()),
-            Request {
-                id,
-                method: "session.active.provider.context.get".into(),
-                params,
-            },
+            Request::new(id, "session.active.provider.context.get", params).unwrap(),
             &sink,
         )
     };
 
-    query(2, serde_json::to_value(context::ContextRequest::Snapshot)?).await?;
+    query(2, context::ContextRequest::Snapshot).await?;
     #[derive(serde::Deserialize)]
     struct ContextReport {
         catalog: context::ContextCatalogTarget,
@@ -209,9 +207,10 @@ async fn context_inspection_server_catalog_requires_sampled_binding() -> Result<
         #[serde(deserialize_with = "Option::deserialize")]
         estimated_schema_tokens: Option<u64>,
     }
-    use serde::Deserialize;
     let report = response_for(&mut output, 2).await?;
-    let report = ContextReport::deserialize(report.result().context("context snapshot missing")?)?;
+    let report = report
+        .decode_result::<ContextReport>()?
+        .context("context snapshot missing")?;
     let catalog = &report.catalog;
     assert!(
         report
@@ -221,23 +220,24 @@ async fn context_inspection_server_catalog_requires_sampled_binding() -> Result<
         "fixture server cannot list tools"
     );
 
-    let expansion = |target: &context::ContextCatalogTarget, name: &str| {
-        serde_json::to_value(context::ContextRequest::McpServer {
+    let expansion =
+        |target: &context::ContextCatalogTarget, name: &str| context::ContextRequest::McpServer {
             target: target.clone(),
             name: name.into(),
-        })
-        .unwrap()
-    };
+        };
     query(3, expansion(catalog, "fixture-server")).await?;
     let details = response_for(&mut output, 3).await?;
-    let details = ServerDetails::deserialize(details.result().context("missing server details")?)?;
+    let details = details
+        .decode_result::<ServerDetails>()?
+        .context("missing server details")?;
     assert_eq!(details.name, "fixture-server");
     assert_eq!(details.tools, ["search"]);
     assert_eq!(details.estimated_schema_tokens, Some(7000));
     query(7, expansion(catalog, "fixture-server")).await?;
     let reported = response_for(&mut output, 7).await?;
-    let reported =
-        ServerDetails::deserialize(reported.result().context("missing server details")?)?;
+    let reported = reported
+        .decode_result::<ServerDetails>()?
+        .context("missing server details")?;
     assert_eq!(reported.estimated_schema_tokens, None);
     let unselected = query(4, expansion(catalog, "unselected-server"))
         .await

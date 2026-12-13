@@ -33,4 +33,6 @@ pub use config::{
 };
 pub use inputs::{CheckInput, CheckInputMap, CheckInputSource, CheckInputType, CheckInputValues};
 pub use preview::CheckPreview;
-pub use selection::{CheckNames, CheckRunRequest, CheckSelection, RunRequest, SelectedChecks};
+pub use selection::{
+    CheckNames, CheckRunRequest, CheckSelection, RunRequest, RunRequestWire, SelectedChecks,
+};

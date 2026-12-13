@@ -136,13 +136,19 @@ pub async fn send(
         Some(result) => result,
         None => sending.await,
     };
-    acknowledgement(trace, reply)
+    acknowledgement(trace, reply.map(serde_json::from_value))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Acknowledgement {
+    message_id: String,
 }
 
 /// Preserve the failing SDK boundary after the send reaches the native writer.
 fn acknowledgement(
     trace: &DeliveryTrace,
-    reply: github_copilot_sdk::Result<serde_json::Value>,
+    reply: github_copilot_sdk::Result<serde_json::Result<Acknowledgement>>,
 ) -> Result<String, ProviderError> {
     use github_copilot_sdk::{ErrorKind, ProtocolErrorKind, SessionErrorKind};
     let reply = reply.map_err(|error| {
@@ -171,12 +177,7 @@ fn acknowledgement(
         trace.failure(DeliveryStage::Send, kind, code);
         acknowledgement_failure(trace.operation, kind, super::error::sdk_message(&error))
     })?;
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Acknowledgement {
-        message_id: String,
-    }
-    serde_json::from_value::<Acknowledgement>(reply)
+    reply
         .ok()
         .map(|reply| reply.message_id)
         .filter(|id| !id.is_empty())
@@ -272,10 +273,10 @@ mod tests {
                         message_id: Option<&'a str>,
                         body: &'a str,
                     }
-                    crate::test_peer::encode(MalformedReply {
+                    MalformedReply {
                         message_id: None,
                         body: "private-reply",
-                    })
+                    }
                 }),
                 _ => test_peer::response(request, test_peer::message("private-native-id", None)),
             };

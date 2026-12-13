@@ -52,7 +52,7 @@ pub enum VerificationStatus {
     Blocked,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 /// Holds a submitted Verify report: one result per manual check, the defects found, and the
 /// overall status Harness derives from them.
@@ -71,7 +71,7 @@ pub struct VerificationReport {
     pub reuse_reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 /// Records one accepted manual check, what the agent observed, and where it observed it.
 pub struct ManualCheckResult {
@@ -147,7 +147,6 @@ pub struct PlanExecutionLifecycleRecord {
     #[serde(flatten)]
     pub event: PlanExecutionLifecycleEvent,
 }
-use serde_json::Value;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 /// Owns an accepted design through implementation and settlement.
@@ -185,27 +184,23 @@ pub struct PlanExecutionRecord {
     pub completed_at_ms: Option<i64>,
 }
 
-impl PlanExecutionRecord {
-    /// Describe the committed state and its next legal operation.
-    pub fn response(&self) -> Value {
-        serde_json::to_value(self.status_response()).expect("serialize execution status")
-    }
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, Eq, PartialEq)]
+pub struct ExecutionStatus {
+    pub status: PlanExecutionState,
+    pub revision: u32,
+    pub generation: u64,
+    pub findings: Vec<String>,
+    pub instructions: String,
+}
 
-    /// Embed the committed status in a control receipt without re-encoding it first.
-    pub fn status_response(&self) -> impl serde::Serialize + '_ {
-        #[derive(serde::Serialize)]
-        struct ExecutionStatus<'a> {
-            status: &'a PlanExecutionState,
-            revision: u32,
-            generation: u64,
-            findings: &'a [String],
-            instructions: String,
-        }
+impl PlanExecutionRecord {
+    /// Capture the committed status for a control receipt.
+    pub fn status_response(&self) -> ExecutionStatus {
         ExecutionStatus {
-            status: &self.state,
+            status: self.state,
             revision: self.revision,
             generation: self.generation,
-            findings: &self.findings,
+            findings: self.findings.clone(),
             instructions: self.instructions(),
         }
     }

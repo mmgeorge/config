@@ -233,9 +233,8 @@ impl Breakdown {
 pub(super) async fn saved(
     data_root: std::path::PathBuf,
     session_id: String,
-    params: serde_json::Value,
+    Query { view }: Query,
 ) -> Result<Report> {
-    let Query { view } = crate::codec::from_value(params)?;
     tokio::task::spawn_blocking(move || {
         let history = HistoryReader::current(&data_root)?;
         let usage = read_usage(&history, &session_id, view)?;
@@ -251,7 +250,7 @@ pub(super) async fn respond_billing(
     request: Request,
     sink: &MessageSender,
 ) -> Result<()> {
-    let Query { view } = crate::codec::from_value(request.params)?;
+    let Query { view } = request.decode_params()?;
     let provider = controller.provider_handle();
     let catalog = controller.catalog_request.read().await.clone();
     let binding = provider.query_context(&catalog).await?;
@@ -455,12 +454,11 @@ mod tests {
         assert_eq!(profile.rows[0].credits.amount, Some(12.24));
         forge_test_support::protocol::assert_matches_recording(
             "session-usage-breakdown.json",
-            &serde_json::to_value(Reports {
+            &Reports {
                 model: report(View::Model),
                 profile,
                 token_type: report(View::TokenType),
-            })
-            .unwrap(),
+            },
         );
     }
 }

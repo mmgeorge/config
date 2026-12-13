@@ -20,23 +20,9 @@ use forge_protocol::{
 };
 use forge_syntax::syntax::SourceAnalysis;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 
-#[derive(Serialize)]
-struct GeneratedText {
-    text: String,
-}
-
-#[derive(Serialize)]
-struct Empty {}
-
-#[derive(Serialize)]
-struct UnavailableTerminals {
-    supported: bool,
-    reason: &'static str,
-    terminal: [(); 0],
-}
+pub use forge_harness::service::DocumentReply;
 
 #[derive(Serialize)]
 struct ProviderRegistry {
@@ -135,36 +121,34 @@ impl HarnessService {
         session_id: Option<String>,
         request: PresentationRequest,
         _sink: &MessageSender,
-    ) -> Result<Value> {
+    ) -> Result<DocumentReply> {
         let document = self.sessions.document(session_id).await?;
         if let Some(result) = document.update_diff(&request).await? {
-            return Ok(result);
+            return Ok(DocumentReply::Diff(result));
         }
-        match request {
-            PresentationRequest::Recap { model } => Ok(serde_json::to_value(GeneratedText {
+        Ok(match request {
+            PresentationRequest::Recap { model } => DocumentReply::Generated {
                 text: document.generate(TextGeneration::Recap, model).await?,
-            })?),
-            PresentationRequest::SessionName { model } => {
-                Ok(serde_json::to_value(GeneratedText {
-                    text: document
-                        .generate(TextGeneration::SessionName, model)
-                        .await?,
-                })?)
-            }
+            },
+            PresentationRequest::SessionName { model } => DocumentReply::Generated {
+                text: document
+                    .generate(TextGeneration::SessionName, model)
+                    .await?,
+            },
             PresentationRequest::TerminateTerminal { id } => {
                 document.terminate_terminal(id).await?;
-                Ok(serde_json::to_value(Empty {})?)
+                DocumentReply::Empty {}
             }
             PresentationRequest::BackgroundTerminals => match document.terminals().await? {
-                Some(snapshot) => Ok(serde_json::to_value(snapshot)?),
-                None => Ok(serde_json::to_value(UnavailableTerminals {
+                Some(snapshot) => DocumentReply::Terminals(snapshot),
+                None => DocumentReply::Unavailable {
                     supported: false,
                     reason: "Provider does not expose background terminal inventory",
                     terminal: [],
-                })?),
+                },
             },
-            request => document.render(request).await,
-        }
+            request => document.render(request).await?,
+        })
     }
 
     /// Select the local controller before admitting provider execution.
@@ -268,9 +252,10 @@ impl HarnessService {
         {
             if method == RuntimeMethod::SessionPreview {
                 let history = self.sessions.history(sink).await?;
-                let preview = history.preview(request.id, request.params).await?;
-                sink.send_response(Response::success(request.id, preview)?)
+                let preview = history
+                    .preview(request.id, request.decode_params()?)
                     .await?;
+                sink.send_response(preview).await?;
                 return Ok(());
             }
             if matches!(
@@ -311,9 +296,17 @@ impl HarnessService {
                     .ok()
                     .and_then(|query| query.data_root)
             {
-                let provider = self
-                    .sessions
-                    .provider_preference(&root, method, &request.params)?;
+                let provider = self.sessions.provider_preference(
+                    &root,
+                    (method == RuntimeMethod::SettingsProviderSet)
+                        .then(|| {
+                            forge_harness::protocol::settings::SetProvider::deserialize(
+                                &request.params,
+                            )
+                            .context("provider is required")
+                        })
+                        .transpose()?,
+                )?;
                 sink.send_response(report_response(
                     request.id,
                     service::SharedReport::ProviderPreference(provider),
@@ -368,21 +361,13 @@ fn normalize_operation_id(request: &mut Request) -> Result<()> {
         #[serde(borrow, rename = "_command")]
         command: Command<'a>,
     }
-    #[derive(Serialize)]
-    struct IdentifiedOperation<'a> {
-        #[serde(flatten)]
-        params: &'a Value,
-        operation_id: &'a str,
-    }
     if let Ok(Operation {
         operation_id: None,
         command,
     }) = Operation::deserialize(&request.params)
     {
-        request.params = serde_json::to_value(IdentifiedOperation {
-            params: &request.params,
-            operation_id: command.id,
-        })?;
+        let id = command.id.to_owned();
+        service::identify_operation(request, &id)?;
     }
     Ok(())
 }
@@ -422,39 +407,32 @@ fn report_response(id: u64, report: service::SharedReport) -> Result<Response> {
 }
 
 /// Preserve legacy undo fields while attaching the complete durable receipt.
-fn command_response(method: RuntimeMethod, completion: service::CommandCompletion) -> Value {
+fn command_response(
+    method: RuntimeMethod,
+    completion: service::CommandCompletion,
+) -> impl Serialize {
     #[derive(Serialize)]
-    struct UndoCompletion<'a> {
-        id: &'a str,
-        operation_id: &'a str,
+    struct UndoCompletion {
+        id: String,
+        operation_id: String,
         #[serde(flatten)]
         state: forge_harness::protocol::CommandCompletionState,
         action: &'static str,
     }
     #[derive(Serialize)]
-    struct CommandResponse<'a> {
+    struct CommandResponse {
         #[serde(flatten)]
-        body: &'a Value,
+        completion: service::CommandCompletion,
         #[serde(flatten)]
-        undo: Option<UndoCompletion<'a>>,
-        command_result: &'a Value,
+        undo: Option<UndoCompletion>,
     }
-    let service::CommandCompletion { id, body, receipt } = completion;
-    if !body.is_object() {
-        return body;
-    }
-    let undo = (method == RuntimeMethod::SessionCommandApply).then_some(UndoCompletion {
-        id: &id,
-        operation_id: &id,
+    let undo = (method == RuntimeMethod::SessionCommandApply).then(|| UndoCompletion {
+        id: completion.id().to_owned(),
+        operation_id: completion.id().to_owned(),
         state: forge_harness::protocol::CommandCompletionState::Completed,
         action: "undo",
     });
-    serde_json::to_value(CommandResponse {
-        body: &body,
-        undo,
-        command_result: &receipt,
-    })
-    .expect("completed command bodies and receipts already contain JSON")
+    CommandResponse { completion, undo }
 }
 
 fn initialize_failure(request_id: u64, error: &anyhow::Error) -> Response {
@@ -473,10 +451,13 @@ fn initialize_failure(request_id: u64, error: &anyhow::Error) -> Response {
 /// Encode a lease failure with the exact requested or selected session identity.
 pub fn session_lease_conflict_response(request_id: u64, error: &anyhow::Error) -> Option<Response> {
     let conflict = error.downcast_ref::<SessionLeaseConflict>()?;
-    Some(Response::failure_with_data(
-        request_id,
-        "session_lease_conflict",
-        conflict.to_string(),
-        serde_json::to_value(conflict).expect("session lease conflicts contain a single identity"),
-    ))
+    Some(
+        Response::failure_with_details(
+            request_id,
+            "session_lease_conflict",
+            conflict.to_string(),
+            conflict,
+        )
+        .expect("session lease conflicts contain a single identity"),
+    )
 }

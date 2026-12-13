@@ -40,15 +40,16 @@ def run_adapter_tests [] {
   assert equal (open --raw $combined | lines | length) 1
 
   let positive_events = $scratch | path join "positive.jsonl"
-  let positive_fixture = "nvim/lua/forge/tests/unit/minitest_events.test.lua"
+  let positive_fixture = "nvim/lua/forge/tests/integration/notifications/notifications.test.lua"
+  assert equal (resolve_argument "nvim/lua/forge/notifications.lua") [$positive_fixture]
   let request = {version: 1, op: "run", select: {ids: [$positive_fixture], affected: []}, events: $positive_events}
   let positive = $request | to json --raw | ^nu --stdin --no-config-file .forge/checks/lua-tests.nu adapter --jobs 2 | complete
   assert equal $positive.exit_code 0
   let events = open --raw $positive_events | lines | each {|line| $line | from json }
   assert equal ($events | last | get event) "complete"
   assert equal ($events | where event == "finished" | get id | sort) [
-    $"($positive_fixture)::groups_parametrized_entries_and_keeps_failure_locations"
-    $"($positive_fixture)::passing_entry_emits_one_terminal_result"
+    $"($positive_fixture)::closing_before_open_releases_the_document_without_stealing_focus"
+    $"($positive_fixture)::moving_the_cursor_cancels_a_pending_notification_open"
   ]
 
   let failure_events = $scratch | path join "failure.jsonl"
@@ -85,7 +86,7 @@ def run_adapter_tests [] {
   assert equal (open $static_path | get items | where case == true | get name | sort) ["excluded" "nested"]
 
   let intersection_path = $scratch | path join 'intersection.json'
-  let request = $request | update files ['nvim/lua/forge/tests/unit/minitest_events.test.lua'] | update result $intersection_path
+  let request = $request | update files [$positive_fixture] | update result $intersection_path
   let intersection = $request | to json --raw | ^nu --stdin --no-config-file .forge/checks/lua-tests.nu adapter | complete
   assert equal $intersection.exit_code 0
   assert equal (open $intersection_path | get items | where case == true | length) 0
@@ -112,17 +113,28 @@ def run_adapter_tests [] {
   let events = open --raw $selected_events | lines | each {|line| $line | from json }
   assert equal ($events | where event == "finished" | get id) [$"($fixture)::computed_entry"]
 
-  let mixed = "nvim/lua/forge/tests/integration/client/client.test.lua"
-  let declared = adapter_cases $mixed
+  # Only provider smoke tests may launch Forge. Extend this list with the selectable registry.
+  let smoke = "nvim/lua/forge/tests/integration/views/harness/provider_smoke.test.lua"
+  let live = fixture_file_list | each {|file| case_requirements $file } | flatten | where requires_host
+  assert equal ($live | get path | uniq) [$smoke]
+  assert equal ($live | get name | sort) ["smoke_antigravity" "smoke_claude" "smoke_codex" "smoke_copilot"]
+  let client = "nvim/lua/forge/tests/integration/client/client.test.lua"
+  let declared = (adapter_cases $client) | append (adapter_cases $smoke)
   let non_host = partition_cases $declared "non-host"
   let host = partition_cases $declared "host"
-  assert equal ($host | get name) ["receive_initialize"]
-  assert equal ($non_host | get name | sort) ["command_reconciliation" "publication_replay"]
+  assert equal ($host | get name | sort) ($live | get name | sort)
+  assert equal ($non_host | get name | sort) [
+    "command_reconciliation"
+    "host_exit_mid_frame_releases_pending_requests_and_allows_restart"
+    "multipart_reply_waits_for_completion_without_blocking_other_requests"
+    "publication_replay"
+  ]
   assert equal (($host | get id) | where {|id| $id in ($non_host | get id) } | length) 0
   assert equal (($host | append $non_host | get id | sort)) ($declared | get id | sort)
   for partition in ["host" "non-host"] {
     let result_path = $scratch | path join $"partition-($partition).json"
-    let request = {version: 1, op: "discover", within: [$mixed], files: [], mode: "exact", result: $result_path}
+    let file = if $partition == "host" { $smoke } else { $client }
+    let request = {version: 1, op: "discover", within: [$file], files: [], mode: "exact", result: $result_path}
     let result = $request | to json --raw | ^nu --stdin --no-config-file .forge/checks/lua-tests.nu adapter --partition $partition | complete
     assert equal $result.exit_code 0
     let names = open $result_path | get items | where case == true | get name | sort

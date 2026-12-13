@@ -49,8 +49,7 @@ fn before_commands_reject_invalid_executables_and_directories() {
             builtin: Builtin::Vitest,
             before: [step],
         };
-        let error =
-            serde_json::from_value::<Definition>(serde_json::to_value(check).unwrap()).unwrap_err();
+        let error = configuration::read_definition(check).unwrap_err();
         assert!(error.to_string().contains("core-vitest: before step 1"));
     }
 }
@@ -77,10 +76,10 @@ fn serial_group_overrides_the_builtin_default() -> Result<()> {
     ] {
         assert_eq!(check.serial_group(), default_group);
         let grouped = |serial_group| -> Result<Definition> {
-            Ok(serde_json::from_value(serde_json::to_value(Grouped {
+            configuration::read_definition(Grouped {
                 check: check.clone(),
                 serial_group,
-            })?)?)
+            })
         };
         assert_eq!(grouped("custom")?.serial_group(), Some("custom"));
         assert!(grouped(" ").is_err());

@@ -8,7 +8,7 @@ use forge_github::{
     model::{GithubRepositoryId, IssueDetail},
     notification::{
         GithubNotificationRemote, NotificationDetail, NotificationDetailRequest, NotificationPage,
-        NotificationReadRequest, decode_detail, decode_page,
+        NotificationReadRequest, NotificationRecord,
     },
     pull_request::{
         PullRequestMutation, PullRequestMutationOutcome, PullRequestState, PullRequestTarget,
@@ -47,11 +47,24 @@ impl GithubNotificationRemote for Remote {
         Box::pin(async move {
             assert_eq!(request.hostname, "github.com");
             assert_eq!(request.cursor, None);
-            Ok(decode_page(br#"[{
-                "id":"9007199254740993","repository":{"full_name":"owner/repo"},
-                "subject":{"type":"Issue","title":"Review this change","url":"https://api.github.com/repos/owner/repo/issues/7"},
-                "unread":true,"reason":"mention","updated_at":"2026-09-07T00:00:00Z"
-            }]"#, &request).unwrap())
+            Ok(NotificationPage {
+                record: vec![NotificationRecord {
+                    id: "9007199254740993".into(),
+                    repository: GithubRepositoryId::new(&request.hostname, "owner", "repo")
+                        .unwrap(),
+                    title: "Review this change".into(),
+                    kind: "Issue".into(),
+                    unread: true,
+                    reason: "mention".into(),
+                    updated_at: "2026-09-07T00:00:00Z".into(),
+                    subject_endpoint: Some("repos/owner/repo/issues/7".into()),
+                    comment_endpoint: None,
+                    number: Some(7),
+                    browser_url: Some("https://github.com/owner/repo/issues/7".into()),
+                }],
+                next_cursor: None,
+                complete: true,
+            })
         })
     }
 
@@ -61,7 +74,12 @@ impl GithubNotificationRemote for Remote {
     ) -> Response<'_, Result<NotificationDetail, RemoteFailure>> {
         Box::pin(async move {
             assert_eq!(request.endpoint().unwrap(), "repos/owner/repo/issues/7");
-            Ok(decode_detail(br#"{"body":"Issue description","comments":2}"#, &request).unwrap())
+            Ok(NotificationDetail {
+                body: "Issue description".into(),
+                author: None,
+                comments: Some(2),
+                comment: request.is_comment(),
+            })
         })
     }
 }
@@ -93,7 +111,7 @@ impl GithubReviewWriteRemote for Remote {
         &self,
         _: ReviewMutationRequest,
         _: u64,
-    ) -> Response<'_, Result<serde_json::Value, RemoteFailure>> {
+    ) -> Response<'_, Result<forge_github::remote::ReviewReceipt, RemoteFailure>> {
         unreachable!()
     }
 }
@@ -244,10 +262,21 @@ async fn notification_actions_reject_stale_input_and_keep_uncertain_read_receipt
         saved.recovery.as_ref().unwrap().state,
         RecoveryPhase::OutcomeUnknown { .. }
     ));
-    assert_eq!(
-        serde_json::to_value(saved).unwrap()["recovery"]["resource"]["number"],
-        "9007199254740993"
-    );
+    #[derive(serde::Deserialize)]
+    struct Delivery {
+        recovery: Recovery,
+    }
+    #[derive(serde::Deserialize)]
+    struct Recovery {
+        resource: Resource,
+    }
+    #[derive(serde::Deserialize)]
+    struct Resource {
+        number: String,
+    }
+    let bytes = serde_json::to_vec(&saved).unwrap();
+    let delivery: Delivery = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(delivery.recovery.resource.number, "9007199254740993");
     assert_eq!(remote.writes.load(Ordering::SeqCst), 1);
     assert!(service.close_collected(&document).await);
     assert!(service.snapshot(&document).is_err());

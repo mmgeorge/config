@@ -485,7 +485,10 @@ impl HarnessBroker {
         let patch = self.reconcile_timeline()?;
         let mut events = Vec::new();
         if !patch.is_empty() {
-            events.push(self.event("document_changed", patch.notification())?);
+            events.push(self.event(
+                forge_protocol::contract::SessionEventName::DocumentChanged,
+                patch.notification(),
+            )?);
         }
         if matches!(
             self.session.provider_fork_state,
@@ -497,7 +500,10 @@ impl HarnessBroker {
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                 .refresh_fork_history(&self.store)?;
             if !inherited.is_empty() {
-                events.push(self.event("document_changed", inherited.notification())?);
+                events.push(self.event(
+                    forge_protocol::contract::SessionEventName::DocumentChanged,
+                    inherited.notification(),
+                )?);
             }
         }
         Ok(events)
@@ -537,19 +543,18 @@ impl HarnessBroker {
                 snapshot: super::BrokerSnapshot,
                 timing: Vec<ProviderTimingRecord>,
             }
-            Ok(SessionEvent {
-                session_id: self.session.id.clone(),
-                event: if result.is_ok() {
-                    "session_fork_ready"
+            Ok(SessionEvent::new(
+                self.session.id.clone(),
+                if result.is_ok() {
+                    forge_protocol::contract::SessionEventName::SessionForkReady
                 } else {
-                    "session_fork_failed"
-                }
-                .into(),
-                payload: serde_json::to_value(ForkSettlement {
+                    forge_protocol::contract::SessionEventName::SessionForkFailed
+                },
+                ForkSettlement {
                     snapshot: self.snapshot()?,
                     timing,
-                })?,
-            })
+                },
+            )?)
         }
     }
 }

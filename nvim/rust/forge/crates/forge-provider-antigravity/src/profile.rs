@@ -441,24 +441,48 @@ mod tests {
 
         let first_path = first.path().join(CLI_DATA_DIRECTORY).join("settings.json");
         let second_path = second.path().join(CLI_DATA_DIRECTORY).join("settings.json");
-        let expected = serde_json::to_value(NativeSettings {
-            gcp: Some(cloud),
-            permissions: Some(restrictions),
-            model_provider: Some("gemini".into()),
-            tool_permission: None,
-            enable_terminal_sandbox: Some(true),
-        })
-        .unwrap();
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        #[serde(deny_unknown_fields, rename_all = "camelCase")]
+        struct IsolatedSettings {
+            gcp: Project,
+            permissions: Restrictions,
+            model_provider: String,
+            enable_terminal_sandbox: bool,
+        }
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Project {
+            project: String,
+            location: String,
+        }
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Restrictions {
+            ask: Vec<String>,
+            deny: Vec<String>,
+        }
+        let expected = IsolatedSettings {
+            gcp: Project {
+                project: cloud.project.unwrap(),
+                location: cloud.location.unwrap(),
+            },
+            permissions: Restrictions {
+                ask: restrictions.ask.unwrap(),
+                deny: restrictions.deny.unwrap(),
+            },
+            model_provider: "gemini".into(),
+            enable_terminal_sandbox: true,
+        };
         assert!(!first.path().join(NATIVE_SETTINGS_PATH).exists());
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&first_path).unwrap())
+            serde_json::from_slice::<IsolatedSettings>(&std::fs::read(&first_path).unwrap())
                 .unwrap(),
             expected,
         );
         std::fs::write(first_path, []).unwrap();
         drop(first);
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&std::fs::read(second_path).unwrap())
+            serde_json::from_slice::<IsolatedSettings>(&std::fs::read(second_path).unwrap())
                 .unwrap(),
             expected,
         );

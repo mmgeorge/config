@@ -859,7 +859,10 @@ impl HarnessBroker {
             let patch =
                 self.present_admitted_interaction(stopped.expect("confirmed resident Stop"))?;
             if !patch.is_empty() {
-                events.push(self.event("document_changed", patch.notification())?);
+                events.push(self.event(
+                    forge_protocol::contract::SessionEventName::DocumentChanged,
+                    patch.notification(),
+                )?);
             }
         }
         Ok(events)

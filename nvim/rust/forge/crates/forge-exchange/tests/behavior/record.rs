@@ -97,7 +97,7 @@ fn rejected_start_restores_stop_flags_and_turn_indexes() -> anyhow::Result<()> {
         assert!(exchange.turn_by_address(&address).is_none());
         assert!(exchange.cancellation_requested);
         assert!(exchange.stop_unrecorded_provider_work);
-        assert!(exchange.projected_json_eq(&before)?);
+        assert_eq!(exchange, before);
     }
     let mut edit = exchange.edit(&address.scope)?;
     assert!(matches!(
@@ -699,7 +699,7 @@ fn rejected_first_tool_event_leaves_the_item_unadmitted() -> anyhow::Result<()> 
     );
     let before = exchange.clone();
     assert!(exchange.observe_event(&output, 2).is_err());
-    assert!(exchange.projected_json_eq(&before)?);
+    assert_eq!(exchange, before);
     assert!(exchange.observe_event(&start, 3)?);
     assert!(!exchange.observe_event(&start, 4)?);
     assert!(exchange.observe_event(&output, 5)?);
@@ -743,7 +743,7 @@ fn rejected_tool_lifecycle_restores_call_timing_and_counters() -> anyhow::Result
                 anyhow::bail!("rejected tool write")
             });
         assert_eq!(rejected.unwrap_err().to_string(), "rejected tool write");
-        assert!(exchange.projected_json_eq(&before)?);
+        assert_eq!(exchange, before);
         assert_eq!(exchange.running_tool_label(), label);
         assert_eq!(exchange.tool_counter.total, counters.total);
         assert_eq!(exchange.tool_counter.completed, counters.completed);
@@ -854,10 +854,18 @@ fn compaction_projection_updates_one_retained_source_row() -> anyhow::Result<()>
         Some(false)
     );
     assert_eq!(projected.source_node_count(), 1);
-    assert!(forge_protocol::codec::json_eq(
-        &projected.node_list,
-        &source.node_list
-    )?);
+    let Some(ExchangeNode::Compaction { id, compaction }) = projected.node_list.last() else {
+        panic!("missing projected compaction");
+    };
+    let Some(ExchangeNode::Compaction {
+        id: source_id,
+        compaction: expected,
+    }) = source.node_list.last()
+    else {
+        panic!("missing source compaction");
+    };
+    assert_eq!(id, source_id);
+    assert_eq!(compaction, expected);
     Ok(())
 }
 
@@ -967,7 +975,7 @@ fn rejected_question_feedback_restores_the_input_tail() -> anyhow::Result<()> {
         })
         .unwrap_err();
     assert_eq!(error.to_string(), "feedback rejected");
-    assert!(exchange.projected_json_eq(&previous)?);
+    assert_eq!(exchange, previous);
     assert!(!exchange.has_input_node(&prompt));
     assert_eq!(exchange.input_nodes().count(), 0);
 
@@ -1016,7 +1024,7 @@ fn stop_receipt_owns_only_messages_still_streaming() -> anyhow::Result<()> {
         Err::<(), _>(anyhow::anyhow!("Stop write refused"))
     });
     assert_eq!(error.unwrap_err().to_string(), "Stop write refused");
-    assert!(exchange.projected_json_eq(&before)?);
+    assert_eq!(exchange, before);
     Ok(())
 }
 
@@ -1064,7 +1072,7 @@ fn checkpoint_finish_restores_running_execution_on_commit_failure() -> anyhow::R
         Err::<(), _>(anyhow::anyhow!("checkpoint write refused"))
     });
     assert_eq!(failure.unwrap_err().to_string(), "checkpoint write refused");
-    assert!(exchange.projected_json_eq(&before)?);
+    assert_eq!(exchange, before);
     assert_eq!(exchange.tool_duration(8), tool_duration);
     assert_eq!(exchange.running_tools().count(), 1);
     assert_eq!(exchange.turn[0].streaming_message_ids().count(), 1);
@@ -1074,7 +1082,7 @@ fn checkpoint_finish_restores_running_execution_on_commit_failure() -> anyhow::R
     let mut expected = running()?;
     expected.finish(ExchangeOutcome::Failed, 9)?;
     exchange.commit_finish(ExchangeOutcome::Failed, 9, |_, _| Ok(()))?;
-    assert!(exchange.projected_json_eq(&expected)?);
+    assert_eq!(exchange, expected);
     assert_eq!(exchange.tool_duration(9), expected.tool_duration(9));
     Ok(())
 }
@@ -1165,7 +1173,7 @@ fn rejected_instruction_read_restores_indexes_and_elapsed_time() -> anyhow::Resu
         |_, _| Ok(false),
     );
     assert!(rejected.is_err());
-    assert!(exchange.projected_json_eq(&before)?);
+    assert_eq!(exchange, before);
     let mut edit = exchange.edit(&address.scope)?;
     let change = edit.apply_read(&address, ReadEvidence::Instruction(&read), 5, |_, start| {
         assert_eq!(start, source_start);
@@ -1217,7 +1225,7 @@ fn failed_native_echo_admission_restores_steering_and_source_order() -> anyhow::
             },
         );
         assert_eq!(rejected.unwrap_err().to_string(), "rejected native input");
-        assert!(exchange.projected_json_eq(&before)?);
+        assert_eq!(exchange, before);
         assert_eq!(
             exchange
                 .awaiting_inputs()

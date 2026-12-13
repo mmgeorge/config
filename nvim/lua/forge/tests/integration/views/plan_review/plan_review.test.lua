@@ -7,7 +7,6 @@ local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
 local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
 local temp = dofile("nvim/lua/forge/tests/support/temp.lua")
 local encode_delivery = dofile("nvim/lua/forge/tests/support/plan_delivery.lua")
-local host = dofile("nvim/lua/forge/tests/support/host.lua")
 local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
@@ -21,292 +20,6 @@ local function respond(responses, options)
   end
   return mock_client.respond(responses, vim.tbl_extend("force", options or {},
     { unrecorded = { ["markdown.preview"] = true, ["thread.list"] = true } }))
-end
-
-local function start_directory_plan(flow_lines)
-  local started = host.start({ config = true })
-  local workspace = temp.directory("planning-workspace")
-  vim.fn.writefile({ '{"checks":[]}' }, workspace .. "/.forge.json")
-  vim.api.nvim_set_current_dir(workspace)
-  require("forge").setup({ harness = { provider = "mock" }, diff_logging = false, harness_logging = false })
-  local state = require("forge.session").harness
-  local errors = notify.capture({ min_level = vim.log.levels.ERROR, notifications = true })
-  require("forge.views.harness").open()
-  wait_until(function() return state.session ~= nil end, "planning host did not open", {
-    timeout_ms = 4000, errors = errors,
-    context = function() return tostring(started.client._client and started.client._client.stderr) end,
-  })
-
-  local function request(method, params, session_id)
-    local result, failure, done
-    started.client.request({ method = method, params = params, session_id = session_id or state.session.id },
-      function(value, problem) result, failure, done = value, problem, true end)
-    -- A request to the real host can wait on provider progress, as a mock barrier `wait` does
-    -- until its turn reaches the barrier, so it gets the bound the host's own start gets.
-    wait_until(function() return done end, method .. " did not settle", { timeout_ms = 4000 })
-    assert(not failure, tostring(failure))
-    return result
-  end
-  request("session.active.permission.set", { operation_id = "planning-access", change = { kind = "enable_yolo" } })
-  if flow_lines then
-    request("session.active.provider.mock_response", { operation = "script", script = { steps = {
-      { kind = "barrier", id = "flow-preparation" },
-    }, terminal = "completed" } })
-  end
-  request("session.active.command.apply", {
-    operation_id = "planning-draft", action = "plan", text = "Add an isolated callable",
-  })
-  if flow_lines then
-    request("session.active.provider.mock_response", { operation = "wait", id = "flow-preparation" })
-    local draft_id
-    wait_until(function()
-      local task = state.session.active_task
-      draft_id = task and task.plan and task.plan.artifact and task.plan.artifact.id
-      return draft_id
-    end, "the draft identity was not published", { errors = errors })
-    local directory = vim.fn.glob(vim.fs.joinpath(started.data, "**", "plan-workspaces", state.session.id, draft_id), true, true)[1]
-    assert(directory, "the plan has no authoring directory")
-    request("session.active.provider.mock_response", { operation = "script", script = { steps = {
-      { kind = "file_write", path = vim.fs.joinpath(directory, "docs", "overview.md"), text = "# Review the request\n\nReview the request flow.\n" },
-      { kind = "file_write", path = vim.fs.joinpath(directory, "docs", "flows.md"), text = table.concat(flow_lines, "\n") .. "\n" },
-      { kind = "tool_call", name = "plan_submit", arguments = { plan_id = draft_id } },
-    }, terminal = "completed" } })
-    request("session.active.provider.mock_response", { operation = "release", id = "flow-preparation" })
-    local busy = require("forge.views.harness.activity").busy
-    wait_until(function() return not busy(state) end, "the draft preparation did not finish", { errors = errors })
-    request("session.active.prompt.submit", { operation_id = "planning-flow", text = "Submit the draft with the flow" })
-  end
-  local plan
-  wait_until(function()
-    local task = state.session.active_task
-    plan = task and task.plan and task.plan.artifact or nil
-    return plan and plan.state == "awaiting_review"
-  end, "physical draft did not reach review", { errors = errors,
-    context = function() return vim.inspect(state.session.active_task) end })
-
-  local function open_review()
-    require("forge.views.plan_review.native_controller").open(plan)
-    wait_until(function() return state.plan_review and state.plan_review.owner.ready end,
-      "submitted plan did not open", { errors = errors })
-    return state.plan_review
-  end
-  return { started = started, workspace = workspace, state = state, plan = plan, errors = errors,
-    request = request, open_review = open_review }
-end
-
--- requires-forge-host
-T["the cursor crosses a rendered flow in both directions"] = function()
-  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
-  local fixture = start_directory_plan({ "## A sequence", "Explains the request.", "", "```mermaid",
-    "sequenceDiagram", "A->>B: Request", "B-->>A: Reply", "```" })
-  stub(require("forge.builder"), "binary_path", function() return fixture.started.executable end)
-  local terminal = require("forge.render.terminal_image")
-  stub(terminal, "probe", function(callback) callback(true) end)
-  stub(terminal, "measure", function(callback) callback(8, 16) end)
-  local placed
-  stub(terminal, "place", function() placed = true end)
-  local system = vim.system
-  stub(vim, "system", function(command, options, callback)
-    if command[2] ~= "render-plan-flow" then return system(command, options, callback) end
-    callback({ code = 0, stdout = "\137PNG\r\n\26\n\0\0\0\13IHDR" .. string.char(0, 0, 0, 64, 0, 0, 0, 32) })
-    return {}
-  end)
-  local review = fixture.open_review()
-  vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, "A sequence"), "the submitted flow is missing"), 0 })
-  keymap.invoke("<Tab>", { buffer = review.buf })
-  wait_until(function() return placed end, "the diagram was not placed", { errors = fixture.errors })
-  local anchor = assert(buffer.find_row(review.buf, "sequenceDiagram"))
-  local above, below = anchor - 2, assert(buffer.find_row(review.buf, "B-->>A: Reply")) + 2
-  local function move(keys, row)
-    vim.cmd.normal({ args = { keys }, bang = true })
-    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = review.buf })
-    MiniTest.expect.equality(vim.api.nvim_win_get_cursor(review.win)[1], row)
-  end
-  vim.api.nvim_win_set_cursor(review.win, { above, 0 })
-  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = review.buf })
-  move("gj", anchor)
-  move("j", below)
-  move("gk", anchor)
-  move("k", above)
-
-  vim.cmd.normal({ args = { "V" }, bang = true })
-  move("j", anchor)
-  move("j", below)
-  MiniTest.expect.equality(vim.fn.getpos("v")[2], above)
-  vim.cmd.normal({ args = { "\27" }, bang = true })
-
-  vim.cmd.ForgePlanDiagramSource()
-  local namespace = vim.api.nvim_get_namespaces()["forge.plan_review.diagrams"]
-  wait_until(function() return #vim.api.nvim_buf_get_extmarks(review.buf, namespace, 0, -1, {}) == 0 end,
-    "source mode retained diagram decorations")
-  move("k", below - 1)
-end
-
--- requires-forge-host
-T["directory_planning"] = function()
-  local fixture = start_directory_plan()
-  local started, workspace, state, plan = fixture.started, fixture.workspace, fixture.state, fixture.plan
-  local errors, request, open_review = fixture.errors, fixture.request, fixture.open_review
-  local directory_list = vim.fn.glob(vim.fs.joinpath(started.data, "**", "plan-workspaces", state.session.id, plan.id), true, true)
-  MiniTest.expect.equality(#directory_list, 1)
-  local directory = directory_list[1]
-  local entry_list = vim.fn.readdir(directory)
-  table.sort(entry_list)
-  MiniTest.expect.equality(entry_list, { "docs", "files" })
-  MiniTest.expect.equality(vim.fn.readfile(vim.fs.joinpath(directory, "docs", "walkthrough.json")), { "[]" })
-  local proposal = vim.fs.joinpath(directory, "files", "src", "change.rs")
-  assert(table.concat(vim.fn.readfile(proposal), "\n"):find("requested_change", 1, true))
-  assert(not plan.working_path:find(directory, 1, true), "review storage aliases the editable draft")
-  assert(vim.fn.filereadable(workspace .. "/src/change.rs") == 0, "planning wrote repository implementation")
-
-  local review = open_review()
-  local function tests_visible()
-    return vim.iter(review.owner.source):any(function(row) return row.block == "plan:section:tests" end)
-  end
-  MiniTest.expect.equality({ review.public_only, review.owner.show_tests, review.owner.show_imports }, { false, false, false })
-  MiniTest.expect.equality(tests_visible(), false)
-  keymap.invoke("ot", { buffer = review.buf })
-  wait_until(tests_visible, "ot did not show the Tests section", { errors = errors })
-  keymap.invoke("oi", { buffer = review.buf })
-  keymap.invoke("ov", { buffer = review.buf })
-  wait_until(function() return review.public_only and review.owner.show_imports end,
-    "oi and ov did not update their independent filters", { errors = errors })
-  MiniTest.expect.equality(tests_visible(), true)
-  for _, key in ipairs({ "ot", "oi", "ov" }) do keymap.invoke(key, { buffer = review.buf }) end
-  wait_until(function()
-    return not review.public_only and not review.owner.show_imports and not tests_visible()
-  end, "visibility filters did not return to their defaults", { errors = errors })
-  local function expect_section_spacing()
-    local heading = assert(buffer.find_row(review.buf, "Viewed Changes ("), "viewed heading is missing")
-    MiniTest.expect.equality(buffer.line(review.buf, heading - 1), "")
-  end
-  expect_section_spacing()
-  local function file_section()
-    local section
-    for _, line in ipairs(buffer.lines(review.buf)) do
-      local heading = vim.trim(line):match("^(.-) %(%d+%):$")
-      if heading == "Unviewed Changes" or heading == "Viewed Changes" then section = heading end
-      if line:find("src/change.rs", 1, true) and line:find("New", 1, true) then return section end
-    end
-  end
-  MiniTest.expect.equality(file_section(), "Unviewed Changes")
-  local function toggle_file()
-    assert(vim.fn.search([[^.*src/change\.rs]], "cw") > 0, "file heading is missing")
-    keymap.invoke("<Tab>", { buffer = review.buf })
-  end
-  local function declaration_visible()
-    return buffer.text(review.buf):find("pub fn requested_change", 1, true) ~= nil
-  end
-  MiniTest.expect.equality(declaration_visible(), false)
-  local function deferred()
-    for _, row in ipairs(review.owner.source) do
-      if row.block:match("^plan:design:file:.*:hunk:deferred$") then return row.block end
-    end
-  end
-  local placeholder = assert(deferred(), "folded open eagerly delivered the file body")
-  toggle_file()
-  keymap.invoke("S", { buffer = review.buf })
-  wait_until(declaration_visible, "unfold did not load the file body", { errors = errors })
-  MiniTest.expect.equality(deferred(), nil)
-  wait_until(function() return file_section() == "Viewed Changes" end, "S did not move the expanded file", { errors = errors })
-  expect_section_spacing()
-  local signature = assert(buffer.find_row(review.buf, "pub fn requested_change();"), "review lost the declaration terminator")
-  MiniTest.expect.equality(buffer.find_row(review.buf, "Algorithm"), nil)
-  local body = assert(buffer.find_row(review.buf, "return none"), "algorithm should open in full")
-  vim.api.nvim_win_set_cursor(review.win, { body, 0 })
-  vim.cmd("normal! V")
-  keymap.invoke("U", { buffer = review.buf, mode = "x" })
-  local function split_file()
-    for _, row in ipairs(review.owner.source) do
-      if row.block:match("^plan:design:file:[^:]+:review%-viewed$") then return true end
-    end
-    return false
-  end
-  wait_until(split_file, "Visual U did not split the viewed file", { errors = errors })
-  -- The canonical heading now owns only the unviewed side.
-  vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, "src/change.rs")), 0 })
-  keymap.invoke("S", { buffer = review.buf })
-  wait_until(function() return not split_file() and file_section() == "Viewed Changes" end,
-    "S did not reunite the split file", { errors = errors })
-  vim.api.nvim_win_set_cursor(review.win, { body, 0 })
-  keymap.invoke("<Tab>", { buffer = review.buf })
-  wait_until(function() return not buffer.find_row(review.buf, "return none") end,
-    "collapsing the callable left its body visible", { errors = errors })
-  MiniTest.expect.equality(vim.trim(buffer.line(review.buf, signature)), "pub fn requested_change();")
-  vim.api.nvim_win_set_cursor(review.win, { signature, 0 })
-  keymap.invoke("<Tab>", { buffer = review.buf })
-  wait_until(function() return buffer.find_row(review.buf, "return none") end,
-    "expanding the callable did not restore its body", { errors = errors })
-  local retained_buffer = review.buf
-  keymap.invoke("q", { buffer = retained_buffer })
-  local retained_tick = vim.api.nvim_buf_get_changedtick(retained_buffer)
-  local filetype_events = 0
-  vim.api.nvim_create_autocmd("FileType", { buffer = retained_buffer, callback = function()
-    filetype_events = filetype_events + 1
-  end })
-  review = open_review()
-  MiniTest.expect.equality(review.buf, retained_buffer)
-  MiniTest.expect.equality(filetype_events, 0)
-  MiniTest.expect.equality(vim.api.nvim_buf_get_changedtick(retained_buffer), retained_tick)
-  MiniTest.expect.equality(file_section(), "Viewed Changes")
-  MiniTest.expect.equality(declaration_visible(), true)
-  local comments = require("forge.draft_comments")
-  assert(vim.fn.search("pub fn requested_change", "cw") > 0)
-  keymap.invoke("C", { buffer = review.buf })
-  finish_input({ "Keep this declaration.", "", "Keep its documentation.", "", "```rust", "use scene::Scene;", "```" })
-  vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, "Keep this declaration.")), 0 })
-  vim.cmd("normal! 0")
-  local content_column = vim.fn.wincol()
-  vim.cmd("normal! j0")
-  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = review.buf })
-  MiniTest.expect.equality(vim.api.nvim_get_current_line(), "")
-  MiniTest.expect.equality(vim.fn.wincol(), content_column, { fail_reason = "the blank comment row placed the cursor outside its gutter" })
-  wait_until(function() return buffer.find_row(review.buf, "use scene::Scene;")
-    and not buffer.find_row(review.buf, "```rust") end, "comment Markdown did not settle")
-  local draft = comments.capture(review.buf)
-  assert(draft[1].source.diff.caption:find("src/change.rs · new line", 1, true))
-  assert(table.concat(draft[1].source.diff.excerpt, "\n"):match("%+ new:%d+ | pub fn requested_change"))
-  assert(vim.fn.search([[src/change\.rs]], "cw") > 0)
-  local file_row = vim.api.nvim_win_get_cursor(review.win)[1]
-  keymap.invoke("U", { buffer = review.buf })
-  wait_until(function() return file_section() == "Unviewed Changes" end, "U did not return the file", { errors = errors })
-  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(review.win)[1], file_row,
-    { fail_reason = "moving the last expanded file scrolled to its new section" })
-  MiniTest.expect.equality(comments.capture(review.buf), draft)
-  MiniTest.expect.equality(vim.bo[review.buf].modified, true)
-  vim.cmd("write")
-  wait_until(function() return not review.owner.saving and not vim.bo[review.buf].modified end,
-    "moved file's feedback did not save", { errors = errors })
-  MiniTest.expect.equality(comments.capture(review.buf), draft)
-  toggle_file()
-  keymap.invoke("q", { buffer = review.buf })
-  review = open_review()
-  MiniTest.expect.equality(declaration_visible(), false)
-  MiniTest.expect.equality(deferred(), placeholder)
-  MiniTest.expect.equality(comments.capture(review.buf), draft)
-  assert(not vim.bo[review.buf].modifiable, "reviewed declarations became an editable proposal")
-  toggle_file()
-  wait_until(declaration_visible, "reopened review did not show the declaration")
-  MiniTest.expect.equality(buffer.find_row(review.buf, "Keep this declaration."), nil)
-  MiniTest.expect.equality(#review.owner.comment_state.range_list, 1)
-  for _, range in ipairs(review.owner.comment_state.range_list) do MiniTest.expect.equality(range.folded, true) end
-  toggle_file()
-  local function schema()
-    local result, failure, done
-    review.owner.action("schema", function(value, problem) result, failure, done = value, problem, true end)
-    wait_until(function() return done end, "review schema did not settle")
-    assert(not failure, tostring(failure))
-    assert(result.schema, "review action omitted its captured schema")
-    return result.schema.block
-  end
-  local submitted_schema = schema()
-  assert(vim.json.encode(submitted_schema):find("requested_change", 1, true), "schema omitted the submitted declarations")
-  local submitted_lines = buffer.lines(review.buf)
-  vim.fn.writefile({ "/// Revise the proposal.", "pub fn changed();" }, proposal)
-  MiniTest.expect.equality(schema(), submitted_schema)
-  MiniTest.expect.equality(buffer.lines(review.buf), submitted_lines)
-  errors:assert_none()
-  assert(host.stop(), "planning host did not stop")
 end
 
 T["plan_optimistic_edit"] = function()
@@ -1083,6 +796,67 @@ T["Enter opens modified and deleted files from their plan headings"] = function(
   end
 end
 
+T["a submitted revision reanchors an unsaved comment without shifting focus"] = function()
+  local declaration = "pub fn requested_change();"
+  local fixture = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({ lines = { declaration } })
+  local review = fixture.open()
+  vim.api.nvim_win_set_cursor(review.win, { assert(buffer.find_row(review.buf, declaration)), 0 })
+  keymap.invoke("C", { buffer = review.buf })
+  finish_input({ "Keep this draft across the revision." })
+  vim.api.nvim_set_current_tabpage(review.return_tab)
+  local previous_window = vim.api.nvim_get_current_win()
+
+  local revision = fixture.revise({ "Overview", "", declaration })
+  require("forge.views.plan_review.native_controller").observe(revision)
+  local reopened = require("forge.session").harness.plan_review
+  local draft = require("forge.draft_comments").capture(reopened.buf)[1].source
+  MiniTest.expect.equality(vim.api.nvim_get_current_win(), previous_window)
+  MiniTest.expect.equality(vim.api.nvim_win_get_buf(review.win), reopened.buf)
+  MiniTest.expect.equality({ draft.body, draft.start_line }, { "Keep this draft across the revision.", 3 })
+end
+
+T["workspace symbol definition opens the file at the symbol and supports jump back"] = function()
+  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+  local workspace = temp.directory("plan-definition")
+  local path = vim.fs.joinpath(workspace, "health.rs")
+  vim.fn.writefile({ "/* é */ struct Health;" }, path)
+  local server = { name = "fixture", root_dir = workspace, config = {}, offset_encoding = "utf-16" }
+  function server:is_stopped() return false end
+  function server:supports_method(method) return method == "workspace/symbol" end
+  function server:cancel_request() end
+  function server:request(_, _, reply)
+    vim.schedule(function()
+      reply(nil, { { name = "Health", kind = 23, location = { uri = vim.uri_from_fname(path),
+        range = { start = { line = 0, character = 15 }, ["end"] = { line = 0, character = 21 } } } } })
+    end)
+    return true, 1
+  end
+  stub(vim.lsp, "get_clients", function() return { server } end)
+
+  local fixture = dofile("nvim/lua/forge/tests/support/plan_review_host.lua").start({ lines = { "Use Health" } })
+  local client = require("forge.client")
+  local request = client.request
+  stub(client, "request", function(spec, reply, progress)
+    if spec.method == "session.active.document" and spec.params.operation == "plan_action"
+      and spec.params.input.action == "jump_entity" then
+      return reply({ workspace_symbol = { name = "Health", workspace = workspace, excluded = {} } })
+    end
+    return request(spec, reply, progress)
+  end)
+  local review = fixture.open()
+  local origin = { assert(buffer.find_row(review.buf, "Use Health")), 4 }
+  vim.api.nvim_win_set_cursor(review.win, origin)
+  keymap.invoke(".", { buffer = review.buf })
+  wait_until(function()
+    return vim.fs.normalize(vim.api.nvim_buf_get_name(0)) == path
+  end, "workspace symbol did not open")
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(0), { 1, 16 })
+
+  keymap.feed("<C-o>")
+  MiniTest.expect.equality(vim.api.nvim_get_current_buf(), review.buf)
+  MiniTest.expect.equality(vim.api.nvim_win_get_cursor(0), origin)
+end
+
 T["behavior-only signature occupies one display row and keeps baseline comments"] = function()
   local marks = vim.json.decode(table.concat(vim.fn.readfile(
     "nvim/lua/forge/tests/fixtures/protocol/plan-review-behavior-signature.json"), "\n"))
@@ -1292,63 +1066,6 @@ T["acceptance questions wait for the Harness tab"] = function()
   wait_until(function() return picker.is_open("plan_question") end, "Tool approval picker did not open after acceptance")
   MiniTest.expect.equality(vim.api.nvim_get_current_tabpage(), review.return_tab)
   MiniTest.expect.equality(vim.api.nvim_tabpage_is_valid(review.tab), false)
-end
-
--- requires-forge-host
-T["accepted_plan_completes_in_implement"] = function()
-  local fixture = start_directory_plan()
-  local request, state = fixture.request, fixture.state
-  local source = vim.fs.joinpath(fixture.workspace, "src", "change.rs")
-  local function complete()
-    return { kind = "tool_call", name = "plan_complete", arguments = vim.empty_dict() }
-  end
-  request("session.active.provider.mock_response", { operation = "script", script = { steps = {
-    complete(),
-    { kind = "barrier", id = "repair-implement" },
-    complete(),
-  }, terminal = "completed" } })
-  local review = fixture.open_review()
-  keymap.invoke("oY", { buffer = review.buf })
-  wait_until(function() return vim.bo.filetype == "ForgePlanDecision" end,
-    "Plan approval comment did not open", { errors = fixture.errors })
-  keymap.invoke("<CR>", { buffer = vim.api.nvim_get_current_buf(), mode = "i" })
-  local picker = require("forge.views.picker")
-  wait_until(function() return picker.is_open("plan_question") end,
-    "plan acceptance did not ask for a tool approval mode", { errors = fixture.errors })
-  local approval_picker = assert(picker._state_for_test())
-  MiniTest.expect.equality(vim.api.nvim_win_get_tabpage(approval_picker.win), review.return_tab)
-  keymap.invoke("<CR>", { buffer = approval_picker.buf })
-  MiniTest.expect.equality(picker.is_open("plan_question"), false)
-  request("session.active.provider.mock_response", { operation = "wait", id = "repair-implement" })
-  wait_until(function()
-    local task = state.session.active_task
-    return task and task.kind == "implement"
-  end, "accepted task did not enter Implement", { errors = fixture.errors })
-  vim.fn.mkdir(vim.fs.dirname(source), "p")
-  vim.fn.writefile({ "pub fn requested_change() {}" }, source)
-  local reports = vim.fn.glob(vim.fs.joinpath(fixture.started.data, "**", "plan-workspaces",
-    state.session.id, "executions", "*"), true, true)
-  MiniTest.expect.equality(#reports, 1)
-  vim.fn.writefile({ "## Summary", "", "Implemented the requested declaration." },
-    vim.fs.joinpath(reports[1], "implementation.md"))
-  request("session.active.provider.mock_response", { operation = "release", id = "repair-implement" })
-  wait_until(function()
-    return buffer.find_row(state.transcript_buf, "Plan complete")
-  end, "conforming plan did not complete", { errors = fixture.errors })
-  wait_until(function()
-    return not state.session.active_task or state.session.active_task == vim.NIL
-  end, "completed Implement task remained active", { errors = fixture.errors })
-
-  local row = assert(buffer.find_row(state.transcript_buf, "Execution report"))
-  vim.api.nvim_set_current_win(state.transcript_win)
-  vim.api.nvim_win_set_cursor(state.transcript_win, { row, 0 })
-  require("forge.views.harness.controller").open_timeline_entry()
-  wait_until(function()
-    return state.plan_review and state.plan_review.plan.state == "execution_report" and state.plan_review.owner.ready
-  end, "execution report did not open in PlanReview", { errors = fixture.errors })
-  local report = state.plan_review.buf
-  MiniTest.expect.equality(buffer.find_row(report, "Plan deviations") ~= nil, true)
-  MiniTest.expect.equality(buffer.find_row(report, "requested_change"), nil)
 end
 
 return T

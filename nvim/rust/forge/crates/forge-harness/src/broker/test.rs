@@ -186,7 +186,7 @@ fn failed_live_commit_never_publishes_dependent_observations() -> Result<()> {
             }),
         )
     };
-    let before_admission = crate::codec::to_value(&exchange)?;
+    let before_admission = exchange.clone();
     writer.connection()?.execute_batch(
         "CREATE TEMP TRIGGER reject_initial_message_body BEFORE INSERT ON main.exchange_text
          BEGIN SELECT RAISE(ABORT,'initial message refused'); END;
@@ -202,7 +202,7 @@ fn failed_live_commit_never_publishes_dependent_observations() -> Result<()> {
             .err()
             .context("initial content rejection did not reach the live owner")?;
         assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
-        assert_eq!(crate::codec::to_value(&exchange)?, before_admission);
+        assert_eq!(exchange, before_admission);
         assert_eq!(exchange.metrics.observed_elapsed_ms, elapsed);
         assert_eq!(
             broker.presentation.lock().unwrap().revision(),
@@ -572,8 +572,14 @@ async fn historical_read_rows_patch_only_the_original_turn_without_hydration() -
     let events = broker.observe_session_event(super::OwnerObservation::Event(warning))?;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event, "provider_event");
-    assert_eq!(events[0].payload["kind"], "error");
-    assert_eq!(events[0].payload["text"], "Native notice");
+    #[derive(Deserialize)]
+    struct ProviderNotice<'a> {
+        kind: &'a str,
+        text: &'a str,
+    }
+    let notice = events[0].decode_payload::<ProviderNotice>()?;
+    assert_eq!(notice.kind, "error");
+    assert_eq!(notice.text, "Native notice");
 
     let instruction = |turn_id| {
         crate::provider::test_support::native_event(
@@ -594,7 +600,15 @@ async fn historical_read_rows_patch_only_the_original_turn_without_hydration() -
     let updates = settled_events(&mut broker, &current, &event).await?;
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].event, "document_changed");
-    assert!(updates[0].payload.get("status").is_none());
+    #[derive(Deserialize)]
+    struct DocumentUpdate {
+        #[serde(default, deserialize_with = "present")]
+        status: bool,
+    }
+    fn present<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(input).map(|_| true)
+    }
+    assert!(!updates[0].decode_payload::<DocumentUpdate>()?.status);
     observe_idle(&mut broker, event)?;
 
     let skill = crate::provider::HarnessEvent::Host {
@@ -614,7 +628,7 @@ async fn historical_read_rows_patch_only_the_original_turn_without_hydration() -
     let updates = broker.observe_session_event(super::OwnerObservation::Event(skill.clone()))?;
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].event, "document_changed");
-    assert!(updates[0].payload.get("status").is_none());
+    assert!(!updates[0].decode_payload::<DocumentUpdate>()?.status);
     observe_idle(&mut broker, skill)?;
     restore_indexed_fixture_message(&database, body)?;
     let loaded = broker
@@ -867,22 +881,33 @@ async fn late_usage_is_charged_and_logged_once_for_the_original_exchange() -> Re
     observe_idle(&mut broker, observation)?;
     broker.trace.flush()?;
     let log = std::fs::read_to_string(broker.trace.session_status(&broker.session.id).path)?;
-    let records = log
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let cache_records: Vec<_> = records
-        .iter()
-        .filter(|record| record["event"] == "discussion.model_usage")
-        .collect();
+    #[derive(Deserialize)]
+    struct Inspection {
+        payload: ModelUsage,
+    }
+    #[derive(Deserialize)]
+    struct ModelUsage {
+        exchange_id: String,
+        turn_id: String,
+        input_tokens: u64,
+        cached_input_tokens: u64,
+        cached: bool,
+    }
+    let mut cache_records = Vec::new();
+    for line in log.lines() {
+        let record: forge_trace::InspectionRecord = crate::codec::from_str(line)?;
+        if record.event.as_deref() == Some("discussion.model_usage") {
+            assert!(record.belongs_to(&settled.id));
+            cache_records.push(line);
+        }
+    }
     assert_eq!(cache_records.len(), 1, "replayed usage must not log twice");
-    let inspected = forge_trace::inspection_record(cache_records[0]);
-    let payload = &inspected["payload"];
-    assert_eq!(payload["exchange_id"], settled.id);
-    assert_eq!(payload["turn_id"], address.turn_id.as_str());
-    assert_eq!(payload["input_tokens"], 128);
-    assert_eq!(payload["cached_input_tokens"], 96);
-    assert_eq!(payload["cached"], true);
+    let Inspection { payload } = crate::codec::from_str(cache_records[0])?;
+    assert_eq!(payload.exchange_id, settled.id);
+    assert_eq!(payload.turn_id, address.turn_id.as_str());
+    assert_eq!(payload.input_tokens, 128);
+    assert_eq!(payload.cached_input_tokens, 96);
+    assert!(payload.cached);
     restore_indexed_fixture_message(&database, damaged)
 }
 
@@ -1200,12 +1225,10 @@ async fn historical_tool_lifecycle_keeps_original_owner_without_output() -> Resu
         turn: provider,
         item_id,
     } = &call;
-    let current_before = serde_json::to_value(
-        broker
-            .store
-            .load_exchange(&current.id)?
-            .context("saved current exchange")?,
-    )?;
+    let current_before = broker
+        .store
+        .load_exchange(&current.id)?
+        .context("saved current exchange")?;
     let completion = |outcome| {
         ItemEvent::Completed(ItemCompletion::CommandExecution(ToolCompletion {
             outcome,
@@ -1259,13 +1282,13 @@ async fn historical_tool_lifecycle_keeps_original_owner_without_output() -> Resu
         kind: ProviderChangeKind::Update,
         diff: "recorded native patch".into(),
     }]);
-    let arguments = InspectableArguments::new({
+    let arguments = InspectableArguments::capture({
         #[derive(Serialize)]
         struct Command<'a> {
             command: &'a str,
         }
-        serde_json::to_value(Command { command: "record" })?
-    });
+        Command { command: "record" }
+    })?;
     let mut descriptor = ToolDescriptor {
         name: "refined".into(),
         title: "Intermediate title".into(),
@@ -1351,7 +1374,7 @@ async fn historical_tool_lifecycle_keeps_original_owner_without_output() -> Resu
     }
     assert_eq!(saved.state(), ExchangeState::Complete);
     assert_eq!(
-        serde_json::to_value(broker.store.load_exchange(&current.id)?.unwrap())?,
+        broker.store.load_exchange(&current.id)?.unwrap(),
         current_before
     );
     let unknown = forge_provider_api::ItemId::new("unknown")?;

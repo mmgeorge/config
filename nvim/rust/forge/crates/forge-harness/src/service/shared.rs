@@ -71,7 +71,7 @@ pub(super) async fn dispatch(
         return Box::pin(open_thread(registry, session_id, request, message_sink)).await;
     }
     if method == RuntimeMethod::ThreadStatusGet {
-        let params: GetThreadStatus = serde_json::from_value(request.params)?;
+        let params: GetThreadStatus = request.decode_params()?;
         let id = session_id.context("discussion status requires a fork ID")?;
         let controller = registry.controller_by_id.read().await.get(&id).cloned();
         let status = match controller {
@@ -105,8 +105,7 @@ pub(super) async fn dispatch(
                 &root,
                 Some(&workspace),
                 session_id.as_deref(),
-                method,
-                request.params,
+                crate::broker::observation::saved_request(method, &request)?,
                 active.as_ref().map(|(id, state)| (id.as_str(), *state)),
             )
         })
@@ -120,7 +119,7 @@ pub(super) async fn dispatch(
         let session_id = session_id.context("usage breakdown requires a session")?;
         registry.saved_root(&session_id)?;
         let root = PathBuf::from(&registry.initialize.data_root);
-        let usage = usage_breakdown::saved(root, session_id, request.params).await?;
+        let usage = usage_breakdown::saved(root, session_id, request.decode_params()?).await?;
         message_sink
             .send_response(report(request.id, SharedReport::Usage(Box::new(usage)))?)
             .await?;
@@ -139,7 +138,15 @@ pub(super) async fn dispatch(
     match method {
         RuntimeMethod::SettingsProviderGet | RuntimeMethod::SettingsProviderSet => {
             let root = PathBuf::from(&registry.initialize.data_root);
-            let provider = runtime.provider_preference(&root, method, &request.params)?;
+            let provider = runtime.provider_preference(
+                &root,
+                (method == RuntimeMethod::SettingsProviderSet)
+                    .then(|| {
+                        crate::protocol::settings::SetProvider::deserialize(&request.params)
+                            .context("provider is required")
+                    })
+                    .transpose()?,
+            )?;
             message_sink
                 .send_response(report(
                     request.id,
@@ -164,6 +171,7 @@ pub(super) async fn dispatch(
         }
         RuntimeMethod::ProviderModelJumplistGet | RuntimeMethod::ProviderModelJumplistSet => {
             let root = PathBuf::from(&registry.initialize.data_root);
+            let id = request.id;
             let entries = tokio::task::spawn_blocking(move || {
                 let ProviderSelection { provider } =
                     ProviderSelection::deserialize(&request.params)
@@ -172,13 +180,13 @@ pub(super) async fn dispatch(
                 if method == RuntimeMethod::ProviderModelJumplistGet {
                     list.load()
                 } else {
-                    list.replace(serde_json::from_value(request.params)?)
+                    list.replace(request.decode_params()?)
                 }
             })
             .await
             .context("model jumplist storage task failed")??;
             message_sink
-                .send_response(Response::success(request.id, entries)?)
+                .send_response(Response::success(id, entries)?)
                 .await?;
             Ok(())
         }
@@ -217,30 +225,29 @@ pub(super) async fn dispatch(
 
             let root = PathBuf::from(&registry.initialize.data_root);
             let result = tokio::task::spawn_blocking(move || {
-                let (preference, session_id, included, operation, response) = if method
-                    == RuntimeMethod::SessionPinSet
-                {
-                    let PinSession { session_id, pinned } = serde_json::from_value(request.params)?;
-                    (
-                        SessionListPreference::Pinned,
-                        session_id,
-                        pinned,
-                        "pin",
-                        serde_json::to_value(SessionPin { pinned })?,
-                    )
-                } else {
-                    let ArchiveSession {
-                        session_id,
-                        archived,
-                    } = serde_json::from_value(request.params)?;
-                    (
-                        SessionListPreference::Archived,
-                        session_id,
-                        archived,
-                        "archive",
-                        serde_json::to_value(SessionArchive { archived })?,
-                    )
-                };
+                let (preference, session_id, included, operation, response) =
+                    if method == RuntimeMethod::SessionPinSet {
+                        let PinSession { session_id, pinned } = request.decode_params()?;
+                        (
+                            SessionListPreference::Pinned,
+                            session_id,
+                            pinned,
+                            "pin",
+                            Response::success(request.id, SessionPin { pinned })?,
+                        )
+                    } else {
+                        let ArchiveSession {
+                            session_id,
+                            archived,
+                        } = request.decode_params()?;
+                        (
+                            SessionListPreference::Archived,
+                            session_id,
+                            archived,
+                            "archive",
+                            Response::success(request.id, SessionArchive { archived })?,
+                        )
+                    };
                 let store = crate::storage::HistoryReader::current(&root)?;
                 ensure!(
                     store.load_session(&session_id)?.is_some_and(|session| {
@@ -254,9 +261,7 @@ pub(super) async fn dispatch(
             })
             .await
             .context("session picker preference task failed")??;
-            message_sink
-                .send_response(Response::success(request.id, result)?)
-                .await?;
+            message_sink.send_response(result).await?;
             Ok(())
         }
         RuntimeMethod::SessionNew => {
@@ -273,7 +278,7 @@ async fn open_thread(
     request: Request,
     message_sink: &MessageSender,
 ) -> Result<()> {
-    let opening: OpenThread = serde_json::from_value(request.params)?;
+    let opening: OpenThread = request.decode_params()?;
     ensure!(
         !opening.source_label.trim().is_empty(),
         "missing discussion source label"
@@ -345,11 +350,11 @@ async fn open_thread(
             .insert(fork_session_id.clone(), Arc::clone(&child));
         drop(admission);
         message_sink
-            .send_event(SessionEvent {
-                session_id: fork_session_id.clone(),
-                event: "session_created".into(),
-                payload: serde_json::to_value(child.observer.snapshot()?.session)?,
-            })
+            .send_event(SessionEvent::new(
+                fork_session_id.clone(),
+                forge_protocol::contract::SessionEventName::SessionCreated,
+                child.observer.snapshot()?.session,
+            )?)
             .await?;
         child.start_provider(message_sink).await;
     }
@@ -572,16 +577,7 @@ async fn settings(
         _ => anyhow::bail!("unsupported settings method"),
     };
     let operation_id = operation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    // Compare the caller's original payload so replay distinguishes omitted fields and explicit defaults.
-    #[derive(serde::Serialize)]
-    struct Receipt {
-        method: String,
-        params: Value,
-    }
-    let receipt = serde_json::to_value(Receipt {
-        method: request.method,
-        params: request.params,
-    })?;
+    let receipt = crate::settings::SettingsRequest::capture(method, &request)?;
     let mutation = if let Some(mutation) =
         settings.operation(session_key, &operation_id, &receipt)?
     {
@@ -711,17 +707,17 @@ async fn settings(
             settings_revision: u64,
             setting_fields: Vec<String>,
         }
-        let request = Request {
-            id: request.id,
-            method: "session.active.command.apply".into(),
-            params: serde_json::to_value(Command::Configure {
+        let request = Request::new(
+            request.id,
+            "session.active.command.apply",
+            Command::Configure {
                 operation_id,
                 config: SavedChange {
                     settings_revision: mutation.revision,
                     setting_fields: mutation.field,
                 },
-            })?,
-        };
+            },
+        )?;
         native_settings::apply(&controller, &request, message_sink).await?;
         return Ok(());
     }
@@ -782,7 +778,7 @@ async fn profiles(
         provider,
     );
     let snapshot = if method == RuntimeMethod::AgentProfileSave {
-        profiles.save(serde_json::from_value(request.params)?)?
+        profiles.save(request.decode_params()?)?
     } else {
         profiles.snapshot()?
     };
@@ -869,10 +865,7 @@ async fn trace(
         None => trace.status(),
     };
     message_sink
-        .send_response(Response::success(
-            request.id,
-            serde_json::to_value(status)?,
-        )?)
+        .send_response(Response::success(request.id, status)?)
         .await?;
     Ok(())
 }
@@ -946,8 +939,9 @@ async fn list_sessions(
     registry: Arc<SessionControllerRegistry>,
     request: Request,
 ) -> Result<Vec<SessionListEntry>> {
-    let params =
-        serde_json::from_value::<Option<ListSessions>>(request.params)?.unwrap_or_default();
+    let params = request
+        .decode_params::<Option<ListSessions>>()?
+        .unwrap_or_default();
     let workspace = params
         .workspace
         .as_deref()
@@ -1040,10 +1034,9 @@ pub(super) async fn create_session(
     request: Request,
     message_sink: &MessageSender,
 ) -> Result<()> {
-    let params = serde_json::from_value::<Option<crate::protocol::session::NewSessionRequest>>(
-        request.params,
-    )?
-    .unwrap_or_default();
+    let params = request
+        .decode_params::<Option<crate::protocol::session::NewSessionRequest>>()?
+        .unwrap_or_default();
     let source = params.source_session_id.as_deref();
     if let (Some(source), Some(context)) = (source, &session_id) {
         ensure!(source == context, "session source and context disagree");
@@ -1150,11 +1143,11 @@ pub(super) async fn create_session(
         .send_response(Response::success(request.id, snapshot)?)
         .await?;
     message_sink
-        .send_event(SessionEvent {
-            session_id: session.id.clone(),
-            event: "session_created".into(),
-            payload: serde_json::to_value(session)?,
-        })
+        .send_event(SessionEvent::new(
+            session.id.clone(),
+            forge_protocol::contract::SessionEventName::SessionCreated,
+            session,
+        )?)
         .await?;
     Ok(())
 }

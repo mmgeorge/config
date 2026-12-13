@@ -1,3 +1,4 @@
+use crate::protocol::NativeMessage;
 use anyhow::Result;
 use forge_provider_api::context::ContextUsage;
 use forge_provider_api::{ProviderChangeKind, ProviderChangeSet, ProviderFileChange};
@@ -6,7 +7,7 @@ use serde_json::Value;
 use std::{borrow::Cow, path::Path, time::Duration};
 
 #[derive(serde::Deserialize)]
-struct DynamicToolCall {
+pub(super) struct DynamicToolCall {
     #[serde(rename = "callId")]
     id: forge_provider_api::control::ToolCallId,
     tool: String,
@@ -14,16 +15,13 @@ struct DynamicToolCall {
 }
 
 /// Decode the app-server dynamic-tool request into the normalized host call.
-pub(super) fn dynamic_tool_call(
-    value: Value,
-) -> Result<forge_provider_api::control::ToolCall, serde_json::Error> {
-    let call: DynamicToolCall = serde_json::from_value(value)?;
-    Ok(forge_provider_api::control::ToolCall {
+pub(super) fn dynamic_tool_call(call: DynamicToolCall) -> forge_provider_api::control::ToolCall {
+    forge_provider_api::control::ToolCall {
         item_id: None,
         id: call.id,
         name: call.tool,
         arguments: call.arguments.into(),
-    })
+    }
 }
 
 /// Native replies share the JSON-RPC envelope but carry callback-specific results.
@@ -246,11 +244,6 @@ fn agent_status(status: CollabAgentStatus) -> NativeAgentStatus {
 }
 
 #[derive(Deserialize)]
-struct CollaborationEvent {
-    params: CollaborationParams,
-}
-
-#[derive(Deserialize)]
 struct CollaborationParams {
     #[serde(rename = "threadId")]
     parent: Option<String>,
@@ -259,7 +252,7 @@ struct CollaborationParams {
 
 /// Only pinned collaboration item variants establish child ownership.
 pub(super) fn agent_lifecycle_list(
-    message: &Value,
+    message: &NativeMessage,
     method: &str,
     params: &NativeAddress<'_>,
 ) -> Result<Vec<NativeAgentLifecycle>> {
@@ -271,9 +264,9 @@ pub(super) fn agent_lifecycle_list(
     {
         return Ok(Vec::new());
     }
-    let event = CollaborationEvent::deserialize(message)
+    let event = CollaborationParams::deserialize(&message.params)
         .map_err(|error| anyhow::anyhow!("invalid Codex collaboration item: {error}"))?;
-    match event.params.item {
+    match event.item {
         CollaborationItem::SubAgentActivity {
             kind,
             agent_thread_id,
@@ -289,7 +282,7 @@ pub(super) fn agent_lifecycle_list(
             Ok(vec![NativeAgentLifecycle {
                 tool: None,
                 starts_child: kind == SubAgentActivityKind::Started,
-                parent_thread_id: event.params.parent.filter(|id| !id.is_empty()),
+                parent_thread_id: event.parent.filter(|id| !id.is_empty()),
                 provider_thread_id: Some(agent_thread_id),
                 status,
             }])
@@ -336,14 +329,6 @@ pub(super) fn agent_lifecycle_list(
             Ok(lifecycle_list)
         }
     }
-}
-
-/// Borrow a method and decode only the parameters needed by this consumer.
-#[derive(Deserialize)]
-pub(super) struct Notification<'a, P> {
-    #[serde(default, borrow)]
-    pub method: NativeField<'a>,
-    pub params: P,
 }
 
 /// Ignore unsupported optional fields without dropping the native event that contains them.
@@ -665,8 +650,10 @@ struct ToolFields<'a> {
     changes: Option<Observation<Vec<Observation<NativeChange<'a>>>>>,
     #[serde(rename = "change_list", deserialize_with = "supplied")]
     alternate_changes: Option<Observation<Vec<Observation<NativeChange<'a>>>>>,
-    content_items: Option<Observation<Vec<Value>>>,
-    content: Option<Value>,
+    #[serde(borrow)]
+    content_items: Option<Observation<Vec<DisplayText<'a>>>>,
+    #[serde(borrow)]
+    content: Option<DisplayText<'a>>,
     success: Option<Observation<bool>>,
     error: Option<Observation<McpFailure>>,
     result: Option<Observation<McpResult<'a>>>,
@@ -705,11 +692,8 @@ enum ToolPayload {
     Direct(Value),
 }
 
-fn unrecognized_item(message: &Value) -> Option<Value> {
-    let payload = match Notification::<UnrecognizedTool>::deserialize(message)
-        .ok()?
-        .params
-    {
+fn unrecognized_item(message: &NativeMessage) -> Option<Value> {
+    let payload = match UnrecognizedTool::deserialize(&message.params).ok()? {
         UnrecognizedTool::Update { update } | UnrecognizedTool::Direct(update) => update,
     };
     Some(match payload {
@@ -717,7 +701,7 @@ fn unrecognized_item(message: &Value) -> Option<Value> {
     })
 }
 
-pub(super) fn is_tool_lifecycle_event(method_lower: &str, message: &Value) -> bool {
+pub(super) fn is_tool_lifecycle_event(method_lower: &str, message: &NativeMessage) -> bool {
     if matches!(
         method_lower,
         "item/commandexecution/requestapproval"
@@ -726,9 +710,7 @@ pub(super) fn is_tool_lifecycle_event(method_lower: &str, message: &Value) -> bo
     ) {
         return false;
     }
-    let params = Notification::<ToolIdentity<'_>>::deserialize(message)
-        .map(|notice| notice.params)
-        .unwrap_or_default();
+    let params = ToolIdentity::deserialize(&message.params).unwrap_or_default();
     let envelope = params.update.as_deref().unwrap_or(&params);
     let item = envelope.item.as_deref().unwrap_or(envelope);
     let item_type = item.kind.text().unwrap_or_default();
@@ -760,10 +742,10 @@ pub(super) fn is_tool_lifecycle_event(method_lower: &str, message: &Value) -> bo
 /// Decode one native item update, borrowing stable identity and text from the notification.
 pub(super) fn normalize_tool_activity<'native>(
     method: &str,
-    message: &'native Value,
+    message: &'native NativeMessage,
     workspace: &str,
 ) -> Result<Option<CodexToolSnapshot<'native>>> {
-    let mut params = Notification::<ToolFields<'native>>::deserialize(message)?.params;
+    let mut params = ToolFields::deserialize(&message.params)?;
     let mut outer = params.update.take().map(|update| *update).unwrap_or(params);
     let mut item = outer.item.take();
     let arguments = item.as_deref_mut().unwrap_or(&mut outer).arguments.take();
@@ -854,7 +836,7 @@ pub(super) fn normalize_tool_activity<'native>(
                     .map(|contents| {
                         contents
                             .iter()
-                            .filter_map(first_text)
+                            .filter_map(|item| item.display)
                             .map(strip_ansi_escapes::strip_str)
                             .collect::<Vec<_>>()
                             .join("\n")
@@ -875,7 +857,7 @@ pub(super) fn normalize_tool_activity<'native>(
                         outer
                             .content
                             .as_ref()
-                            .and_then(first_text)
+                            .and_then(|item| item.display)
                             .map(strip_ansi_escapes::strip_str)
                     })
             })
@@ -1272,54 +1254,97 @@ fn compact_tool_title(title: &str) -> Option<String> {
     (!compact.is_empty()).then_some(compact)
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
+/// Reduce an open native content tree to the fields its parent can use for display.
+/// An explicit field outranks an earlier extension, even when that extension contains text.
+#[derive(Default)]
 struct DisplayText<'a> {
-    #[serde(borrow)]
-    delta: NativeField<'a>,
-    text: NativeField<'a>,
-    content: Option<Observation<TextContent<'a>>>,
-    update: Option<Observation<ContentEnvelope<'a>>>,
-    item: Option<Observation<ContentEnvelope<'a>>>,
-    msg: Option<Observation<NativeMessage<'a>>>,
+    literal: Option<&'a str>,
+    text: Option<&'a str>,
+    content_text: Option<&'a str>,
+    message: Option<&'a str>,
+    display: Option<&'a str>,
 }
 
-#[derive(Deserialize)]
-struct TextContent<'a> {
-    text: &'a str,
-}
-
-#[derive(Deserialize)]
-struct ContentEnvelope<'a> {
-    #[serde(borrow)]
-    content: TextContent<'a>,
-}
-
-#[derive(Deserialize)]
-struct NativeMessage<'a> {
-    message: &'a str,
-}
-
-/// Prefer explicit display fields before searching arbitrary provider extension payloads.
-fn first_text(value: &Value) -> Option<String> {
-    if let Value::Object(_) = value {
-        let fields = DisplayText::deserialize(value).unwrap_or_default();
-        if let Some(text) = fields
-            .delta
-            .text()
-            .or(fields.text.text())
-            .or_else(|| fields.content?.known().map(|content| content.text))
-            .or_else(|| fields.update?.known().map(|update| update.content.text))
-            .or_else(|| fields.item?.known().map(|item| item.content.text))
-            .or_else(|| fields.msg?.known().map(|message| message.message))
-        {
-            return Some(text.to_owned());
-        }
+impl<'de: 'a, 'a> Deserialize<'de> for DisplayText<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        input.deserialize_any(DisplayVisitor)
     }
-    match value {
-        Value::Array(item) => item.iter().find_map(first_text),
-        Value::Object(map) => map.values().find_map(first_text),
-        _ => None,
+}
+
+struct DisplayVisitor;
+
+impl<'de> serde::de::Visitor<'de> for DisplayVisitor {
+    type Value = DisplayText<'de>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a native tool content item")
+    }
+
+    fn visit_borrowed_str<E>(self, text: &'de str) -> Result<Self::Value, E> {
+        Ok(DisplayText {
+            literal: Some(text),
+            ..Default::default()
+        })
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut fields = DisplayText::default();
+        let mut delta = None;
+        let mut update = None;
+        let mut item = None;
+        let mut error = None;
+        while let Some((key, child)) = map.next_entry::<&'de str, DisplayText<'de>>()? {
+            match key {
+                "delta" => delta = child.literal,
+                "text" => fields.text = child.literal,
+                "content" => fields.content_text = child.text,
+                "update" => update = child.content_text,
+                "item" => item = child.content_text,
+                "message" => fields.message = child.literal,
+                "msg" => error = child.message,
+                _ => {}
+            }
+            fields.display = fields.display.or(child.display);
+        }
+        fields.display = delta
+            .or(fields.text)
+            .or(fields.content_text)
+            .or(update)
+            .or(item)
+            .or(error)
+            .or(fields.display);
+        Ok(fields)
+    }
+
+    fn visit_seq<S: serde::de::SeqAccess<'de>>(
+        self,
+        mut sequence: S,
+    ) -> Result<Self::Value, S::Error> {
+        let mut fields = DisplayText::default();
+        while let Some(child) = sequence.next_element::<DisplayText<'de>>()? {
+            fields.display = fields.display.or(child.display);
+        }
+        Ok(fields)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(DisplayText::default())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(DisplayText::default())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(DisplayText::default())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(DisplayText::default())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(DisplayText::default())
     }
 }
 

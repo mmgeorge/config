@@ -254,8 +254,7 @@ impl SqliteStore {
         session_id: &str,
         request: &crate::plan::question_answer::AnswerPlanQuestion,
     ) -> Result<crate::plan::PlanQuestionAnswerCommit> {
-        let request =
-            crate::plan::PlanQuestionAnswerRequest::parse(serde_json::to_value(request)?)?;
+        let request = crate::plan::PlanQuestionAnswerRequest::try_from(request.clone())?;
         let permit = crate::exchange::QuestionUpdatePermit::for_test(session_id);
         let data_root = self.data_root.clone();
         Ok(
@@ -397,7 +396,8 @@ mod tests {
             .execute_batch("DROP TRIGGER fail_receipt")?;
         let result = store
             .answer_question_command("session", &request)?
-            .notification_payload()?;
+            .active_elicitation()
+            .clone();
         let mut newer = request.clone();
         newer.operation_id = "newer".into();
         newer.answer_order = Some(("writer".into(), 2));
@@ -433,7 +433,8 @@ mod tests {
         assert_eq!(
             reopened
                 .answer_question_command("session", &request)?
-                .notification_payload()?,
+                .active_elicitation()
+                .clone(),
             result
         );
         assert!(matches!(
@@ -455,7 +456,8 @@ mod tests {
         assert_eq!(
             reopened
                 .answer_question_command("session", &request)?
-                .notification_payload()?,
+                .active_elicitation()
+                .clone(),
             result
         );
         assert!(questions.latest_interaction().is_none());

@@ -1,8 +1,10 @@
 //! Verify private submission ordering, native terminal evidence and callback withdrawal.
 
 use super::{AcpConnection, AcpHandler, AcpLaunch, submission::AcpSubmission};
-use crate::support::peer::{Empty, call, reply};
+use crate::support::peer::{Empty, RequestId, call, reply};
 use crate::support::{FixtureReceipt, InMemoryPeer, wire_peer_handler};
+use crate::wire::ClientRequest;
+use agent_client_protocol::schema::v1::RequestPermissionResponse;
 use agent_client_protocol::schema::v1::{ContentBlock, PromptRequest, RequestPermissionOutcome};
 use async_trait::async_trait;
 use forge_provider_api::ProviderError;
@@ -13,9 +15,12 @@ fn prompt(text: &str) -> PromptRequest {
     PromptRequest::new("fixture", vec![text.into()])
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct PermissionCallback<'a> {
-    fixture: &'a str,
+fn permission_callback(id: &str) -> crate::wire::Permission {
+    crate::wire::Permission {
+        session_id: id.into(),
+        tool_call: crate::wire::Tool::default(),
+        options: Vec::new(),
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -29,10 +34,13 @@ struct IgnoreCallbacks;
 
 #[async_trait]
 impl AcpHandler for IgnoreCallbacks {
-    async fn notification(&self, _: &str, _: Value) -> Result<(), super::AcpConnectionError> {
+    async fn notification(&self, _: &str, _: &Value) -> Result<(), super::AcpConnectionError> {
         Ok(())
     }
-    async fn request(&self, _: &str, _: Value) -> Result<Value, super::AcpConnectionError> {
+    async fn request(
+        &self,
+        _: ClientRequest,
+    ) -> Result<RequestPermissionResponse, super::AcpConnectionError> {
         Err(super::AcpConnectionError::Configuration(
             "fixture did not expect a callback",
         ))
@@ -491,18 +499,18 @@ impl Drop for CallbackDropNotice<'_> {
 
 #[async_trait]
 impl AcpHandler for PendingPermissionCallbacks {
-    async fn notification(&self, _: &str, _: Value) -> Result<(), super::AcpConnectionError> {
+    async fn notification(&self, _: &str, _: &Value) -> Result<(), super::AcpConnectionError> {
         Ok(())
     }
 
     async fn request(
         &self,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, super::AcpConnectionError> {
-        assert_eq!(method, "session/request_permission");
-        let callback: PermissionCallback = serde::Deserialize::deserialize(&params).unwrap();
-        match callback.fixture {
+        request: ClientRequest,
+    ) -> Result<RequestPermissionResponse, super::AcpConnectionError> {
+        let ClientRequest::Permission(callback) = request else {
+            panic!("expected a permission callback")
+        };
+        match callback.session_id.as_str() {
             "withdrawn" => {
                 let _drop_notice = CallbackDropNotice(&self.withdrawn_dropped);
                 self.withdrawn_started.notify_one();
@@ -537,16 +545,12 @@ async fn wire_permission_cancellation_drops_only_the_withdrawn_callback() {
                     call(
                         Some("withdrawn"),
                         "session/request_permission",
-                        PermissionCallback {
-                            fixture: "withdrawn",
-                        },
+                        permission_callback("withdrawn"),
                     ),
                     call(
                         Some("unrelated"),
                         "session/request_permission",
-                        PermissionCallback {
-                            fixture: "unrelated",
-                        },
+                        permission_callback("unrelated"),
                     ),
                 ],
                 "fixture/withdraw_permission" => vec![
@@ -600,7 +604,7 @@ async fn wire_permission_cancellation_drops_only_the_withdrawn_callback() {
     callbacks.withdrawn_release.notify_one();
     callbacks.withdrawn_dropped.notified().await;
     let withdrawn = replies.recv().await.unwrap();
-    assert_eq!(withdrawn.id, "withdrawn");
+    assert_eq!(withdrawn.id, RequestId::Text("withdrawn".into()));
     assert_eq!(
         withdrawn.result.unwrap().outcome,
         RequestPermissionOutcome::Cancelled
@@ -608,7 +612,7 @@ async fn wire_permission_cancellation_drops_only_the_withdrawn_callback() {
 
     callbacks.unrelated_release.notify_one();
     let unrelated = replies.recv().await.unwrap();
-    assert_eq!(unrelated.id, "unrelated");
+    assert_eq!(unrelated.id, RequestId::Text("unrelated".into()));
     assert!(
         matches!(unrelated.result.unwrap().outcome, RequestPermissionOutcome::Selected(choice) if choice.option_id.0.as_ref() == "fixture-choice")
     );

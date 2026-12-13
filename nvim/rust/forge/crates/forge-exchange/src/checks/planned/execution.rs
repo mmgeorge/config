@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Own a plan's authored inventory and the evidence produced by one admitted Check run.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(try_from = "RawExecution")]
 pub struct PlannedTestExecution {
     requested: Vec<PlanTestFile>,
@@ -308,7 +308,7 @@ impl PlannedTestExecution {
 }
 
 /// Separate pending discovery from snapshot-bound evidence and explicitly invalidated evidence.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum ResolutionState {
     Pending,
@@ -325,7 +325,7 @@ enum ResolutionState {
 }
 
 /// Keep case results separate from absence outcomes, which never fabricate a case result.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct ResolvedTest {
     resolution: Resolution,
     result: Option<CaseResult>,
@@ -609,7 +609,7 @@ mod tests {
         let helpers = BTreeMap::<String, String>::new();
         let snapshot = ConfigSnapshot {
             explicit: None,
-            digest: forge_plan::digest(&serde_json::to_vec(&(&config, &helpers))?),
+            digest: forge_plan::digest_serialized(&(&config, &helpers))?,
             config,
             helper_digest: helpers,
         };

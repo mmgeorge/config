@@ -35,16 +35,16 @@ pub struct ProtocolError {
     pub code: String,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
+    data: Option<Value>,
 }
 
 /// Associates an asynchronous feature event with its owning session.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SessionEvent {
     pub session_id: String,
     pub event: String,
-    pub payload: Value,
+    pub(crate) payload: Value,
 }
 
 /// Borrow a validated session event with its durable delivery stamp.
@@ -71,7 +71,7 @@ struct PublishedPayload<'event> {
 pub struct RequestEvent {
     pub request_id: u64,
     pub event: String,
-    pub payload: Value,
+    pub(crate) payload: Value,
 }
 
 /// Routes document updates independently of request completion and Harness sessions.
@@ -80,7 +80,7 @@ pub struct RequestEvent {
 pub struct DocumentEvent {
     pub document: String,
     pub event: String,
-    pub payload: Value,
+    pub(crate) payload: Value,
 }
 
 /// Distinguishes correlated responses from unsolicited session events.
@@ -101,17 +101,16 @@ impl Serialize for Message {
         match self {
             Self::Response(response) => response.serialize(serializer),
             Self::Event(event) => {
-                crate::contract::validate("session", &event.event, &event.payload)
-                    .map_err(serde::ser::Error::custom)?;
+                event.validate().map_err(serde::ser::Error::custom)?;
                 event.serialize(serializer)
             }
             Self::RequestEvent(event) => {
-                crate::contract::validate("request", &event.event, &event.payload)
+                crate::contract::validate_payload("request", &event.event, &event.payload)
                     .map_err(serde::ser::Error::custom)?;
                 event.serialize(serializer)
             }
             Self::DocumentEvent(event) => {
-                crate::contract::validate("document", &event.event, &event.payload)
+                crate::contract::validate_payload("document", &event.event, &event.payload)
                     .map_err(serde::ser::Error::custom)?;
                 event.serialize(serializer)
             }
@@ -119,7 +118,167 @@ impl Serialize for Message {
     }
 }
 
+pub enum ReviewSource {
+    Editor,
+    Retained,
+}
+
+impl Request {
+    /// Strip routing metadata before the method owner validates its arguments.
+    pub fn take_command<T: serde::de::DeserializeOwned>(
+        &mut self,
+    ) -> serde_json::Result<Option<T>> {
+        self.params
+            .as_object_mut()
+            .and_then(|fields| fields.remove("_command"))
+            .map(serde_json::from_value)
+            .transpose()
+    }
+
+    /// Leave an explicitly supplied identity, including an invalid one, for owner validation.
+    pub fn supply_operation_id(&mut self, id: &str) -> serde_json::Result<()> {
+        let fields = self.params.as_object_mut().ok_or_else(|| {
+            <serde_json::Error as serde::de::Error>::custom("command parameters must be an object")
+        })?;
+        fields.entry("operation_id").or_insert_with(|| id.into());
+        Ok(())
+    }
+
+    /// Open editor state never belongs to the normalized command.
+    pub fn detach_review(&mut self) {
+        if let Some(fields) = self.params.as_object_mut() {
+            fields.remove("review");
+            fields.remove("review_document");
+        }
+    }
+
+    /// Discard annotations only after saving them or finding an existing admission.
+    pub fn discard_review_draft(&mut self) {
+        if let Some(fields) = self.params.as_object_mut() {
+            fields.remove("draft_annotation");
+            fields.remove("draft_source_digest");
+        }
+    }
+
+    /// A fresh editor selection supersedes caller hints. On retry explicit arguments
+    /// take precedence so the owner can reject conflicts with the retained selection.
+    pub fn bind_review(
+        &mut self,
+        selection: impl Serialize,
+        source: ReviewSource,
+    ) -> serde_json::Result<()> {
+        let Value::Object(mut captured) = serde_json::to_value(selection)? else {
+            return Err(serde::de::Error::custom(
+                "review selection must be an object",
+            ));
+        };
+        let fields = self.params.as_object_mut().ok_or_else(|| {
+            <serde_json::Error as serde::de::Error>::custom("review request requires an object")
+        })?;
+        match source {
+            ReviewSource::Editor => fields.append(&mut captured),
+            ReviewSource::Retained => {
+                captured.append(fields);
+                *fields = captured;
+            }
+        }
+        Ok(())
+    }
+
+    /// Encode parameters once when a caller selects the method at runtime.
+    pub fn new(
+        id: u64,
+        method: impl Into<String>,
+        params: impl Serialize,
+    ) -> serde_json::Result<Self> {
+        Ok(Self {
+            id,
+            method: method.into(),
+            params: serde_json::to_value(params)?,
+        })
+    }
+
+    /// Borrow the request while projecting a method-specific input.
+    pub fn decode_params<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<T> {
+        T::deserialize(&self.params)
+    }
+
+    /// Move owned parameters out while retaining request metadata for routing.
+    pub fn take_params<T: serde::de::DeserializeOwned>(&mut self) -> serde_json::Result<T> {
+        serde_json::from_value(self.params.take())
+    }
+}
+
+impl RequestEvent {
+    pub fn decode_payload<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<T> {
+        T::deserialize(&self.payload)
+    }
+
+    /// Encode the payload once for the named request event.
+    pub fn new(
+        request_id: u64,
+        event: crate::contract::RequestEventName,
+        payload: impl Serialize,
+    ) -> serde_json::Result<Self> {
+        Ok(Self {
+            request_id,
+            event: event.as_str().into(),
+            payload: serde_json::to_value(payload)?,
+        })
+    }
+}
+
+impl DocumentEvent {
+    pub fn decode_payload<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<T> {
+        T::deserialize(&self.payload)
+    }
+
+    /// Encode the payload once for the named document event.
+    pub fn new(
+        document: String,
+        event: crate::contract::DocumentEventName,
+        payload: impl Serialize,
+    ) -> serde_json::Result<Self> {
+        Ok(Self {
+            document,
+            event: event.as_str().into(),
+            payload: serde_json::to_value(payload)?,
+        })
+    }
+}
+
 impl SessionEvent {
+    pub fn validate(&self) -> Result<(), String> {
+        crate::contract::validate_payload("session", &self.event, &self.payload)
+    }
+
+    pub fn decode_payload<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<T> {
+        T::deserialize(&self.payload)
+    }
+
+    /// Encode the payload once for the named session event.
+    pub fn new(
+        session_id: String,
+        event: crate::contract::SessionEventName,
+        payload: impl Serialize,
+    ) -> serde_json::Result<Self> {
+        Ok(Self {
+            session_id,
+            event: event.as_str().into(),
+            payload: serde_json::to_value(payload)?,
+        })
+    }
+
+    pub fn stamp_live_publication(&mut self, stamp: impl Serialize) -> serde_json::Result<()> {
+        self.payload["_live_publication"] = serde_json::to_value(stamp)?;
+        Ok(())
+    }
+
+    pub fn stamp_live_owner_epoch(&mut self, epoch: impl Serialize) -> serde_json::Result<()> {
+        self.payload["_live_owner_epoch"] = serde_json::to_value(epoch)?;
+        Ok(())
+    }
+
     /// Stamp an owned delivery event with a validated object payload.
     /// Retain the original producer content before assigning this delivery identity.
     pub fn stamp_publication(&mut self, sequence: NonZeroU64) {
@@ -159,6 +318,13 @@ impl Serialize for PublishedPayload<'_> {
     }
 }
 
+impl ProtocolError {
+    /// Decode the recovery details associated with this error code.
+    pub fn details<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<Option<T>> {
+        self.data.as_ref().map(T::deserialize).transpose()
+    }
+}
+
 impl Response {
     /// Encode a successful payload, including an explicit JSON null result.
     pub fn success<Payload: Serialize>(id: u64, result: Payload) -> serde_json::Result<Self> {
@@ -180,21 +346,21 @@ impl Response {
         }
     }
 
-    /// Create a terminal failure with structured recovery metadata.
-    pub fn failure_with_data(
+    /// Encode typed recovery details at the RPC boundary.
+    pub fn failure_with_details(
         id: u64,
         code: impl Into<String>,
         message: impl Into<String>,
-        data: Value,
-    ) -> Self {
-        Self {
+        details: impl Serialize,
+    ) -> serde_json::Result<Self> {
+        Ok(Self {
             id,
             outcome: Arc::new(Err(ProtocolError {
                 code: code.into(),
                 message: message.into(),
-                data: Some(data),
+                data: Some(serde_json::to_value(details)?),
             })),
-        }
+        })
     }
 
     /// Create a response for another request using this response's immutable outcome.
@@ -205,9 +371,18 @@ impl Response {
         }
     }
 
+    pub fn is_success(&self) -> bool {
+        self.outcome.is_ok()
+    }
+
     /// Borrow the successful payload without consuming the response.
-    pub fn result(&self) -> Option<&Value> {
+    pub(crate) fn result(&self) -> Option<&Value> {
         self.outcome.as_ref().as_ref().ok()
+    }
+
+    /// Decode the success payload, preserving a successful unit reply.
+    pub fn decode_result<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<Option<T>> {
+        self.result().map(T::deserialize).transpose()
     }
 
     /// Borrow the structured failure without consuming the response.

@@ -161,10 +161,21 @@ impl ProviderRequest {
                 .iter()
                 .find(|tool| tool.name == "agent_spawn")
                 .map(|tool| {
-                    tool.input_schema["properties"]["profile"]["description"]
-                        .as_str()
-                        .unwrap_or("No profile choices are available.")
-                        .to_owned()
+                    #[derive(serde::Deserialize)]
+                    struct Schema {
+                        properties: Properties,
+                    }
+                    #[derive(serde::Deserialize)]
+                    struct Properties {
+                        profile: Profile,
+                    }
+                    #[derive(serde::Deserialize)]
+                    struct Profile {
+                        description: String,
+                    }
+                    <Schema as serde::Deserialize>::deserialize(tool.input_schema.as_value())
+                        .map(|schema| schema.properties.profile.description)
+                        .unwrap_or_else(|_| "No profile choices are available.".to_owned())
                 }),
         }
     }

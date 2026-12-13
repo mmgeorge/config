@@ -1,12 +1,11 @@
 use super::catalog::{ResourceCatalog, ServerResource, SkillResource};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 /// Selects the native source format without importing authentication or tuning.
 pub enum ImportKind {
@@ -158,13 +157,11 @@ impl NativeImport {
                 ensure!(source.is_file(), "MCP import requires a configuration file");
                 let content = std::fs::read(&source)?;
                 digest.update(&content);
-                let native = document(&source, &content)?;
-                let document = NativeDocument::deserialize(&native).map_err(|_| {
-                    anyhow::anyhow!("native source contains no importable resource entries")
-                })?;
+                let document = document(&source, &content)?;
                 for (name, (definition, pointer)) in document.definitions(workspace)? {
                     let id = identity(namespace, source.to_string_lossy().as_ref(), &name);
-                    let sanitized = sanitize_server(&name, definition, &source, &pointer);
+                    let sanitized = sanitize_server(&name, definition, &source, &pointer)
+                        .map(|(definition, _)| definition);
                     let (transport, blocked) = match &sanitized {
                         Ok(definition) => (Some(definition.transport.name().to_owned()), None),
                         Err(error) => (None, Some(error.to_string())),
@@ -244,43 +241,29 @@ impl NativeImport {
     }
 }
 
+/// Keep native credentials separate from the persisted launch references.
 #[derive(Default)]
-/// Resolves native launch references from one file snapshot per server.
 pub(super) struct NativeValues {
-    // Native JSON and TOML documents contain provider-specific sections addressed by JSON pointers.
-    source: BTreeMap<PathBuf, Value>,
+    pub(super) arguments: Vec<String>,
+    pub(super) url: Option<String>,
+    pub(super) environment: BTreeMap<String, String>,
+    pub(super) headers: BTreeMap<String, String>,
 }
 
 impl NativeValues {
-    /// Reject changed launch structure or newly added native policies before reading credentials.
-    pub(super) fn validate(&mut self, name: &str, definition: &ImportedServer) -> Result<()> {
+    /// Revalidate the exact imported server before using credentials from the same snapshot.
+    pub(super) fn load(name: &str, definition: &ImportedServer) -> Result<Self> {
         let NativeReference { source, pointer } = &definition.native_definition;
-        let value = self.value(source, pointer)?;
-        let current = sanitize_server(name, NativeField::deserialize(value)?, source, pointer)?;
+        let document = document(source, &std::fs::read(source)?)?;
+        let server = document
+            .server(pointer)
+            .context("native MCP referenced value no longer exists")?;
+        let (current, values) = sanitize_server(name, server, source, pointer)?;
         ensure!(
             &current == definition,
             "native MCP launch structure changed. Import its definition again"
         );
-        Ok(())
-    }
-
-    /// Read a retained native MCP field without persisting its value.
-    pub(super) fn resolve(&mut self, reference: &NativeReference) -> Result<String> {
-        Ok(self
-            .value(&reference.source, &reference.pointer)?
-            .as_str()
-            .context("native MCP referenced value must be text")?
-            .into())
-    }
-
-    fn value(&mut self, source: &Path, pointer: &str) -> Result<&Value> {
-        if !self.source.contains_key(source) {
-            let value = document(source, &std::fs::read(source)?)?;
-            self.source.insert(source.to_owned(), value);
-        }
-        self.source[source]
-            .pointer(pointer)
-            .context("native MCP referenced value no longer exists")
+        Ok(values)
     }
 }
 
@@ -393,31 +376,50 @@ impl<T> NativeField<T> {
     }
 }
 
-type NativeServers<'a> = BTreeMap<String, NativeField<NativeServer<'a>>>;
+type NativeServers = BTreeMap<String, NativeField<NativeServer>>;
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct NativeDocument<'a> {
-    #[serde(rename = "mcpServers", borrow)]
-    servers: NativeField<NativeServers<'a>>,
-    #[serde(borrow)]
-    mcp_servers: NativeField<NativeServers<'a>>,
-    #[serde(borrow)]
-    projects: NativeField<BTreeMap<String, NativeField<NativeProject<'a>>>>,
+struct NativeDocument {
+    #[serde(rename = "mcpServers")]
+    servers: NativeField<NativeServers>,
+    mcp_servers: NativeField<NativeServers>,
+    projects: NativeField<BTreeMap<String, NativeField<NativeProject>>>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct NativeProject<'a> {
-    #[serde(rename = "mcpServers", borrow)]
-    servers: NativeField<NativeServers<'a>>,
+struct NativeProject {
+    #[serde(rename = "mcpServers")]
+    servers: NativeField<NativeServers>,
 }
 
-impl<'a> NativeDocument<'a> {
+impl NativeDocument {
+    /// Match the stored pointer without applying workspace overrides a second time.
+    fn server(self, pointer: &str) -> Option<NativeField<NativeServer>> {
+        let (collection, name) = pointer.rsplit_once('/')?;
+        let entries = match collection {
+            "/mcpServers" => self.servers,
+            "/mcp_servers" => self.mcp_servers,
+            _ => {
+                let workspace = collection
+                    .strip_prefix("/projects/")?
+                    .strip_suffix("/mcpServers")?;
+                let (_, project) = self
+                    .projects
+                    .value()?
+                    .into_iter()
+                    .find(|(path, _)| pointer_key(path) == workspace)?;
+                project.value()?.servers
+            }
+        };
+        entries.value()?.remove(name)
+    }
+
     fn definitions(
         self,
         workspace: &Path,
-    ) -> Result<BTreeMap<String, (NativeField<NativeServer<'a>>, String)>> {
+    ) -> Result<BTreeMap<String, (NativeField<NativeServer>, String)>> {
         let mut servers = BTreeMap::new();
         for (key, entries) in [
             ("mcpServers", self.servers),
@@ -455,25 +457,19 @@ impl<'a> NativeDocument<'a> {
     }
 }
 
-/// Native values are borrowed only while checking a definition. Persisted settings
+/// Native values live only while checking or launching a definition. Persisted settings
 /// refer to their original file locations, including argument and header values.
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct NativeServer<'a> {
-    #[serde(rename = "type", borrow)]
-    transport: NativeField<&'a str>,
-    #[serde(borrow)]
-    command: NativeField<&'a str>,
-    #[serde(borrow)]
-    args: NativeField<Vec<&'a str>>,
-    #[serde(borrow)]
-    url: NativeField<&'a str>,
-    #[serde(borrow)]
-    env: NativeField<BTreeMap<String, NativeField<&'a str>>>,
-    #[serde(borrow)]
-    headers: NativeField<BTreeMap<String, NativeField<&'a str>>>,
-    #[serde(borrow)]
-    http_headers: NativeField<BTreeMap<String, NativeField<&'a str>>>,
+struct NativeServer {
+    #[serde(rename = "type")]
+    transport: NativeField<String>,
+    command: NativeField<String>,
+    args: NativeField<Vec<String>>,
+    url: NativeField<String>,
+    env: NativeField<BTreeMap<String, NativeField<String>>>,
+    headers: NativeField<BTreeMap<String, NativeField<String>>>,
+    http_headers: NativeField<BTreeMap<String, NativeField<String>>>,
     #[serde(rename = "envVars")]
     environment: NativeField<Vec<NativeField<String>>>,
     env_vars: NativeField<Vec<NativeField<String>>>,
@@ -488,10 +484,10 @@ struct NativeServer<'a> {
 /// Validate the provider's native definition before retaining any portable fields.
 fn sanitize_server(
     name: &str,
-    source: NativeField<NativeServer<'_>>,
+    source: NativeField<NativeServer>,
     file: &Path,
     pointer: &str,
-) -> Result<ImportedServer> {
+) -> Result<(ImportedServer, NativeValues)> {
     ensure!(
         !name.is_empty()
             && name
@@ -521,12 +517,16 @@ fn sanitize_server(
         "MCP tools must be a list of nonempty names"
     );
     let targets = source.targets.optional("MCP targets must be text names")?;
-    let url = source.url.value();
-    let transport =
-        source
-            .transport
-            .value()
-            .unwrap_or(if url.is_some() { "http" } else { "stdio" });
+    let mut values = NativeValues {
+        url: source.url.value(),
+        ..Default::default()
+    };
+    let transport = source.transport.value();
+    let transport = transport.as_deref().unwrap_or(if values.url.is_some() {
+        "http"
+    } else {
+        "stdio"
+    });
     let reference = |pointer: String| NativeReference {
         source: file.to_owned(),
         pointer,
@@ -538,23 +538,25 @@ fn sanitize_server(
                 .value()
                 .filter(|command| !command.is_empty())
                 .context("stdio MCP command missing")?;
-            let native_args = source
+            values.arguments = source
                 .args
                 .optional("MCP arguments must be text")?
-                .into_iter()
-                .flatten()
+                .unwrap_or_default();
+            let native_args = values
+                .arguments
+                .iter()
                 .enumerate()
                 .map(|(index, _)| reference(format!("{pointer}/args/{index}")))
                 .collect();
             ImportedTransport::Stdio {
-                command: command.into(),
+                command,
                 args: Vec::new(),
                 native_args,
             }
         }
         "http" | "remote" | "sse" => {
             ensure!(
-                url.is_some_and(|url| !url.is_empty()),
+                values.url.as_ref().is_some_and(|url| !url.is_empty()),
                 "HTTP MCP URL missing"
             );
             let native_url = reference(format!("{pointer}/url"));
@@ -573,24 +575,21 @@ fn sanitize_server(
         ("headers", source.headers),
         ("http_headers", source.http_headers),
     ] {
-        if let Some(values) = field.optional("MCP credential fields must be objects")? {
-            ensure!(
-                values
-                    .values()
-                    .all(|value| matches!(value, NativeField::Present(_))),
-                "MCP environment and header values must be text"
-            );
-            let destination = if key == "env" {
-                &mut native_env
+        if let Some(fields) = field.optional("MCP credential fields must be objects")? {
+            let (references, credentials) = if key == "env" {
+                (&mut native_env, &mut values.environment)
             } else {
-                &mut native_headers
+                (&mut native_headers, &mut values.headers)
             };
-            destination
-                .get_or_insert_with(BTreeMap::new)
-                .extend(values.into_keys().map(|name| {
-                    let field = reference(format!("{pointer}/{key}/{}", pointer_key(&name)));
-                    (name, field)
-                }));
+            let references = references.get_or_insert_with(BTreeMap::new);
+            for (name, field) in fields {
+                let value = field
+                    .value()
+                    .context("MCP environment and header values must be text")?;
+                let location = reference(format!("{pointer}/{key}/{}", pointer_key(&name)));
+                references.insert(name.clone(), location);
+                credentials.insert(name, value);
+            }
         }
     }
     let mut environment = BTreeSet::new();
@@ -623,7 +622,7 @@ fn sanitize_server(
             .is_none_or(|headers| headers.values().all(|name| variable_name(name))),
         "MCP header environment reference is invalid"
     );
-    Ok(ImportedServer {
+    let definition = ImportedServer {
         transport,
         native_definition: reference(pointer.into()),
         native_env,
@@ -633,28 +632,28 @@ fn sanitize_server(
         bearer_token_env_var,
         env_http_headers,
         targets,
-    })
+    };
+    Ok((definition, values))
 }
 
 fn pointer_key(value: &str) -> String {
     value.replace('~', "~0").replace('/', "~1")
 }
 
-fn document(source: &Path, content: &[u8]) -> Result<Value> {
+fn document(source: &Path, content: &[u8]) -> Result<NativeDocument> {
     if source
         .extension()
         .is_some_and(|extension| extension == "toml")
     {
-        let document =
-            toml::from_str::<toml::Value>(std::str::from_utf8(content)?).map_err(|error| {
-                anyhow::anyhow!(
-                    "native MCP TOML is invalid at byte range {:?}",
-                    error.span()
-                )
-            })?;
-        Ok(serde_json::to_value(document)?)
+        toml::from_str::<NativeDocument>(std::str::from_utf8(content)?).map_err(|error| {
+            anyhow::anyhow!(
+                "native MCP TOML is invalid at byte range {:?}",
+                error.span()
+            )
+        })
     } else {
-        serde_json::from_slice(content).context("native MCP source must be JSON or TOML")
+        serde_json::from_slice(content)
+            .map_err(|_| anyhow::anyhow!("native MCP source must be JSON or TOML"))
     }
 }
 

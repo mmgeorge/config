@@ -1,6 +1,5 @@
 use crate::provider::ScopeOwner;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::provider::PermissionApprovalEvent;
 use crate::provider::{HarnessEvent, ProviderEvent};
@@ -367,144 +366,174 @@ struct CheckFailure<'a> {
 #[derive(Serialize)]
 struct ChecksChanged {}
 
-pub fn encode_session_update(update: &SessionUpdate) -> Result<Value, serde_json::Error> {
-    fn notify(
-        kind: &'static str,
-        text: Option<&str>,
-        data: impl Serialize,
-    ) -> Result<Value, serde_json::Error> {
-        serde_json::to_value(Notification { kind, text, data })
-    }
-    match update {
-        SessionUpdate::ChecksChanged => notify("checks_changed", None, ChecksChanged {}),
-        SessionUpdate::Terminals { inventory } => notify(
-            "terminals_changed",
-            None,
-            crate::provider::terminal_status::BackgroundTerminalStatus::from_inventory(
-                inventory.clone(),
-            ),
-        ),
-        SessionUpdate::ExecutionState { snapshot } => {
-            notify("execution_state", None, super::SessionChanged { snapshot })
+impl Serialize for SessionUpdate {
+    /// Select the wire payload at the final destination, including nested progress reports.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        fn notify<S: serde::Serializer>(
+            serializer: S,
+            kind: &'static str,
+            text: Option<&str>,
+            data: impl Serialize,
+        ) -> Result<S::Ok, S::Error> {
+            Notification { kind, text, data }.serialize(serializer)
         }
-        SessionUpdate::Submission { transition } => notify("prompt_submission", None, transition),
-        SessionUpdate::Approval {
-            execution_owner,
-            execution_kind,
-            update,
-        } => match update.as_ref() {
-            PermissionApprovalEvent::Requested(request) => notify(
-                "approval_requested",
+        match self {
+            SessionUpdate::ChecksChanged => {
+                notify(serializer, "checks_changed", None, ChecksChanged {})
+            }
+            SessionUpdate::Terminals { inventory } => notify(
+                serializer,
+                "terminals_changed",
                 None,
-                Approval {
-                    execution_owner,
-                    execution_kind: *execution_kind,
-                    request,
-                },
+                crate::provider::terminal_status::BackgroundTerminalStatus::from_inventory(
+                    inventory.clone(),
+                ),
             ),
-            PermissionApprovalEvent::Resolved(request) => notify(
-                "approval_resolved",
+            SessionUpdate::ExecutionState { snapshot } => notify(
+                serializer,
+                "execution_state",
                 None,
-                Approval {
-                    execution_owner,
-                    execution_kind: *execution_kind,
-                    request,
-                },
+                super::SessionChanged { snapshot },
             ),
-            PermissionApprovalEvent::Cancelled(request) => notify(
-                "approval_cancelled",
-                None,
-                Approval {
-                    execution_owner,
-                    execution_kind: *execution_kind,
-                    request,
-                },
-            ),
-        },
-        SessionUpdate::Agent { snapshot } => notify("agent_updated", None, snapshot),
-        SessionUpdate::Runtime {
-            session_id,
-            runtime,
-        } => notify(
-            "runtime_resolved",
-            None,
-            ResolvedRuntime {
-                session_id,
-                provider: &runtime.provider,
-                model: &runtime.model,
+            SessionUpdate::Submission { transition } => {
+                notify(serializer, "prompt_submission", None, transition)
+            }
+            SessionUpdate::Approval {
+                execution_owner,
+                execution_kind,
+                update,
+            } => match update.as_ref() {
+                PermissionApprovalEvent::Requested(request) => notify(
+                    serializer,
+                    "approval_requested",
+                    None,
+                    Approval {
+                        execution_owner,
+                        execution_kind: *execution_kind,
+                        request,
+                    },
+                ),
+                PermissionApprovalEvent::Resolved(request) => notify(
+                    serializer,
+                    "approval_resolved",
+                    None,
+                    Approval {
+                        execution_owner,
+                        execution_kind: *execution_kind,
+                        request,
+                    },
+                ),
+                PermissionApprovalEvent::Cancelled(request) => notify(
+                    serializer,
+                    "approval_cancelled",
+                    None,
+                    Approval {
+                        execution_owner,
+                        execution_kind: *execution_kind,
+                        request,
+                    },
+                ),
             },
-        ),
-        SessionUpdate::ContextUsage { usage } => notify("context_usage", None, usage),
-        SessionUpdate::ContextCompacted { snapshot } => notify("context_compacted", None, snapshot),
-        SessionUpdate::TurnStarted { address } => notify("turn_started", None, address),
-        SessionUpdate::Timeline { update } => match update {
-            TimelineUpdate::Node { prompt } => notify(
-                "timeline_node_updated",
+            SessionUpdate::Agent { snapshot } => {
+                notify(serializer, "agent_updated", None, snapshot)
+            }
+            SessionUpdate::Runtime {
+                session_id,
+                runtime,
+            } => notify(
+                serializer,
+                "runtime_resolved",
                 None,
-                TimelineNode {
-                    node: PromptNode { prompt },
+                ResolvedRuntime {
+                    session_id,
+                    provider: &runtime.provider,
+                    model: &runtime.model,
                 },
             ),
-            TimelineUpdate::Wait { exchange_id, wait } => notify(
-                "timeline_wait_updated",
-                None,
-                TimelineWait { exchange_id, wait },
-            ),
-        },
-        SessionUpdate::PlanProgress { progress } => {
-            notify("plan_execution_progress", None, progress)
-        }
-        SessionUpdate::DocumentChanged { patch } => Ok(patch.notification()),
-        SessionUpdate::Configuration {
-            snapshot,
-            operation_id,
-            ..
-        } => notify(
-            "configuration_applied",
-            None,
-            ConfigurationApplied {
+            SessionUpdate::ContextUsage { usage } => {
+                notify(serializer, "context_usage", None, usage)
+            }
+            SessionUpdate::ContextCompacted { snapshot } => {
+                notify(serializer, "context_compacted", None, snapshot)
+            }
+            SessionUpdate::TurnStarted { address } => {
+                notify(serializer, "turn_started", None, address)
+            }
+            SessionUpdate::Timeline { update } => match update {
+                TimelineUpdate::Node { prompt } => notify(
+                    serializer,
+                    "timeline_node_updated",
+                    None,
+                    TimelineNode {
+                        node: PromptNode { prompt },
+                    },
+                ),
+                TimelineUpdate::Wait { exchange_id, wait } => notify(
+                    serializer,
+                    "timeline_wait_updated",
+                    None,
+                    TimelineWait { exchange_id, wait },
+                ),
+            },
+            SessionUpdate::PlanProgress { progress } => {
+                notify(serializer, "plan_execution_progress", None, progress)
+            }
+            SessionUpdate::DocumentChanged { patch } => patch.notification().serialize(serializer),
+            SessionUpdate::Configuration {
                 snapshot,
                 operation_id,
-            },
-        ),
-        SessionUpdate::CleanupProgress {
-            operation_id,
-            policy,
-            progress,
-        } => {
-            let message = policy.message(*progress);
-            notify(
-                "cleanup_progress",
-                Some(message),
-                CleanupNotice {
+                ..
+            } => notify(
+                serializer,
+                "configuration_applied",
+                None,
+                ConfigurationApplied {
+                    snapshot,
                     operation_id,
-                    policy: match policy {
-                        forge_provider_api::CleanupPolicy::Cancellation => "cancellation",
-                        forge_provider_api::CleanupPolicy::Close => "close",
-                    },
-                    state: match progress {
-                        forge_provider_api::CleanupProgress::Pending => "pending",
-                        forge_provider_api::CleanupProgress::TimedOut => "timed_out",
-                    },
-                    message,
                 },
-            )
+            ),
+            SessionUpdate::CleanupProgress {
+                operation_id,
+                policy,
+                progress,
+            } => {
+                let message = policy.message(*progress);
+                notify(
+                    serializer,
+                    "cleanup_progress",
+                    Some(message),
+                    CleanupNotice {
+                        operation_id,
+                        policy: match policy {
+                            forge_provider_api::CleanupPolicy::Cancellation => "cancellation",
+                            forge_provider_api::CleanupPolicy::Close => "close",
+                        },
+                        state: match progress {
+                            forge_provider_api::CleanupProgress::Pending => "pending",
+                            forge_provider_api::CleanupProgress::TimedOut => "timed_out",
+                        },
+                        message,
+                    },
+                )
+            }
+            SessionUpdate::Diagnostic { diagnostic } => notify(
+                serializer,
+                "error",
+                Some(&diagnostic.message.to_string()),
+                DiagnosticDetails {
+                    kind: diagnostic.kind,
+                    severity: diagnostic.severity,
+                    scope: &diagnostic.scope,
+                    native_scope: &diagnostic.native_scope,
+                },
+            ),
+            SessionUpdate::CheckFailure { run_id, error } => notify(
+                serializer,
+                "checks_configuration_error",
+                None,
+                CheckFailure { run_id, error },
+            ),
         }
-        SessionUpdate::Diagnostic { diagnostic } => notify(
-            "error",
-            Some(&diagnostic.message.to_string()),
-            DiagnosticDetails {
-                kind: diagnostic.kind,
-                severity: diagnostic.severity,
-                scope: &diagnostic.scope,
-                native_scope: &diagnostic.native_scope,
-            },
-        ),
-        SessionUpdate::CheckFailure { run_id, error } => notify(
-            "checks_configuration_error",
-            None,
-            CheckFailure { run_id, error },
-        ),
     }
 }
 
@@ -513,27 +542,40 @@ pub(crate) fn encode_session_event(
     session: &str,
     update: &SessionUpdate,
 ) -> Result<forge_protocol::message::SessionEvent, serde_json::Error> {
-    let (event, payload) = match update {
-        SessionUpdate::ContextCompacted { snapshot } => {
-            ("context_compacted", serde_json::to_value(snapshot)?)
-        }
-        SessionUpdate::ExecutionState { snapshot } => (
-            "session_changed",
-            serde_json::to_value(super::SessionChanged { snapshot })?,
+    use forge_protocol::{contract::SessionEventName, message::SessionEvent};
+    match update {
+        SessionUpdate::ContextCompacted { snapshot } => SessionEvent::new(
+            session.to_owned(),
+            SessionEventName::ContextCompacted,
+            snapshot,
+        ),
+        SessionUpdate::ExecutionState { snapshot } => SessionEvent::new(
+            session.to_owned(),
+            SessionEventName::SessionChanged,
+            super::SessionChanged { snapshot },
         ),
         SessionUpdate::Configuration {
             snapshot,
             operation_id,
             ..
-        } => (
-            "session_configured",
-            serde_json::to_value(ConfigurationApplied {
+        } => SessionEvent::new(
+            session.to_owned(),
+            SessionEventName::SessionConfigured,
+            ConfigurationApplied {
                 snapshot,
                 operation_id,
-            })?,
+            },
         ),
-        SessionUpdate::DocumentChanged { patch } => ("document_changed", patch.notification()),
-        SessionUpdate::ChecksChanged => ("checks_changed", serde_json::to_value(ChecksChanged {})?),
+        SessionUpdate::DocumentChanged { patch } => SessionEvent::new(
+            session.to_owned(),
+            SessionEventName::DocumentChanged,
+            patch.notification(),
+        ),
+        SessionUpdate::ChecksChanged => SessionEvent::new(
+            session.to_owned(),
+            SessionEventName::ChecksChanged,
+            ChecksChanged {},
+        ),
         SessionUpdate::Terminals { .. }
         | SessionUpdate::Submission { .. }
         | SessionUpdate::Approval { .. }
@@ -545,13 +587,10 @@ pub(crate) fn encode_session_event(
         | SessionUpdate::PlanProgress { .. }
         | SessionUpdate::CleanupProgress { .. }
         | SessionUpdate::Diagnostic { .. }
-        | SessionUpdate::CheckFailure { .. } => ("provider_event", encode_session_update(update)?),
-    };
-    Ok(forge_protocol::message::SessionEvent {
-        session_id: session.to_owned(),
-        event: event.to_owned(),
-        payload,
-    })
+        | SessionUpdate::CheckFailure { .. } => {
+            SessionEvent::new(session.to_owned(), SessionEventName::ProviderEvent, update)
+        }
+    }
 }
 
 #[derive(Clone)]

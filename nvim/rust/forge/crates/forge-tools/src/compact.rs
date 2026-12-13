@@ -6,8 +6,11 @@
 //! tool with `contract` set.
 
 use super::ControlToolDefinition;
-use crate::schema::{boolean, input_schema};
-use serde_json::{Map, Value};
+use crate::schema::input_schema;
+use schemars::{
+    Schema,
+    transform::{Transform, transform_subschemas},
+};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -32,18 +35,17 @@ pub fn compact_definitions(definitions: &[ControlToolDefinition]) -> Vec<Control
 }
 
 /// Report whether `arguments` asks for the contract of a tool this module shortened.
-pub fn requests_contract(definition: &ControlToolDefinition, arguments: &Value) -> bool {
-    serialized_size(definition) > DEFINITION_LIMIT
-        && arguments
-            .as_object()
-            .is_some_and(|arguments| arguments.get(CONTRACT_ARGUMENT) == Some(&Value::Bool(true)))
+pub fn requests_contract(definition: &ControlToolDefinition, arguments: ContractQuery) -> bool {
+    serialized_size(definition) > DEFINITION_LIMIT && arguments.contract
 }
 
 /// Render the full description and input schema of one tool for the model.
 pub fn contract(definition: &ControlToolDefinition) -> String {
     format!(
         "Full contract of {}. Call it again with arguments that match the input schema and without \"{CONTRACT_ARGUMENT}\".\n\nDescription:\n{}\n\nInput schema:\n{}",
-        definition.name, definition.description, definition.input_schema
+        definition.name,
+        definition.description,
+        definition.input_schema.as_value()
     )
 }
 
@@ -52,7 +54,7 @@ fn compact_definition(definition: &ControlToolDefinition) -> ControlToolDefiniti
         return definition.clone();
     }
     // The outline is worth its bytes only when the first sentence still fits beside it.
-    let fits = |schema: &Value| {
+    let fits = |schema: &Schema| {
         serialized_size(&with(definition, "", schema.clone()))
             + escaped_size(first_sentence(definition))
             + escaped_size(POINTER)
@@ -60,7 +62,7 @@ fn compact_definition(definition: &ControlToolDefinition) -> ControlToolDefiniti
     };
     let schema = outline_schema(&definition.input_schema)
         .filter(fits)
-        .unwrap_or_else(contract_only_schema);
+        .unwrap_or_else(input_schema::<ContractQuery>);
     let overhead = serialized_size(&with(definition, "", schema.clone()));
     let room = DEFINITION_LIMIT.saturating_sub(overhead + escaped_size(POINTER));
     let description = format!(
@@ -73,7 +75,7 @@ fn compact_definition(definition: &ControlToolDefinition) -> ControlToolDefiniti
 fn with(
     definition: &ControlToolDefinition,
     description: &'static str,
-    input_schema: Value,
+    input_schema: Schema,
 ) -> ControlToolDefinition {
     ControlToolDefinition {
         name: definition.name,
@@ -83,68 +85,55 @@ fn with(
 }
 
 fn serialized_size(definition: &ControlToolDefinition) -> usize {
-    serde_json::to_string(definition).map_or(usize::MAX, |text| text.len())
+    crate::encoded_size(definition).unwrap_or(usize::MAX)
 }
 
 fn escaped_size(text: &str) -> usize {
-    serde_json::to_string(text).map_or(usize::MAX, |text| text.len() - 2)
+    crate::encoded_size(text).map_or(usize::MAX, |bytes| bytes - 2)
 }
 
 /// Keep the properties, types, enums, and required names, without annotations.
 ///
 /// A schema that refers to shared definitions has no outline, because the outline would carry
 /// the definitions it refers to.
-fn outline_schema(schema: &Value) -> Option<Value> {
-    if schema.to_string().contains("\"$ref\"") {
+fn outline_schema(schema: &Schema) -> Option<Schema> {
+    let mut outline = schema.clone();
+    let mut transform = Outline {
+        references_definition: false,
+    };
+    transform.transform(&mut outline);
+    if transform.references_definition {
         return None;
     }
-    let mut outline = strip_annotations(schema);
-    outline
-        .as_object_mut()?
-        .entry("properties")
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()?
-        .insert(CONTRACT_ARGUMENT.into(), boolean(None).into_value());
+    if outline.get("properties").is_none() {
+        outline.insert(
+            "properties".into(),
+            input_schema::<ContractQuery>().remove("properties")?,
+        );
+    }
+    let properties = outline.get_mut("properties")?.as_object_mut()?;
+    properties.insert(CONTRACT_ARGUMENT.into(), input_schema::<bool>().to_value());
     Some(outline)
 }
 
-fn strip_annotations(schema: &Value) -> Value {
-    match schema {
-        Value::Object(object) => {
-            // Inside `properties` every key is a property name, never a keyword.
-            Value::Object(
-                object
-                    .iter()
-                    .filter(|(key, _)| !ANNOTATIONS.contains(&key.as_str()))
-                    .map(|(key, value)| {
-                        let value = match (key.as_str(), value) {
-                            ("properties", Value::Object(properties)) => Value::Object(
-                                properties
-                                    .iter()
-                                    .map(|(name, property)| {
-                                        (name.clone(), strip_annotations(property))
-                                    })
-                                    .collect(),
-                            ),
-                            _ => strip_annotations(value),
-                        };
-                        (key.clone(), value)
-                    })
-                    .collect(),
-            )
+struct Outline {
+    references_definition: bool,
+}
+
+impl Transform for Outline {
+    fn transform(&mut self, schema: &mut Schema) {
+        self.references_definition |= schema.get("$ref").is_some();
+        for annotation in ANNOTATIONS {
+            schema.remove(annotation);
         }
-        Value::Array(items) => Value::Array(items.iter().map(strip_annotations).collect()),
-        other => other.clone(),
+        transform_subschemas(self, schema);
     }
 }
 
-fn contract_only_schema() -> Value {
-    #[derive(schemars::JsonSchema, serde::Deserialize)]
-    struct ContractQuery {
-        #[serde(default, rename = "contract")]
-        _contract: bool,
-    }
-    input_schema::<ContractQuery>()
+#[derive(schemars::JsonSchema, serde::Deserialize)]
+pub struct ContractQuery {
+    #[serde(default)]
+    pub contract: bool,
 }
 
 fn first_sentence(definition: &ControlToolDefinition) -> &'static str {

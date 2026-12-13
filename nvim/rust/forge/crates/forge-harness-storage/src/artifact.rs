@@ -1,6 +1,6 @@
 use anyhow::Result;
 
-use forge_checkpoint::{CheckpointRecord, ObjectStore, digest};
+use forge_checkpoint::{CheckpointRecord, ObjectStore};
 
 pub mod record;
 
@@ -48,7 +48,7 @@ pub struct ReferenceScope<'a> {
 /// Compute the canonical workspace snapshot key before its owning transaction is committed.
 pub fn checkpoint_identity(manifest: &CheckpointRecord) -> Result<String> {
     let git_files = manifest.retained.as_ref().map(|retained| &retained.files);
-    Ok(digest(&serde_json::to_vec(&(
+    Ok(forge_plan::digest_serialized(&(
         &manifest.workspace,
         &manifest.head,
         &manifest.tree,
@@ -57,7 +57,7 @@ pub fn checkpoint_identity(manifest: &CheckpointRecord) -> Result<String> {
         &manifest.deleted,
         &manifest.checkout,
         &manifest.excluded,
-    ))?))
+    ))?)
 }
 
 #[cfg(test)]

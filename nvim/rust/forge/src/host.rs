@@ -236,8 +236,8 @@ impl ConnectionHost {
             .next_frame()
             .await?
             .context("Forge client closed before initialize")?;
-        let initialize: RoutedRequestEnvelope =
-            serde_json::from_slice(&initialize_line).context("decode Forge initialize request")?;
+        let initialize: RoutedRequestEnvelope = forge_protocol::codec::from_slice(&initialize_line)
+            .context("decode Forge initialize request")?;
         ensure!(
             initialize.request.method == "host.initialize",
             "first Forge request must initialize the host"
@@ -411,20 +411,21 @@ impl ConnectionHost {
                 connection.input_open = false;
                 return Ok(None);
             };
-            let mut envelope = match serde_json::from_slice::<RoutedRequestEnvelope>(&line) {
-                Ok(envelope) => envelope,
-                Err(error) => {
-                    connection.rejections.deliver(
-                        sink,
-                        Response::failure(
-                            0,
-                            "invalid_request",
-                            format!("decode Forge request: {error}"),
-                        ),
-                    )?;
-                    continue;
-                }
-            };
+            let mut envelope =
+                match forge_protocol::codec::from_slice::<RoutedRequestEnvelope>(&line) {
+                    Ok(envelope) => envelope,
+                    Err(error) => {
+                        connection.rejections.deliver(
+                            sink,
+                            Response::failure(
+                                0,
+                                "invalid_request",
+                                format!("decode Forge request: {error}"),
+                            ),
+                        )?;
+                        continue;
+                    }
+                };
             if matches!(
                 envelope.request.method.as_str(),
                 "host.transport.consumed" | "host.shutdown"
@@ -439,9 +440,7 @@ impl ConnectionHost {
             if envelope.request.method == "host.transport.consumed" {
                 connection
                     .credit
-                    .grant(serde_json::from_value::<Consumption>(
-                        envelope.request.params,
-                    )?)?;
+                    .grant(envelope.request.decode_params::<Consumption>()?)?;
                 continue;
             }
             for completion in self.requests.reap()? {
@@ -471,7 +470,7 @@ impl ConnectionHost {
             }
             if envelope.request.method == "repository.generation" {
                 match envelope.validate_context().and_then(|()| {
-                    let request = serde_json::from_value(envelope.request.params.take())?;
+                    let request = envelope.request.take_params()?;
                     self.runtime.generation.admit(envelope.request.id, request)
                 }) {
                     Ok(admitted) => envelope.generation = Some(admitted),
@@ -794,28 +793,31 @@ fn handshake_response(
     if let Err(error) = envelope.validate_context() {
         return Ok(invalid(error));
     }
-    let params = envelope.request.params;
     // Reject older clients before validating the current host's configuration fields.
     #[derive(Deserialize)]
     struct Version {
         protocol_version: u32,
     }
-    if !Version::deserialize(&params)
+    if !envelope
+        .request
+        .decode_params::<Version>()
         .is_ok_and(|version| version.protocol_version == crate::WIRE_VERSION)
     {
         return Ok((
-            Response::failure_with_data(
+            Response::failure_with_details(
                 id,
                 "protocol_mismatch",
                 "Forge client and host wire versions differ. Rebuild Forge and restart the client.",
-                serde_json::to_value(VersionMismatch {
+                VersionMismatch {
                     expected_version: crate::WIRE_VERSION,
-                })?,
-            ),
+                },
+            )?,
             None,
         ));
     }
-    let options = match serde_json::from_value(params)
+    let options = match envelope
+        .request
+        .decode_params()
         .context("decode Forge host handshake")
         .and_then(|initialize| router.configure(initialize))
     {
@@ -976,15 +978,13 @@ impl RejectionQueue {
 }
 
 fn grant_credit(credit: &ReceiveCredit, line: &[u8]) -> Result<()> {
-    let envelope: RoutedRequestEnvelope = serde_json::from_slice(line)?;
+    let envelope: RoutedRequestEnvelope = forge_protocol::codec::from_slice(line)?;
     envelope.validate_context()?;
     ensure!(
         envelope.request.method == "host.transport.consumed",
         "request arrived after shutdown"
     );
-    credit.grant(serde_json::from_value::<Consumption>(
-        envelope.request.params,
-    )?)?;
+    credit.grant(envelope.request.decode_params::<Consumption>()?)?;
     Ok(())
 }
 
@@ -1034,7 +1034,7 @@ mod tests {
         let connection = tokio::spawn(async move { host.run(host_input, host_output).await });
         let mut requests = format!(
             "{}\n",
-            serde_json::to_string(&HostInitialize::current().into_request(1)?)?
+            forge_protocol::codec::to_string(&HostInitialize::current().into_request(1)?)?
         );
         for _ in 0..rejected {
             requests.push_str("not a request\n");
@@ -1052,7 +1052,7 @@ mod tests {
                 ensure!(!frame.is_empty(), "host output ended before shutdown");
                 consumed_bytes += frame.len() as u64;
                 consumed_frames += 1;
-                let message: Response = serde_json::from_slice(&frame)?;
+                let message: Response = forge_protocol::codec::from_slice(&frame)?;
                 if message.id == 0 {
                     assert_eq!(
                         message.error().unwrap().code,
@@ -1063,7 +1063,7 @@ mod tests {
                 }
                 if message.id == 2 {
                     assert!(
-                        ShutdownResult::deserialize(message.result().unwrap())?.shutdown,
+                        message.decode_result::<ShutdownResult>()?.unwrap().shutdown,
                         "{message:?}"
                     );
                     break;
@@ -1072,7 +1072,7 @@ mod tests {
                 if consumed_frames % 512 == 0 || rejection_count == rejected {
                     let mut acknowledgement = format!(
                         "{}\n",
-                        serde_json::to_string(
+                        forge_protocol::codec::to_string(
                             &Consumption {
                                 bytes: consumed_bytes,
                                 frames: consumed_frames
@@ -1084,7 +1084,7 @@ mod tests {
                         shutdown_sent = true;
                         acknowledgement.push_str(&format!(
                             "{}\n",
-                            serde_json::to_string(&Shutdown {}.into_request(2)?)?
+                            forge_protocol::codec::to_string(&Shutdown {}.into_request(2)?)?
                         ));
                     }
                     editor_requests
@@ -1115,8 +1115,8 @@ mod tests {
             .write_all(
                 format!(
                     "{}\n{}\n",
-                    serde_json::to_string(&HostInitialize::current().into_request(1)?)?,
-                    serde_json::to_string(&Shutdown {}.into_request(2)?)?,
+                    forge_protocol::codec::to_string(&HostInitialize::current().into_request(1)?)?,
+                    forge_protocol::codec::to_string(&Shutdown {}.into_request(2)?)?,
                 )
                 .as_bytes(),
             )

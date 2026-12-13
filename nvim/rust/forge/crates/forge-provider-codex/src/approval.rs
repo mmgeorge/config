@@ -1,4 +1,5 @@
 use crate::decode::CallbackReply;
+use crate::protocol::NativeMessage;
 use anyhow::{Context, Result, ensure};
 use forge_provider_api::access::DirectoryOperation;
 use forge_provider_api::permissions::{
@@ -39,10 +40,19 @@ pub struct PreparedApproval {
     observation: Option<(ApprovalContext, OperationKey, String)>,
 }
 
-#[derive(Deserialize)]
-struct ApprovalMessage<'a, T> {
-    method: &'a str,
-    params: T,
+impl<'de> Deserialize<'de> for FileProposal {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
+        // The revision covers native diffs and extension fields, even when paths stay unchanged.
+        let native = Value::deserialize(input)?;
+        let changes = Vec::<FileChange>::deserialize(&native)
+            .context("file proposal omitted its structured changes");
+        Ok(Self {
+            revision: digest(native.to_string().as_bytes()),
+            targets: changes
+                .and_then(file_targets)
+                .map_err(|error| format!("{error:#}")),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -55,7 +65,7 @@ struct Proposal<'a> {
     item: Option<ProposalItem<'a>>,
     #[serde(borrow)]
     turn: Option<ProposalTurn<'a>>,
-    changes: Option<Value>,
+    changes: Option<FileProposal>,
 }
 
 #[derive(Deserialize)]
@@ -67,15 +77,14 @@ struct ProposalTurn<'a> {
 struct ProposalItem<'a> {
     id: Option<&'a str>,
     r#type: Option<&'a str>,
-    changes: Option<Value>,
+    changes: Option<FileProposal>,
 }
 
 impl ApprovalContext {
     /// Apply ordered item metadata before asynchronous permission dispatch.
-    pub fn observe(&self, message: &Value) {
-        let Ok(ApprovalMessage { method, params }) =
-            ApprovalMessage::<Proposal>::deserialize(message)
-        else {
+    pub fn observe(&self, message: &NativeMessage) {
+        let method = message.method.as_str();
+        let Ok(params) = Proposal::deserialize(&message.params) else {
             return;
         };
         let mut proposal = self
@@ -100,26 +109,21 @@ impl ApprovalContext {
         if method == "item/started"
             && let Some(item) = params.item.filter(|item| item.r#type == Some("fileChange"))
         {
-            let changes = item.changes.as_ref().unwrap_or(&Value::Null);
-            proposal.insert(
-                key,
-                FileProposal {
-                    revision: digest(changes.to_string().as_bytes()),
-                    targets: if changes.is_null() {
-                        Ok(vec![PermissionTarget::UnknownFile {
-                            operation: DirectoryOperation::Write,
-                        }])
-                    } else {
-                        file_targets(changes).map_err(|error| format!("{error:#}"))
-                    },
-                },
-            );
+            let changes = item.changes.unwrap_or_else(|| FileProposal {
+                revision: digest(b"null"),
+                targets: Ok(vec![PermissionTarget::UnknownFile {
+                    operation: DirectoryOperation::Write,
+                }]),
+            });
+            proposal.insert(key, changes);
         } else if method == "item/fileChange/patchUpdated" {
             // A patch notification alone does not provide a complete structured target list.
             proposal.insert(
                 key,
                 FileProposal {
-                    revision: digest(message.to_string().as_bytes()),
+                    revision: digest(
+                        &serde_json::to_vec(message).expect("native patch notification"),
+                    ),
                     targets: Err(
                         "file proposal changed without a complete structured target list".into(),
                     ),
@@ -132,9 +136,13 @@ impl ApprovalContext {
     ///
     /// `subject` names the host tool item the native request gates, which only the caller can
     /// resolve through the normalizer's item table.
-    pub fn prepare(&self, message: &Value, subject: PermissionSubject) -> Result<PreparedApproval> {
-        let ApprovalMessage { method, params } = ApprovalMessage::<Proposal>::deserialize(message)
-            .context("invalid approval request")?;
+    pub fn prepare(
+        &self,
+        message: &NativeMessage,
+        subject: PermissionSubject,
+    ) -> Result<PreparedApproval> {
+        let method = message.method.as_str();
+        let params = Proposal::deserialize(&message.params).context("invalid approval request")?;
         let mut request = permission_from_provider(method, message, "", subject)?;
         let mut observation = None;
         if method == "item/fileChange/requestApproval" {
@@ -155,7 +163,7 @@ impl ApprovalContext {
             if observation.is_none()
                 && let Some(changes) = params.changes
             {
-                request.target_list = file_targets(&changes)?;
+                request.target_list = changes.targets.map_err(anyhow::Error::msg)?;
             }
         }
         Ok(PreparedApproval {
@@ -216,9 +224,7 @@ fn named_change<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Err
     <&str>::deserialize(input).map(|_| ())
 }
 
-fn file_targets(changes: &Value) -> Result<Vec<PermissionTarget>> {
-    let changes = Vec::<FileChange>::deserialize(changes)
-        .context("file proposal omitted its structured changes")?;
+fn file_targets(changes: Vec<FileChange<'_>>) -> Result<Vec<PermissionTarget>> {
     ensure!(!changes.is_empty(), "file proposal has no affected paths");
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
@@ -250,12 +256,11 @@ fn file_targets(changes: &Value) -> Result<Vec<PermissionTarget>> {
 
 pub fn permission_from_provider(
     method: &str,
-    message: &Value,
+    message: &NativeMessage,
     _workspace: &str,
     subject: PermissionSubject,
 ) -> Result<PermissionRequest> {
-    let ApprovalMessage { params, .. } = ApprovalMessage::<Value>::deserialize(message)?;
-    let params = &params;
+    let params = &message.params;
     let id = format!("approval-{}", Uuid::new_v4());
     let provider = crate::REGISTRATION.identity();
     let reason = None;
@@ -316,7 +321,10 @@ pub fn permission_from_provider(
 ///
 /// Harness has already applied saved rules, grants, and deadlines; the adapter sees only whether
 /// the request was allowed, denied, or cancelled.
-pub(super) fn codex_response(message: &Value, response: &PermissionResponse) -> CallbackReply {
+pub(super) fn codex_response(
+    message: &NativeMessage,
+    response: &PermissionResponse,
+) -> CallbackReply {
     let allow = matches!(response, PermissionResponse::Allow);
     let decision = match response {
         PermissionResponse::Allow => "accept",
@@ -327,19 +335,16 @@ pub(super) fn codex_response(message: &Value, response: &PermissionResponse) -> 
     struct PermissionProfile {
         permissions: Value,
     }
-    match ApprovalMessage::<serde::de::IgnoredAny>::deserialize(message)
-        .ok()
-        .map(|frame| frame.method)
-    {
-        Some("mcpServer/elicitation/request") => CallbackReply::Elicitation {
+    match message.method.as_str() {
+        "mcpServer/elicitation/request" => CallbackReply::Elicitation {
             action: decision,
             content: allow.then_some(crate::requests::Empty {}),
         },
-        Some("item/permissions/requestApproval") => CallbackReply::Permissions {
+        "item/permissions/requestApproval" => CallbackReply::Permissions {
             permissions: if allow {
-                ApprovalMessage::<PermissionProfile>::deserialize(message)
+                PermissionProfile::deserialize(&message.params)
                     .ok()
-                    .map(|frame| frame.params.permissions)
+                    .map(|frame| frame.permissions)
                     .unwrap_or(Value::Null)
             } else {
                 Value::Object(Default::default())
@@ -442,13 +447,12 @@ mod tests {
         Add,
     }
 
-    fn approval(thread_id: &str, turn_id: &str) -> Value {
-        serde_json::to_value(FileEvent::Approval {
+    fn approval(thread_id: &str, turn_id: &str) -> NativeMessage {
+        crate::protocol::fixture(FileEvent::Approval {
             thread_id,
             turn_id,
             item_id: "edit",
         })
-        .unwrap()
     }
 
     #[derive(serde::Serialize)]
@@ -484,11 +488,11 @@ mod tests {
                 },
             ],
         };
-        context.observe(&serde_json::to_value(FileEvent::Started {
+        context.observe(&crate::protocol::fixture(FileEvent::Started {
             thread_id: "thread",
             turn_id: "turn",
             item,
-        })?);
+        }));
         let edit = PermissionSubject::Tool(forge_provider_api::ItemId::new("host-edit")?);
         let prepared = context.prepare(&approval("thread", "turn"), edit.clone())?;
         assert_eq!(prepared.request.subject, edit);
@@ -555,11 +559,10 @@ mod tests {
                     Invocation::Rendered { command: rendered },
                     Invocation::Arguments { args: arguments },
                 ] {
-                    let message = serde_json::to_value(CommandApproval {
+                    let message = crate::protocol::fixture(CommandApproval {
                         method: "item/commandExecution/requestApproval",
                         params,
-                    })
-                    .unwrap();
+                    });
                     let request = permission_from_provider(
                         "item/commandExecution/requestApproval",
                         &message,

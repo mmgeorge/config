@@ -17,12 +17,9 @@ async fn antigravity_effort_is_selectable_before_the_first_prompt() -> Result<()
     request.provider.kind = forge_test::provider::catalog().select("antigravity")?;
     request.model = "mock-model".into();
     let opened = host.open_session(1, request).await?;
-    let snapshot: forge_harness::protocol::session::SessionSnapshot = serde_json::from_value(
-        opened
-            .result()
-            .context("Antigravity failed to open")?
-            .clone(),
-    )?;
+    let snapshot: forge_harness::protocol::session::SessionSnapshot = opened
+        .decode_result()?
+        .context("Antigravity failed to open")?;
     let id = snapshot.session.id.as_str();
     client
         .rpc(Some(id), ConfigureSession::default().effort("high")?)

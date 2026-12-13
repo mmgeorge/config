@@ -1,11 +1,10 @@
 //! Native SDK replies for model discovery, usage and history tests.
 
-use crate::test_peer::{encode, event};
+use crate::test_peer::{Empty, event};
 use github_copilot_sdk::rpc;
-use serde_json::Value;
 
 /// Contrast complete and incomplete limits for models with multiple billing tiers.
-pub(super) fn limits() -> Value {
+pub(super) fn limits() -> rpc::ModelsListResult {
     let pricing = |max_prompt_tokens| rpc::ModelBillingTokenPrices {
         max_prompt_tokens: Some(max_prompt_tokens),
         long_context: Some(rpc::ModelBillingTokenPricesLongContext {
@@ -50,10 +49,10 @@ pub(super) fn limits() -> Value {
             Some(pricing(168_000)),
         ),
     ];
-    encode(rpc::ModelsListResult {
+    rpc::ModelsListResult {
         models,
         ..Default::default()
-    })
+    }
 }
 
 fn model(
@@ -83,7 +82,7 @@ fn model(
 }
 
 /// Preserve non-root and ephemeral records on both sides of a fork page boundary.
-pub(super) fn history(cursor: Option<&str>) -> Value {
+pub(super) fn history(cursor: Option<&str>) -> rpc::EventsReadResult {
     let record = |id, kind, agent, second| {
         event(
             id,
@@ -91,7 +90,7 @@ pub(super) fn history(cursor: Option<&str>) -> Value {
             agent,
             kind,
             &format!("2026-11-04T00:00:0{second}Z"),
-            Value::Object(Default::default()),
+            Empty {},
         )
     };
     let (events, cursor, has_more) = if let Some(cursor) = cursor {
@@ -127,16 +126,16 @@ pub(super) fn history(cursor: Option<&str>) -> Value {
             true,
         )
     };
-    encode(rpc::EventsReadResult {
+    rpc::EventsReadResult {
         events,
         cursor: cursor.into(),
         has_more,
         cursor_status: rpc::EventsCursorStatus::Ok,
-    })
+    }
 }
 
 /// Provide nested tools so attribution distinguishes own and inherited costs.
-pub(super) fn attribution() -> Value {
+pub(super) fn attribution() -> rpc::MetadataContextAttributionResult {
     let entry = |id: &str, kind: &str, label: &str, tokens, parent: Option<&str>| {
         rpc::MetadataContextAttributionResultContextAttributionEntriesItem {
             attributes: None,
@@ -186,13 +185,13 @@ pub(super) fn attribution() -> Value {
         },
         entries,
     };
-    encode(rpc::MetadataContextAttributionResult {
+    rpc::MetadataContextAttributionResult {
         context_attribution: Some(context),
-    })
+    }
 }
 
 /// Report aggregate counts when itemized attribution is unavailable.
-pub(super) fn context_info() -> Value {
+pub(super) fn context_info() -> rpc::MetadataContextInfoResult {
     let context = rpc::MetadataContextInfoResultContextInfo {
         total_tokens: 92,
         limit: 800,
@@ -207,14 +206,14 @@ pub(super) fn context_info() -> Value {
         display_model_name: None,
         provider: None,
     };
-    encode(rpc::MetadataContextInfoResult {
+    rpc::MetadataContextInfoResult {
         context_info: Some(context),
-    })
+    }
 }
 
 /// Confirm the same final context size as the compaction notification.
-pub(super) fn compaction() -> Value {
-    encode(rpc::HistoryCompactResult {
+pub(super) fn compaction() -> rpc::HistoryCompactResult {
+    rpc::HistoryCompactResult {
         success: true,
         tokens_removed: 25,
         messages_removed: 5,
@@ -225,5 +224,5 @@ pub(super) fn compaction() -> Value {
             messages_length: 1,
             ..Default::default()
         }),
-    })
+    }
 }

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Bind source, configuration, task and reviewer choices, and run ownership.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(try_from = "RawInputs")]
 pub struct ResolutionInputs {
     source_snapshot: String,
@@ -130,10 +130,10 @@ impl TryFrom<RawInputs> for ResolutionInputs {
         discovery.snapshot.config.validate()?;
         ensure!(
             discovery.snapshot.digest
-                == forge_plan::digest(&serde_json::to_vec(&(
+                == forge_plan::digest_serialized(&(
                     &discovery.snapshot.config,
                     &discovery.snapshot.helper_digest
-                ))?),
+                ))?,
             "planned discovery configuration digest is inconsistent"
         );
         validate_context(&discovery, &context)?;

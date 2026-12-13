@@ -93,11 +93,6 @@ pub(crate) struct ReviewWalkthrough {
     step: Vec<WalkthroughStep>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct WalkthroughDraft {
-    walkthrough: ReviewWalkthrough,
-}
-
 /// A step with the identity the editor needs to find its file's rows.
 #[derive(Debug, Serialize)]
 pub struct WalkthroughStepPresentation {
@@ -308,19 +303,17 @@ impl ReviewService {
                 }
             }
             let stored = if delivery.diagnostic.is_empty() {
-                let draft = WalkthroughDraft {
-                    walkthrough: ReviewWalkthrough {
-                        version: VERSION,
-                        head,
-                        step,
-                    },
+                let walkthrough = ReviewWalkthrough {
+                    version: VERSION,
+                    head,
+                    step,
                 };
-                let mut payload = forge_github::draft::DraftFields::new(
+                let mut payload = crate::review::DraftFields::new(
                     document.target.repository.repository_name(),
                     document.target.number,
                 );
-                payload.apply(&draft)?;
-                document.walkthrough = Some(draft.walkthrough);
+                payload.review.walkthrough = Some(walkthrough.clone());
+                document.walkthrough = Some(walkthrough);
                 Some((
                     forge_github::recovery::RecoveryResource {
                         repository: document.target.repository.clone(),
@@ -404,11 +397,11 @@ impl ReviewDocument {
     ///
     /// A walkthrough is derived state that a session can write again, so a stored value this
     /// build cannot read is dropped rather than failing the pull request open.
-    pub(crate) fn restore_walkthrough(&mut self, draft: &forge_github::draft::DraftFields) {
+    pub(crate) fn restore_walkthrough(&mut self, draft: &crate::review::DraftFields) {
         self.walkthrough = draft
-            .project::<WalkthroughDraft>()
-            .ok()
-            .map(|draft| draft.walkthrough)
+            .review
+            .walkthrough
+            .clone()
             .filter(|walkthrough| walkthrough.version == VERSION);
     }
 

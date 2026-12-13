@@ -84,10 +84,7 @@ pub fn collection_barrier(id: impl Into<String>) -> TestPromptStep {
 
 /// Send the tool request through the provider's real Harness callback.
 pub fn tool(name: impl Into<String>, arguments: impl Serialize) -> TestPromptStep {
-    TestPromptStep::ToolCall {
-        name: name.into(),
-        arguments: serde_json::to_value(arguments).expect("mock tool arguments must serialize"),
-    }
+    TestPromptStep::tool(name, arguments).expect("mock tool arguments must serialize")
 }
 
 /// Submit a draft or explain an amendment to a plan already in execution.

@@ -4,7 +4,7 @@ pub(in crate::tools) async fn execute(
     invocation: crate::tools::ControlToolInvocation,
     output: crate::provider::ProviderCompletion,
 ) -> crate::tools::ToolResult<crate::tools::ControlToolResult> {
-    match invocation.name.as_str() {
+    match invocation.request.name() {
         super::spawn::NAME => super::spawn::execute(runtime, invocation, output).await,
         super::send::NAME => super::send::execute(runtime, invocation, output).await,
         super::followup::NAME => super::followup::execute(runtime, invocation, output).await,

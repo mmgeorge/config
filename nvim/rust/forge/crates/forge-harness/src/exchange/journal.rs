@@ -91,9 +91,6 @@ pub(crate) enum CommandJournalError {
     /// SQLite could not establish the requested transaction.
     #[error("owner command storage failed: {0}")]
     Storage(#[from] rusqlite::Error),
-    /// A stored or outgoing record violates the typed command representation.
-    #[error("owner command record could not be decoded: {0}")]
-    Codec(#[from] serde_json::Error),
     /// The same identity was reused for a different immutable request.
     #[error("command identity was reused for a different intent")]
     IdentityConflict,
@@ -271,14 +268,9 @@ impl CommandJournal {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(previous) = records.records.get(&request.id) {
-            let different_live_prompt = matches!(
-                (&previous.request.command, &request.command),
-                (Command::Agent(previous), Command::Agent(request))
-                    if !previous.matches_live_prompt(request)
-            );
-            if different_live_prompt
-                || serde_json::to_vec(&previous.request)? != serde_json::to_vec(request)?
-            {
+            // Live retries include the agent's authored text and model selection even though
+            // those fields are omitted from the stored representation.
+            if &previous.request != request {
                 return Err(CommandJournalError::IdentityConflict);
             }
             return Ok(CommandAdmissionReceipt {

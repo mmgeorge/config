@@ -47,6 +47,28 @@ pub struct CommandCheck<CommandContext = Option<CheckCommand>> {
     pub adapter_progress: Option<forge_checks::adapter_result::AdapterProgress>,
 }
 
+/// Compare the retained command evidence independently of its live output and preview.
+impl<CommandContext: PartialEq> PartialEq for CommandCheck<CommandContext> {
+    fn eq(&self, other: &Self) -> bool {
+        self.selected == other.selected
+            && self.evidence == other.evidence
+            && self.reused_from == other.reused_from
+            && self.id == other.id
+            && self.command == other.command
+            && self.context == other.context
+            && self.state == other.state
+            && self.started_at_ms == other.started_at_ms
+            && self.completed_at_ms == other.completed_at_ms
+            && self.exit_code == other.exit_code
+            && self.error == other.error
+            && self.output_bytes == other.output_bytes
+            && self.result == other.result
+            && self.adapter_progress == other.adapter_progress
+    }
+}
+
+impl<CommandContext: Eq> Eq for CommandCheck<CommandContext> {}
+
 /// Look up captured output while the check supervisor still owns its record.
 #[derive(Clone, Default)]
 pub struct ResidentCheckRuns(
@@ -214,7 +236,7 @@ impl<CommandContext> CommandCheck<CommandContext> {
 }
 
 /// Retains a Harness-owned gate without creating a provider exchange.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct CheckRun<RunContext = Option<CheckRunContext>, CommandContext = Option<CheckCommand>> {
     pub id: String,
     /// Destination and source position captured before check execution begins.
@@ -398,7 +420,7 @@ impl<RunContext, CommandContext> CheckRun<RunContext, CommandContext> {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 /// Retains configured identity, requested coverage, and the handler's resolved coverage.
 pub struct CheckCommand {
     /// Process outcome, absent while waiting or when no process outcome was established.
@@ -431,7 +453,7 @@ pub struct CheckCommand {
 }
 
 /// Distinguish an unfinished preparation capture from known edits or capture failure.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum PreparationSnapshot {
     /// The command may have started, but no after-snapshot was recorded yet.
@@ -552,7 +574,7 @@ impl TryFrom<RawCheckRunContext> for CheckRunContext {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 /// Records lifecycle transitions once, independently of timer or output refreshes.
 pub enum CheckEventKind {
@@ -568,7 +590,7 @@ pub enum CheckEventKind {
     ConfigurationSaved,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 /// Anchors a check transition at a stable chronological timeline position.
 pub struct CheckEvent {
     pub id: String,

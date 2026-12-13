@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 /// Records a durable session action at its captured session or exchange boundary.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionEventKind {
     /// Show a recorded approval independently of the eventual task transition.
@@ -40,7 +40,7 @@ pub enum SessionEventKind {
 }
 
 /// Retains a session action and the timeline boundary that owns its presentation.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct SessionEventRecord {
     pub id: String,
     pub session_id: String,
@@ -115,7 +115,7 @@ impl TimelineOwner {
 
 /// Carries owned side effects in the same ordered sequence as provider content.
 /// Retained views share the event through `Arc`.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TimelineEvent {
     Check { run: Arc<crate::checks::CheckRun> },

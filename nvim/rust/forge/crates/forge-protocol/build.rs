@@ -66,30 +66,38 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let mut generated = String::new();
-    writeln!(
-        generated,
-        "/// Request event names generated from the shared transport contract."
-    )?;
-    writeln!(
-        generated,
-        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub enum RequestEventName {{"
-    )?;
     for name in contract.request.keys() {
         if let Some(method) = name.strip_suffix(".progress")
             && !contract.methods.contains_key(method)
         {
             return Err(format!("progress event has no corresponding method: {name}").into());
         }
-        writeln!(generated, "{},", event_variant(name))?;
     }
-    writeln!(
-        generated,
-        "}}\nimpl RequestEventName {{\n/// Exact event name on the wire.\npub const fn as_str(self) -> &'static str {{ match self {{"
-    )?;
-    for name in contract.request.keys() {
-        writeln!(generated, "Self::{} => {name:?},", event_variant(name))?;
+    for (channel, events) in [
+        ("Request", &contract.request),
+        ("Session", &contract.session),
+        ("Document", &contract.document),
+    ] {
+        writeln!(
+            generated,
+            "/// {channel} event names generated from the shared transport contract."
+        )?;
+        writeln!(
+            generated,
+            "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub enum {channel}EventName {{"
+        )?;
+        for name in events.keys() {
+            writeln!(generated, "{},", event_variant(name))?;
+        }
+        writeln!(
+            generated,
+            "}}\nimpl {channel}EventName {{\n/// Exact event name on the wire.\npub const fn as_str(self) -> &'static str {{ match self {{"
+        )?;
+        for name in events.keys() {
+            writeln!(generated, "Self::{} => {name:?},", event_variant(name))?;
+        }
+        writeln!(generated, "}} }} }}")?;
     }
-    writeln!(generated, "}} }} }}")?;
     writeln!(
         generated,
         "pub static METHODS: &[(&str, crate::method_policy::MethodPolicy)] = &["

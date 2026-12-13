@@ -13,7 +13,6 @@ use forge_provider_api::{
     session::{ModelSelection, SessionRequest},
 };
 use forge_provider_copilot::{CopilotProvider, SpillDirectory};
-use serde_json::Value;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -520,12 +519,16 @@ async fn attach_persisted_history(
 ) -> Result<test_peer::SdkPeer> {
     let (reader, writer, persisted_peer) = test_peer::streams(|request| {
         let reply = match request.method.as_str() {
-            "status.get" => test_peer::status(),
-            "sessions.readPersistedEvents" => fork_history_page(request),
-            "sessions.fork" => test_peer::fork("retried-copilot-history"),
+            "status.get" => test_peer::response(request, test_peer::status()),
+            "sessions.readPersistedEvents" => {
+                test_peer::response(request, fork_history_page(request))
+            }
+            "sessions.fork" => {
+                test_peer::response(request, test_peer::fork("retried-copilot-history"))
+            }
             method => panic!("unexpected checkpoint retry request: {method}"),
         };
-        vec![test_peer::response(request, reply)]
+        vec![reply]
     });
     provider
         .attach_streams(None, reader, writer, root.to_owned(), None)
@@ -678,7 +681,7 @@ fn assert_fork_requests(
     );
 }
 
-fn fork_history_page(request: &test_peer::Request) -> Value {
+fn fork_history_page(request: &test_peer::Request) -> github_copilot_sdk::rpc::EventsReadResult {
     #[derive(serde::Deserialize)]
     struct Page<'a> {
         cursor: Option<&'a str>,
@@ -784,30 +787,34 @@ async fn acknowledged_abort_without_terminal_evidence_fences_runtime() {
     // The restarted provider opens the same thread on a replacement client.
     let (reader, writer, _replacement) = test_peer::streams(|request| {
         let result = match request.method.as_str() {
-            "status.get" => test_peer::status(),
-            "models.list" => test_peer::models(),
-            "mcp.discover" | "session.mcp.listConfigured" => {
-                test_peer::encode(github_copilot_sdk::rpc::McpDiscoverResult::default())
-            }
-            "session.skills.list" => {
-                test_peer::encode(github_copilot_sdk::rpc::SessionSkillsListResult::default())
-            }
-            "session.create" | "session.resume" => {
-                crate::test_peer::opened(request, Some(std::env::temp_dir()))
-            }
+            "status.get" => test_peer::response(request, test_peer::status()),
+            "models.list" => test_peer::response(request, test_peer::models()),
+            "mcp.discover" | "session.mcp.listConfigured" => test_peer::response(
+                request,
+                github_copilot_sdk::rpc::McpDiscoverResult::default(),
+            ),
+            "session.skills.list" => test_peer::response(
+                request,
+                github_copilot_sdk::rpc::SessionSkillsListResult::default(),
+            ),
+            "session.create" | "session.resume" => test_peer::response(
+                request,
+                crate::test_peer::opened(request, Some(std::env::temp_dir())),
+            ),
             "session.skills.reload"
             | "session.queue.setDrainPaused"
             | "session.tasks.refresh"
-            | "session.delete" => serde_json::Value::Object(Default::default()),
+            | "session.delete" => test_peer::response(request, test_peer::Empty {}),
             "session.options.update" | "session.detach" | "session.abort" => {
-                crate::test_peer::success()
+                test_peer::response(request, crate::test_peer::success())
             }
-            "session.tasks.list" => {
-                test_peer::encode(github_copilot_sdk::rpc::SessionTasksListResult::default())
-            }
+            "session.tasks.list" => test_peer::response(
+                request,
+                github_copilot_sdk::rpc::SessionTasksListResult::default(),
+            ),
             method => panic!("unexpected replacement method: {method}"),
         };
-        vec![test_peer::response(request, result)]
+        vec![result]
     });
     provider
         .attach_streams(
@@ -856,19 +863,19 @@ async fn acknowledged_abort_without_terminal_evidence_fences_runtime() {
 }
 
 /// Build the notifications with which Copilot starts the turn of the accepted message.
-fn deferred_start_frames(session: &str) -> [Value; 2] {
+fn deferred_start_frames(session: &str) -> [test_peer::Outbound; 2] {
     [
         test_peer::notification(
             session,
             "deferred-user",
-            Value::Null,
+            None,
             "user.message",
             crate::test_peer::message("accepted-input", Some("0")),
         ),
         test_peer::notification(
             session,
             "deferred-start",
-            serde_json::Value::from("deferred-user"),
+            Some("deferred-user"),
             "assistant.turn_start",
             crate::test_peer::turn("0"),
         ),
@@ -1093,25 +1100,25 @@ async fn opened_fixture(
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Attribution { context_attribution: Option<()> }
-crate::test_peer::encode(Attribution { context_attribution: None })
+test_peer::response(request, Attribution { context_attribution: None })
 },
                 HelperBehavior::UnsupportedAttribution => {
                     return vec![test_peer::failure(request,-32601,"Method not found",None)];
                 }
-                _ => replies::attribution(),
+                _ => test_peer::response(request, replies::attribution()),
             },
             "session.metadata.contextInfo" => {
                 assert_eq!(request.params::<TokenLimits>().prompt_token_limit, 0);
                 assert_eq!(request.params::<TokenLimits>().output_token_limit, 0);
-                replies::context_info()
+                test_peer::response(request, replies::context_info())
             }
             "session.queue.withdrawMessage"
                 if matches!(helper_behavior, HelperBehavior::DeferredStart(_)) =>
             {
-                test_peer::encode(github_copilot_sdk::rpc::QueueWithdrawMessageResult {removed:true,interrupted:false})
+                test_peer::response(request, github_copilot_sdk::rpc::QueueWithdrawMessageResult {removed:true,interrupted:false})
             }
             "session.send" if matches!(helper_behavior, HelperBehavior::DeferredStart(_)) => {
-                crate::test_peer::message("accepted-input", None)
+                test_peer::response(request, crate::test_peer::message("accepted-input", None))
             }
             "session.send"
                 if matches!(
@@ -1121,9 +1128,6 @@ crate::test_peer::encode(Attribution { context_attribution: None })
             {
                 send_count += 1;
                 let id = |name: &str| format!("{name}-{send_count}");
-                let notification = |name: &str, parent: Value, kind: &str, data: Value| {
-                    test_peer::notification(request.session_id(),&id(name),parent,kind,data)
-                };
                 // Copilot reports a created file with absolute paths and one added row per
                 // newline-separated segment of its content.
                 let diff = format!(
@@ -1144,43 +1148,33 @@ crate::test_peer::encode(Attribution { context_attribution: None })
                         request,
                         crate::test_peer::message(&id("input"), None),
                     ),
-                    notification(
-                        "user",
-                        Value::Null,
+                    test_peer::notification(request.session_id(), &id("user"), None,
                         "user.message",
                         crate::test_peer::message(&id("input"), Some("0")),
                     ),
-                    notification(
-                        "start",
-                        serde_json::Value::from(id("user")),
+                    test_peer::notification(request.session_id(), &id("start"), Some(&id("user")),
                         "assistant.turn_start",
                         crate::test_peer::turn("0"),
                     ),
-                    notification(
-                        "warning",
-                        serde_json::Value::from(id("start")),
+                    test_peer::notification(request.session_id(), &id("warning"), Some(&id("start")),
                         "session.warning",
                         {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Warning<'a> { warning_type: &'a str, message: &'a str }
-crate::test_peer::encode(Warning { warning_type: "fixture", message: "fixture warning" })
+Warning { warning_type: "fixture", message: "fixture warning" }
 },
                     ),
-                    notification(
-                        "tool-start",
-                        serde_json::Value::from(id("warning")),
+                    test_peer::notification(request.session_id(), &id("tool-start"), Some(&id("warning")),
                         "tool.execution_start",
                         {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ToolStart<'a> { tool_call_id: String, tool_name: &'a str, arguments: &'a str }
-crate::test_peer::encode(ToolStart { tool_call_id: id("create"), tool_name: "apply_patch", arguments: "*** Begin Patch\n*** Add File: notes/wave.txt\n+wave\n*** End Patch\n" })
+ToolStart { tool_call_id: id("create"), tool_name: "apply_patch", arguments: "*** Begin Patch\n*** Add File: notes/wave.txt\n+wave\n*** End Patch\n" }
 },
                     ),
-                    notification(
-                        "tool-complete",
-                        serde_json::Value::from(id("tool-start")),
+                    test_peer::notification(request.session_id(), &id("tool-complete"), Some(&id("tool-start")),
                         "tool.execution_complete",
                         {
 #[derive(serde::Serialize)]
@@ -1189,43 +1183,32 @@ struct Output<'a> { content: &'a str, detailed_content: String }
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ToolCompleted<'a> { tool_call_id: String, success: bool, result: Output<'a> }
-crate::test_peer::encode(ToolCompleted { tool_call_id: id("create"), success: true, result: Output { content: "Added 1 file(s): notes/wave.txt", detailed_content: diff } })
+ToolCompleted { tool_call_id: id("create"), success: true, result: Output { content: "Added 1 file(s): notes/wave.txt", detailed_content: diff } }
 },
                     ),
-                    notification(
-                        "answer",
-                        serde_json::Value::from(id("tool-complete")),
+                    test_peer::notification(request.session_id(), &id("answer"), Some(&id("tool-complete")),
                         "assistant.message",
                         test_peer::answer(&id("answer"),"Created the file"),
                     ),
-                    notification(
-                        "end",
-                        serde_json::Value::from(id("answer")),
+                    test_peer::notification(request.session_id(), &id("end"), Some(&id("answer")),
                         "assistant.turn_end",
                         crate::test_peer::turn("0"),
                     ),
-                    notification("idle", serde_json::Value::from(id("end")), "session.idle", serde_json::Value::Object(Default::default())),
+                    test_peer::notification(request.session_id(), &id("idle"), Some(&id("end")), "session.idle", test_peer::Empty {}),
                 ];
             }
             "session.send" if matches!(helper_behavior, HelperBehavior::StalledTurn) => {
-                let notification = |id, parent: Value, kind, data| {
-                    test_peer::notification(request.session_id(),id,parent,kind,data)
-                };
                 let mut frames = vec![
                     test_peer::response(
                         request,
                         crate::test_peer::message("accepted-input", None),
                     ),
-                    notification(
-                        "accepted-user",
-                        Value::Null,
+                    test_peer::notification(request.session_id(), "accepted-user", None,
                         "user.message",
                         crate::test_peer::message("accepted-input", Some("0")),
                     ),
                 ];
-                    frames.push(notification(
-                        "native-start",
-                        serde_json::Value::from("accepted-user"),
+                    frames.push(test_peer::notification(request.session_id(), "native-start", Some("accepted-user"),
                         "assistant.turn_start",
                         crate::test_peer::turn("0"),
                     ));
@@ -1236,12 +1219,12 @@ crate::test_peer::encode(ToolCompleted { tool_call_id: id("create"), success: tr
             {
                 assert_eq!(request.params::<HistoryRead>().agent_scope, "all");
                 assert!(!request.params::<HistoryRead>().include_ephemeral);
-                fork_history_page(request)
+                test_peer::response(request, fork_history_page(request))
             }
             "sessions.fork"
                 if matches!(helper_behavior, HelperBehavior::InheritedCheckpoint) =>
             {
-                test_peer::fork("forked-copilot-history")
+                test_peer::response(request, test_peer::fork("forked-copilot-history"))
             }
             // The first manual compaction succeeds with the CLI's notifications; the CLI
             // declines the second because nothing new remains to compact.
@@ -1250,19 +1233,12 @@ crate::test_peer::encode(ToolCompleted { tool_call_id: id("create"), success: tr
                 if compaction_count > 1 {
                     return vec![test_peer::failure(request,-32603,"Request session.history.compact failed with message: Nothing to compact.",None)];
                 }
-                let notification = |id: &str, parent: &str, kind: &str, data: Value| {
-                    test_peer::notification(request.session_id(),id,parent.into(),kind,data)
-                };
                 return vec![
-                    notification(
-                        "compaction-start",
-                        "native-idle",
+                    test_peer::notification(request.session_id(), "compaction-start", Some("native-idle"),
                         "session.compaction_start",
                         test_peer::compaction_start(),
                     ),
-                    notification(
-                        "compaction-complete",
-                        "compaction-start",
+                    test_peer::notification(request.session_id(), "compaction-complete", Some("compaction-start"),
                         "session.compaction_complete",
                         test_peer::compaction_complete(),
                     ),
@@ -1282,13 +1258,13 @@ crate::test_peer::encode(ToolCompleted { tool_call_id: id("create"), success: tr
                             test_peer::notification(
                                 session,
                                 "deferred-abort",
-                                Value::Null,
+                                None,
                                 "abort",
                                 {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Abort<'a> { reason: &'a str }
-crate::test_peer::encode(Abort { reason: "user initiated" })
+Abort { reason: "user initiated" }
 },
                             ),
                             response,
@@ -1300,43 +1276,43 @@ crate::test_peer::encode(Abort { reason: "user initiated" })
                         test_peer::notification(
                             session,
                             "deferred-abort",
-                            serde_json::Value::from("deferred-start"),
+                            Some("deferred-start"),
                             "abort",
                             {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Abort<'a> { reason: &'a str }
-crate::test_peer::encode(Abort { reason: "user initiated" })
+Abort { reason: "user initiated" }
 },
                         ),
                         test_peer::notification(
                             session,
                             "deferred-end",
-                            serde_json::Value::from("deferred-abort"),
+                            Some("deferred-abort"),
                             "assistant.turn_end",
                             crate::test_peer::turn("0"),
                         ),
                         test_peer::notification(
                             session,
                             "deferred-idle",
-                            serde_json::Value::from("deferred-end"),
+                            Some("deferred-end"),
                             "assistant.idle",
                             {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Idle { aborted: bool }
-crate::test_peer::encode(Idle { aborted: true })
+Idle { aborted: true }
 },
                         ),
                         response,
                     ];
                 }
 
-crate::test_peer::success()
+test_peer::response(request, crate::test_peer::success())
 }
 _ => return support::session_reply(request),
 };
-vec![test_peer::response(request,result)]
+vec![result]
 }).await
 }
 /// Force termination must close only the addressed conversation's native connection.
@@ -1349,25 +1325,33 @@ async fn terminating_a_binding_preserves_the_sibling_client() {
     for name in ["stopped", "sibling"] {
         let (reader, writer, peer) = test_peer::streams(|request| {
             let result = match request.method.as_str() {
-                "status.get" => test_peer::status(),
-                "models.list" => test_peer::models(),
-                "mcp.discover" | "session.mcp.listConfigured" => {
-                    test_peer::encode(github_copilot_sdk::rpc::McpDiscoverResult::default())
-                }
-                "session.skills.list" => {
-                    test_peer::encode(github_copilot_sdk::rpc::SessionSkillsListResult::default())
-                }
-                "session.create" => crate::test_peer::opened(request, Some(std::env::temp_dir())),
-                "session.tasks.list" => {
-                    test_peer::encode(github_copilot_sdk::rpc::SessionTasksListResult::default())
-                }
+                "status.get" => test_peer::response(request, test_peer::status()),
+                "models.list" => test_peer::response(request, test_peer::models()),
+                "mcp.discover" | "session.mcp.listConfigured" => test_peer::response(
+                    request,
+                    github_copilot_sdk::rpc::McpDiscoverResult::default(),
+                ),
+                "session.skills.list" => test_peer::response(
+                    request,
+                    github_copilot_sdk::rpc::SessionSkillsListResult::default(),
+                ),
+                "session.create" => test_peer::response(
+                    request,
+                    crate::test_peer::opened(request, Some(std::env::temp_dir())),
+                ),
+                "session.tasks.list" => test_peer::response(
+                    request,
+                    github_copilot_sdk::rpc::SessionTasksListResult::default(),
+                ),
                 "session.skills.reload"
                 | "session.queue.setDrainPaused"
-                | "session.tasks.refresh" => serde_json::Value::Object(Default::default()),
-                "session.detach" | "session.options.update" => crate::test_peer::success(),
+                | "session.tasks.refresh" => test_peer::response(request, test_peer::Empty {}),
+                "session.detach" | "session.options.update" => {
+                    test_peer::response(request, crate::test_peer::success())
+                }
                 method => panic!("unexpected binding request: {method}"),
             };
-            vec![test_peer::response(request, result)]
+            vec![result]
         });
         peers.push(peer);
         let thread_id = forge_provider_api::testing::root_thread(name);

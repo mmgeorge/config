@@ -1,6 +1,16 @@
-use forge_tools::lsp::{self, FILE, SYMBOL, rename::parse, request::Arguments};
+use forge_tools::lsp::{self, FILE, SYMBOL, request::Arguments};
+use serde::Deserialize;
 use serde::Serialize;
-use serde_json::{Value, to_value};
+
+fn admit(name: &str, input: impl Serialize) -> anyhow::Result<Arguments> {
+    let call = super::tool_call(name, input);
+    forge_tools::ToolRequest::from(call).decode_lsp()
+}
+
+fn rename(name: &str, input: impl Serialize) -> anyhow::Result<lsp::rename::Request> {
+    let call = super::tool_call(name, input);
+    Ok(forge_tools::ToolRequest::from(call).decode_rename()?)
+}
 
 #[derive(Serialize, Clone, Copy)]
 struct Project<'a> {
@@ -59,13 +69,12 @@ struct Symbol<'a> {
     symbol: &'a str,
 }
 
-impl Query<'_> {
-    fn select(self, workspace: Option<Project<'_>>) -> Value {
-        to_value(Selection {
+impl<'a> Query<'a> {
+    fn select(self, workspace: Option<Project<'a>>) -> Selection<'a> {
+        Selection {
             workspace,
             operation: self,
-        })
-        .unwrap()
+        }
     }
 }
 
@@ -76,31 +85,29 @@ fn semantic_tools_require_project_selection() {
         language: "rust",
     };
     let query = Query::Symbols { query: "Store" };
-    assert!(Arguments::parse(lsp::SYMBOLS, query.select(Some(rust))).is_ok());
-    for input in invalid_selections() {
-        assert!(Arguments::parse(lsp::SYMBOLS, input).is_err());
-    }
+    assert!(admit(lsp::SYMBOLS, query.select(Some(rust))).is_ok());
+    reject_invalid_selections();
     let empty = Query::Empty {};
-    assert!(Arguments::parse(lsp::WORKSPACE_LIST, empty.select(None)).is_ok());
+    assert!(admit(lsp::WORKSPACE_LIST, empty.select(None)).is_ok());
     let source = Query::SourceSymbols {
         path: "src",
         query: "Store",
     };
-    assert!(Arguments::parse(lsp::SOURCE_SYMBOLS, source.select(None)).is_ok());
+    assert!(admit(lsp::SOURCE_SYMBOLS, source.select(None)).is_ok());
     let file = Query::Definition {
         path: "src/lib.rs",
         symbol: "Store",
     };
-    assert!(Arguments::parse(lsp::CONTEXT, file.select(None)).is_ok());
+    assert!(admit(lsp::CONTEXT, file.select(None)).is_ok());
     let related = Query::Context {
         path: "src/lib.rs",
         symbol: "Store",
         include: ["references"],
     };
-    assert!(Arguments::parse(lsp::CONTEXT, related.select(None)).is_err());
+    assert!(admit(lsp::CONTEXT, related.select(None)).is_err());
 }
 
-fn invalid_selections() -> Vec<Value> {
+fn reject_invalid_selections() {
     #[derive(Serialize)]
     struct InvalidProject {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -115,13 +122,16 @@ fn invalid_selections() -> Vec<Value> {
         workspace: T,
         query: &'static str,
     }
-    let mut cases = vec![
-        to_value(Symbols {
-            workspace: "src",
-            query: "Store",
-        })
-        .unwrap(),
-    ];
+    assert!(
+        admit(
+            lsp::SYMBOLS,
+            Symbols {
+                workspace: "src",
+                query: "Store"
+            }
+        )
+        .is_err()
+    );
     for (path, language, server) in [
         (Some(""), Some("lua"), None),
         (Some("nvim"), Some("unknown"), None),
@@ -134,15 +144,17 @@ fn invalid_selections() -> Vec<Value> {
             language,
             server,
         };
-        cases.push(
-            to_value(Symbols {
-                workspace,
-                query: "Store",
-            })
-            .unwrap(),
+        assert!(
+            admit(
+                lsp::SYMBOLS,
+                Symbols {
+                    workspace,
+                    query: "Store"
+                }
+            )
+            .is_err()
         );
     }
-    cases
 }
 
 /// Keep all semantic tool boundaries on the same path and language contract.
@@ -180,12 +192,12 @@ fn every_semantic_tool_accepts_lua_selection() {
         (lsp::STATUS, Query::Empty {}),
     ] {
         assert!(
-            Arguments::parse(tool, query.select(None)).is_err(),
+            admit(tool, query.select(None)).is_err(),
             "{tool} accepted a missing project"
         );
-        let parsed = Arguments::parse(tool, query.select(Some(LUA)))
-            .expect("Lua project selection must parse");
-        assert_eq!(to_value(parsed.workspace).unwrap(), to_value(LUA).unwrap());
+        let parsed =
+            admit(tool, query.select(Some(LUA))).expect("Lua project selection must parse");
+        assert_eq!(parsed.input.workspace.unwrap().path(), LUA.path);
     }
 }
 
@@ -221,33 +233,48 @@ fn rename_tools_accept_lua_project_selection() {
         old_path: file.old_path,
         new_path: file.new_path,
     };
-    assert!(parse(SYMBOL, to_value(symbol).unwrap()).is_ok());
-    assert!(parse(FILE, to_value(file).unwrap()).is_ok());
-    assert!(parse(FILE, to_value(invalid).unwrap()).is_err());
+    assert!(rename(SYMBOL, symbol).is_ok());
+    assert!(rename(FILE, file).is_ok());
+    assert!(rename(FILE, invalid).is_err());
 }
 
 /// Keep every semantic tool and both renames on the same public selector schema.
 #[test]
 fn every_semantic_schema_uses_project_selection() {
+    #[derive(Deserialize)]
+    struct Properties {
+        workspace: Option<super::Schema<Selector>>,
+    }
+    #[derive(Deserialize)]
+    struct Selector {
+        language: Language,
+    }
+    #[derive(Deserialize)]
+    struct Language {
+        r#enum: Vec<String>,
+    }
+
     for definition in forge_tools::Catalog
         .definition_list()
         .into_iter()
         .filter(|tool| tool.name.starts_with("lsp_"))
     {
-        let selection = &definition.input_schema["properties"]["workspace"];
+        let schema =
+            super::Schema::<Properties>::deserialize(definition.input_schema.as_value()).unwrap();
+        let selection = schema.properties.workspace;
         if matches!(
             definition.name,
             "lsp_overview" | "lsp_source_symbols" | "lsp_workspace_list"
         ) {
             assert!(
-                selection.is_null(),
+                selection.is_none(),
                 "{} unexpectedly accepts workspace",
                 definition.name
             );
         } else {
             assert_eq!(
-                selection["properties"]["language"]["enum"],
-                to_value(["rust", "typescript", "lua"]).unwrap(),
+                selection.unwrap().properties.language.r#enum,
+                ["rust", "typescript", "lua"],
                 "{} has a different selector",
                 definition.name
             );

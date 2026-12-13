@@ -813,7 +813,7 @@ impl ExchangeDriver {
                     Ok(NativeCommandProgress::Replacement(replacement)) => {
                         publish_control(replacement.events, None, env.context(step), &id);
                         let messages = command_messages.clone();
-                        let (completion, response) = oneshot::channel::<Result<DispatchResult>>();
+                        let (completion, response) = oneshot::channel::<Result<ForegroundResult>>();
                         let id = replacement.id;
                         let output = messages.clone();
                         let publications = services.publications.clone();

@@ -31,7 +31,7 @@ pub struct PlanTestSummary {
 }
 
 /// Represents one chronological terminal plan event and its audit references.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct PlanResolutionRecord {
     #[serde(default)]
     pub anchor: Option<super::ExchangeAnchor>,

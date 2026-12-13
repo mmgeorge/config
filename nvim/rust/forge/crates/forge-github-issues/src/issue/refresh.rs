@@ -87,7 +87,7 @@ impl IssueDocument {
             saved.uncertain = false;
             saved.pending = None;
         }
-        let payload = draft.payload(&self.repository, self.number)?;
+        let payload = super::DraftFields::for_issue(&self.repository, self.number, draft);
         let edits = refresh_edits(&self.buffer, projection.block)?;
         let replacement = self.buffer.prepare_edits(edits)?;
         Ok(PreparedIssueRefresh {

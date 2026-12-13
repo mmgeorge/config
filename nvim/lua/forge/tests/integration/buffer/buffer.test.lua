@@ -4,11 +4,118 @@ local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
 local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
 local notify = dofile("nvim/lua/forge/tests/support/notify.lua")
-local host = dofile("nvim/lua/forge/tests/support/host.lua")
-local git_repository = dofile("nvim/lua/forge/tests/support/git_repository.lua")
 local status_fixture = dofile("nvim/lua/forge/tests/support/status_fixture.lua")
+local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
+local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
+
+local function recording(name)
+  return vim.json.decode(table.concat(vim.fn.readfile("nvim/lua/forge/tests/fixtures/protocol/" .. name .. ".json"), "\n"))
+end
+
+T["replaying_a_row_append_preserves_cursor_and_extmark"] = function()
+  stub(require("forge.client"), "host_is_accepting", function() return true end)
+  local source = require("forge.source_document")
+  local deliver
+  local metadata = { target = {}, decoration = {}, editable_region = {} }
+  mock_client.respond({
+    ["repository.source.document"] = function(spec, callback)
+      local params = spec.params
+      if params.operation == "open" then
+        callback({ title = "HEAD", object = "HEAD", more = true, snapshot = {
+          document = params.document, revision = 0,
+          block = { { id = "source", text = { "λ" }, metadata = metadata } },
+        } })
+      elseif params.operation == "demand" then
+        deliver = function()
+          callback({ more = false, patch = {
+            document = params.input.document, base = 0, next = 1, base_rows = 1, next_rows = 2,
+            base_blocks = 1, next_blocks = 1, removed_block = {}, block_edit = {},
+            text_edit = recording("buffer-row-append"),
+            metadata_edit = { { block = "source", row_count = 2, metadata = metadata } },
+          } })
+        end
+      else
+        eq(params.operation, "close")
+        callback({})
+      end
+    end,
+  })
+  local state = source.open({ workspace = vim.fn.getcwd(), path = "append.txt", revision = "HEAD" })
+  MiniTest.finally(function() pcall(source.close, state) end)
+  wait_until(function() return deliver end, "visible source did not request its next rows")
+  local bufnr = vim.api.nvim_get_current_buf()
+  eq(buffer.lines(bufnr), { "λ" })
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  local namespace = vim.api.nvim_create_namespace("forge-test-row-append")
+  local mark = vim.api.nvim_buf_set_extmark(bufnr, namespace, 0, 0, { right_gravity = true })
+  deliver()
+  wait_until(function() return buffer.line(bufnr, 2) == "next" end, "recorded row append did not render")
+  eq(buffer.lines(bufnr), { "λ🦀", "next" })
+  eq(vim.api.nvim_win_get_cursor(0), { 1, 0 })
+  eq(vim.api.nvim_buf_get_extmark_by_id(bufnr, namespace, mark, {}), { 0, 0 })
+end
+
+T["saved_diff_controls_preserve_each_split_cursor_during_delivery"] = function()
+  vim.o.columns = 160
+  stub(require("forge.client"), "host_is_accepting", function() return true end)
+  local source = require("forge.source_document")
+  local fixtures = recording("saved-diff-controls")
+  local controls, notices = {}, notify.capture()
+  mock_client.respond({
+    ["session.active.document"] = function(spec, callback)
+      eq(spec.params.operation, "open_diff")
+      fixtures.initial.snapshot.document = spec.params.document
+      callback(fixtures.initial)
+    end,
+    ["repository.source.document"] = function(spec, callback)
+      local params = spec.params
+      if params.operation == "demand" then
+        controls[#controls + 1] = { params = params, reply = callback }
+      else
+        assert(params.operation == "close" or params.operation == "close_view", params.operation)
+        callback({})
+      end
+    end,
+  })
+  local state = source.open_harness_diff({ session_id = "saved-fixture", input = {} })
+  MiniTest.finally(function() pcall(source.close, state) end)
+  local bufnr = state.replica.buffer
+  wait_until(function() return vim.api.nvim_get_current_buf() == bufnr end, "saved diff did not open")
+  local first = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_cursor(first, { 3, 0 })
+  vim.cmd("split")
+  local second = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_cursor(second, { 4, 0 })
+
+  local revision = fixtures.initial.snapshot.revision
+  for index, key in ipairs({ "ox", "ov", "ox", "ov" }) do
+    keymap.invoke(key)
+    wait_until(function() return controls[index] end, "missing saved diff control for " .. key)
+    local control, transition = controls[index], fixtures.transition[index]
+    eq(control.params.input.action, transition.action)
+    eq(control.params.input.revision, revision)
+    if index == 1 then
+      keymap.invoke("ov")
+      keymap.invoke("ov")
+      vim.api.nvim_win_set_cursor(second, { 5, 0 })
+    end
+    local delivery = transition.delivery
+    if delivery.patch ~= vim.NIL then delivery.patch.document = control.params.input.document end
+    control.reply(delivery)
+    wait_until(function() return not state.pending end, "saved diff control did not settle")
+    revision = transition.expected.revision
+    eq(state.diff_view, delivery.diff_view)
+    eq(vim.api.nvim_get_current_win(), second)
+    eq(vim.api.nvim_get_current_line(), "+after();")
+    eq(buffer.line(bufnr, vim.api.nvim_win_get_cursor(first)[1]), "@@ -20 +20 @@")
+  end
+  eq(#controls, 4)
+  eq(buffer.lines(bufnr), { "--- a/source.rs", "+++ b/source.rs", "@@ -20 +20 @@", "-before();", "+after();" })
+  notices:assert_none()
+end
 
 T["document_host_generation"] = function()
   local generation, accepting = 1, true
@@ -390,54 +497,6 @@ T["wrapped_transcript_diff_gutter"] = function()
     assert(screen.attr[1][code_column] ~= screen.attr[1][code_column + #"START "], "intraline background hid the syntax color")
     assert(screen.attr[1][code_column + #"START "] ~= screen.attr[1][code_column + #"START word "], "missing intraline background")
   end
-end
-
--- requires-forge-host
-T["source"] = function()
-  local source, state
-  -- Close the source and stop the host before the temporary directories registered below are deleted.
-  MiniTest.finally(function()
-    if state then pcall(source.close, state) end
-    pcall(host.stop)
-  end)
-  local client = host.start().client
-  source = require("forge.source_document")
-  local notices = {}
-  local lines = {}
-  for index = 1, 700 do lines[index] = ("local value_%d = %d"):format(index, index) end
-  local fixture = git_repository.create({ files = { ["source file.lua"] = lines }, message = "Source fixture" }).path
-  local origin = vim.api.nvim_get_current_buf()
-  state = source.open({ workspace = fixture, path = "source file.lua", revision = "HEAD", line = 700,
-    is_current = function() return vim.api.nvim_get_current_buf() == origin end,
-    on_error = function(message) notices[#notices + 1] = tostring(message) end })
-  wait_until(function()
-    return state.replica.status == "Applied" and state.replica.row_count == 700 and not state.more
-  end, "source delivery did not finish", { timeout_ms = 4000, errors = notices })
-  assert(#notices == 0, table.concat(notices, "\n"))
-  assert(vim.api.nvim_get_current_buf() == state.replica.buffer, "source did not bind its initiating window")
-  assert(vim.deep_equal(vim.api.nvim_buf_get_lines(state.replica.buffer, 0, -1, true), lines), "native source rows changed")
-  assert(vim.api.nvim_win_get_cursor(0)[1] == 700, "requested source row was not reached across batches")
-  assert(vim.bo[state.replica.buffer].readonly and not vim.bo[state.replica.buffer].modifiable)
-  assert(vim.b[state.replica.buffer].forge_native_document, "native source ownership missing")
-  assert(not client._client.harness_ready, "source open initialized Harness")
-  local snapshot
-  client.request({ method = "repository.source.document", params = { operation = "snapshot", document = state.document } },
-    function(result, request_failure)
-      if request_failure then notices[#notices + 1] = tostring(request_failure) else snapshot = result end
-    end)
-  wait_until(function() return snapshot ~= nil end, "native source snapshot did not arrive",
-    { timeout_ms = 3000, errors = notices })
-  assert(#notices == 0, table.concat(notices, "\n"))
-  assert(snapshot.document == state.document and snapshot.revision == state.replica.revision)
-  assert(snapshot.more == false and snapshot.diff_view == nil, "plain source snapshot acquired diff controls")
-  local captured = {}
-  for _, block in ipairs(snapshot.block) do vim.list_extend(captured, block.text) end
-  assert(vim.deep_equal(captured, lines), "source recovery snapshot differs from captured rows")
-  local closed = false
-  source.close(state, function() closed = true end)
-  wait_until(function() return closed end, "native source close did not settle", { timeout_ms = 3000 })
-  state = nil
-  assert(host.stop(), "source host process was not collected")
 end
 
 return T

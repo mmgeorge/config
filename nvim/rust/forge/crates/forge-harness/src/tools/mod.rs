@@ -30,12 +30,11 @@ pub(crate) use authority::{TaskAuthority, TaskAuthorityProgress};
 pub use error::{ToolError, ToolResult};
 pub(crate) use executor::ControlToolExecutor;
 pub(crate) use failure::control_tool_failure_text;
-pub(crate) use invocation::validate_arguments;
 pub use invocation::{ControlToolInvocation, apply_invocation};
+pub(crate) use invocation::{validate_arguments, waits_for_answer};
 pub(crate) use origin::AsideToolScope;
 pub use questions::{
-    plan_question_input_schema, question_answer_input_schema, question_ask_waits,
-    question_withdraw_input_schema,
+    plan_question_input_schema, question_answer_input_schema, question_withdraw_input_schema,
 };
 pub(crate) use registry::is_read_only;
 pub use registry::{ControlToolDefinition, ControlToolRegistry};

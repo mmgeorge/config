@@ -1867,15 +1867,13 @@ pub async fn call_tool(
         .provider_tools
         .call_reply(
             &request.scope,
-            forge_provider_api::control::ToolCall {
-                item_id: None,
-                id: forge_provider_api::control::ToolCallId::new(uuid::Uuid::new_v4().to_string())
+            forge_provider_api::control::ToolCall::new(
+                forge_provider_api::control::ToolCallId::new(uuid::Uuid::new_v4().to_string())
                     .expect("fixture call identity is nonempty"),
-                name: name.to_owned(),
-                arguments: serde_json::to_value(arguments)
-                    .expect("mock tool arguments must serialize")
-                    .into(),
-            },
+                name,
+                arguments,
+            )
+            .expect("mock tool arguments must serialize"),
         )
         .await
 }

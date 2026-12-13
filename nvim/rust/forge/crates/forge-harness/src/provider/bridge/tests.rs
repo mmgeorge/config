@@ -991,16 +991,15 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> any
     endpoint.bind_host(scope.clone(), Arc::downgrade(&delegated));
     let refused = crate::tools::control_session::ControlEndpoint::call(
         endpoint.as_ref(),
-        forge_provider_api::control::ToolCall {
-            item_id: None,
-            id: forge_provider_api::control::ToolCallId::new("mcp-denied")?,
-            name: "harness_config".into(),
-            arguments: {
+        forge_provider_api::control::ToolCall::new(
+            forge_provider_api::control::ToolCallId::new("mcp-denied")?,
+            "harness_config",
+            {
                 #[derive(serde::Serialize)]
                 struct NoArguments {}
-                serde_json::to_value(NoArguments {}).unwrap().into()
+                NoArguments {}
             },
-        },
+        )?,
     )
     .await?;
     assert_eq!(
@@ -1013,22 +1012,19 @@ async fn mcp_mutation_reply_waits_for_live_commit_and_replays_same_call() -> any
         refused.message
     );
     assert!(bridge.permissions.pending_list()?.is_empty());
-    let call = forge_provider_api::control::ToolCall {
-        item_id: None,
-        id: forge_provider_api::control::ToolCallId::new("mcp-live-goal")?,
-        name: "goal_complete".into(),
-        arguments: {
+    let call = forge_provider_api::control::ToolCall::new(
+        forge_provider_api::control::ToolCallId::new("mcp-live-goal")?,
+        "goal_complete",
+        {
             #[derive(serde::Serialize)]
             struct GoalCompletion<'a> {
                 summary: &'a str,
             }
-            serde_json::to_value(GoalCompletion {
+            GoalCompletion {
                 summary: "completed goal",
-            })
-            .unwrap()
-            .into()
+            }
         },
-    };
+    )?;
     let mut pending = Box::pin(crate::tools::control_session::ControlEndpoint::call(
         endpoint.as_ref(),
         call.clone(),

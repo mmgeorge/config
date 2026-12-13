@@ -15,7 +15,6 @@ forge-harness = { workspace = true }
 forge-protocol = { workspace = true }
 forge-syntax = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
@@ -27,5 +26,6 @@ forge-shell = { workspace = true }
 forge-test = { workspace = true }
 forge-test-support = { workspace = true }
 forge-thread-identity = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

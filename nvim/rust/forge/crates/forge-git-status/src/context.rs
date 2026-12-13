@@ -9,32 +9,24 @@ use forge_git::read_pool::ReadCancellation;
 use forge_git::store::RepositoryStore;
 use serde::{Deserialize, Serialize};
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize)]
 struct RepositoryConfig {
     #[serde(default, deserialize_with = "issue_numbers")]
     issues: Vec<u64>,
-    #[serde(default, skip_serializing_if = "BranchPrefix::missing")]
-    branch_prefix: BranchPrefix,
-    // Updating issues must preserve settings supplied by other tools.
     #[serde(flatten)]
-    other: std::collections::BTreeMap<String, serde_json::Value>,
+    settings: StatusSettings,
 }
 
-/// The status view ignores non-text prefixes but must retain them across issue edits.
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize)]
+struct StatusSettings {
+    branch_prefix: Option<BranchPrefix>,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum BranchPrefix {
     Text(String),
-    Other(serde_json::Value),
-    #[default]
-    #[serde(skip)]
-    Missing,
-}
-
-impl BranchPrefix {
-    fn missing(&self) -> bool {
-        matches!(self, Self::Missing)
-    }
+    Other(serde::de::IgnoredAny),
 }
 
 impl RepositoryConfig {
@@ -222,11 +214,35 @@ impl StatusContext {
         }
         numbers.sort_unstable();
         numbers.dedup();
-        let mut config =
-            RepositoryConfig::read(self.config_source.as_deref(), "invalid saved .forge.json")?;
-        config.issues = numbers;
-        let mut replacement = serde_json::to_vec_pretty(&serde_json::to_value(config)?)?;
-        replacement.push(b'\n');
+        // Edit the syntax tree so unrelated values retain their original spelling.
+        // In particular, legacy check revisions depend on the source of the checks array.
+        let source = std::str::from_utf8(self.config_source.as_deref().unwrap_or_default())?;
+        let options = jsonc_parser::ParseOptions {
+            allow_comments: false,
+            allow_loose_object_property_names: false,
+            allow_trailing_commas: false,
+            allow_missing_commas: false,
+            allow_single_quoted_strings: false,
+            allow_hexadecimal_numbers: false,
+            allow_unary_plus_numbers: false,
+            allow_bare_decimal_point_numbers: false,
+            allow_non_finite_numbers: false,
+            allow_extended_string_escapes: false,
+        };
+        let document = jsonc_parser::cst::CstRootNode::parse(source, &options)
+            .context("invalid saved .forge.json")?;
+        let config = document
+            .object_value_or_create()
+            .context(".forge.json must contain an object")?;
+        if let Some(issues) = config.get("issues") {
+            issues.set_value(numbers.into());
+        } else {
+            config.append("issues", numbers.into());
+        }
+        let mut replacement = document.to_string().into_bytes();
+        if !replacement.ends_with(b"\n") {
+            replacement.push(b'\n');
+        }
         Ok(replacement)
     }
 
@@ -309,11 +325,10 @@ fn collect_native(
     let config_source = read_config(workspace)?;
     let RepositoryConfig {
         issues,
-        branch_prefix,
-        ..
+        settings: StatusSettings { branch_prefix },
     } = RepositoryConfig::read(config_source.as_deref(), "invalid .forge.json")?;
     let branch_prefix = match branch_prefix {
-        BranchPrefix::Text(value) if !value.is_empty() => Some(value),
+        Some(BranchPrefix::Text(value)) if !value.is_empty() => Some(value),
         _ => None,
     };
     Ok(StatusContext {

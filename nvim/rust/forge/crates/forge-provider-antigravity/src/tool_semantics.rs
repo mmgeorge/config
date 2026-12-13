@@ -2,6 +2,7 @@ use super::wire;
 use anyhow::ensure;
 use forge_provider_api::tool::ToolSemantics;
 use forge_provider_api::{InspectableArguments, ToolDescriptor};
+use forge_provider_runtime::tool_display::ReadArguments;
 use forge_shell::shell::CommandShell;
 use serde::Deserialize;
 use serde_json::Value;
@@ -178,18 +179,13 @@ pub(super) fn normalize_descriptor(
         || matches!(native_kind, Some("other") | None)
             && forge_provider_runtime::tool_display::is_read_tool(&tool_name(name))
     {
-        let locations = snapshot
-            .locations
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|location| {
-                wire::Location::deserialize(location)
-                    .ok()
-                    .map(|location| location.path)
-            });
+        let locations =
+            wire::display_rows(&snapshot.locations).map(|location| location.path.as_str());
         let (title, semantics) = forge_provider_runtime::tool_display::read_paths(
-            &arguments, locations, directory, workspace,
+            ReadArguments::decode(arguments.as_ref()),
+            locations,
+            directory,
+            workspace,
         );
         if let Some(title) = title {
             descriptor.title = title;

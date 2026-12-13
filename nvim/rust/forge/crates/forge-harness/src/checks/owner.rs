@@ -72,7 +72,7 @@ impl AutomaticCheckRequest {
 
 /// Preserve the existing completion projection while the owner retains its workflow transaction.
 pub(crate) struct CheckCompletionOutcome {
-    pub(crate) value: serde_json::Value,
+    pub(crate) value: crate::broker::CommandReply,
     pub(crate) events: Vec<forge_protocol::message::SessionEvent>,
 }
 
@@ -184,13 +184,7 @@ impl CheckToolReceipt {
         call_id: &ToolCallId,
         request: &RunRequest,
     ) -> Result<String, CheckOwnerFailure> {
-        if &self.scope != scope
-            || &self.call_id != call_id
-            || crate::codec::to_vec(&self.request)
-                .map_err(|error| CheckOwnerFailure::Worker(error.into()))?
-                != crate::codec::to_vec(request)
-                    .map_err(|error| CheckOwnerFailure::Worker(error.into()))?
-        {
+        if &self.scope != scope || &self.call_id != call_id || &self.request != request {
             return Err(CheckOwnerFailure::ConflictingRequest);
         }
         match self.state {
@@ -218,7 +212,7 @@ pub(crate) struct CheckOwnerRuns {
     runner: Arc<CheckSupervisor>,
     queued: VecDeque<QueuedToolCheck>,
     scopes: HashMap<String, (InvocationScope, CheckPurpose)>,
-    admitted: HashMap<(InvocationScope, ToolCallId), (Vec<u8>, String)>,
+    admitted: HashMap<(InvocationScope, ToolCallId), (RunRequest, String)>,
     workers: tokio::task::JoinSet<CheckOwnerCompletion>,
 }
 
@@ -370,10 +364,8 @@ impl CheckOwnerRuns {
             launch_hold,
         } = request;
         let key = (scope.clone(), call_id.clone());
-        let fingerprint = crate::codec::to_vec(&request)
-            .map_err(|error| CheckOwnerFailure::Worker(error.into()))?;
         if let Some((previous, run_id)) = self.admitted.get(&key) {
-            let result = if previous == &fingerprint {
+            let result = if previous == &request {
                 Ok(run_id.clone())
             } else {
                 Err(CheckOwnerFailure::ConflictingRequest)
@@ -462,7 +454,7 @@ impl CheckOwnerRuns {
             let _ = reply.send(Err(CheckOwnerFailure::Worker(anyhow::anyhow!(message))));
             return settled.map_err(CheckOwnerFailure::Worker);
         }
-        self.admitted.insert(key, (fingerprint, run_id.clone()));
+        self.admitted.insert(key, (receipt.request, run_id.clone()));
         self.queued.push_back(QueuedToolCheck {
             ticket: super::serial_group::Ticket::register(
                 &self.runner.workspace,
@@ -555,13 +547,13 @@ impl CheckOwnerRuns {
         scope: &InvocationScope,
         call_id: &ToolCallId,
     ) -> Result<std::path::PathBuf, CheckOwnerFailure> {
-        let identity = crate::codec::to_vec(&(scope, call_id))
+        let identity = forge_plan::digest_serialized(&(scope, call_id))
             .map_err(|error| CheckOwnerFailure::Worker(error.into()))?;
         Ok(self
             .runner
             .root
             .join("owner-receipts")
-            .join(format!("{}.json", crate::plan::digest(&identity))))
+            .join(format!("{identity}.json")))
     }
 
     /// Interrupt every retained run and preserve all collection futures.

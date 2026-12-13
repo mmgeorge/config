@@ -2,7 +2,6 @@ use super::super::{SessionController, SessionFixture};
 use super::bootstrap::{initialize, service};
 use crate::protocol::input::{ApplyInput, InputIntent};
 use anyhow::{Context, Result};
-use forge_protocol::message::Request;
 use forge_protocol::outbound::MessageSender;
 use std::sync::Arc;
 
@@ -48,15 +47,14 @@ pub(super) async fn owner_transition_fixture() -> Result<OwnerTransitionFixture>
     service
         .dispatch(
             Some(session.clone()),
-            Request {
-                id: 2,
-                method: "session.active.input.apply".into(),
-                params: serde_json::to_value(ApplyInput::submit(
+            forge_protocol::RpcRequest::into_request(
+                ApplyInput::submit(
                     "original-owner-input",
                     "Keep this transcript through configuration",
                     InputIntent::Auto,
-                ))?,
-            },
+                ),
+                2,
+            )?,
             &sink,
         )
         .await?;
@@ -64,7 +62,10 @@ pub(super) async fn owner_transition_fixture() -> Result<OwnerTransitionFixture>
         .dispatch(
             &session,
             MockResponseCommand::Wait {
-                id: hold["id"].as_str().unwrap().into(),
+                id: match hold {
+                    crate::provider::mock_response::MockReply::Held { id } => id,
+                    _ => anyhow::bail!("missing provider hold"),
+                },
             },
         )
         .await?;

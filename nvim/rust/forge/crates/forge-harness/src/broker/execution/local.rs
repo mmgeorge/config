@@ -9,14 +9,13 @@ impl HarnessBroker {
         let id = request.id;
         self.trace_foreground_request(&request);
         let result = async {
-            let attachments = crate::attachment::resolve_input(
-                std::path::Path::new(self.session.workspace.as_str()),
-                &request.params,
-            )?;
+            let attachments = self.request_attachments(&request)?;
             let (sink, updates) = publication::channel();
             let mut dispatch = self.begin_foreground_dispatch(request, sink)?;
             dispatch.set_attachments(attachments)?;
-            self.drive_local_foreground(dispatch, updates).await
+            self.drive_local_foreground(dispatch, updates)
+                .await?
+                .publish()
         }
         .await;
         match result {
@@ -27,13 +26,13 @@ impl HarnessBroker {
             Err(error) => {
                 self.trace_foreground_error(id, &error);
                 let response = if let Some(retracted) = error.downcast_ref::<TurnRetracted>() {
-                    Response::failure_with_data(
+                    Response::failure_with_details(
                         id,
                         "turn_retracted",
                         retracted.to_string(),
-                        serde_json::to_value(retracted)
-                            .expect("retracted prompt contains only text"),
+                        retracted,
                     )
+                    .expect("retracted prompt contains only text")
                 } else {
                     let code = crate::broker::request_failure_code(&error);
                     Response::failure(id, code, crate::storage::error_message(&error))
@@ -51,7 +50,7 @@ impl HarnessBroker {
         &mut self,
         dispatch: TurnTransaction,
         updates: publication::SessionUpdateStream,
-    ) -> Result<DispatchResult> {
+    ) -> Result<ForegroundResult> {
         Box::pin(self.drive_local_foreground_initial(dispatch, updates, None)).await
     }
 
@@ -60,7 +59,7 @@ impl HarnessBroker {
         mut dispatch: TurnTransaction,
         mut updates: publication::SessionUpdateStream,
         initial: Option<ForegroundJob>,
-    ) -> Result<DispatchResult> {
+    ) -> Result<ForegroundResult> {
         let mut jobs: tokio::task::JoinSet<(bool, Result<ForegroundSignal>)> =
             tokio::task::JoinSet::new();
         let mut publications = std::collections::VecDeque::new();
@@ -81,7 +80,7 @@ impl HarnessBroker {
                         ) =>
                     {
                         forwarded.push(self.event(
-                            "provider_event",
+                            forge_protocol::contract::SessionEventName::ProviderEvent,
                             ProviderErrorEvent {
                                 kind: "error",
                                 text: format!(

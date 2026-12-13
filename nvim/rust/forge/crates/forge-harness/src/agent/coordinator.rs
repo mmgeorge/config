@@ -172,7 +172,7 @@ pub enum AgentCommand {
         request: Box<AgentRequest>,
         authority: Option<AgentRequestAuthority>,
         target: Option<AgentTarget>,
-        response: oneshot::Sender<Result<serde_json::Value>>,
+        response: oneshot::Sender<Result<crate::agent::AgentReply>>,
         task_admission: Option<tokio::sync::OwnedSemaphorePermit>,
     },
     Event {
@@ -377,7 +377,7 @@ impl AgentCommandSender {
         Ok(())
     }
 
-    pub async fn request(&self, request: AgentRequest) -> Result<serde_json::Value> {
+    pub async fn request(&self, request: AgentRequest) -> Result<crate::agent::AgentReply> {
         let (response, receiver) = oneshot::channel();
         self.send(AgentCommand::Request {
             request: Box::new(request),
@@ -398,7 +398,7 @@ impl AgentCommandSender {
         request: AgentRequest,
         target: Option<AgentTarget>,
         task_admission: Option<tokio::sync::OwnedSemaphorePermit>,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<crate::agent::AgentReply> {
         let (response, receiver) = oneshot::channel();
         self.send(AgentCommand::Request {
             request: Box::new(request),
@@ -417,7 +417,7 @@ impl AgentCommandSender {
         &self,
         request: AgentRequest,
         authority: AgentRequestAuthority,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<crate::agent::AgentReply> {
         let (response, receiver) = oneshot::channel();
         self.send(AgentCommand::Request {
             request: Box::new(request),
@@ -883,7 +883,7 @@ impl AgentCoordinator {
         *self.profiles.lock().expect("agent profiles poisoned") = Some(profiles);
     }
 
-    pub fn profile_schema(&self) -> Option<serde_json::Value> {
+    pub fn profile_schema(&self) -> Option<forge_tools::agents::ProfileSchema> {
         let profiles = self
             .profiles
             .lock()
@@ -895,7 +895,7 @@ impl AgentCoordinator {
             .profiles
             .iter()
             .filter(|(_, profile)| profile.enabled)
-            .map(|(name, _)| name)
+            .map(|(name, _)| name.clone())
             .collect();
         let description = snapshot
             .document
@@ -913,20 +913,11 @@ impl AgentCoordinator {
         if names.is_empty() {
             return None;
         }
-        #[derive(Serialize)]
-        struct ProfileSchema<'a> {
-            r#type: &'static str,
-            r#enum: Vec<&'a String>,
-            description: String,
-        }
-        Some(
-            serde_json::to_value(ProfileSchema {
-                r#type: "string",
-                r#enum: names,
-                description: format!("Default: {default}.\n{description}"),
-            })
-            .expect("profile schema contains only strings"),
-        )
+        Some(forge_tools::agents::ProfileSchema {
+            r#type: "string",
+            r#enum: names,
+            description: format!("Default: {default}.\n{description}"),
+        })
     }
 
     pub fn owns(&self, owner: &ThreadOwner) -> bool {

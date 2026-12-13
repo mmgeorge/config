@@ -15,12 +15,6 @@ mod permission;
 mod steering;
 mod stop;
 
-#[derive(serde::Deserialize)]
-struct Publication<T> {
-    event: String,
-    payload: T,
-}
-
 #[derive(Debug, serde::Deserialize)]
 struct ProviderNotice {
     kind: String,

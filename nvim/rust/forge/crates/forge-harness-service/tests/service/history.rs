@@ -9,7 +9,6 @@ use forge_harness::{
     },
     session::SessionStore,
 };
-use serde::Deserialize;
 use std::time::Duration;
 
 #[tokio::test]
@@ -17,7 +16,9 @@ async fn startup_and_resume_keep_the_session_already_opened_by_services() -> Res
     let fixture = tempfile::tempdir()?;
     let earlier = service();
     let opened = earlier.open_session(1, initialize(&fixture)?).await?;
-    let initial = SessionSnapshot::deserialize(opened.result().context("first open failed")?)?;
+    let initial = opened
+        .decode_result::<SessionSnapshot>()?
+        .context("first open failed")?;
     let session = initial.session.id.as_str();
     earlier.sessions.shutdown(Duration::from_secs(5)).await?;
 
@@ -31,8 +32,9 @@ async fn startup_and_resume_keep_the_session_already_opened_by_services() -> Res
     let owned = client.rpc(Some(session), resume.clone()).await?;
     let epoch = owned.runtime_epoch;
     let opened = host.open_session(2, initialize(&fixture)?).await?;
-    let snapshot =
-        SessionSnapshot::deserialize(opened.result().context("could not adopt session")?)?;
+    let snapshot = opened
+        .decode_result::<SessionSnapshot>()?
+        .context("could not adopt session")?;
     assert_eq!(snapshot.session.id, session);
     assert_eq!(snapshot.runtime_epoch, epoch);
     let resumed = client.rpc(Some(session), resume).await?;

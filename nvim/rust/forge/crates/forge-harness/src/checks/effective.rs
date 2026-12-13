@@ -25,10 +25,12 @@ pub(crate) fn load_effective(workspace: &Path, data_root: &Path) -> Result<Confi
 /// Configures an explicit empty gate for fixtures whose subject is unrelated to command selection.
 pub(crate) fn configure_fixture(workspace: &Path) {
     let mut document = forge_checks::config::read_document(workspace).unwrap();
-    if document.get("checks").is_none() {
-        document["checks"] = serde_json::to_value(Vec::<Definition>::new()).unwrap();
+    if document.checks.missing() {
+        document.checks = forge_checks::config::SavedChecks::List(Vec::new());
+        let directory = forge_checks::config::checks_directory(workspace).unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(
-            workspace.join(".forge.json"),
+            directory.join("checks.json"),
             serde_json::to_vec(&document).unwrap(),
         )
         .unwrap();

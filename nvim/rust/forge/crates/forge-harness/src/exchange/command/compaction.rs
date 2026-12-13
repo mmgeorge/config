@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Compact this session's retained model context; the owner selects collection and continuation.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ContextCompactionRequest {}
 

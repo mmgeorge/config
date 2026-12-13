@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use serde_json::Value;
+
 use std::collections::{BTreeSet, HashMap};
 
 use crate::exchange::ExchangeResumePredecessor;
@@ -172,23 +172,31 @@ pub struct TimelinePatch {
     pub operation: Vec<TimelineOperation>,
 }
 
+#[derive(Serialize)]
+pub struct Notification<'a> {
+    session_id: &'a str,
+    revision: u64,
+    #[serde(flatten)]
+    activity: Option<Activity<'a>>,
+}
+
+#[derive(Serialize)]
+struct Activity<'a> {
+    status: &'a crate::session::state_machine::SessionPhase,
+    checks_running: bool,
+    active_check_run: Option<&'a str>,
+}
+
+impl<'a> Notification<'a> {
+    pub(crate) fn status(&self) -> Option<&'a crate::session::state_machine::SessionPhase> {
+        self.activity.as_ref().map(|activity| activity.status)
+    }
+}
+
 impl TimelinePatch {
-    /// Describes changed presentation state without copying exchange contents.
-    pub fn notification(&self) -> Value {
+    /// Describe changed presentation state without copying exchange contents.
+    pub fn notification(&self) -> Notification<'_> {
         use crate::session::state_machine::SessionPhase;
-        #[derive(Serialize)]
-        struct Notification<'a> {
-            session_id: &'a str,
-            revision: u64,
-            #[serde(flatten)]
-            activity: Option<Activity<'a>>,
-        }
-        #[derive(Serialize)]
-        struct Activity<'a> {
-            status: &'a SessionPhase,
-            checks_running: bool,
-            active_check_run: Option<&'a str>,
-        }
         let activity = self
             .operation
             .iter()
@@ -222,12 +230,11 @@ impl TimelinePatch {
                 }
                 _ => None,
             });
-        crate::codec::to_value(&Notification {
+        Notification {
             session_id: &self.session_id,
             revision: self.revision,
             activity,
-        })
-        .expect("serializable timeline notification")
+        }
     }
 
     /// Report whether this revision carries any visible timeline mutation.
@@ -3525,7 +3532,7 @@ impl TimelineStream {
         operation: &mut Vec<TimelineOperation>,
     ) -> Result<()> {
         if let Some(index) = self.entry_index.get(&entry.id()).copied() {
-            if !same_projection(&self.entry_list[index], &entry)? {
+            if self.entry_list[index] != entry {
                 let publication = (&entry).into();
                 self.entry_list[index].visit_exchanges(&mut |exchange| {
                     if let Some(location) = self.exchange_owner.remove(&exchange.id) {
@@ -3859,7 +3866,7 @@ impl TimelineStream {
             if let Some(previous) = previous_position[index].filter(|&previous| retained[previous])
             {
                 let current = &self.entry_list[previous];
-                if !same_projection(current, next_entry)? {
+                if current != next_entry {
                     operation.push(TimelineOperation::Replace {
                         index,
                         entry: next_entry.into(),
@@ -3947,50 +3954,6 @@ fn ticking(entry: &TimelineEntry) -> bool {
         } => status.ticking() || checks.is_some() || !agents.is_empty(),
         TimelineEntry::Checks { .. } => false,
         _ => false,
-    }
-}
-
-/// Compare the visible status directly on streaming updates, without copying the timeline.
-fn same_projection(current: &TimelineEntry, next: &TimelineEntry) -> Result<bool> {
-    match (current, next) {
-        (
-            TimelineEntry::Status {
-                id,
-                created_at_ms,
-                status,
-                status_thoughts,
-                agents,
-                checks,
-            },
-            TimelineEntry::Status {
-                id: next_id,
-                created_at_ms: next_created,
-                status: next_status,
-                status_thoughts: next_thoughts,
-                agents: next_agents,
-                checks: next_checks,
-            },
-        ) => Ok(id == next_id
-            && created_at_ms == next_created
-            && status == next_status
-            && status_thoughts == next_thoughts
-            && agents == next_agents
-            && checks == next_checks),
-        (
-            TimelineEntry::Exchange {
-                exchange: before,
-                agent_by_id: old,
-                ..
-            },
-            TimelineEntry::Exchange {
-                exchange: after,
-                agent_by_id: new,
-                ..
-            },
-        ) if old.is_empty() && new.is_empty() => Ok(current.created_at_ms()
-            == next.created_at_ms()
-            && before.projected_json_eq(after)?),
-        _ => Ok(crate::codec::json_eq(current, next)?),
     }
 }
 
@@ -4233,10 +4196,7 @@ mod test {
         ] if entry.changed_exchange.as_deref() == Some(source.id.as_str())));
         let retained = stream.projected_exchange(0, &source.id).unwrap();
 
-        assert_eq!(
-            crate::codec::to_value(retained)?,
-            crate::codec::to_value(&source)?
-        );
+        assert_eq!(retained, &source);
         assert_eq!(retained.elapsed(9_000), retained.elapsed(90));
         let TimelineEntry::Exchange { agent_by_id, .. } = &stream.entry_list[0] else {
             unreachable!("retained parent");

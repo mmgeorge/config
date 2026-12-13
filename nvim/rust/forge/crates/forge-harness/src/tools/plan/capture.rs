@@ -50,7 +50,7 @@ pub(super) async fn execute(
         "planned deletion; the captured original was retained"
     };
     Ok(ControlToolResult {
-        invocation: None,
+        effect: None,
         message: format!(
             "Proposal: {}\nRead-only original: {}\nState: {state}.",
             destination.display(),

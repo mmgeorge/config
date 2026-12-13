@@ -51,5 +51,5 @@ async fn transcript_snapshot(
             &test.client.sink,
         )
         .await?;
-    Ok(serde_json::from_value(snapshot)?)
+    snapshot.into_snapshot()
 }

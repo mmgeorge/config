@@ -5,20 +5,40 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use super::receipt::SettingsRequest;
 use crate::session::ShellCommand;
 use crate::storage::configuration::event_settings;
 
 const SETTINGS_FORMAT_VERSION: u32 = 5;
 
 /// Distinguish a missing preference from an explicit request to clear it.
-fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     input: D,
 ) -> Result<Option<Option<T>>, D::Error> {
     Option::<T>::deserialize(input).map(Some)
 }
 
-#[derive(Default, Deserialize, Serialize)]
-struct ProviderPreferences {
+/// A saved choice for one provider in background or commit generation.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct BackgroundModel {
+    pub model: String,
+    pub thinking: Option<String>,
+    #[serde(default)]
+    pub service_tier: crate::provider::ServiceTier,
+}
+
+/// Preferences for background generation, stored under its purpose key.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct BackgroundPreferences {
+    pub auto_compaction: crate::session::AutoCompaction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    pub models: BTreeMap<String, BackgroundModel>,
+}
+
+/// Explicit provider settings. A missing patch field leaves its current setting unchanged.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct ProviderPreferences {
     #[serde(
         default,
         deserialize_with = "present",
@@ -54,7 +74,7 @@ struct ProviderPreferences {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    ask_model: Option<Option<super::AskModel>>,
+    pub(super) ask_model: Option<Option<super::AskModel>>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -63,12 +83,72 @@ struct ProviderPreferences {
     features: Option<Option<BTreeMap<String, bool>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     confirmed_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_compaction: Option<crate::session::AutoCompaction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    models: Option<BTreeMap<String, BackgroundModel>>,
     // Preserve provider extensions that the current host does not interpret.
     #[serde(flatten)]
     extensions: BTreeMap<String, Value>,
 }
 
+impl From<&crate::protocol::settings::ProviderDefaults> for ProviderPreferences {
+    fn from(defaults: &crate::protocol::settings::ProviderDefaults) -> Self {
+        Self {
+            model: defaults.model.clone().map(Some),
+            effort: defaults.effort.clone().map(Some),
+            service_tier: defaults.service_tier.map(Some),
+            context_window: defaults.context_window.clone().map(Some),
+            ask_model: defaults.ask_model.clone().map(Some),
+            features: defaults.features.clone().map(Some),
+            ..Self::default()
+        }
+    }
+}
+
 impl ProviderPreferences {
+    /// Patch model selection and effort independently, including explicit clears.
+    pub fn tuning(model: Option<Option<String>>, effort: Option<Option<String>>) -> Self {
+        Self {
+            model,
+            effort,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn question(ask_model: super::AskModel) -> Self {
+        Self {
+            ask_model: Some(Some(ask_model)),
+            ..Self::default()
+        }
+    }
+
+    /// Background generation stores its purpose-specific fields alongside provider defaults.
+    pub fn background(settings: BackgroundPreferences) -> Self {
+        Self {
+            auto_compaction: Some(settings.auto_compaction),
+            provider: settings.provider,
+            models: Some(settings.models),
+            ..Self::default()
+        }
+    }
+
+    pub fn background_settings(self) -> Result<BackgroundPreferences> {
+        ensure!(
+            self.extensions.is_empty(),
+            "unrecognized background preference"
+        );
+        Ok(BackgroundPreferences {
+            auto_compaction: self
+                .auto_compaction
+                .context("missing background auto_compaction")?,
+            provider: self.provider,
+            models: self.models.context("missing background models")?,
+        })
+    }
+
     /// Apply an explicit edit or replay an already accepted configuration patch.
     fn patch(&mut self, patch: Self, revision: Option<u64>) -> Result<()> {
         if let Some(revision) = revision
@@ -77,6 +157,9 @@ impl ProviderPreferences {
                 || patch.service_tier.is_some()
                 || patch.context_window.is_some()
                 || patch.plan_executor.is_some()
+                || patch.auto_compaction.is_some()
+                || patch.provider.is_some()
+                || patch.models.is_some()
                 || !patch.extensions.is_empty())
         {
             self.confirmed_revision = Some(revision);
@@ -109,6 +192,15 @@ impl ProviderPreferences {
             } else {
                 self.features = features.map(Some);
             }
+        }
+        if patch.auto_compaction.is_some() {
+            self.auto_compaction = patch.auto_compaction;
+        }
+        if patch.provider.is_some() {
+            self.provider = patch.provider;
+        }
+        if patch.models.is_some() {
+            self.models = patch.models;
         }
         for (name, value) in patch.extensions {
             if value.is_null() {
@@ -167,7 +259,7 @@ impl<Payload> SettingsRecord<Payload> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 /// Selects preference inheritance without coupling preferences to conversation formats.
 pub enum SettingScope {
@@ -187,7 +279,7 @@ pub(crate) struct SettingTarget<'scope> {
     pub session: &'scope str,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 /// Retains portable choices without copying provider authentication or native files.
 pub struct PortableSettings {
@@ -458,7 +550,7 @@ pub struct SettingsSnapshot {
     /// Contains the resolved global, workspace, and session preferences.
     pub desired: PortableSettings,
     /// Contains this provider's model, tuning choices and native feature overrides.
-    pub provider: Value,
+    pub provider: Option<ProviderPreferences>,
     /// Identifies the settings revision at which the global provider defaults were last saved
     /// explicitly, or none for defaults saved before saves recorded it.
     #[serde(skip)]
@@ -497,7 +589,7 @@ impl SettingsSnapshot {
         if self.workspace_choice_is_newer(preference) {
             return Ok(());
         }
-        let Some(defaults) = Option::<ProviderPreferences>::deserialize(&self.provider)? else {
+        let Some(defaults) = self.provider.clone() else {
             return Ok(());
         };
         if let Some(Some(model)) = defaults.model {
@@ -629,8 +721,8 @@ pub(crate) struct IntentCommit<'intent> {
 }
 
 #[derive(Deserialize, Serialize)]
-struct SettingsReceipt {
-    request: Value,
+struct SettingsReceipt<Request> {
+    request: Request,
     mutation: SettingsMutation,
 }
 
@@ -874,7 +966,7 @@ impl SettingsStore {
         let provider_revision = defaults
             .as_mut()
             .and_then(|defaults| defaults.confirmed_revision.take());
-        let provider = serde_json::to_value(defaults)?;
+        let provider = defaults;
         Ok(SettingsSnapshot {
             revision: u64::try_from(revision)?,
             desired,
@@ -929,7 +1021,7 @@ impl SettingsStore {
         expected_revision: Option<u64>,
         target: SettingTarget<'_>,
         portable: Option<&PortableSettings>,
-        provider: Option<(&str, &Value)>,
+        provider: Option<(&str, &ProviderPreferences)>,
         intent: Option<IntentCommit<'_>>,
         apply: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
@@ -1022,10 +1114,12 @@ impl SettingsStore {
                 owner == intent.session,
                 "settings operation belongs to another session"
             );
-            let receipt = SettingsRecord::<SettingsReceipt>::decode(&encoded_receipt)?
-                .context("configuration operation has no saved receipt")?;
+            let receipt = SettingsRecord::<
+                SettingsReceipt<crate::storage::configuration::ConfigurationIntent>,
+            >::decode(&encoded_receipt)?
+            .context("configuration operation has no saved receipt")?;
             ensure!(
-                receipt.request == serde_json::to_value(intent)?,
+                &receipt.request == intent,
                 "settings operation payload conflicts with the committed request"
             );
             return Ok(());
@@ -1061,7 +1155,7 @@ impl SettingsStore {
         revision: u64,
         target: SettingTarget<'_>,
         portable: Option<&PortableSettings>,
-        provider: Option<(&str, &Value)>,
+        provider: Option<(&str, &ProviderPreferences)>,
         intent: Option<&crate::storage::configuration::ConfigurationIntent>,
         session_layer: Option<SessionLayerWriter>,
     ) -> Result<()> {
@@ -1075,8 +1169,7 @@ impl SettingsStore {
             next = next.checked_add(1).context("settings revision exhausted")?;
         }
         if let Some((provider, value)) = provider {
-            let patch = ProviderPreferences::deserialize(value)
-                .context("provider preferences must be an object")?;
+            let patch = value.clone();
             let payload = transaction
                 .query_row(
                     "SELECT payload FROM preferences.persistent_setting_layer WHERE scope='provider' AND identity=?1",
@@ -1105,7 +1198,7 @@ impl SettingsStore {
         }
         if let Some(intent) = intent {
             let receipt = SettingsReceipt {
-                request: serde_json::to_value(intent)?,
+                request: intent,
                 mutation: SettingsMutation {
                     revision: next,
                     field: Vec::new(),
@@ -1207,7 +1300,7 @@ impl SettingsStore {
         &self,
         session: &str,
         operation: &str,
-        request: &Value,
+        request: &SettingsRequest,
     ) -> Result<Option<SettingsMutation>> {
         let saved = self
             .connection
@@ -1220,7 +1313,8 @@ impl SettingsStore {
         let Some((owner, payload)) = saved else {
             return Ok(None);
         };
-        let Some(receipt) = SettingsRecord::<SettingsReceipt>::decode(&payload)? else {
+        let Some(receipt) = SettingsRecord::<SettingsReceipt<SettingsRequest>>::decode(&payload)?
+        else {
             return Ok(None);
         };
         ensure!(
@@ -1241,7 +1335,7 @@ impl SettingsStore {
         target: SettingTarget<'_>,
         setting: &PortableSettings,
         operation: &str,
-        request: &Value,
+        request: &SettingsRequest,
     ) -> Result<SettingsMutation> {
         self.write_layer(
             SettingLayerChange::Replace {
@@ -1261,7 +1355,7 @@ impl SettingsStore {
         target: SettingTarget<'_>,
         resource: &[super::ImportedResource],
         operation: &str,
-        request: &Value,
+        request: &SettingsRequest,
     ) -> Result<SettingsMutation> {
         let SettingTarget {
             scope,
@@ -1307,7 +1401,7 @@ impl SettingsStore {
         &mut self,
         change: SettingLayerChange<'_>,
         target: SettingTarget<'_>,
-        receipt: Option<(&str, &Value)>,
+        receipt: Option<(&str, &SettingsRequest)>,
         imported: &[super::ImportedResource],
     ) -> Result<SettingsMutation> {
         let SettingTarget {
@@ -1396,7 +1490,7 @@ impl SettingsStore {
                     operation,
                     session,
                     SettingsRecord::encode(&SettingsReceipt {
-                        request: request.clone(),
+                        request,
                         mutation: mutation.clone()
                     })?
                 ],
@@ -1428,10 +1522,9 @@ impl SettingsStore {
         &mut self,
         expected_revision: u64,
         provider: &str,
-        setting: &Value,
+        setting: &ProviderPreferences,
     ) -> Result<u64> {
-        let patch = ProviderPreferences::deserialize(setting)
-            .context("provider preferences must be an object")?;
+        let patch = setting.clone();
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

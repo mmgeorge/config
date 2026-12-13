@@ -1,6 +1,6 @@
 use super::{DeclarationDesign, PlanDocument};
+use crate::broker::ExecutionControlReply;
 use anyhow::{Context, Result};
-use serde_json::Value;
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -39,7 +39,7 @@ pub struct ExecutionControl {
     pub execution_id: String,
     pub generation: u64,
     pub operation: ExecutionOperation,
-    pub response: oneshot::Sender<Result<Value>>,
+    pub response: oneshot::Sender<Result<ExecutionControlReply>>,
 }
 
 #[derive(Clone)]
@@ -68,7 +68,7 @@ impl ExecutionControlSender {
         &self,
         scope: &crate::provider::InvocationScope,
         operation: ExecutionOperation,
-    ) -> Result<Value> {
+    ) -> Result<ExecutionControlReply> {
         let task_permit = self
             .task_controller
             .admit_dispatched(crate::task::TaskKind::Implement, &self.task_permit)?;

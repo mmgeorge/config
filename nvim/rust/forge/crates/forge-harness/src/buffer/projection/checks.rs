@@ -59,6 +59,10 @@ impl CheckRows for TimelineRenderer<'_> {
         Ok(())
     }
 
+    fn item_key(check: &str, item: &str) -> serde_json::Result<String> {
+        forge_plan::digest_serialized(&(check, item))
+    }
+
     fn source_key(source: &[u8]) -> String {
         crate::plan::digest(source)
     }

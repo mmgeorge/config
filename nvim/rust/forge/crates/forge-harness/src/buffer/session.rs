@@ -12,7 +12,41 @@ use forge_buffer::width::WidthProfile;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize)]
-struct EmptyReply {}
+#[serde(untagged)]
+pub enum PresentationReply {
+    Empty {},
+    Closed {
+        closed: bool,
+    },
+    Updated {
+        updated: bool,
+    },
+    Open(Box<PresentationOpen>),
+    Sync(Box<PresentationSync<BufferPatch>>),
+    Snapshot {
+        #[serde(flatten)]
+        snapshot: Box<BufferSnapshot>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diff_view: Option<forge_diff_view::view::DiffViewOptions>,
+    },
+    Navigation(Box<forge_session_view::presentation::PromptNavigation>),
+    Action(Box<TranscriptAction>),
+    ToolOutput {
+        snapshot: Box<BufferSnapshot>,
+        more: bool,
+        title: String,
+    },
+    Demand(Box<forge_session_view::output::OutputDelivery>),
+    Diff {
+        kind: DiffTarget,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffTarget {
+    Diff,
+}
 
 use crate::exchange::{ConversationSection, Exchange};
 use crate::session::state_machine::SessionPhase;
@@ -37,7 +71,7 @@ use forge_transcript::heading::HeadingDisplay;
 /// Elapsed labels show whole seconds, so no label waits longer than this for its next value.
 const ACTIVITY_LABEL_INTERVAL_MS: i64 = 1_000;
 
-pub(crate) mod diff_view;
+pub mod diff_view;
 mod staging;
 mod streaming;
 
@@ -288,11 +322,6 @@ pub enum PresentationRequest {
     ToolExport {
         document: DocumentId,
     },
-}
-
-impl forge_protocol::RpcRequest for PresentationRequest {
-    const METHOD: &'static str = "session.active.document";
-    type Response = serde_json::Value;
 }
 
 impl OpenSession {
@@ -996,27 +1025,7 @@ impl SessionPresentation {
         Ok(patch)
     }
 
-    pub(crate) fn dispatch(&mut self, request: PresentationRequest) -> Result<serde_json::Value> {
-        use serde_json::to_value;
-        #[derive(Serialize)]
-        struct ToolOutput {
-            snapshot: BufferSnapshot,
-            more: bool,
-            title: String,
-        }
-        #[derive(Serialize)]
-        #[serde(tag = "kind", rename_all = "snake_case")]
-        enum OpenTarget {
-            Diff,
-        }
-        #[derive(Serialize)]
-        struct Closed {
-            closed: bool,
-        }
-        #[derive(Serialize)]
-        struct Updated {
-            updated: bool,
-        }
+    pub(crate) fn dispatch(&mut self, request: PresentationRequest) -> Result<PresentationReply> {
         if !matches!(
             &request,
             PresentationRequest::Sync { .. } | PresentationRequest::Close { .. }
@@ -1040,7 +1049,7 @@ impl SessionPresentation {
                 let action = open.view.status_action(&view, sequence, || {
                     open.status.action(&status, revision, &target)
                 })?;
-                Ok(to_value(action)?)
+                Ok(PresentationReply::Action(Box::new(action)))
             }
             PresentationRequest::Node { request } => {
                 use super::nodes::NodeAction;
@@ -1051,7 +1060,7 @@ impl SessionPresentation {
                     &request.node,
                     request.generation,
                 )? {
-                    return Ok(to_value(EmptyReply {})?);
+                    return Ok(PresentationReply::Empty {});
                 }
                 let (expanded, more) = match request.action {
                     NodeAction::SetExpansion { expanded } => (expanded, false),
@@ -1122,7 +1131,7 @@ impl SessionPresentation {
                     source_advanced,
                 )?;
                 open.view.apply_projection()?;
-                Ok(to_value(EmptyReply {})?)
+                Ok(PresentationReply::Empty {})
             }
             PresentationRequest::Highlight { .. } => {
                 anyhow::bail!("syntax requires the asynchronous service owner")
@@ -1152,7 +1161,7 @@ impl SessionPresentation {
                     )?;
                 }
                 open.view.register(view);
-                Ok(to_value(EmptyReply {})?)
+                Ok(PresentationReply::Empty {})
             }
             PresentationRequest::SelectAgent {
                 document,
@@ -1169,7 +1178,7 @@ impl SessionPresentation {
                     "transcript document lifetime changed"
                 );
                 if sequence <= open.view.selection_sequence {
-                    return Ok(to_value(EmptyReply {})?);
+                    return Ok(PresentationReply::Empty {});
                 }
                 match (run_id.as_deref(), exchange_id.as_deref()) {
                     (Some(run_id), Some(exchange_id)) => {
@@ -1207,11 +1216,11 @@ impl SessionPresentation {
                     return Err(failure);
                 }
                 open.view.selection_sequence = sequence;
-                Ok(to_value(EmptyReply {})?)
+                Ok(PresentationReply::Empty {})
             }
-            PresentationRequest::NavigatePrompt { input, previous } => {
-                self.navigate_prompt(input, previous)
-            }
+            PresentationRequest::NavigatePrompt { input, previous } => Ok(
+                PresentationReply::Navigation(Box::new(self.navigate_prompt(input, previous)?)),
+            ),
             PresentationRequest::ToolOpen { input, document } => {
                 document.validate()?;
                 let TranscriptAction::Tool { call_id } = self.action(input)? else {
@@ -1237,11 +1246,11 @@ impl SessionPresentation {
                 let output = OutputDocument::new(document.clone(), source)?;
                 let snapshot = output.snapshot();
                 open.view.output.insert(document, output);
-                Ok(to_value(ToolOutput {
-                    snapshot,
+                Ok(PresentationReply::ToolOutput {
+                    snapshot: Box::new(snapshot),
                     more: true,
                     title: format!("Tool output {call_id}"),
-                })?)
+                })
             }
             PresentationRequest::ToolDemand { document, revision } => {
                 let open = self
@@ -1253,7 +1262,9 @@ impl SessionPresentation {
                     .output
                     .get_mut(&document)
                     .context("unknown tool output document")?;
-                Ok(to_value(output.demand(revision)?)?)
+                Ok(PresentationReply::Demand(Box::new(
+                    output.demand(revision)?,
+                )))
             }
             PresentationRequest::ToolExport { .. } => {
                 anyhow::bail!("tool export requires the initialized session service")
@@ -1268,29 +1279,36 @@ impl SessionPresentation {
                 document,
                 view,
                 width,
-            } => Ok(to_value(self.open(document, view, width)?)?),
-            PresentationRequest::Sync { document, revision } => {
-                Ok(to_value(self.sync(&document, revision)?)?)
-            }
+            } => Ok(PresentationReply::Open(Box::new(
+                self.open(document, view, width)?,
+            ))),
+            PresentationRequest::Sync { document, revision } => Ok(PresentationReply::Sync(
+                Box::new(self.sync(&document, revision)?.into_owned()),
+            )),
             PresentationRequest::Snapshot { document } => {
-                let mut snapshot = to_value(self.snapshot(&document)?)?;
-                if let Some(open) = &self.open
-                    && open.view.transcript_id == document
-                {
-                    snapshot["diff_view"] = to_value(open.diff.view.committed())?;
-                }
-                Ok(snapshot)
+                let snapshot = Box::new(self.snapshot(&document)?);
+                let diff_view = self
+                    .open
+                    .as_ref()
+                    .filter(|open| open.view.transcript_id == document)
+                    .map(|open| open.diff.view.committed());
+                Ok(PresentationReply::Snapshot {
+                    snapshot,
+                    diff_view,
+                })
             }
             PresentationRequest::Input { input } => match self.action(input)? {
                 TranscriptAction::Diff { .. }
                 | TranscriptAction::CheckpointDiff { .. }
                 | TranscriptAction::ProviderChanges { .. }
-                | TranscriptAction::IndexedPlanPatch { .. } => Ok(to_value(OpenTarget::Diff)?),
-                action => Ok(to_value(action)?),
+                | TranscriptAction::IndexedPlanPatch { .. } => Ok(PresentationReply::Diff {
+                    kind: DiffTarget::Diff,
+                }),
+                action => Ok(PresentationReply::Action(Box::new(action))),
             },
             PresentationRequest::Close { document } => {
                 self.close(&document)?;
-                Ok(to_value(Closed { closed: true })?)
+                Ok(PresentationReply::Closed { closed: true })
             }
             PresentationRequest::Resize {
                 document,
@@ -1307,7 +1325,7 @@ impl SessionPresentation {
                         self.heading_display,
                     )?;
                 }
-                Ok(to_value(Updated { updated: true })?)
+                Ok(PresentationReply::Updated { updated: true })
             }
             PresentationRequest::CloseView { document, view } => {
                 let open = OpenSession::document_mut(&mut self.open, &document)?;
@@ -1320,7 +1338,7 @@ impl SessionPresentation {
                         self.heading_display,
                     )?;
                 }
-                Ok(to_value(Closed { closed: true })?)
+                Ok(PresentationReply::Closed { closed: true })
             }
         }
     }
@@ -3225,11 +3243,9 @@ impl SessionPresentation {
         &mut self,
         input: DocumentInput,
         previous: bool,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<forge_session_view::presentation::PromptNavigation> {
         let open = self.validate_input(&input)?;
-        Ok(serde_json::to_value(
-            open.view.navigate_prompt(input, previous)?,
-        )?)
+        open.view.navigate_prompt(input, previous)
     }
     pub fn begin_submission(
         &mut self,
@@ -6982,6 +6998,12 @@ fn flush_open_document(
     Ok(())
 }
 
+impl forge_protocol::HostRequest for PresentationRequest {
+    fn method(&self) -> &'static str {
+        "session.active.document"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7377,10 +7399,10 @@ mod tests {
             );
             assert!(text(&owner.snapshot(&document)?).contains("updated();"));
             let recovered = owner.dispatch(PresentationRequest::Snapshot { document })?;
-            assert_eq!(
-                recovered["diff_view"],
-                serde_json::to_value(forge_diff_view::view::DiffViewOptions::default())?
-            );
+            let PresentationReply::Snapshot { diff_view, .. } = recovered else {
+                anyhow::bail!("missing snapshot")
+            };
+            assert_eq!(diff_view, Some(Default::default()));
             Ok(())
         }
 
@@ -7493,7 +7515,7 @@ mod tests {
             async fn update(
                 &self,
                 request: PresentationRequest,
-            ) -> Result<Option<serde_json::Value>> {
+            ) -> Result<Option<diff_view::DiffUpdate>> {
                 diff_view::update(
                     self.presentation.clone(),
                     &request,

@@ -15,7 +15,6 @@ use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
 use github_copilot_sdk::{SessionConfig, SessionId};
 use serde::Deserialize;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, watch};
 
@@ -762,9 +761,8 @@ impl ShellSession {
         self: &Arc<Self>,
         call_id: &str,
         tool: super::shell_tools::ShellTool,
-        arguments: Value,
+        arguments: super::shell_tools::Arguments,
     ) -> Result<NativeToolResult, ProviderError> {
-        let arguments = tool.arguments(arguments)?;
         let call = {
             let mut state = self.state.lock().await;
             if matches!(state.admission, Admission::Closed) {
@@ -1112,8 +1110,7 @@ impl ShellSession {
                 &error,
             )
         })?;
-        serde_json::from_value(value)
-            .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
+        value.map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))
     }
 
     /// Publish binding-owned task changes without admitting a model execution.
@@ -1128,12 +1125,13 @@ impl ShellSession {
             _ = shutdown.changed() => return Ok(()),
             result = tasks_api.list().trace_request("session.tasks.list") => result.map_err(|error| super::error::sdk_failure(ProviderOperation::TerminalList, ProviderFailureKind::Transport, &error))?,
         };
-        let native = crate::task::parse_snapshot(&tasks.tasks).map_err(|error| {
-            forge_provider_api::ProviderFailure::terminal_inventory(
-                ProviderOperation::TerminalList,
-                error,
-            )
-        })?;
+        let native = crate::task::parse_snapshot(tasks.tasks.iter().map(crate::wire::fields))
+            .map_err(|error| {
+                forge_provider_api::ProviderFailure::terminal_inventory(
+                    ProviderOperation::TerminalList,
+                    error,
+                )
+            })?;
         let handles = self.handles.lock().await;
         let terminal = native
             .terminal
@@ -1264,7 +1262,7 @@ async fn open(
         session_id: &'a str,
         paused: bool,
     }
-    let admitted = super::request::call(
+    let admitted = super::request::call::<serde::de::IgnoredAny>(
         &preparation.client.inner,
         "session.queue.setDrainPaused",
         Some(PauseQueue {
@@ -1372,17 +1370,19 @@ async fn native_tasks(shell: &PausedShell) -> Result<Vec<TerminalId>, ProviderEr
                 &error,
             )
         })?;
-    crate::task::copilot_task_identities(&tasks.tasks).map_err(|error| {
-        forge_provider_api::ProviderFailure::terminal_inventory(
-            ProviderOperation::ThreadClose,
-            error,
-        )
-        .at_phase(
-            forge_provider_api::ProviderPhase::Collection,
-            forge_provider_api::FailureDisposition::Invalidated,
-        )
-        .into()
-    })
+    crate::task::copilot_task_identities(tasks.tasks.iter().map(crate::wire::fields)).map_err(
+        |error| {
+            forge_provider_api::ProviderFailure::terminal_inventory(
+                ProviderOperation::ThreadClose,
+                error,
+            )
+            .at_phase(
+                forge_provider_api::ProviderPhase::Collection,
+                forge_provider_api::FailureDisposition::Invalidated,
+            )
+            .into()
+        },
+    )
 }
 
 /// Capture a running command's own processes while its wrapper is still alive.

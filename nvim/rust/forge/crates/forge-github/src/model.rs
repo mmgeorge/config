@@ -344,7 +344,7 @@ pub struct DetailRecord {
     /// Timestamp of the remote detail fetch.
     pub fetched_at: i64,
     /// Remote detail payload retained without completion truncation.
-    pub item: serde_json::Value,
+    pub item: IssueDetail,
 }
 
 /// Lookup result that distinguishes absent details from cached details.
@@ -361,7 +361,7 @@ pub struct DetailOutput {
     pub fetched_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Remote detail payload retained without completion truncation.
-    pub item: Option<serde_json::Value>,
+    pub item: Option<IssueDetail>,
 }
 
 /// Detail lookup results in the caller-provided issue order.

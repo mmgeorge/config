@@ -69,7 +69,7 @@ enum FailureChildCollection {
     Unrequested,
     /// The interrupt job reports its outcome here; children then settle through their own
     /// completions.
-    Requested(tokio::sync::oneshot::Receiver<Result<Value>>),
+    Requested(tokio::sync::oneshot::Receiver<Result<AgentReply>>),
     /// The interrupt failed. The checkpoint guard then reports the remaining child with its
     /// identity, and a later finalization retry finds it again.
     Abandoned,
@@ -1596,7 +1596,7 @@ impl HarnessBroker {
         let action = self.prepare_foreground_agent_interrupt(
             unfinished,
             request,
-            serde_json::to_value(AgentToolReply::Interrupting { target: None })?,
+            AgentReply::Interrupting { target: None },
         )?;
         transaction.agent_command_active = matches!(
             &action,
@@ -2127,12 +2127,15 @@ impl HarnessBroker {
         {
             let response = if let Some(retracted) = failure.original.downcast_ref::<TurnRetracted>()
             {
-                Some(Response::failure_with_data(
-                    admission.request.id,
-                    "turn_retracted",
-                    retracted.to_string(),
-                    serde_json::to_value(retracted).expect("retracted prompt contains only text"),
-                ))
+                Some(
+                    Response::failure_with_details(
+                        admission.request.id,
+                        "turn_retracted",
+                        retracted.to_string(),
+                        retracted,
+                    )
+                    .expect("retracted prompt contains only text"),
+                )
             } else if failure.original.is::<TurnCancelled>() {
                 Some(Response::failure(
                     admission.request.id,
@@ -2153,8 +2156,8 @@ impl HarnessBroker {
                 None
             };
             if let Some(response) = response {
-                let result = DispatchResult {
-                    response,
+                let result = ForegroundResult {
+                    response: PreparedResponse::Failure(response),
                     event: std::mem::take(&mut admission.events),
                 };
                 *dispatch = TurnTransaction::Done(result);

@@ -1,14 +1,15 @@
 //! Validate plan-question decisions before admitting them to the session owner.
 
+use forge_protocol::message::{Request, SessionEvent};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::broker::{ActiveElicitation, ElicitationOwner};
 
 use super::{PlanElicitation, PlanQuestionResponse};
 
 /// Select the persisted question source without exposing storage paths to callers.
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanQuestionOwner {
     /// The question set belongs to one exchange's persisted workflow state.
@@ -95,21 +96,57 @@ impl From<serde_json::Error> for PlanQuestionAnswerError {
 /// Distinguish a newly encoded answer from an immutable historical response representation.
 enum AnswerReceipt {
     Current,
-    Historical(Value),
+    // A typed replay would change plan_acceptance to plan_review and supply defaults
+    // such as answer_revision and resolution_source that old receipts omitted.
+    Historical(PlanAnswerReceipt<Box<RawValue>>),
 }
 
-/// Retain one validated answer and the exact old receipt representation for safe retries.
+/// A validated answer before any source attachments are rendered.
 #[derive(Clone)]
 pub(crate) struct PlanQuestionAnswerRequest {
     request: AnswerPlanQuestion,
-    receipt: Value,
+}
+
+impl TryFrom<AnswerPlanQuestion> for PlanQuestionAnswerRequest {
+    type Error = PlanQuestionAnswerError;
+    fn try_from(request: AnswerPlanQuestion) -> Result<Self, Self::Error> {
+        Self::validated(request)
+    }
 }
 
 impl PlanQuestionAnswerRequest {
-    /// Parse immutable target authority once while preserving existing request-receipt identity.
-    pub(crate) fn parse(receipt: Value) -> Result<Self, PlanQuestionAnswerError> {
-        let request = AnswerPlanQuestion::deserialize(&receipt)
+    pub(crate) fn parse(receipt: &Request) -> Result<Self, PlanQuestionAnswerError> {
+        let request = receipt
+            .decode_params::<AnswerPlanQuestion>()
             .map_err(PlanQuestionAnswerError::InvalidRequest)?;
+        Self::try_from(request)
+    }
+
+    pub(crate) fn skip(receipt: &Request) -> Result<Self, PlanQuestionAnswerError> {
+        #[derive(Deserialize)]
+        struct Skip {
+            operation_id: String,
+            target: PlanQuestionTarget,
+            question_id: String,
+            #[serde(default)]
+            attachments: Vec<crate::attachment::AttachmentSelection>,
+            answer_order: Option<(String, u64)>,
+        }
+        let skip = receipt
+            .decode_params::<Skip>()
+            .map_err(PlanQuestionAnswerError::InvalidRequest)?;
+        let request = AnswerPlanQuestion {
+            operation_id: skip.operation_id,
+            target: skip.target,
+            question_id: skip.question_id,
+            response: PlanQuestionResponse::Skipped,
+            attachments: skip.attachments,
+            answer_order: skip.answer_order,
+        };
+        Self::try_from(request)
+    }
+
+    fn validated(request: AnswerPlanQuestion) -> Result<Self, PlanQuestionAnswerError> {
         if [
             request.operation_id.as_str(),
             request.target.id.as_str(),
@@ -126,7 +163,7 @@ impl PlanQuestionAnswerRequest {
         {
             return Err(PlanQuestionAnswerError::InvalidIdentity);
         }
-        Ok(Self { request, receipt })
+        Ok(Self { request })
     }
 
     /// Get the immutable operation identity used by answer receipts and owner logging.
@@ -227,27 +264,29 @@ impl PlanQuestionAnswerRequest {
         self.request.answer_order.as_ref()
     }
 
-    /// Encode the original request only at the persistence boundary; never normalize an old retry key.
-    pub(crate) fn encode_receipt(&self) -> Result<String, serde_json::Error> {
-        serde_json::to_string(&self.receipt)
+    pub(crate) fn receipt(&self) -> &AnswerPlanQuestion {
+        &self.request
     }
 }
 
 /// Publish the committed answer with the same wire shape as historical receipts.
 pub(crate) struct PlanQuestionAnswerCommit {
-    operation_id: String,
-    active_elicitation: ActiveElicitation,
+    answer: PlanAnswerReceipt,
     receipt: AnswerReceipt,
 }
 
 impl PlanQuestionAnswerCommit {
+    pub(crate) fn active_elicitation(&self) -> &ActiveElicitation {
+        &self.answer.active_elicitation
+    }
+
     /// Get the interaction update from a new commit without replaying an old answer.
     pub(crate) fn committed_interaction(&self) -> Option<(&str, &PlanElicitation)> {
         if !matches!(self.receipt, AnswerReceipt::Current) {
             return None;
         }
-        let id = self.active_elicitation.exchange_id.as_deref()?;
-        Some((id, &self.active_elicitation.elicitation))
+        let id = self.answer.active_elicitation.exchange_id.as_deref()?;
+        Some((id, &self.answer.active_elicitation.elicitation))
     }
 
     /// Create a committed result from the validated request and its stored question state.
@@ -262,21 +301,23 @@ impl PlanQuestionAnswerCommit {
         }
         let owner = request.owner().elicitation_owner();
         Ok(Self {
-            operation_id: request.operation_id().into(),
             receipt: AnswerReceipt::Current,
-            active_elicitation: ActiveElicitation {
-                owner,
-                plan_id: match owner {
-                    ElicitationOwner::Interaction => None,
-                    ElicitationOwner::Plan | ElicitationOwner::PlanReview => {
-                        Some(request.source_id().into())
-                    }
+            answer: PlanAnswerReceipt {
+                operation_id: request.operation_id().into(),
+                active_elicitation: ActiveElicitation {
+                    owner,
+                    plan_id: match owner {
+                        ElicitationOwner::Interaction => None,
+                        ElicitationOwner::Plan | ElicitationOwner::PlanReview => {
+                            Some(request.source_id().into())
+                        }
+                    },
+                    exchange_id: match owner {
+                        ElicitationOwner::Interaction => Some(request.source_id().into()),
+                        ElicitationOwner::Plan | ElicitationOwner::PlanReview => None,
+                    },
+                    elicitation,
                 },
-                exchange_id: match owner {
-                    ElicitationOwner::Interaction => Some(request.source_id().into()),
-                    ElicitationOwner::Plan | ElicitationOwner::PlanReview => None,
-                },
-                elicitation,
             },
         })
     }
@@ -286,36 +327,33 @@ impl PlanQuestionAnswerCommit {
         request: &PlanQuestionAnswerRequest,
         encoded: &str,
     ) -> Result<Self, PlanQuestionAnswerError> {
-        let receipt: Value =
-            serde_json::from_str(encoded).map_err(PlanQuestionAnswerError::ReceiptCodec)?;
-        let stored = PlanAnswerReceipt::deserialize(&receipt)
+        let receipt: PlanAnswerReceipt<Box<RawValue>> =
+            crate::codec::from_str(encoded).map_err(PlanQuestionAnswerError::ReceiptCodec)?;
+        let stored: ActiveElicitation = crate::codec::from_str(receipt.active_elicitation.get())
             .map_err(PlanQuestionAnswerError::ReceiptCodec)?;
-        let expected = Self::new(request, stored.active_elicitation.elicitation.clone())
+        let mut committed = Self::new(request, stored.elicitation)
             .map_err(|_| PlanQuestionAnswerError::ReceiptMismatch)?;
-        if stored.operation_id != expected.operation_id
-            || stored.active_elicitation.owner != expected.active_elicitation.owner
-            || stored.active_elicitation.plan_id != expected.active_elicitation.plan_id
-            || stored.active_elicitation.exchange_id != expected.active_elicitation.exchange_id
+        let expected = &committed.answer;
+        if receipt.operation_id != expected.operation_id
+            || stored.owner != expected.active_elicitation.owner
+            || stored.plan_id != expected.active_elicitation.plan_id
+            || stored.exchange_id != expected.active_elicitation.exchange_id
         {
             return Err(PlanQuestionAnswerError::ReceiptMismatch);
         }
-        Ok(Self {
-            operation_id: stored.operation_id,
-            active_elicitation: stored.active_elicitation,
-            receipt: AnswerReceipt::Historical(receipt),
-        })
+        committed.receipt = AnswerReceipt::Historical(receipt);
+        Ok(committed)
     }
 
     /// Encode the immutable notification at its wire boundary, retaining historical owner spellings.
-    pub(crate) fn notification_payload(&self) -> Result<Value, serde_json::Error> {
+    pub(crate) fn notification(&self, session: &str) -> Result<SessionEvent, serde_json::Error> {
+        let name = forge_protocol::contract::SessionEventName::QuestionUpdated;
         match &self.receipt {
-            AnswerReceipt::Current => serde_json::to_value(&self.active_elicitation),
+            AnswerReceipt::Current => {
+                SessionEvent::new(session.to_owned(), name, self.active_elicitation())
+            }
             AnswerReceipt::Historical(receipt) => {
-                #[derive(Deserialize)]
-                struct HistoricalNotification {
-                    active_elicitation: Value,
-                }
-                HistoricalNotification::deserialize(receipt).map(|notice| notice.active_elicitation)
+                SessionEvent::new(session.to_owned(), name, &receipt.active_elicitation)
             }
         }
     }
@@ -331,24 +369,14 @@ impl Serialize for PlanQuestionAnswerCommit {
         Serializer: serde::Serializer,
     {
         match &self.receipt {
-            AnswerReceipt::Current => AnswerCommitFields {
-                operation_id: &self.operation_id,
-                active_elicitation: &self.active_elicitation,
-            }
-            .serialize(serializer),
+            AnswerReceipt::Current => self.answer.serialize(serializer),
             AnswerReceipt::Historical(receipt) => receipt.serialize(serializer),
         }
     }
 }
 
-#[derive(Serialize)]
-struct AnswerCommitFields<'answer> {
-    operation_id: &'answer str,
-    active_elicitation: &'answer ActiveElicitation,
-}
-
 /// Send an answer to a specific review, plan or interaction revision.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub struct AnswerPlanQuestion {
     pub operation_id: String,
     pub target: PlanQuestionTarget,
@@ -366,7 +394,7 @@ impl forge_protocol::RpcRequest for AnswerPlanQuestion {
 }
 
 /// Address the exact question set shown to the user.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub struct PlanQuestionTarget {
     pub owner: PlanQuestionOwner,
     pub id: String,
@@ -375,8 +403,8 @@ pub struct PlanQuestionTarget {
 }
 
 /// Read the original response without rewriting historical receipt fields.
-#[derive(Deserialize)]
-pub struct PlanAnswerReceipt {
+#[derive(Deserialize, Serialize)]
+pub struct PlanAnswerReceipt<Snapshot = ActiveElicitation> {
     pub operation_id: String,
-    pub active_elicitation: ActiveElicitation,
+    pub active_elicitation: Snapshot,
 }

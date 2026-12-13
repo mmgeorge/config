@@ -1384,7 +1384,7 @@ mod tests {
         id: &str,
         parent: Option<&str>,
         kind: &str,
-        data: serde_json::Value,
+        data: impl serde::Serialize,
     ) -> Result<SessionEvent> {
         Ok(crate::test_peer::event(
             id,
@@ -1411,53 +1411,52 @@ mod tests {
         turn.steer(Some(second.clone()), async { Ok("native-second".into()) })
             .await?;
         let events = [
-            (
+            live_event(
                 "user-a",
                 None,
                 "user.message",
                 crate::fixture::task_input("native-first", "a", "first-task"),
-            ),
-            (
+            )?,
+            live_event(
                 "start-a",
                 Some("user-a"),
                 "assistant.turn_start",
                 crate::test_peer::turn("a"),
-            ),
-            (
+            )?,
+            live_event(
                 "end-a",
                 Some("start-a"),
                 "assistant.turn_end",
                 crate::test_peer::turn("a"),
-            ),
-            (
+            )?,
+            live_event(
                 "user-b",
                 Some("end-a"),
                 "user.message",
                 crate::fixture::task_input("native-second", "b", "second-task"),
-            ),
-            (
+            )?,
+            live_event(
                 "start-b",
                 Some("user-b"),
                 "assistant.turn_start",
                 crate::test_peer::turn("b"),
-            ),
-            (
+            )?,
+            live_event(
                 "end-b",
                 Some("start-b"),
                 "assistant.turn_end",
                 crate::test_peer::turn("b"),
-            ),
-            (
+            )?,
+            live_event(
                 "idle",
                 Some("end-b"),
                 "assistant.idle",
-                serde_json::Value::Object(Default::default()),
-            ),
+                crate::test_peer::Empty {},
+            )?,
         ];
-        for (id, parent, kind, data) in events {
-            let event = live_event(id, parent, kind, data)?;
+        for event in events {
             turn.observe(&event)?;
-            if id == "idle" {
+            if event.id == "idle" {
                 turn.observe_idle_at(&event, IdleOutcome::Completed)?;
             }
         }

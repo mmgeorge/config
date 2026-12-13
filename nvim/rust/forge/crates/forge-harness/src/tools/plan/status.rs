@@ -28,7 +28,7 @@ pub(super) async fn execute(
         .as_ref()
         .context("the task has no editable planning directory")?;
     Ok(crate::tools::ControlToolResult {
-        invocation: None,
+        effect: None,
         message: scope.status()?,
     })
 }

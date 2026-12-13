@@ -114,11 +114,15 @@ async fn detached_recovery_delivers_completed_check_on_next_exchange() -> Result
     });
     controller.attach_input(&sink).await?;
     queued_offer_input(&controller, "fresh", "A new request")?;
-    let hold = held["id"].as_str().context("mock hold identity")?;
+    let crate::provider::mock_response::MockReply::Held { id: hold } = held else {
+        anyhow::bail!("mock hold identity")
+    };
     let delivered = mock
-        .dispatch(&session, MockResponseCommand::Wait { id: hold.into() })
+        .dispatch(&session, MockResponseCommand::Wait { id: hold.clone() })
         .await?;
-    let prompt = delivered["prompt"].as_str().context("delivered prompt")?;
+    let crate::provider::mock_response::MockReply::Pending { prompt, .. } = delivered else {
+        anyhow::bail!("delivered prompt missing")
+    };
     assert_eq!(
         prompt
             .matches("<check_result run_id=\"completed-check\"")
@@ -131,7 +135,7 @@ async fn detached_recovery_delivers_completed_check_on_next_exchange() -> Result
     let fresh = history.latest_exchange(&session)?.context("new exchange")?;
     assert_ne!(fresh.id, exchange.id);
     let db = crate::storage::test::raw_connection(&controller.data_root)?;
-    mock.dispatch(&session, MockResponseCommand::Release { id: hold.into() })
+    mock.dispatch(&session, MockResponseCommand::Release { id: hold })
         .await?;
     let permit = controller
         .coordinator
@@ -392,13 +396,11 @@ async fn steering_owner_retains_dropped_offer_and_settles_receipt_after_handoff(
             )?)
             .await?;
         while let Ok(frame) = output.try_recv() {
-            if let forge_protocol::message::Message::Event(event) =
-                serde_json::from_slice(frame.bytes())?
-            {
+            if let forge_protocol::message::Message::Event(event) = frame.decode()? {
                 assert!(
-                    !(event.event == "provider_event" && event.payload["kind"] == "error"),
+                    super::tests::output::diagnostic(&event).is_none(),
                     "successful receipt completion published failure: {:?}",
-                    event.payload
+                    event
                 );
             }
         }
@@ -960,7 +962,7 @@ impl DelegatingSession {
     async fn control(
         &self,
         command: crate::provider::mock_response::MockResponseCommand,
-    ) -> Result<Value> {
+    ) -> Result<crate::provider::mock_response::MockReply> {
         self.controller
             .provider_handle()
             .mock_response_control()
@@ -989,10 +991,10 @@ impl DelegatingSession {
                 any_session: false,
             })
             .await?;
-        Ok(held["id"]
-            .as_str()
-            .context("missing provider hold")?
-            .to_owned())
+        let crate::provider::mock_response::MockReply::Held { id } = held else {
+            anyhow::bail!("missing provider hold")
+        };
+        Ok(id)
     }
 
     async fn wait(&self, id: &str) -> Result<()> {
@@ -1259,14 +1261,14 @@ async fn goal_budget_waits_for_its_exchange_to_close() -> Result<()> {
         Ok::<_, anyhow::Error>((goal.continuation.turn_count, task.turn.clone()))
     };
     let initial = fixture.hold().await?;
-    let request = forge_protocol::message::Request {
-        id: 2,
-        method: "session.active.goal.set".into(),
-        params: serde_json::to_value(GoalFixture {
+    let request = forge_protocol::message::Request::new(
+        2,
+        "session.active.goal.set",
+        GoalFixture {
             operation_id: "goal-budget",
             objective: "Review the check result",
-        })?,
-    };
+        },
+    )?;
     assert!(super::task_state::apply(controller, session, &request, 30, &fixture.sink).await?);
     fixture.wait(&initial).await?;
     let history = crate::storage::HistoryReader::current(&controller.data_root)?;
@@ -1443,11 +1445,7 @@ async fn check_follow_up_finishes_before_the_next_exchange_opens() -> Result<()>
     let steer = DelegatingSession::submission("steer", STEER, InputIntent::Auto);
     controller
         .input_request(
-            forge_protocol::message::Request {
-                id: 2,
-                method: "session.active.input.apply".into(),
-                params: serde_json::to_value(steer)?,
-            },
+            forge_protocol::message::Request::new(2, "session.active.input.apply", steer)?,
             crate::protocol::RuntimeMethod::SessionInputApply,
             &fixture.sink,
         )

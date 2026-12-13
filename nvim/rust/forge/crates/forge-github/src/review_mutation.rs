@@ -2,14 +2,13 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::queue::{RemoteCompletion, RemoteIntent, RemoteResource, RemoteScope};
 use crate::recovery::{
     RecoveryCapture, RecoveryOperation, RecoveryPhase, RecoveryRecord, RecoveryResource,
     RecoveryResourceKind,
 };
-use crate::remote::{GithubRemote, RemoteFailure};
+use crate::remote::{GithubRemote, RemoteFailure, ReviewReceipt};
 use crate::service::GithubService;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -229,7 +228,7 @@ pub struct ReviewMutationRequest {
 }
 
 pub enum ReviewMutationOutcome {
-    Confirmed(Value),
+    Confirmed(ReviewReceipt),
     Rejected(RemoteFailure),
     OutcomeUnknown(RemoteFailure),
 }
@@ -253,7 +252,7 @@ pub trait GithubReviewWriteRemote: GithubRemote {
         &self,
         request: ReviewMutationRequest,
         remote_id: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, RemoteFailure>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<ReviewReceipt, RemoteFailure>> + Send + '_>>;
     fn validate_review_write(
         &self,
         request: ReviewMutationRequest,
@@ -612,11 +611,6 @@ impl ReviewMutationRequest {
     }
 }
 
-#[derive(Deserialize)]
-struct MilestoneReceipt {
-    number: u64,
-}
-
 impl GithubService {
     pub async fn recovery_resolve(
         &self,
@@ -759,8 +753,10 @@ impl GithubService {
                             .record()
                             .confirmed_steps
                             .last()
-                            .and_then(|receipt| MilestoneReceipt::deserialize(receipt).ok())
-                            .map(|receipt| receipt.number)
+                            .and_then(|receipt| match receipt {
+                                ReviewReceipt::Issue(issue) => Some(issue.number),
+                                _ => None,
+                            })
                             .filter(|number| *number > 0)
                             .context("created milestone has no durable numeric identity")?;
                         mutation = ReviewMutation::MilestoneAssign {

@@ -232,7 +232,7 @@ impl HarnessBroker {
                 ForegroundJob::LivePlanSubmission(Box::new(
                     execution::plan_effect::PlanSubmissionJob {
                         log: crate::plan::submission_trace::SubmissionLog::new(
-                            crate::plan::diagnostics(self.trace.clone()),
+                            self.trace.clone(),
                             &self.session.id,
                             &plan.id,
                         ),

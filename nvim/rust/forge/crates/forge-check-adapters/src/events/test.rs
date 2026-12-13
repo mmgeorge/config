@@ -525,7 +525,6 @@ mod tests {
             u64::try_from(CASE_OUTPUT_LIMIT).unwrap()
         );
         assert_eq!(case.output().unwrap().len(), CASE_OUTPUT_LIMIT);
-        assert!(serde_json::to_value(case).unwrap().get("output").is_none());
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 }

@@ -2,7 +2,7 @@ use crate::protocol::history::{DetailRequest, TranscriptRequest, TranscriptRespo
 
 use super::{
     Arc, Instant, MessageSender, PathBuf, Request, Response, Result, RuntimeMethod,
-    RwLockReadGuard, SessionControllerRegistry, SessionRuntime, Value,
+    RwLockReadGuard, SessionControllerRegistry, SessionRuntime,
 };
 use crate::broker::SessionNotFound;
 use crate::session::SessionStore;
@@ -29,10 +29,13 @@ impl SessionRuntime {
 
 impl SessionHistory<'_> {
     /// Read and encode the preview on the bounded repository read queue.
-    pub async fn preview(&self, request_id: u64, params: Value) -> Result<Value> {
+    pub async fn preview(
+        &self,
+        request_id: u64,
+        preview: crate::broker::SessionPreviewRequest,
+    ) -> Result<Response> {
         let root = PathBuf::from(&self.registry.initialize.data_root);
-        let preview: crate::broker::SessionPreviewRequest = serde_json::from_value(params)?;
-        let request_id = Some(request_id);
+        let trace_id = Some(request_id);
         let submitted = Instant::now();
         self.runtime
             .repositories
@@ -41,11 +44,11 @@ impl SessionHistory<'_> {
                 root.as_os_str().len() + preview.session_id.len(),
                 move |cancellation| {
                     cancellation.check()?;
-                    preview.trace_phase(request_id, "read_queue", submitted);
-                    let snapshot = preview.read(&root, request_id)?;
+                    preview.trace_phase(trace_id, "read_queue", submitted);
+                    let snapshot = preview.read(&root, trace_id)?;
                     let started = Instant::now();
-                    let result = serde_json::to_value(snapshot)?;
-                    preview.trace_phase(request_id, "encode_result", started);
+                    let result = Response::success(request_id, snapshot)?;
+                    preview.trace_phase(trace_id, "encode_result", started);
                     Ok(result)
                 },
             )
@@ -83,7 +86,7 @@ impl SessionHistory<'_> {
                 let heading_display = settings.desired.heading_display();
                 match RuntimeMethod::decode(&request.method)? {
                     RuntimeMethod::SessionTranscriptGet => {
-                        let params: TranscriptRequest = serde_json::from_value(request.params)?;
+                        let params: TranscriptRequest = request.decode_params()?;
                         let focus = params
                             .focus
                             .as_ref()
@@ -109,7 +112,7 @@ impl SessionHistory<'_> {
                         )?)
                     }
                     RuntimeMethod::SessionTranscriptDetailGet => {
-                        let params: DetailRequest = serde_json::from_value(request.params)?;
+                        let params: DetailRequest = request.decode_params()?;
                         let detail = store.saved_transcript_detail(
                             &session_id,
                             &params.width,

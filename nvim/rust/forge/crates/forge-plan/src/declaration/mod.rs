@@ -499,8 +499,8 @@ impl DeclarationResolver {
     }
 
     /// Capture graph size and aggregate traversal work without recording source text.
-    pub fn statistics(&self) -> serde_json::Value {
-        serde_json::to_value(self.resolution_statistics()).unwrap_or_default()
+    pub fn statistics(&self) -> impl serde::Serialize + '_ {
+        self.resolution_statistics()
     }
 
     fn resolution_statistics(&self) -> ResolutionStatistics<'_> {
@@ -1800,11 +1800,11 @@ impl DeclarationResolver {
 /// Identify the submitted declarations and dependency locks a validation report describes.
 pub fn fingerprint(design: &DeclarationDesign) -> Result<String> {
     let parsed = design.parsed()?;
-    Ok(crate::digest(&serde_json::to_vec(&(
+    Ok(crate::digest_serialized(&(
         &parsed.proposed,
         &parsed.proposed_calls,
         &design.cargo_lock,
-    ))?))
+    ))?)
 }
 
 fn normalize(path: &Path) -> PathBuf {

@@ -1,8 +1,7 @@
 use crate::tools::error::ToolContext;
 pub(super) use forge_tools::questions::ASK as NAME;
 use forge_tools::questions::Ask;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Serialize;
 
 #[derive(Serialize)]
 pub(in crate::tools) struct Answers {
@@ -12,24 +11,6 @@ pub(in crate::tools) struct Answers {
 #[derive(Serialize)]
 struct Asked {
     question_ids: Vec<crate::question::QuestionId>,
-}
-
-#[derive(Deserialize)]
-struct WaitPolicy {
-    #[serde(default)]
-    wait: bool,
-}
-
-/// Decide whether a `question_ask` call with `arguments`, made in a turn of `mode`, keeps its
-/// tool pending until the user answers.
-///
-/// A planning turn always waits. An asynchronous question let the planner end its turn while
-/// the question was unanswered, and its answer arrives only as a read-only discussion message,
-/// so the planning loop ran continuation turns that had nothing to plan with until its
-/// no-progress limit stopped planning with the question still waiting.
-pub fn question_ask_waits(arguments: &Value, mode: crate::provider::PromptMode) -> bool {
-    mode == crate::provider::PromptMode::Plan
-        || WaitPolicy::deserialize(arguments).is_ok_and(|policy| policy.wait)
 }
 
 /// Ask persistent questions through their owner before returning a result.
@@ -115,10 +96,7 @@ pub(super) async fn execute(
             if let Some(authority) = &authority {
                 authority.validate_scope()?;
             }
-            return Ok(crate::tools::ControlToolResult {
-                invocation: None,
-                message: serde_json::to_string(&Answers { answers })?,
-            });
+            return crate::tools::ControlToolResult::structured(Answers { answers });
         }
         let ids = if let Some(events) = &runtime.context.question_events {
             let creation = crate::exchange::QuestionCreation::from_tool(
@@ -164,10 +142,7 @@ pub(super) async fn execute(
                 ));
             }
         };
-        return Ok(crate::tools::ControlToolResult {
-            invocation: None,
-            message: serde_json::to_string(&Asked { question_ids: ids })?,
-        });
+        return crate::tools::ControlToolResult::structured(Asked { question_ids: ids });
     }
 
     Err(crate::tools::ToolError::MissingState(

@@ -457,8 +457,8 @@ fn check_test_tree<R: CheckRows>(
                     label.push('/');
                     label.push_str(&item.label);
                 }
-                let identity = serde_json::to_vec(&(&first.check.id, &item.id))?;
-                let id = format!("{group}:item:{}", R::source_key(&identity));
+                let identity = R::item_key(&first.check.id, item.id.as_str())?;
+                let id = format!("{group}:item:{identity}");
                 rows.check_row(&id, &label, None)?;
                 let section = rows.begin_group(2);
                 visits.push(Visit::End(section, id));

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::mutation_error::{MutationError, Result};
-use forge_tools::lsp::rename::{Request, parse};
+use forge_tools::lsp::rename::Request;
 
 use super::service::LspScope;
 use crate::tools::{ControlToolInvocation, ControlToolResult};
@@ -55,8 +55,9 @@ pub(super) async fn execute(
     let call_id = invocation.call_id.clone().ok_or(MutationError::Access(
         "Rename requires its original authenticated host call.",
     ))?;
-    let name = invocation.name.clone();
-    let request = parse(&name, std::sync::Arc::unwrap_or_clone(invocation.arguments))
+    let request = invocation
+        .request
+        .decode_rename()
         .map_err(MutationError::from)?;
     let policy = scope
         .mutation_policy
@@ -105,12 +106,7 @@ pub(super) async fn execute(
         id: id.clone(),
         committed: false,
     };
-    let prepared = scope
-        .mutation_request(&id, serde_json::to_value(request)?)
-        .await
-        .map_err(MutationError::Service)?;
-    let prepared: super::transaction::Prepared =
-        serde_json::from_value(prepared).map_err(MutationError::Json)?;
+    let prepared = scope.mutation_request(&id, request).await?;
     let publication = runtime.context.provider_completion.clone();
     let live = runtime.context.live_host_effects.clone();
     let repository_scope = runtime.context.repository_access.clone();
@@ -155,7 +151,7 @@ pub(super) async fn execute(
             .map_err(MutationError::Publication)?;
     }
     Ok(ControlToolResult {
-        invocation: None,
+        effect: None,
         message: result,
     })
 }

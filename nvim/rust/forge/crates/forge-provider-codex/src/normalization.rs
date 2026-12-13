@@ -4,9 +4,9 @@ use anyhow::Result;
 use forge_provider_api::compaction::CompactionResult;
 use forge_provider_runtime::error::now_ms;
 
+use crate::protocol::NativeMessage;
 use forge_provider_api::*;
 use serde::Deserialize;
-use serde_json::Value;
 use std::collections::{HashMap, hash_map::Entry};
 
 /// Classify terminal status once for transcript and retained native execution.
@@ -78,20 +78,11 @@ impl<'a> MessagePart<'a> {
 }
 
 /// Keep the method on malformed parameters so required turn and item events still fail validation.
-fn addressed_notice(message: &Value) -> (&str, NativeAddress<'_>) {
-    #[derive(Deserialize)]
-    struct Method<'a> {
-        method: &'a str,
-    }
-    match Notification::<NativeAddress<'_>>::deserialize(message) {
-        Ok(notice) => (notice.method.text().unwrap_or_default(), notice.params),
-        Err(_) => (
-            Method::deserialize(message)
-                .map(|notice| notice.method)
-                .unwrap_or_default(),
-            NativeAddress::default(),
-        ),
-    }
+fn addressed_notice(message: &NativeMessage) -> (&str, NativeAddress<'_>) {
+    (
+        &message.method,
+        NativeAddress::deserialize(&message.params).unwrap_or_default(),
+    )
 }
 
 #[derive(Deserialize)]
@@ -100,9 +91,9 @@ struct MessageItem<'a> {
     item: MessageParts<'a>,
 }
 
-fn message_parts(message: &Value) -> MessageParts<'_> {
-    Notification::<MessageItem<'_>>::deserialize(message)
-        .map(|notice| notice.params.item)
+fn message_parts(message: &NativeMessage) -> MessageParts<'_> {
+    MessageItem::deserialize(&message.params)
+        .map(|notice| notice.item)
         .unwrap_or_default()
 }
 
@@ -120,6 +111,29 @@ enum ErrorDetails<'a> {
 #[serde(rename_all = "camelCase")]
 struct RetryNotice {
     will_retry: bool,
+}
+
+struct NativeFailure<'a> {
+    details: Option<Failure<'a>>,
+    will_retry: bool,
+}
+
+impl<'a> NativeFailure<'a> {
+    fn from_message(message: &'a NativeMessage) -> Self {
+        let details =
+            ErrorDetails::deserialize(&message.params)
+                .ok()
+                .and_then(|notice| match notice {
+                    ErrorDetails::Nested { error } => error.known(),
+                    ErrorDetails::Direct(error) => Some(error),
+                });
+        let will_retry =
+            RetryNotice::deserialize(&message.params).is_ok_and(|notice| notice.will_retry);
+        Self {
+            details,
+            will_retry,
+        }
+    }
 }
 
 fn protocol_error() -> ProviderError {
@@ -327,10 +341,9 @@ impl CodexNormalization {
     /// Require a live callback to name the exact admitted invocation.
     pub(super) fn validate_callback(
         &self,
-        params: &Value,
+        params: &NativeAddress<'_>,
         scope: &InvocationScope,
     ) -> std::result::Result<(), ProviderError> {
-        let params = NativeAddress::deserialize(params).map_err(|_| protocol_error())?;
         let thread = error_identity(params.thread_fields())?.ok_or_else(protocol_error)?;
         let turn = error_identity(params.turn_fields())?.ok_or_else(protocol_error)?;
         let address = self
@@ -447,11 +460,9 @@ impl CodexNormalization {
     /// activity: attributing it would leave a failure on a turn that went on to recover.
     fn native_error(
         &self,
-        message: &Value,
+        params: &NativeAddress<'_>,
+        failure: NativeFailure<'_>,
     ) -> std::result::Result<Vec<AdapterActivity>, ProviderError> {
-        let params = Notification::<NativeAddress<'_>>::deserialize(message)
-            .map_err(|_| protocol_error())?
-            .params;
         let thread = error_identity([
             params.thread,
             params.thread_id,
@@ -462,18 +473,11 @@ impl CodexNormalization {
                 .unwrap_or_default(),
         ])?
         .ok_or_else(protocol_error)?;
-        let native = Notification::<ErrorDetails<'_>>::deserialize(message)
-            .ok()
-            .and_then(|notice| match notice.params {
-                ErrorDetails::Nested { error } => error.known(),
-                ErrorDetails::Direct(error) => Some(error),
-            });
+        let native = failure.details;
         let kind = native
             .as_ref()
             .map_or(ProviderFailureKind::Unknown, Failure::kind);
-        if Notification::<RetryNotice>::deserialize(message)
-            .is_ok_and(|notice| notice.params.will_retry)
-        {
+        if failure.will_retry {
             tracing::info!(target: "forge::provider", event_name = "provider.native_retry",
                 provider = "codex", kind = ?kind, "Codex is retrying a failed model request");
             return Ok(Vec::new());
@@ -512,7 +516,7 @@ impl CodexNormalization {
     /// Normalize late observations only for exact retained native ownership.
     pub async fn normalize_retained(
         &mut self,
-        message: &Value,
+        message: &NativeMessage,
         workspace: &str,
     ) -> Result<Option<Vec<AdapterActivity>>> {
         let (method, params) = addressed_notice(message);
@@ -523,14 +527,20 @@ impl CodexNormalization {
             return Ok(None);
         }
         if method.eq_ignore_ascii_case("error") {
-            return Ok(Some(self.native_error(message)?));
+            return Ok(Some(
+                self.native_error(params, NativeFailure::from_message(message))?,
+            ));
         }
         if self.operation_turn(params) {
-            return self.activities(message, workspace).map(Some);
+            return self
+                .addressed_activities(message, params, workspace)
+                .map(Some);
         }
         if self.address(params).is_none() && method != "turn/started" {
             if method.to_ascii_lowercase().contains("tokenusage") {
-                return self.activities(message, workspace).map(Some);
+                return self
+                    .addressed_activities(message, params, workspace)
+                    .map(Some);
             }
             return Ok(None);
         }
@@ -540,13 +550,14 @@ impl CodexNormalization {
         {
             return Err(protocol_error().into());
         }
-        self.activities(message, workspace).map(Some)
+        self.addressed_activities(message, params, workspace)
+            .map(Some)
     }
 
     /// Observe output for positively established independent background work.
     pub async fn normalize_background(
         &mut self,
-        message: &Value,
+        message: &NativeMessage,
         workspace: &str,
     ) -> Result<Option<Vec<AdapterActivity>>> {
         let (_, params) = addressed_notice(message);
@@ -564,7 +575,8 @@ impl CodexNormalization {
         {
             return Ok(None);
         }
-        self.activities(message, workspace).map(Some)
+        self.addressed_activities(message, params, workspace)
+            .map(Some)
     }
 
     /// Identify retained background work without reopening completed foreground items.
@@ -665,7 +677,7 @@ impl CodexNormalization {
     /// Decode one native notification into restricted activity records.
     pub(super) async fn normalize(
         &mut self,
-        message: &Value,
+        message: &NativeMessage,
         output: &mut CodexOutput,
         sink: Option<&AdapterActivityWriter>,
         workspace: &str,
@@ -687,20 +699,31 @@ impl CodexNormalization {
     }
 
     /// Preserve typed item identity, content, outcome, and exact native error scope.
-    fn activities(&mut self, message: &Value, workspace: &str) -> Result<Vec<AdapterActivity>> {
-        let (method, params) = addressed_notice(message);
-        let params = &params;
+    fn activities(
+        &mut self,
+        message: &NativeMessage,
+        workspace: &str,
+    ) -> Result<Vec<AdapterActivity>> {
+        let (_, params) = addressed_notice(message);
+        self.addressed_activities(message, &params, workspace)
+    }
+
+    fn addressed_activities(
+        &mut self,
+        message: &NativeMessage,
+        params: &NativeAddress<'_>,
+        workspace: &str,
+    ) -> Result<Vec<AdapterActivity>> {
+        let method = message.method.as_str();
         let empty_item = NativeItemData::default();
         let item_data = params.item.as_ref().unwrap_or(&empty_item);
         let item_type = item_data.kind.text().unwrap_or_default();
         if method.eq_ignore_ascii_case("error") || item_type == "error" {
-            return Ok(self.native_error(message)?);
+            return Ok(self.native_error(params, NativeFailure::from_message(message))?);
         }
         let mut events = Vec::new();
         let native_thread = params.primary_thread();
-        let usage_report = Notification::<NativeUsageReport>::deserialize(message)
-            .map(|notice| notice.params)
-            .unwrap_or_default();
+        let usage_report = NativeUsageReport::deserialize(&message.params).unwrap_or_default();
         if let Some(usage) = context_usage(&usage_report) {
             let thread = native_thread
                 .as_ref()
@@ -1701,11 +1724,11 @@ mod tests {
         text: &'static str,
     }
 
-    fn event(method: &str, params: impl serde::Serialize) -> Value {
-        serde_json::to_value(Event { method, params }).unwrap()
+    fn event(method: &str, params: impl serde::Serialize) -> NativeMessage {
+        crate::protocol::fixture(Event { method, params })
     }
 
-    fn delta(method: &str, item_id: &str, delta: &str) -> Value {
+    fn delta(method: &str, item_id: &str, delta: &str) -> NativeMessage {
         event(
             method,
             Delta {
@@ -1717,7 +1740,7 @@ mod tests {
         )
     }
 
-    fn stream_error(will_retry: bool) -> Value {
+    fn stream_error(will_retry: bool) -> NativeMessage {
         event(
             "error",
             StreamError {
@@ -1734,7 +1757,7 @@ mod tests {
         )
     }
 
-    fn thread_error(message: Explanation) -> Value {
+    fn thread_error(message: Explanation) -> NativeMessage {
         event(
             "error",
             ThreadError {
@@ -1803,7 +1826,7 @@ mod tests {
         },
     }
 
-    fn item_event_frame(method: &str, item: Item<'_>) -> Value {
+    fn item_event_frame(method: &str, item: Item<'_>) -> NativeMessage {
         event(
             method,
             ItemEventParams {

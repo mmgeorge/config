@@ -11,9 +11,5 @@ pub(in crate::tools) async fn execute(
         .harness
         .as_ref()
         .context("Harness inspection requires an authenticated root interaction")?;
-    let message = scope.invoke(NAME, invocation.arguments).await?;
-    Ok(crate::tools::ControlToolResult {
-        invocation: None,
-        message,
-    })
+    Ok(scope.invoke(NAME, &invocation).await?)
 }

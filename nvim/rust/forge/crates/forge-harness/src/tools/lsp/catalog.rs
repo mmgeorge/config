@@ -4,10 +4,10 @@ pub(in crate::tools) async fn execute(
     invocation: crate::tools::ControlToolInvocation,
     output: crate::provider::ProviderCompletion,
 ) -> crate::tools::ToolResult<crate::tools::ControlToolResult> {
-    if super::rename::is_mutation(&invocation.name) {
+    if super::rename::is_mutation(invocation.request.name()) {
         return Box::pin(super::rename::execute(runtime, invocation)).await;
     }
-    match invocation.name.as_str() {
+    match invocation.request.name() {
         super::overview::NAME => super::overview::execute(runtime, invocation, output).await,
         super::source_symbols::NAME => {
             super::source_symbols::execute(runtime, invocation, output).await

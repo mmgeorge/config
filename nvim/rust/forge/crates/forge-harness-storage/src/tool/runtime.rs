@@ -204,11 +204,6 @@ impl SavedSnapshot {
     }
 }
 
-fn same_snapshot(old: &Snapshot, new: &Snapshot) -> Result<bool> {
-    Ok(forge_protocol::codec::to_vec(&(&old.tool, &old.execution))?
-        == forge_protocol::codec::to_vec(&(&new.tool, &new.execution))?)
-}
-
 pub fn save_snapshot(
     connection: &Connection,
     owner: ToolOwner<'_>,
@@ -220,7 +215,7 @@ pub fn save_snapshot(
         old.execution.outcome.is_none() || old.execution.outcome == new.execution.outcome,
         "tool update changes a committed outcome"
     );
-    if !same_snapshot(old, new)? {
+    if old.tool != new.tool || old.execution != new.execution {
         if old.execution.input != new.execution.input {
             retain_input(connection, owner, &new.execution.input)?;
         }

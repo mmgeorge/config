@@ -11,7 +11,7 @@ use crate::agent::AgentPromptSelection;
 use crate::agent::{AgentCoordinator, AgentOperation, AgentRequest, AgentSource, AgentTarget};
 
 /// Control one child without holding the parent slot for the child's answer.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "action", content = "request", rename_all = "snake_case")]
 pub(crate) enum AgentCommand {
     /// Admit and start an independent child.
@@ -54,19 +54,6 @@ impl AgentCommand {
         }
     }
 
-    /// Compare the child prompt choices that exist only inside this live owner.
-    pub(crate) fn matches_live_prompt(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Start(left), Self::Start(right)) => {
-                left.selection == right.selection && left.authored == right.authored
-            }
-            (Self::FollowUp(left), Self::FollowUp(right))
-            | (Self::SendMessage(left), Self::SendMessage(right)) => {
-                left.selection == right.selection && left.authored == right.authored
-            }
-            _ => true,
-        }
-    }
     /// Get whether public admission must reserve a pending child-task slot before FIFO entry.
     pub(crate) fn creates_task(&self) -> bool {
         match self {
@@ -175,7 +162,7 @@ impl AgentCommand {
 }
 
 /// Preserve explicit child startup input without inheriting the parent transcript.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(try_from = "crate::agent::SpawnAgentRequest")]
 pub(crate) struct AgentStartRequest {
     profile: Option<String>,
@@ -189,7 +176,7 @@ pub(crate) struct AgentStartRequest {
 }
 
 /// Retain informational or follow-up input with its captured child identity.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(try_from = "StoredAgentMessage")]
 pub(crate) struct AgentMessage {
     target: AgentTarget,
@@ -281,7 +268,7 @@ impl TryFrom<StoredAgentMessage> for AgentMessage {
 }
 
 /// Select child collection scope independently of mutable picker names.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(try_from = "StoredAgentTargets", into = "StoredAgentTargets")]
 pub(crate) enum AgentTargets {
     /// Collect only the child task captured before admission.
@@ -556,8 +543,9 @@ async fn run(
                 task_admission,
             )
             .await?;
-            let message =
-                serde_json::from_value(value).map_err(|_| AgentFailure::InvalidCompletion)?;
+            let crate::agent::AgentReply::Message(message) = value else {
+                return Err(AgentFailure::InvalidCompletion);
+            };
             Ok(AgentOutcome::Message { agent_id, message })
         }
     }
@@ -571,7 +559,7 @@ async fn request(
     target: Option<AgentTarget>,
     selection: Option<AgentPromptSelection>,
     task_admission: Option<tokio::sync::OwnedSemaphorePermit>,
-) -> Result<serde_json::Value, AgentFailure> {
+) -> Result<crate::agent::AgentReply, AgentFailure> {
     if let Some(target) = &target {
         children
             .validate_target(target)
@@ -594,13 +582,11 @@ async fn request(
 }
 
 /// Decode one finite child admission at the child-owner adapter boundary.
-fn decode_admission(value: serde_json::Value) -> Result<AgentOutcome, AgentFailure> {
-    let admission: crate::protocol::agent::Admission =
-        serde_json::from_value(value).map_err(|_| AgentFailure::InvalidCompletion)?;
-    Ok(AgentOutcome::Admitted {
-        agent: Box::new(admission.agent),
-        task: Box::new(admission.task),
-    })
+fn decode_admission(value: crate::agent::AgentReply) -> Result<AgentOutcome, AgentFailure> {
+    let crate::agent::AgentReply::Admitted { agent, task, .. } = value else {
+        return Err(AgentFailure::InvalidCompletion);
+    };
+    Ok(AgentOutcome::Admitted { agent, task })
 }
 
 /// Acknowledge once the owner commits the interrupt for this exact child.
@@ -620,5 +606,10 @@ async fn interrupt(
         None,
     )
     .await
-    .map(|_| ())
+    .and_then(|reply| match reply {
+        crate::agent::AgentReply::Interrupting { target: Some(id) } if id == target.agent_id() => {
+            Ok(())
+        }
+        _ => Err(AgentFailure::InvalidCompletion),
+    })
 }

@@ -2,13 +2,14 @@ local MiniTest = require("mini.test")
 local isolation = dofile("nvim/lua/forge/tests/support/isolation.lua")
 local wait_until = dofile("nvim/lua/forge/tests/support/wait.lua")
 local buffer = dofile("nvim/lua/forge/tests/support/buffer.lua")
+local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
+local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
+local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
+local eq = MiniTest.expect.equality
 
 local T = MiniTest.new_set({ hooks = isolation.hooks() })
 
 T["reopening a PR shows Overview and preserves the review summary"] = function()
-  local stub = dofile("nvim/lua/forge/tests/support/stub.lua")
-  local mock_client = dofile("nvim/lua/forge/tests/support/mock_client.lua")
-  local keymap = dofile("nvim/lua/forge/tests/support/keymap.lua")
   local repository_cache = require("github.repo_cache")
   stub(repository_cache, "enable_user_completion", function() end)
   stub(repository_cache, "ensure_metadata", function() end)
@@ -74,6 +75,153 @@ T["reopening a PR shows Overview and preserves the review summary"] = function()
   MiniTest.expect.equality(draft[1] and draft[1].text, "Unsaved finding\nFollow-up")
   MiniTest.expect.equality(state.viewed_file, { "file.lua" })
   MiniTest.expect.equality(state.draft.summary, summary)
+end
+
+--- Opens a PR from a fixture and leaves its normal buffer mappings active.
+local function open_review(presentation, routes)
+  stub(require("forge.text.service"), "initialize", function() end)
+  local markdown = require("forge.description_markdown")
+  stub(markdown, "attach", function(options) return { options = options, active = true } end)
+  stub(markdown, "refresh", function() end)
+  stub(markdown, "detach", function(handle) if handle then handle.active = false end end)
+  local state
+  MiniTest.finally(function()
+    if state and state.replica then pcall(vim.api.nvim_buf_delete, state.replica.buffer, { force = true }) end
+    pcall(isolation.drain_scheduled_work)
+  end)
+  local initial = presentation()
+  mock_client.respond(vim.tbl_extend("force", {
+    ["github.actor.get"] = { login = "viewer" },
+    ["github.review.document.open"] = {
+      document = initial.snapshot.document, diff_view = initial.diff_view, field = initial.field,
+    },
+    ["github.review.document.header.load"] = { ready = true },
+    ["github.review.document.load"] = { diagnostic = {} },
+    ["github.review.document.render"] = function(_, reply) reply(presentation()) end,
+    ["github.review.document.view.set"] = vim.NIL,
+    ["github.review.document.close"] = { closed = true },
+    ["thread.list"] = {},
+  }, routes))
+  local errors = {}
+  state = require("forge.review_document").open({
+    directory = vim.fn.getcwd(), target = { number = 7 },
+    on_error = function(message) errors[#errors + 1] = message end,
+  })
+  wait_until(function()
+    return state.view_ready and state.initial_sections_complete and not state.rendering
+  end, "review did not open", { errors = errors })
+  return state, errors
+end
+
+local function replay_diff_controls(recording, expanded_text, commit)
+  local path = "nvim/lua/forge/tests/fixtures/protocol/" .. recording .. ".json"
+  local fixture = vim.json.decode(table.concat(vim.fn.readfile(path), "\n"))
+  local stage, current = 0, fixture.initial
+  local state, errors = open_review(function() return current end, {
+    ["github.review.document.input.apply"] = function(spec, reply)
+      local transition = assert(fixture.transition[stage + 1], "unexpected review action")
+      eq(spec.params.input.action, transition.action)
+      stage, current = stage + 1, transition.expected
+      reply(transition.delivery)
+    end,
+  })
+  local replica = state.replica
+  local nodes = require("forge.nodes")
+  for identity, record in pairs(replica.fold.record) do
+    if record.owner:match("section:Files:.*:title$") or (commit and record.owner == "section:Commits:heading") then
+      nodes.set_open(replica, state.window, identity, true)
+    end
+  end
+  wait_until(function() return not replica.update_pending end, "file sections did not open", { errors = errors })
+  local function focus_source()
+    local fallback
+    for row, line in ipairs(buffer.lines(replica.buffer)) do
+      local location = require("forge.buffer").locate(replica, row - 1, 0)
+      if not commit or (location and location.block:find(commit, 1, true) == 1) then
+        if line:find("pub fn visible() {", 1, true) then
+          vim.api.nvim_win_set_cursor(state.window, { row, 0 })
+          return
+        end
+        if line:find(expanded_text, 1, true) then fallback = row end
+      end
+    end
+    vim.api.nvim_win_set_cursor(state.window, { assert(fallback, "missing review source row " .. expanded_text), 0 })
+  end
+  local function press(key, expected)
+    keymap.invoke(key, { buffer = replica.buffer })
+    wait_until(function()
+      return stage == expected and not state.action_running and not replica.update_pending
+    end, key .. " did not settle", { errors = errors })
+  end
+  focus_source()
+  press("ox", 1)
+  assert(buffer.find_row(replica.buffer, "{ … 1 change }"), "semantic summary is missing")
+  vim.cmd("vsplit")
+  wait_until(function()
+    return state.window == vim.api.nvim_get_current_win() and state.view_ready
+  end, "second window did not obtain its input view", { errors = errors })
+  focus_source()
+  press("<Tab>", 2)
+  assert(vim.api.nvim_get_current_line():find("pub fn visible() {", 1, true),
+    "expanding the declaration moved the cursor")
+  press("ov", 3)
+  eq(#vim.fn.win_findbuf(replica.buffer), 2)
+  eq(buffer.find_row(replica.buffer, "hidden"), nil)
+  press("ox", 4)
+  press("ov", 5)
+  return buffer.text(replica.buffer)
+end
+
+T["semantic review controls preserve split windows and the declaration cursor"] = function()
+  local rendered = replay_diff_controls("review-semantic", "updated()")
+  assert(rendered:find("new_private()", 1, true), "restoring full visibility did not show the private declaration")
+end
+
+T["semantic controls in a commit show both commit diffs and the PR comparison"] = function()
+  local rendered = replay_diff_controls("review-commit-semantic", "first_commit()", "commit:" .. string.rep("f", 40) .. ":")
+  for _, text in ipairs({ "first_commit()", "first_private()", "second_commit()", "pr_current()" }) do
+    assert(rendered:find(text, 1, true), "restoring full visibility lost " .. text)
+  end
+end
+
+T["a file expansion preserves text and cursor changes made while the diff loads"] = function()
+  local document = "draft-during-file-expansion"
+  local empty = { target = {}, decoration = {}, fold = {}, editable_region = {} }
+  local body = vim.tbl_extend("force", empty, { editable_region = { { id = "body", revision = 0, sequence = 0,
+    range = { start = { row = 0, column = 0 }, ["end"] = { row = 0, column = #"Description" } } } } })
+  local file = vim.tbl_extend("force", empty, { target = { { id = "file:first",
+    range = { start = { row = 0, column = 0 }, ["end"] = { row = 1, column = 0 } } } } })
+  local delivery = {
+    snapshot = { document = document, revision = 1, block = {
+      { id = "region:body", text = { "Description" }, metadata = body },
+      { id = "first", text = { "first.ts" }, metadata = file },
+    } },
+    field = { { region = "body", baseline = "Description", revision = 0 } },
+    comment = {}, inline_anchor = {},
+  }
+  local reply
+  local state, errors = open_review(function() return delivery end, {
+    ["github.review.document.input.apply"] = function(_, callback) reply = callback end,
+  })
+  local buf = state.replica.buffer
+  vim.api.nvim_win_set_cursor(state.window, { assert(buffer.find_row(buf, "first.ts")), 0 })
+  keymap.invoke("<Tab>", { buffer = buf })
+  wait_until(function() return reply ~= nil end, "file expansion did not request a diff", { errors = errors })
+  vim.api.nvim_win_set_cursor(state.window, { 1, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+  vim.api.nvim_buf_set_text(buf, 0, 0, 0, #"Description", { "Description", "Typed while loading" })
+  vim.api.nvim_win_set_cursor(state.window, { 2, 7 })
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = buf })
+  reply({ patch = { { document = document, base = 1, next = 2,
+    base_rows = 2, next_rows = 3, base_blocks = 2, next_blocks = 3,
+    text_edit = { { start_row = 2, removed_rows = 0, text = { "+ loaded" } } },
+    block_edit = { { start_block = 2, removed_blocks = 0, inserted = { "diff" } } },
+    metadata_edit = { { block = "diff", row_count = 1, metadata = empty } }, removed_block = {},
+  } }, inline_anchor = {} })
+  wait_until(function() return buffer.find_row(buf, "+ loaded") end, "diff did not arrive", { errors = errors })
+  eq(buffer.lines(buf), { "Description", "Typed while loading", "first.ts", "+ loaded" })
+  eq(vim.api.nvim_win_get_cursor(state.window), { 2, 7 })
+  eq(vim.bo[buf].modified, true)
 end
 
 --- Attaches a Review document with one published thread on the diff row, without a host.

@@ -155,11 +155,7 @@ async fn steering_interrupt_during_collection(replacement_start: ReplacementStar
             struct Notification {
                 event: Option<String>,
             }
-            if serde_json::from_slice::<Notification>(frame.bytes())?
-                .event
-                .as_deref()
-                == Some("input_received")
-            {
+            if frame.decode::<Notification>()?.event.as_deref() == Some("input_received") {
                 break;
             }
         }

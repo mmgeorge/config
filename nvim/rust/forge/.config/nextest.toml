@@ -111,3 +111,9 @@ slow-timeout = { period = "10s", terminate-after = 1 }
 [[profile.default.overrides]]
 filter = "package(forge-harness) & test(/^provider::session_execution::runtime::owner_conformance::/)"
 slow-timeout = { period = "10s", terminate-after = 1 }
+
+# Two real plan revisions share a file store. Only this workflow checks that refreshing
+# changed baselines preserves edits without restoring deleted proposals on resubmission.
+[[profile.default.overrides]]
+filter = "package(=forge-harness-service) & test(=workflows::planning::resubmission_refreshes_changed_sources_without_reviving_deleted_proposals)"
+slow-timeout = { period = "5s", terminate-after = 1 }

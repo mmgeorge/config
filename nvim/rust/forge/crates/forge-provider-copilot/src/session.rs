@@ -419,7 +419,6 @@ pub(super) async fn confirm_isolated_instructions(
 mod tests {
     use super::*;
     use crate::{handle::CopilotClient, test_peer};
-    use serde_json::Value;
 
     struct Host;
 
@@ -475,7 +474,7 @@ mod tests {
     /// Keep the SDK framing and the production session handshake in the same fixture.
     async fn start(
         options: SessionOptions,
-        handler: impl FnMut(&crate::test_peer::Request) -> Vec<Value> + Send + 'static,
+        handler: impl FnMut(&crate::test_peer::Request) -> Vec<test_peer::Outbound> + Send + 'static,
     ) -> (
         Result<crate::handle::CopilotSession, ProviderError>,
         CopilotClient,
@@ -563,22 +562,27 @@ include = ["../../shared/.github/instructions"]
                 let shared_source = shared.join("general.instructions.md");
                 let (session, client, peer) = start(options, move |request| {
                     let result = match request.method.as_str() {
-                        "mcp.discover" => test_peer::encode(Servers {
-                            servers: [
-                                ("github", "builtin"),
-                                ("selected", "user"),
-                                ("workspace-extra", "workspace"),
-                            ]
-                            .map(|(name, source)| Server {
-                                name,
-                                source,
-                                enabled: true,
-                            }),
-                        }),
+                        "mcp.discover" => test_peer::response(
+                            request,
+                            Servers {
+                                servers: [
+                                    ("github", "builtin"),
+                                    ("selected", "user"),
+                                    ("workspace-extra", "workspace"),
+                                ]
+                                .map(|(name, source)| Server {
+                                    name,
+                                    source,
+                                    enabled: true,
+                                }),
+                            },
+                        ),
                         "session.create" | "session.resume" => {
-                            crate::test_peer::opened(request, None)
+                            test_peer::response(request, crate::test_peer::opened(request, None))
                         }
-                        "session.skills.reload" => serde_json::Value::Object(Default::default()),
+                        "session.skills.reload" => {
+                            test_peer::response(request, test_peer::Empty {})
+                        }
                         "session.instructions.getSources" => {
                             let sources = [
                                 ("root", ".github/copilot-instructions.md".into(), None),
@@ -604,12 +608,14 @@ include = ["../../shared/.github/instructions"]
                                 content: "",
                                 apply_to,
                             });
-                            test_peer::encode(Sources { sources })
+                            test_peer::response(request, Sources { sources })
                         }
-                        "session.options.update" | "session.detach" => crate::test_peer::success(),
+                        "session.options.update" | "session.detach" => {
+                            test_peer::response(request, crate::test_peer::success())
+                        }
                         method => panic!("unexpected session setup request: {method}"),
                     };
-                    vec![test_peer::response(request, result)]
+                    vec![result]
                 })
                 .await;
                 let session = session.unwrap();

@@ -518,7 +518,7 @@ impl ConfigSnapshot {
             definitions,
         };
         let helper_digest = read_helpers()?;
-        let digest = digest(&serde_json::to_vec(&(&explicit, &helper_digest))?);
+        let digest = digest_serialized(&(&explicit, &helper_digest))?;
         Ok(Self {
             digest,
             config,
@@ -528,29 +528,123 @@ impl ConfigSnapshot {
     }
 }
 
+/// The editable document contains only supported definitions. Its revision covers the source
+/// before decoding drops obsolete fields, so a concurrent edit still invalidates an approval.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CheckDocument {
+    #[serde(skip)]
+    pub source_revision: String,
+    #[serde(skip_serializing_if = "SavedChecks::missing")]
+    pub checks: SavedChecks,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum SavedChecks {
+    List(Vec<super::explicit::Definition>),
+    Missing,
+    #[serde(skip)]
+    Obsolete,
+    #[serde(skip)]
+    Invalid(String),
+}
+
+impl SavedChecks {
+    pub fn missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+
+    pub fn entries(&self) -> Result<&[super::explicit::Definition]> {
+        match self {
+            Self::List(entries) => Ok(entries),
+            Self::Missing => Ok(&[]),
+            Self::Obsolete => Err(super::explicit::OutdatedChecksFormat.into()),
+            Self::Invalid(diagnostic) => anyhow::bail!("{diagnostic}"),
+        }
+    }
+
+    fn decode(checks: &serde_json::value::RawValue) -> Self {
+        #[derive(Deserialize)]
+        struct Label {
+            name: String,
+        }
+        let Ok(entries) = serde_json::from_str::<Vec<&serde_json::value::RawValue>>(checks.get())
+        else {
+            return if serde_json::from_str::<BTreeMap<String, serde::de::IgnoredAny>>(checks.get())
+                .is_ok()
+            {
+                Self::Obsolete
+            } else {
+                Self::Invalid("checks must be a list".into())
+            };
+        };
+        let mut definitions = Vec::with_capacity(entries.len());
+        for (index, entry) in entries.into_iter().enumerate() {
+            match serde_json::from_str(entry.get()) {
+                Ok(definition) => definitions.push(definition),
+                Err(error) => {
+                    let label = serde_json::from_str::<Label>(entry.get())
+                        .ok()
+                        .map(|label| label.name);
+                    return Self::Invalid(format!("checks[{index}] ({label:?}): {error}"));
+                }
+            }
+        }
+        Self::List(definitions)
+    }
+}
+
+/// Borrow only the legacy checks section. Explicit null must fail validation like other non-lists.
+#[derive(Default, Deserialize, Serialize)]
+struct CheckSource<'a> {
+    #[serde(
+        borrow,
+        default,
+        deserialize_with = "present_checks",
+        skip_serializing_if = "Option::is_none"
+    )]
+    checks: Option<&'a serde_json::value::RawValue>,
+}
+
+fn present_checks<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<&'de serde_json::value::RawValue>, D::Error> {
+    <&serde_json::value::RawValue>::deserialize(input).map(Some)
+}
+
 /// Load the dedicated checks document, or project just the legacy checks when it is absent.
 ///
 /// Invalid or unreadable files fail instead of enabling a fallback.
-pub fn read_document(workspace: &Path) -> Result<serde_json::Value> {
+pub fn read_document(workspace: &Path) -> Result<CheckDocument> {
     let directory = checks_directory(workspace)?;
     read_document_at(workspace, &directory)
 }
 
 /// Load checks from a selected configuration directory, falling back to workspace settings.
-pub fn read_document_at(workspace: &Path, directory: &Path) -> Result<serde_json::Value> {
-    if let Some(document) = read_json_document(directory, "checks.json")
-        .with_context(|| format!("load {CHECK_CONFIG_PATH}"))?
-    {
-        return Ok(document);
-    }
-    let checks = read_json_document(workspace, ".forge.json")?
-        .and_then(|mut document| document.as_object_mut()?.remove("checks"));
-    #[derive(Serialize)]
-    struct LegacyChecks {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        checks: Option<serde_json::Value>,
-    }
-    Ok(serde_json::to_value(LegacyChecks { checks })?)
+pub fn read_document_at(workspace: &Path, directory: &Path) -> Result<CheckDocument> {
+    let dedicated = read_json_document(directory, "checks.json")
+        .with_context(|| format!("load {CHECK_CONFIG_PATH}"))?;
+    let legacy = if dedicated.is_none() {
+        read_json_document(workspace, ".forge.json")?
+    } else {
+        None
+    };
+    let source = dedicated
+        .as_deref()
+        .or(legacy.as_deref())
+        .map(serde_json::from_slice::<CheckSource>)
+        .transpose()?
+        .unwrap_or_default();
+    let source_revision = match dedicated.as_ref() {
+        Some(bytes) => digest(bytes),
+        None => digest_serialized(&source)?,
+    };
+    Ok(CheckDocument {
+        source_revision,
+        checks: source
+            .checks
+            .map_or(SavedChecks::Missing, SavedChecks::decode),
+    })
 }
 
 /// Resolve the top-level `.forge` directory for reads without accepting links below it.
@@ -592,7 +686,7 @@ pub fn helper_destination(directory: &Path, name: &str) -> Result<PathBuf> {
 }
 
 /// Read a JSON object from a regular file, treating only a missing file as absent.
-fn read_json_document(workspace: &Path, relative: &str) -> Result<Option<serde_json::Value>> {
+fn read_json_document(workspace: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
     let path = workspace.join(relative);
     reject_links(workspace, &path)?;
     let metadata = match std::fs::symlink_metadata(&path) {
@@ -602,10 +696,9 @@ fn read_json_document(workspace: &Path, relative: &str) -> Result<Option<serde_j
     };
     ensure!(metadata.is_file(), "{relative} must be a regular file");
     let source = std::fs::read(&path).with_context(|| format!("read {relative}"))?;
-    let document: serde_json::Value =
-        serde_json::from_slice(&source).with_context(|| format!("invalid {relative}"))?;
-    ensure!(document.is_object(), "{relative} must contain an object");
-    Ok(Some(document))
+    serde_json::from_slice::<BTreeMap<String, serde::de::IgnoredAny>>(&source)
+        .with_context(|| format!("invalid {relative}: must contain an object"))?;
+    Ok(Some(source))
 }
 
 /// Rejects absolute and parent-relative paths before joining a project directory.
@@ -682,6 +775,14 @@ pub fn reject_links(workspace: &Path, destination: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Hash the compact JSON representation directly to preserve existing identities.
+fn digest_serialized(value: &impl serde::Serialize) -> serde_json::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, value)?;
+    Ok(hex::encode(digest.finalize()))
 }
 
 fn digest(content: &[u8]) -> String {

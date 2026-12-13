@@ -2,9 +2,31 @@
 
 use anyhow::{Context, Result, ensure};
 use forge_harness_storage::terminal as receipt_store;
-pub(crate) use receipt_store::{TerminalCommit, TerminalDisposition};
+pub(crate) type TerminalCommit = receipt_store::TerminalCommit<TerminalResult>;
+pub(crate) type TerminalDisposition = receipt_store::TerminalDisposition<TerminalResult>;
+
+/// Preserve the original result shape on exact retries of each terminal command.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, Eq, PartialEq)]
+#[serde(untagged)]
+pub(crate) enum TerminalResult {
+    ApprovedExecution {
+        approved: bool,
+        execution_task_id: crate::task::TaskId,
+        execution_started: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        revision: Option<u32>,
+    },
+    PlanAcceptance(super::PlanAcceptance),
+    Execution(forge_plan::verification::ExecutionStatus),
+    Goal(
+        Box<(
+            crate::task::GoalSnapshot,
+            crate::goal::ContinuationDecision,
+            crate::goal::GoalRecord,
+        )>,
+    ),
+}
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use super::SqliteStore;
 
@@ -166,11 +188,10 @@ pub(super) fn commit_indexed(
 }
 fn acceptance_key(selection: &crate::exchange::command::PlanExecutionSelection) -> Result<String> {
     let source = selection.source();
-    let encoded = serde_json::to_vec(&(
+    Ok(forge_plan::digest_serialized(&(
         source.id().as_str(),
         source.model_revision(),
         source.review_digest(),
         selection.normalized_request(),
-    ))?;
-    Ok(format!("{:x}", Sha256::digest(encoded)))
+    ))?)
 }

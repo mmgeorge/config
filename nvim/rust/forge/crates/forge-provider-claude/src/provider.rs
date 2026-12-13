@@ -1891,7 +1891,7 @@ impl ClaudeProvider {
             .conversation
             .request(ProviderOperation::McpList, OutboundControl::McpStatus {})
             .await?;
-        let reply: McpStatusResponse = serde_json::from_value(reply)
+        let reply: McpStatusResponse = reply
             .map_err(|_| failure(ProviderOperation::McpList, ProviderFailureKind::Protocol))?;
         let mut observed: HashMap<_, _> = reply
             .mcp_servers
@@ -2014,8 +2014,7 @@ async fn reconcile_stopped_input(
             },
         )
         .await?;
-    let response: RewindResponse =
-        serde_json::from_value(result).map_err(|error| report(error.into()))?;
+    let response: RewindResponse = result.map_err(|error| report(error.into()))?;
     if !response.rewound
         || response.target_message_uuid.as_deref() != Some(target.to_string().as_str())
     {
@@ -2055,7 +2054,7 @@ async fn rewind_live(
     const OPERATION: ProviderOperation = ProviderOperation::ThreadRewind;
     let confirmed = session
         .conversation
-        .request(
+        .request::<RewindResponse>(
             OPERATION,
             OutboundControl::RewindConversation {
                 target_message_uuid: first_discarded.to_owned(),
@@ -2064,7 +2063,7 @@ async fn rewind_live(
         )
         .await;
     let response = confirmed.and_then(|response| {
-        serde_json::from_value::<RewindResponse>(response).map_err(|_| {
+        response.map_err(|_| {
             ProviderFailure::new(OPERATION, ProviderFailureKind::Protocol)
                 .at_phase(ProviderPhase::Observation, FailureDisposition::Uncertain)
                 .into()
@@ -2394,7 +2393,7 @@ impl forge_provider_api::provider::Provider for ClaudeProvider {
                 };
                 let _ = session
                     .conversation
-                    .request(ProviderOperation::ThreadConfigure, request)
+                    .acknowledge(ProviderOperation::ThreadConfigure, request)
                     .await;
             }
         });

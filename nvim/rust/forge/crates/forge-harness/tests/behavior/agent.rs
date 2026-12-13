@@ -3,7 +3,23 @@ use forge_harness::agent::{
     SpawnAgentRequest, ToolOutputRequest,
 };
 use forge_harness::provider::ThreadOwner;
-use serde_json::to_value;
+use forge_provider_api::control::{ToolCall, ToolCallId};
+
+fn call(name: &str, arguments: impl serde::Serialize) -> ToolCall {
+    ToolCall::new(ToolCallId::new(name).unwrap(), name, arguments).unwrap()
+}
+
+async fn assert_rejected(scope: &AgentToolScope, call: ToolCall) {
+    assert!(
+        scope
+            .invoke(&call.name, call.arguments.as_ref())
+            .await
+            .is_err(),
+        "{} accepted {:?}",
+        call.name,
+        call.arguments
+    );
+}
 
 fn activity(limit: Option<usize>) -> ActivityRequest {
     ActivityRequest {
@@ -63,17 +79,14 @@ async fn agent_tools_reject_invalid_limits_and_forged_owners_before_dispatch() {
         request: spawn(),
         execution_owner: ThreadOwner::root("foreign"),
     };
-    for (tool, arguments) in [
-        ("agent_activity", to_value(activity(Some(0))).unwrap()),
-        ("agent_activity", to_value(activity(Some(21))).unwrap()),
-        ("agent_tool_output", to_value(output(0)).unwrap()),
-        ("agent_tool_output", to_value(output(32001)).unwrap()),
-        ("agent_spawn", to_value(forged).unwrap()),
+    for request in [
+        call("agent_activity", activity(Some(0))),
+        call("agent_activity", activity(Some(21))),
+        call("agent_tool_output", output(0)),
+        call("agent_tool_output", output(32001)),
+        call("agent_spawn", forged),
     ] {
-        assert!(
-            scope.invoke(tool, &arguments).await.is_err(),
-            "{tool} accepted {arguments}"
-        );
+        assert_rejected(&scope, request).await;
     }
     assert!(coordinator.try_receive().is_none());
 }
@@ -87,47 +100,35 @@ async fn reenabling_tools_restores_only_a_live_turn() {
         coordinator.clone(),
     )
     .unwrap();
-    for (tool, arguments) in [
-        ("agent_list", to_value(ListAgents::default()).unwrap()),
-        ("agent_activity", to_value(activity(None)).unwrap()),
-        ("agent_tool_output", to_value(output(8000)).unwrap()),
+    for request in [
+        call("agent_list", ListAgents::default()),
+        call("agent_activity", activity(None)),
+        call("agent_tool_output", output(8000)),
     ] {
-        assert!(scope.invoke(tool, arguments).await.is_err(), "{tool}");
+        assert_rejected(&scope, request).await;
     }
     assert!(coordinator.try_receive().is_none());
     coordinator.set_enabled(true);
     assert!(scope.available());
     coordinator.set_enabled(false);
     assert!(!scope.available());
-    assert!(
-        scope
-            .invoke("agent_spawn", to_value(spawn()).unwrap())
-            .await
-            .is_err()
-    );
-    assert!(
-        scope
-            .invoke(
-                "agent_followup",
-                to_value(AgentInstruction {
-                    target: "worker-1".into(),
-                    message: "task".into()
-                })
-                .unwrap()
-            )
-            .await
-            .is_err()
-    );
+    assert_rejected(&scope, call("agent_spawn", spawn())).await;
+    assert_rejected(
+        &scope,
+        call(
+            "agent_followup",
+            AgentInstruction {
+                target: "worker-1".into(),
+                message: "task".into(),
+            },
+        ),
+    )
+    .await;
     assert!(coordinator.try_receive().is_none());
     coordinator.set_enabled(true);
     assert!(scope.available());
     drop(lease);
     assert!(!scope.available());
-    assert!(
-        scope
-            .invoke("agent_list", to_value(ListAgents::default()).unwrap())
-            .await
-            .is_err()
-    );
+    assert_rejected(&scope, call("agent_list", ListAgents::default())).await;
     assert!(coordinator.try_receive().is_none());
 }

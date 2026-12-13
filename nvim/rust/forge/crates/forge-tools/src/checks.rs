@@ -48,7 +48,8 @@ fn cancel() -> ControlToolDefinition {
                 completed process cleanup. Preserves recorded output and does not disable the check definition. \
                 Use check_status to wait for the terminal state and check_detail afterward for logs. Unknown or \
                 inactive run IDs report errors.",
-        input_schema: strict_object_input_schema(vec![("run_id", string_schema())], &["run_id"]),
+        input_schema: strict_object_input_schema(vec![("run_id", string_schema())], &["run_id"])
+            .into_schema(),
     }
 }
 
@@ -58,7 +59,8 @@ fn definition_details() -> ControlToolDefinition {
         name: DEFINITION_DETAILS,
         description: "Inspect one named check's argv templates or builtin identity, working directory, \
                 supported operations, selector fields, and what its filter string matches without launching it.",
-        input_schema: strict_object_input_schema(vec![("check", string_schema())], &["check"]),
+        input_schema: strict_object_input_schema(vec![("check", string_schema())], &["check"])
+            .into_schema(),
     }
 }
 
@@ -72,10 +74,7 @@ fn definition_edit() -> ControlToolDefinition {
                 declares exactly one command or builtin. Get the new revision, changed check/helper names, and \
                 checks_executed:false. Every submission requires review outside YOLO. Does not run commands or \
                 validate helper syntax. Use check_run separately for execution.",
-        input_schema: serde_json::to_value(schemars::schema_for!(
-            forge_checks::request::ConfigureChecks
-        ))
-        .expect("check configuration schema is serializable"),
+        input_schema: schemars::schema_for!(forge_checks::request::ConfigureChecks),
     }
 }
 
@@ -86,7 +85,7 @@ fn definition_list() -> ControlToolDefinition {
         description: "List saved checks, their categories, and the operations and selectors each supports. \
                 Does not run commands or list test cases. Use check_definition_details with a listed check name \
                 for argv templates and directory, or check_run to execute an invocation.",
-        input_schema: strict_object_input_schema(vec![], &[]),
+        input_schema: strict_object_input_schema(vec![], &[]).into_schema(),
     }
 }
 
@@ -104,10 +103,7 @@ fn detail() -> ControlToolDefinition {
                 until null. Result cursors are bound to their run and command. Structured results become available after the check finishes. Reopened runs retain structured \
                 results. Unknown IDs and invalid cursors report errors. Use check_definition_details with check_id instead for saved \
                 configuration.",
-        input_schema: serde_json::to_value(schemars::schema_for!(
-            forge_checks::request::DetailRequest
-        ))
-        .expect("check detail schema is serializable"),
+        input_schema: schemars::schema_for!(forge_checks::request::DetailRequest),
     }
 }
 
@@ -121,7 +117,7 @@ fn list() -> ControlToolDefinition {
                 history and saved definitions, and never starts or waits for work. Use check_status with a \
                 returned run_id to wait, check_cancel to stop it, or check_definition_list to discover saved \
                 checks.",
-        input_schema: strict_object_input_schema(vec![], &[]),
+        input_schema: strict_object_input_schema(vec![], &[]).into_schema(),
     }
 }
 
@@ -138,10 +134,7 @@ fn run() -> ControlToolDefinition {
                 {check:\"rust-format\",operation:\"check\",select:{type:\"file\",path:\"src/lib.rs\"}}. \
                 Paths are repository-relative. Forge rejects unsupported scopes without widening. \
                 Returns run_id after queue acceptance. Harness delivers check_result after collection.",
-        input_schema: serde_json::to_value(schemars::schema_for!(
-            forge_checks::explicit::Invocation
-        ))
-        .expect("check run schema is serializable"),
+        input_schema: schemars::schema_for!(forge_checks::explicit::Invocation),
     }
 }
 
@@ -163,6 +156,7 @@ fn status() -> ControlToolDefinition {
                 ("wait_ms", integer(Some(0), Some(60000), None)),
             ],
             &["run_id"],
-        ),
+        )
+        .into_schema(),
     }
 }

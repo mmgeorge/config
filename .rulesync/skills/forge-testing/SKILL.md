@@ -1,9 +1,38 @@
 ---
 name: forge-testing
-description: Use when writing, migrating, reviewing or diagnosing Forge Rust tests, selecting fixtures, mocking providers or checks, reproducing races or deciding whether to retain a private test.
+description: Guides Forge Lua and Rust test selection, fixture design and regression coverage. Use when writing, migrating, reviewing or diagnosing Forge tests, deciding which language owns a behavior, mocking providers or checks, or reproducing races.
 ---
 
-# Forge Rust tests
+# Forge tests
+
+## Choose Lua or Rust
+
+Name the failure a user would notice. Find existing coverage and ask which component could still break if the other side returned exactly the expected result.
+
+| Scenario | Rust owns | Lua owns |
+| --- | --- | --- |
+| Stop and resubmit | The host acknowledges Stop and isolates late provider events from the next turn. | Composer mappings preserve keypress order and the status split updates without taking focus. |
+| Refresh a review | The host builds the correct diff and persists comments. | Applying a delayed refresh preserves newer edits, folds and cursor position. |
+| Jump to a definition | The host authorizes access and resolves the proposal target. | Neovim opens the file at the correct byte column and jump back restores the review. |
+| Deliver a response | The host emits the expected payload. | The Lua client routes interleaved replies to the right callbacks and releases pending requests on disconnect. |
+
+Choose one side unless each has a distinct failure to catch. If the assertion only needs the host result, cover it in Rust. When both sides depend on a payload, have Rust verify the committed recording and Lua replay it through the real consumer. See `nvim/contributing/forge/editor-tests.md`.
+
+## Forge Lua tests are integration only
+
+Do not add Lua unit tests or move a single-function check into an integration file. Keep a regression only if it exercises how real components work together. Skip isolated formatting, state tables, helper permutations, forwarding and assertions that repeat a mock reply.
+
+Use `mini-test` and `neovim-lua-dev`. Add a case to the owning area under `nvim/lua/forge/tests/integration/`. Start at the relevant state with `tests/support/mock_client.lua` or a recording. Drive a real mapping, buffer, view or client boundary. Assert the observable outcome. For example, deliver two preview replies out of order and verify the highlighted session's transcript stays visible. Mock the process when testing the client itself.
+
+Run editor regressions with `lua-test`. Mock the host, even when the feature crosses the process boundary. Use real Git only to verify Git behavior.
+
+### Reserve the live host for provider smoke tests
+
+Keep exactly one `smoke_<provider>` case per selectable provider in `nvim/lua/forge/tests/integration/views/harness/provider_smoke.test.lua`. Run a single composer submission through the real Forge executable and native adapter to an offline scripted peer. Check that its reply appears in the transcript. Keep feature assertions, recovery scenarios and provider permutations out of this smoke.
+
+Only add a live-host case when adding a selectable provider. Update the expected smoke list in `.forge/checks/lua-adapter.test.nu` with the registry change. Never tag an ordinary regression with `-- requires-forge-host`. Run `lua-host-test` after `rust-build`.
+
+## Rust tests
 
 **Write an integration test by default.** Put it in the owning crate’s `tests/` directory, even when exercising a single public function. First decide whether the test is worth keeping. Delete low-value tests outright. Moving a getter, a forwarding call or a predictable field mapping into `tests/` does not add value. Start with a plausible regression. Drive the smallest real public boundary, mock the external collaborator, wait for a specific milestone and assert the effect visible to the caller. If no meaningful regression comes to mind, skip the test.
 
@@ -17,7 +46,7 @@ Each call to `test.provider().turn([...]).await?` queues one sequence of `TestPr
 
 Use the `testing` skill for fixture design and `protocols` for transport boundaries. Prefer a high-level operation such as `test.fork_to("claude").await?`. For a specific editor command, use `test.client.rpc(Some(&test.session), SessionCommand::pause("pause")).await?` with `forge_harness::protocol::SessionCommand`. Read session state through `client.state(session).await?` and its `ActiveState` fields. Use `send_rpc` for interleaving and `rpc_response` when the response envelope matters. Inspect `Response::error()` for a rejected operation. Add missing typed operations to the owning protocol module. Keep method strings, JSON construction, and frame decoding out of scenarios. Do not move synthetic replies into JSON files or test Serde round trips.
 
-## Choose the owner
+## Choose the Rust suite
 
 Extend an existing integration suite when possible. Group related cases under `<crate>/tests/<suite>/main.rs`.
 
@@ -27,7 +56,6 @@ Extend an existing integration suite when possible. Group related cases under `<
 | Provider wire classification or ordering | Adapter's own `tests/` and native peer. Use `forge-providers` for provider semantics. |
 | Saved protocol payload, logs or Git template only | Owning crate's `tests/` with `forge-test-support` |
 | Private implementation invariant | Apply every exception criterion below before keeping a test under `src/`. |
-| Editor interaction | Use `mini-test` and `neovim-lua-dev` for Lua placement and isolation. |
 
 ## Decide what deserves coverage
 
@@ -39,7 +67,7 @@ Use the behavior under test to choose among three outcomes.
 | Write an integration test | A late provider event affects a successor, an interrupted check loses its result, or reopening a session replays input twice. Exercise the real components together with a controlled external peer. |
 | Delete or skip | A constructor copies fields, a getter returns a value, a wrapper forwards arguments, a literal maps to an obvious enum, or an assertion restates setup. Even unique coverage of this kind needs no replacement. |
 
-## Require a specific reason for each unit test
+## Require a specific reason for each Rust unit test
 
 Treat any Rust case under `src/` as a unit test, including a separate test-only file or directory. Keep or add one only when **all** of the following hold.
 

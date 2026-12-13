@@ -3,7 +3,6 @@
 use anyhow::{Context, Result, ensure};
 use forge_provider_api::{CheckpointId, CompletedTurn, TurnId, turn::TurnOutcome};
 use rusqlite::{Connection, OptionalExtension, params};
-use sha2::{Digest, Sha256};
 
 use super::{
     super::{
@@ -127,7 +126,9 @@ pub fn settle(
             StateCode(Lifecycle::Requested),
             StateCode(Lifecycle::Running),
             native_completion.map(|completion| completion.result().completed_at_ms()),
-            native_completion.map(completion_digest).transpose()?,
+            native_completion
+                .map(forge_plan::digest_serialized_bytes)
+                .transpose()?,
         ],
     )?;
     Ok(changed == 1)
@@ -169,14 +170,10 @@ pub fn completion_matches(
         return Ok(false);
     };
     ensure!(
-        digest == completion_digest(received)?,
+        digest == forge_plan::digest_serialized_bytes(received)?,
         "collected turn result cannot change"
     );
     Ok(true)
-}
-
-fn completion_digest(completed: &CompletedTurn) -> Result<Vec<u8>> {
-    Ok(Sha256::digest(serde_json::to_vec(completed)?).to_vec())
 }
 
 /// Merge the first late native completion into an already settled turn.
@@ -219,7 +216,7 @@ pub fn retain_late_completion(
                 .previous_settled_reported_duration_ms
                 .map(i64::try_from)
                 .transpose()?,
-            completion_digest(&completion.completed)?,
+            forge_plan::digest_serialized_bytes(&completion.completed)?,
         ],
     )?;
     Ok(changed == 1)

@@ -60,7 +60,7 @@ pub(crate) use task::{
     ForegroundCloseCheckpoint, ImplementationReportHistory, PlanAcceptance, PlanAmendmentHistory,
     PlanArtifactGuard, PlanSubmissionHistory, TaskEffects,
 };
-pub(crate) use terminal::{TerminalCommit, TerminalDisposition};
+pub(crate) use terminal::{TerminalCommit, TerminalDisposition, TerminalResult};
 mod tool_output;
 pub(crate) use tool_output::SettledToolUpdate;
 pub(crate) mod writer;

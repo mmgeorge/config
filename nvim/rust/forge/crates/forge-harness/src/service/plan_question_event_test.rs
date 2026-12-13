@@ -82,18 +82,16 @@ async fn question_output(
     Ok((sink, output))
 }
 
+use crate::broker::ActiveElicitation;
+
 async fn published_answers(
     controller: &SessionController,
     sink: &MessageSender,
     mut output: MessageReceiver,
-) -> Result<Vec<Value>> {
+) -> Result<Vec<ActiveElicitation>> {
     let boundary = "plan-answer publication boundary";
     controller.publications.publish(
-        forge_protocol::message::SessionEvent {
-            session_id: controller.observer.session_id().into(),
-            event: "provider_event".into(),
-            payload: ProviderNotice::error(boundary.into(), None),
-        },
+        ProviderNotice::error(boundary.into(), None).event(controller.observer.session_id().into()),
         Some(sink),
     )?;
     let mut updates = Vec::new();
@@ -102,18 +100,12 @@ async fn published_answers(
             .await
             .context("the plan answer publication boundary did not reach the wire")??
             .context("the owner closed its plan answer output")?;
-        let event: forge_protocol::message::SessionEvent = serde_json::from_slice(frame.bytes())?;
-        if event.event == "provider_event" && event.payload["text"] == boundary {
+        let event: forge_protocol::message::SessionEvent = frame.decode()?;
+        if super::tests::output::diagnostic(&event).is_some_and(|error| error.text == boundary) {
             return Ok(updates);
         }
         if event.event == "question_updated" {
-            let mut payload = event.payload;
-            let fields = payload
-                .as_object_mut()
-                .context("the plan answer notification has no fields")?;
-            fields.remove("_publication");
-            fields.remove("_live_publication");
-            updates.push(payload);
+            updates.push(event.decode_payload::<ActiveElicitation>()?);
         }
     }
 }
@@ -138,8 +130,8 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     let events = controller.exchange_owner.question_events();
     let error = tokio::time::timeout(
         OWNER_TEST_BOUND,
-        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
-            serde_json::to_value(&request)?,
+        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::try_from(
+            request.clone(),
         )?),
     )
     .await
@@ -173,14 +165,13 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     assert_eq!(receipt_count, 0);
     let first = tokio::time::timeout(
         OWNER_TEST_BOUND,
-        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
-            serde_json::to_value(&request)?,
+        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::try_from(
+            request.clone(),
         )?),
     )
     .await
     .context("the owner did not commit the first plan answer")??;
-    let first_update = first.notification_payload()?;
-    let first = serde_json::to_value(first)?;
+    let first_update = first.active_elicitation().clone();
     let mut newer = request.clone();
     newer.operation_id = "newer-plan-answer".into();
     newer.answer_order = Some(("view".into(), 2));
@@ -189,22 +180,23 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     };
     let second_update = tokio::time::timeout(
         OWNER_TEST_BOUND,
-        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
-            serde_json::to_value(&newer)?,
+        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::try_from(
+            newer.clone(),
         )?),
     )
     .await
     .context("the owner did not commit the newer plan answer")??
-    .notification_payload()?;
+    .active_elicitation()
+    .clone();
     let replay = tokio::time::timeout(
         OWNER_TEST_BOUND,
-        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
-            serde_json::to_value(&request)?,
+        events.answer_plan(crate::plan::PlanQuestionAnswerRequest::try_from(
+            request.clone(),
         )?),
     )
     .await
     .context("the owner did not replay the original plan answer")??;
-    assert_eq!(serde_json::to_value(replay)?, first);
+    assert_eq!(replay.active_elicitation(), &first_update);
     let plan = SqliteStore::read_only(&controller.data_root)?
         .load_plan("owner-plan")?
         .unwrap();
@@ -217,9 +209,7 @@ async fn plan_answer_publication_failure_rolls_back_decision_and_receipt() -> Re
     };
     assert!(matches!(
         events
-            .answer_plan(crate::plan::PlanQuestionAnswerRequest::parse(
-                serde_json::to_value(conflict)?
-            )?)
+            .answer_plan(crate::plan::PlanQuestionAnswerRequest::try_from(conflict)?)
             .await,
         Err(crate::exchange::QuestionEventError::PlanAnswer(
             crate::plan::PlanQuestionAnswerError::IdentityConflict

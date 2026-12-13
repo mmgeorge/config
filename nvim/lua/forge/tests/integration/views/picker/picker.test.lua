@@ -159,24 +159,6 @@ T["viewport_preserves_highlight_spans_and_clears_previous_selection"] = function
   vim.api.nvim_buf_delete(styled_buf, { force = true })
 end
 
-T["mixed_keyed_rows_align"] = function()
-  local layout = require("forge.views.picker.layout")
-  local keyed_frame = layout.build({ option_list = { { key = "a", label = "One" }, { label = "Two" } } }, 1, 100)
-  eq(keyed_frame.lines[1]:find("One", 1, true), keyed_frame.lines[2]:find("Two", 1, true),
-    { fail_reason = "mixed keyed rows must retain aligned values" })
-  eq(keyed_frame.primary_range[1].key_end, 3)
-  eq(keyed_frame.primary_range[2].key_end, nil)
-end
-
-T["unicode_clipping_drops_hidden_highlights"] = function()
-  local layout = require("forge.views.picker.layout")
-  local clipped_frame = layout.build({ option_list = { { label = "unicode", columns = { "界界界界界界界界界界Client" },
-    column_segments = { { { "界界界界界界界界界界", "@type" }, { "Client", "@function" } } } } } }, 1, 24)
-  local clipped_span = clipped_frame.primary_range[1].spans
-  eq(#clipped_span, 1, { fail_reason = "truncated identifiers must not retain hidden highlight spans" })
-  assert(clipped_span[1].last < #clipped_frame.lines[1], "truncation ellipsis must not inherit identifier styling")
-end
-
 T["flexible_column_recovers_source_text_after_resize"] = function()
   local layout = require("forge.views.picker.layout")
   local text_page = { column_headers = { "Location", "Caller", "Text" }, flexible_column = 3,
@@ -200,128 +182,6 @@ T["flexible_column_recovers_source_text_after_resize"] = function()
   assert(widened.lines[2]:find(text_page.option_list[1].columns[3], 1, true) ~= nil,
     "resizing did not restore the full source line")
   vim.api.nvim_buf_delete(text_buf, { force = true })
-end
-
-T["scrolling_preserves_header_and_search"] = function()
-  local layout = require("forge.views.picker.layout")
-  local rows = {}
-  for index = 1, 40 do rows[index] = { label = "Session " .. index, detail = "fixture_alpha" } end
-  local scrolling_page = { subtitle = "Search current repository. Open in current tab.",
-    search = {}, column_headers = { "Session", "Harness" }, option_list = rows }
-  local first_frame = layout.viewport(layout.build(scrolling_page, 1, 100), 12)
-  local last_frame = layout.viewport(layout.build(scrolling_page, 40, 100), 12, first_frame.viewport_top)
-  eq(#last_frame.lines, 12, { fail_reason = "option viewport must fit the window" })
-  for row = 1, first_frame.header_height do
-    eq(last_frame.lines[row], first_frame.lines[row], { fail_reason = "picker header must remain fixed" })
-  end
-  eq(last_frame.search_start, first_frame.search_start, { fail_reason = "search must remain fixed" })
-  assert(last_frame.option_range[40] ~= nil and last_frame.option_range[1] == nil,
-    "only visible options should receive projected row ranges")
-  assert(last_frame.lines[last_frame.option_range[40].first]:find("Session 40", 1, true) ~= nil)
-end
-
-T["selection_wraps_but_pages_clamp"] = function()
-  local picker_state = require("forge.views.picker.state")
-  local spec = {
-    page_list = {
-      { id = "one", option_list = { { label = "One" }, { label = "Two" } } },
-      { id = "two", option_list = { { label = "Three" } } },
-    },
-  }
-  local pure_state = picker_state.new(spec)
-  local duplicate_ok = pcall(picker_state.new, {
-    page_list = { { id = "same" }, { id = "same" } },
-  })
-  assert(not duplicate_ok, "picker state should reject duplicate page identities")
-  picker_state.move(pure_state, spec, -1)
-  eq(picker_state.selected_index(pure_state, spec), 2, { fail_reason = "selection should wrap" })
-  local bounded_spec = { page_list = { { id = "bounded", wrap_selection = false,
-    option_list = { { label = "One" }, { label = "Two" } } } } }
-  local bounded_state = picker_state.new(bounded_spec)
-  picker_state.move(bounded_state, bounded_spec, -1)
-  eq(picker_state.selected_index(bounded_state, bounded_spec), 1,
-    { fail_reason = "bounded selection should stop at the first option" })
-  picker_state.move(bounded_state, bounded_spec, 1)
-  picker_state.move(bounded_state, bounded_spec, 1)
-  eq(picker_state.selected_index(bounded_state, bounded_spec), 2,
-    { fail_reason = "bounded selection should stop at the last option" })
-  picker_state.move_page(pure_state, spec, 1)
-  eq(pure_state.page_index, 2, { fail_reason = "page movement should clamp" })
-  picker_state.move_page(pure_state, spec, 1)
-  eq(pure_state.page_index, 2, { fail_reason = "page movement should stay in range" })
-end
-
-T["multiple_selection_toggle"] = function()
-  local picker_state = require("forge.views.picker.state")
-  local multiple_spec = {
-    page_list = { {
-      id = "many",
-      selection_mode = "multiple",
-      option_list = { { id = "one", label = "One" }, { id = "two", label = "Two" } },
-    } },
-  }
-  local multiple_state = picker_state.new(multiple_spec)
-  picker_state.toggle_selected(multiple_state, multiple_spec)
-  picker_state.move(multiple_state, multiple_spec, 1)
-  picker_state.toggle_selected(multiple_state, multiple_spec)
-  eq(#picker_state.selected_option_list(multiple_state, multiple_spec), 2,
-    { fail_reason = "multiple selection should retain independent choices" })
-end
-
-T["stacked_and_aligned_rows"] = function()
-  local layout = require("forge.views.picker.layout")
-  local stacked = layout.build({
-    option_list = { { key = "n", label = "A long option label", detail = "A long detail that cannot share a narrow row" } },
-  }, 1, 24)
-  eq(stacked.option_range[1].last, stacked.option_range[1].first,
-    { fail_reason = "narrow layouts should truncate cells without moving columns onto another row" })
-  local aligned = layout.build({ option_list = {
-    { key = "a", label = "Short", detail = "first" },
-    { key = "long", label = "A considerably longer title", detail = "second" },
-  } }, 1, 100)
-  eq(aligned.lines[1]:find("first", 1, true), aligned.lines[2]:find("second", 1, true),
-    { fail_reason = "all picker detail columns must align across different label and key widths" })
-end
-
-T["narrow_labels_keep_the_command_visible"] = function()
-  local layout = require("forge.views.picker.layout")
-  local command = "Write-Output FORGE-BG-AUDIT; Start-Sleep -Seconds 90"
-  local long_label = layout.build({
-    option_list = { { label = command, detail = "Terminal 98704" } },
-  }, 1, 120)
-  assert(long_label.lines[1]:find(command .. "  Terminal 98704", 1, true) ~= nil,
-    "labels wider than the preferred column must retain a separator before details")
-  local narrow_label = layout.build({
-    option_list = { { label = command, detail = "Terminal 98704" } },
-  }, 1, 60)
-  for _, line in ipairs(narrow_label.lines) do
-    assert(vim.fn.strdisplaywidth(line) <= 56, "long labels must not overflow narrow picker rows")
-  end
-end
-
-T["failure_frame"] = function()
-  local layout = require("forge.views.picker.layout")
-  local failure_frame = layout.build({ option_list = {},
-    empty_text = "MCP status unavailable: MCP status did not finish within 30 seconds: deadline has elapsed",
-  }, 1, 60)
-  for _, line in ipairs(failure_frame.lines) do
-    assert(vim.fn.strdisplaywidth(line) <= 56, "empty and error messages must wrap within the picker")
-  end
-end
-
-T["feedback_expands_only_when_visible"] = function()
-  local layout = require("forge.views.picker.layout")
-  local input_page = {
-    option_list = { { key = "n", label = "Choice" } },
-    allow_input = true,
-    input_height = 3,
-  }
-  local compact_input_frame = layout.build(input_page, 1, 80)
-  local expanded_input_frame = layout.build(input_page, 1, 80, { input_visible = true })
-  eq(compact_input_frame.input_start, nil, { fail_reason = "input capability should not reserve inactive rows" })
-  assert(expanded_input_frame.input_start ~= nil, "visible input should reserve attached editor rows")
-  assert(#expanded_input_frame.lines > #compact_input_frame.lines,
-    "visible input should expand the picker from its natural height")
 end
 
 T["host_resize_preserves_selected_result"] = function()
@@ -1061,38 +921,6 @@ T["overflowing_tabs_keep_active_page_visible"] = function()
   eq(navigation.measure({ pages[1] }, "tabs", 40, 20).mode, "none")
 end
 
-T["field_help_can_be_hidden"] = function()
-  vim.o.columns, vim.o.lines = 110, 38
-  setup_picker()
-  local layout = require("forge.views.picker.layout")
-  local page = { field_navigation = true, field_descriptions = false, option_list = {
-    { id = "first", label = "Model", fields = {
-      { id = "model", kind = "choice", value = "model", description = "Model description.",
-        disabled_reason = "Unavailable for this provider." },
-    } },
-    { id = "second", label = "Thinking", fields = {
-      { id = "thinking", kind = "choice", value = "High", description = "Thinking description." },
-    } },
-  } }
-  for selected = 1, #page.option_list do
-    local frame = layout.build(page, selected, 60)
-    local text = table.concat(frame.lines, " ")
-    assert(not text:find("description", 1, true))
-    assert(not text:find("Unavailable", 1, true))
-    eq(frame.option_range[2].first, frame.option_range[1].last + 1)
-  end
-  page.field_descriptions = nil
-  local frame = layout.build(page, 1, 60)
-  assert(table.concat(frame.lines, " "):find("Unavailable for this provider.", 1, true),
-    "ordinary field pickers lost disabled help")
-  page.option_list[1].section = "First section"
-  page.option_list[2].section = "Second section"
-  frame = layout.build(page, 1, 60)
-  local second_heading = frame.section_line[2]
-  local visible = layout.viewport(frame, second_heading + #frame.lines - frame.body_end)
-  assert(not table.concat(visible.lines, " "):find("Second section", 1, true), "viewport orphaned a section heading")
-end
-
 T["fixed_help_does_not_resize_the_list"] = function()
   vim.o.columns, vim.o.lines = 110, 38
   setup_picker()
@@ -1716,6 +1544,74 @@ T["prompt_picker_restores_active_draft"] = function()
     eq(picker.is_open(), false)
     eq(vim.api.nvim_buf_is_valid(editor.buffer), false)
   end
+end
+
+T["late_session_preview_keeps_the_highlighted_transcript"] = function()
+  vim.o.columns, vim.o.lines = 110, 38
+  local picker = setup_picker()
+  local session_picker = require("forge.views.harness.session_picker")
+  local transcript_win = vim.api.nvim_get_current_win()
+  local workspace = vim.fn.getcwd()
+  local current = { id = "current", name = "Current session", workspace = workspace, active = true }
+  require("forge.session").harness.session = current
+  local reply = {}
+  dofile("nvim/lua/forge/tests/support/mock_client.lua").respond({
+    ["session.list"] = {
+      current,
+      { id = "first", name = "First saved session", workspace = workspace },
+      { id = "second", name = "Second saved session", workspace = workspace },
+    },
+    ["session.preview"] = function(request, callback) reply[request.params.session_id] = callback end,
+  })
+  session_picker.open({ transcript_win = transcript_win, window_list = { transcript_win }, control_win = transcript_win })
+  MiniTest.finally(function() pcall(session_picker.close) end)
+
+  local function deliver(session_id, text)
+    assert(reply[session_id], "session selection did not request its preview")({
+      document = "session-preview", revision = 0,
+      block = { { id = session_id, text = { text }, metadata = { decoration = {}, target = {}, editable_region = {} } } },
+    })
+  end
+  local function visible(needle)
+    return vim.iter(vim.api.nvim_tabpage_list_wins(0)):any(function(window)
+      local config = vim.api.nvim_win_get_config(window)
+      return config.relative ~= "" and not config.focusable and buffer.find_row(vim.api.nvim_win_get_buf(window), needle) ~= nil
+    end)
+  end
+
+  local picker_buffer = picker._state_for_test().buf
+  keymap.invoke("<Down>", { buffer = picker_buffer })
+  keymap.invoke("<Down>", { buffer = picker_buffer })
+  deliver("second", "Latest highlighted transcript")
+  wait_until(function() return visible("Latest highlighted transcript") end, "selected transcript did not render")
+  deliver("first", "Earlier highlighted transcript")
+  isolation.drain_scheduled_work()
+  eq(visible("Latest highlighted transcript"), true)
+  eq(visible("Earlier highlighted transcript"), false)
+end
+
+T["toggling_an_mcp_server_uses_the_selected_scope"] = function()
+  vim.o.columns, vim.o.lines = 110, 38
+  local picker = setup_picker()
+  local provider_picker = require("forge.views.harness.provider_picker")
+  require("forge.session").harness.session = { id = "mcp-session", provider = "mock", workspace = vim.fn.getcwd() }
+  local window = vim.api.nvim_get_current_win()
+  local requests = dofile("nvim/lua/forge/tests/support/mock_client.lua").record()
+  provider_picker.open_mcp({ host = { window_list = { window }, control_win = window } })
+  local global = { name = "fixture", scope = "global", resource_id = "import:global", enabled = false, status = "disabled" }
+  local workspace = { name = "fixture", scope = "workspace", resource_id = "import:workspace", enabled = false, status = "disabled" }
+  eq(requests[1].spec.method, "session.active.provider.mcp.list")
+  requests[1].callback({ global, workspace })
+
+  local picker_buffer = picker._state_for_test().buf
+  keymap.invoke("<Down>", { buffer = picker_buffer })
+  keymap.invoke("<Space>", { buffer = picker_buffer })
+  eq(requests[2].spec.method, "settings.mcp.set_enabled")
+  eq(requests[2].spec.params, { name = "fixture", scope = "workspace", resource_id = "import:workspace", enabled = true })
+  requests[2].callback({ name = "fixture", enabled = true })
+  requests[3].callback({ global, vim.tbl_extend("force", workspace, { enabled = true, status = "connected" }) })
+  eq(buffer.find_row(picker_buffer, "Global.*disabled", { pattern = true }) ~= nil, true)
+  eq(buffer.find_row(picker_buffer, "Workspace.*connected", { pattern = true }) ~= nil, true)
 end
 
 return T

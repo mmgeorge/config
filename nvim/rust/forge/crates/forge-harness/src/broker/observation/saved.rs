@@ -24,32 +24,73 @@ pub(crate) fn handles(method: RuntimeMethod) -> bool {
     )
 }
 
+pub(crate) enum SavedRequest {
+    Prompt(crate::protocol::session::RecallPrompt),
+    Threads(ListThreads),
+    StatusChanges(ListStatusChanges),
+    Session(SessionRead),
+}
+
+pub(crate) enum SessionRead {
+    Exchanges,
+    ForkTurns,
+    Answer {
+        input_id: String,
+    },
+    ThreadExchanges(ListThreadExchanges),
+    ExecutionReport {
+        plan_id: String,
+    },
+    Plan {
+        plan_id: String,
+        revision: Option<u32>,
+    },
+    Plans,
+    Declaration(DeclarationRequest),
+    Tokens,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum SavedReply {
+    Prompt(crate::protocol::session::PromptRecall),
+    Threads(Vec<forge_harness_storage::thread::ThreadLink>),
+    StatusChanges(Vec<forge_harness_storage::thread::StatusChangeLink>),
+    Exchanges(Vec<ExchangeRollbackReview>),
+    ForkTurns(Vec<ForkTurnReview>),
+    Answer(Option<Box<ExchangeAnswer>>),
+    ThreadExchanges(Vec<forge_harness_storage::thread::ThreadExchange>),
+    Plan(SavedPlan),
+    Plans(Vec<PlanChoice>),
+    Declaration(PlanDeclaration),
+    Tokens(forge_harness_storage::usage::SessionTokenReport),
+}
+
 /// Read committed session data without consulting a controller or starting a provider.
 pub(crate) fn read(
     providers: forge_provider_api::registry::ProviderCatalog,
     data_root: &Path,
     workspace: Option<&Path>,
     session_id: Option<&str>,
-    method: RuntimeMethod,
-    params: Value,
+    request: SavedRequest,
     live_thread_exchange: Option<(&str, crate::exchange::ExchangeState)>,
-) -> Result<Value> {
+) -> Result<SavedReply> {
     let store = HistoryReader::current(data_root)?;
     store.read_snapshot(|| {
-        if method == RuntimeMethod::SessionPromptHistoryRecall {
-            return Ok(serde_json::to_value(recall_prompt_history(
-                &store,
-                serde_json::from_value(params)?,
-            )?)?);
-        }
-        if method == RuntimeMethod::ThreadList {
-            let ListThreads(scope) = serde_json::from_value(params)?;
-            return Ok(serde_json::to_value(store.thread_list(scope)?)?);
-        }
-        if method == RuntimeMethod::StatusChangeList {
-            let ListStatusChanges(scope) = serde_json::from_value(params)?;
-            return Ok(serde_json::to_value(store.status_change_list(scope)?)?);
-        }
+        let request = match request {
+            SavedRequest::Prompt(request) => {
+                return recall_prompt_history(&store, request).map(SavedReply::Prompt);
+            }
+            SavedRequest::Threads(ListThreads(scope)) => {
+                return store.thread_list(scope).map(SavedReply::Threads);
+            }
+            SavedRequest::StatusChanges(ListStatusChanges(scope)) => {
+                return store
+                    .status_change_list(scope)
+                    .map(SavedReply::StatusChanges);
+            }
+            SavedRequest::Session(request) => request,
+        };
         let id = session_id.context("saved read requires a session")?;
         let session = store
             .load_session(id)?
@@ -66,54 +107,67 @@ pub(crate) fn read(
             store: &store,
             session,
         };
-        match method {
-            RuntimeMethod::SessionExchangeList => {
-                require_empty_parameters(&params)?;
-                Ok(serde_json::to_value(reads.exchange_list()?)?)
+        Ok(match request {
+            SessionRead::Exchanges => SavedReply::Exchanges(reads.exchange_list()?),
+            SessionRead::ForkTurns => SavedReply::ForkTurns(reads.fork_turn_list()?),
+            SessionRead::Answer { input_id } => {
+                SavedReply::Answer(reads.exchange_answer(&input_id)?.map(Box::new))
             }
-            RuntimeMethod::SessionForkTurnList => {
-                require_empty_parameters(&params)?;
-                reads.fork_turn_list()
+            SessionRead::ThreadExchanges(request) => SavedReply::ThreadExchanges(
+                store.thread_exchange_list(id, live_thread_exchange, request.include_handoff)?,
+            ),
+            SessionRead::ExecutionReport { plan_id } => {
+                SavedReply::Plan(reads.execution_report(plan_id)?)
             }
-            RuntimeMethod::SessionExchangeAnswerGet => {
-                #[derive(Deserialize)]
-                struct ExchangeAnswerRequest {
-                    input_id: String,
-                }
-                let ExchangeAnswerRequest { input_id } = serde_json::from_value(params)?;
-                reads.exchange_answer(&input_id)
+            SessionRead::Plan { plan_id, revision } => {
+                SavedReply::Plan(reads.plan(plan_id, revision)?)
             }
-            RuntimeMethod::ThreadExchangeList => {
-                let request: ListThreadExchanges = serde_json::from_value(params)?;
-                Ok(serde_json::to_value(store.thread_exchange_list(
-                    id,
-                    live_thread_exchange,
-                    request.include_handoff,
-                )?)?)
+            SessionRead::Plans => SavedReply::Plans(reads.plan_list()?),
+            SessionRead::Declaration(request) => {
+                SavedReply::Declaration(reads.plan_declaration(request)?)
             }
-            RuntimeMethod::SessionPlanGet => reads.plan(params),
-            RuntimeMethod::SessionPlanList => Ok(serde_json::to_value(reads.plan_list()?)?),
-            RuntimeMethod::SessionPlanDeclarationGet => Ok(serde_json::to_value(
-                reads.plan_declaration(serde_json::from_value(params)?)?,
-            )?),
-            RuntimeMethod::SessionUsageTokensGet => Ok(serde_json::to_value(
-                store.session_token_spend(&reads.session.id)?.report(),
-            )?),
-            _ => anyhow::bail!("request is not a saved read"),
-        }
+            SessionRead::Tokens => SavedReply::Tokens(store.session_token_spend(id)?.report()),
+        })
     })
 }
 
-fn require_empty_parameters(params: &Value) -> Result<()> {
-    anyhow::ensure!(
-        matches!(params, Value::Object(fields) if fields.is_empty()),
-        "expected an empty parameter object"
-    );
-    Ok(())
+#[derive(Serialize)]
+pub(crate) struct ExchangeAnswer {
+    exchange_id: String,
+    state: ExchangeState,
+    model: String,
+    model_label: Option<String>,
+    effort: String,
+    service_tier: crate::provider::ServiceTier,
+    thought: Option<forge_buffer::block::BufferBlock>,
+    activity: forge_exchange::discussion::CommentAnswerActivity,
+    answer: Option<String>,
+    failure: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum SavedPlan {
+    ExecutionReport {
+        id: String,
+        state: &'static str,
+        title: String,
+        session_id: String,
+        working_path: std::path::PathBuf,
+        document_version: u64,
+        model_revision: u64,
+        review_digest: String,
+    },
+    Historical {
+        #[serde(flatten)]
+        plan: Box<PlanRecord>,
+        historical_revision: u32,
+    },
+    Current(Box<PlanRecord>),
 }
 
 #[derive(Deserialize)]
-struct DeclarationRequest {
+pub(crate) struct DeclarationRequest {
     plan_id: String,
     path: String,
     revision: u32,
@@ -124,7 +178,7 @@ struct DeclarationRequest {
 }
 
 #[derive(Serialize)]
-struct PlanDeclaration {
+pub(crate) struct PlanDeclaration {
     text: String,
     path: String,
     revision: u32,
@@ -152,7 +206,7 @@ impl SavedReads<'_> {
     }
 
     /// Evaluate each segment against the provider conversation that owns its checkpoints.
-    fn fork_turn_list(&self) -> Result<Value> {
+    fn fork_turn_list(&self) -> Result<Vec<ForkTurnReview>> {
         let exchanges = self.store.fork_exchanges(&self.session.id)?;
         let capability = self.provider_capability()?;
         let mut choices = Vec::new();
@@ -167,13 +221,13 @@ impl SavedReads<'_> {
             )?;
             Self::append_fork_turns(&mut choices, segment, &checkpoints);
         }
-        Ok(serde_json::to_value(choices)?)
+        Ok(choices)
     }
 
     /// Present finished turns even when their original checkpoint is no longer usable.
-    fn append_fork_turns<'exchange>(
-        choices: &mut Vec<ForkTurnReview<'exchange>>,
-        exchanges: &'exchange [crate::exchange::Exchange],
+    fn append_fork_turns(
+        choices: &mut Vec<ForkTurnReview>,
+        exchanges: &[crate::exchange::Exchange],
         checkpoints: &ForkCheckpoints,
     ) {
         for exchange in exchanges {
@@ -188,12 +242,12 @@ impl SavedReads<'_> {
                 continue;
             };
             choices.push(ForkTurnReview {
-                id: &exchange.id,
+                id: exchange.id.clone(),
                 ordinal: exchange.ordinal,
-                turn_id: turn.provider().scope.turn_id.as_str(),
+                turn_id: turn.provider().scope.turn_id.as_str().to_owned(),
                 turn_ordinal: exchange.turn.len(),
-                opening: &exchange.opening,
-                prompt: &exchange.prompt,
+                opening: exchange.opening.clone(),
+                prompt: exchange.prompt.clone(),
                 elapsed_ms: Some(exchange.duration_ms()),
                 fork_unavailable: checkpoints.unavailable(turn),
             });
@@ -220,12 +274,12 @@ impl SavedReads<'_> {
     }
 
     /// Read the answer and progress of the exchange opened by one queued input.
-    fn exchange_answer(&self, input_id: &str) -> Result<Value> {
+    fn exchange_answer(&self, input_id: &str) -> Result<Option<ExchangeAnswer>> {
         use crate::turn::{MessageDelivery, MessageKind, MessageState};
 
         let session = &self.session;
         let Some(exchange) = self.store.load_input_exchange(&session.id, input_id)? else {
-            return Ok(Value::Null);
+            return Ok(None);
         };
         let model = exchange
             .turn
@@ -271,76 +325,45 @@ impl SavedReads<'_> {
                 .then(|| exchange.latest_reasoning_summary())
                 .flatten(),
         )?;
-        #[derive(Serialize)]
-        struct ExchangeAnswer<'a> {
-            exchange_id: &'a str,
-            state: ExchangeState,
-            model: &'a str,
-            model_label: Option<&'a String>,
-            effort: &'a str,
-            service_tier: &'a crate::provider::ServiceTier,
-            thought: Option<forge_buffer::block::BufferBlock>,
-            activity: forge_exchange::discussion::CommentAnswerActivity,
-            answer: Option<String>,
-            failure: Option<String>,
-        }
-        Ok(serde_json::to_value(ExchangeAnswer {
-            exchange_id: &exchange.id,
+        Ok(Some(ExchangeAnswer {
+            exchange_id: exchange.id.clone(),
             state,
-            model,
+            model: model.to_owned(),
             model_label: session
                 .model_label
                 .as_ref()
-                .filter(|_| model == session.model),
-            effort: &session.effort,
-            service_tier: &session.service_tier,
+                .filter(|_| model == session.model)
+                .cloned(),
+            effort: session.effort.clone(),
+            service_tier: session.service_tier,
             thought,
             activity: forge_exchange::discussion::CommentAnswerActivity::from_exchange(&exchange),
             answer,
             failure,
-        })?)
+        }))
     }
 
-    /// Reads a submitted plan without selecting or resuming its owning task.
-    fn plan(&self, params: Value) -> Result<Value> {
-        #[derive(Deserialize)]
-        struct PlanRequest {
-            plan_id: String,
-        }
-        let PlanRequest { plan_id } = PlanRequest::deserialize(&params)?;
-        if crate::plan::implementation_report::report_exchange(&plan_id).is_some() {
-            let source =
-                self.plan_files()?
-                    .capture_report(self.store, &self.session.id, &plan_id)?;
-            #[derive(Serialize)]
-            struct ExecutionReport<'a> {
-                id: &'a str,
-                state: &'static str,
-                title: &'a str,
-                session_id: &'a str,
-                working_path: &'a std::path::Path,
-                document_version: u64,
-                model_revision: u64,
-                review_digest: &'a str,
-            }
-            return Ok(serde_json::to_value(ExecutionReport {
-                id: &plan_id,
-                state: "execution_report",
-                title: &source.document.title,
-                session_id: &self.session.id,
-                working_path: &source.path,
-                document_version: source.document.version,
-                model_revision: source.document.version,
-                review_digest: &source.saved_digest,
-            })?);
-        }
+    fn execution_report(&self, plan_id: String) -> Result<SavedPlan> {
+        let source = self
+            .plan_files()?
+            .capture_report(self.store, &self.session.id, &plan_id)?;
+        Ok(SavedPlan::ExecutionReport {
+            id: plan_id,
+            state: "execution_report",
+            title: source.document.title.clone(),
+            session_id: self.session.id.clone(),
+            working_path: source.path.clone(),
+            document_version: source.document.version,
+            model_revision: source.document.version,
+            review_digest: source.saved_digest.clone(),
+        })
+    }
+
+    /// Read a submitted plan without selecting or resuming its owning task.
+    fn plan(&self, plan_id: String, revision: Option<u32>) -> Result<SavedPlan> {
         let plan = self.load_plan(&plan_id)?;
         anyhow::ensure!(plan.review_digest.is_some(), "plan has no submitted review");
-        #[derive(Deserialize)]
-        struct RevisionSelection {
-            revision: Option<u32>,
-        }
-        if let Some(revision) = RevisionSelection::deserialize(&params)?.revision {
+        if let Some(revision) = revision {
             let stranded = plan.state == PlanState::Accepted
                 && !self
                     .store
@@ -359,12 +382,6 @@ impl SavedReads<'_> {
                     &plan.id,
                     revision,
                 )?;
-                #[derive(Serialize)]
-                struct HistoricalPlan {
-                    #[serde(flatten)]
-                    plan: PlanRecord,
-                    historical_revision: u32,
-                }
                 let mut plan = plan;
                 plan.title.clone_from(&source.document.title);
                 plan.working_path = source
@@ -374,15 +391,14 @@ impl SavedReads<'_> {
                     .to_owned();
                 plan.document_version = source.document.version;
                 plan.model_revision = revision;
-                plan.review_digest =
-                    Some(crate::plan::digest(&serde_json::to_vec(&source.document)?));
-                return Ok(serde_json::to_value(HistoricalPlan {
-                    plan,
+                plan.review_digest = Some(forge_plan::digest_serialized(&source.document)?);
+                return Ok(SavedPlan::Historical {
+                    plan: Box::new(plan),
                     historical_revision: revision,
-                })?);
+                });
             }
         }
-        Ok(serde_json::to_value(plan)?)
+        Ok(SavedPlan::Current(Box::new(plan)))
     }
 
     fn plan_list(&self) -> Result<Vec<PlanChoice>> {

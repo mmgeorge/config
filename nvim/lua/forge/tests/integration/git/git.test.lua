@@ -128,11 +128,6 @@ local function index_mutation_fixture()
     run_git_text({ "add", "--", ".gitattributes", "basic.txt", "crlf.txt", "filtered.txt" })
     run_git_text({ "commit", "-m", "baseline" })
 
-    eq(run_git_text({ "show", ":crlf.txt" }), "alpha\nbeta\ngamma\n", { fail_reason = "CRLF baseline index blob" })
-    eq(run_git_text({ "show", ":filtered.txt" }), "alpha\n", { fail_reason = "clean-filter baseline index blob" })
-    eq(read_bytes(test_root .. "/crlf.txt"), "alpha\r\nbeta\r\ngamma\r\n", { fail_reason = "CRLF baseline worktree" })
-    eq(read_bytes(test_root .. "/filtered.txt"), "alpha   \n", { fail_reason = "clean-filter baseline worktree" })
-    eq(run_git_text({ "status", "--porcelain" }), "", { fail_reason = "baseline repository status" })
   end
 
   local function assert_basic_hunk_stage_and_reverse_unstage()

@@ -254,7 +254,7 @@ async fn tool_callback_cancellation_preserves_observation() {
         .push(forge_provider_api::control::ControlToolDefinition {
             name: "agent_spawn",
             description: "fixture",
-            input_schema: serde_json::Value::Object(Default::default()),
+            input_schema: Default::default(),
         });
     start(&provider, &session, &mut socket, request, "native-turn").await;
     let callback = tool_call(23, peer::THREAD, "native-turn", "delegate", "agent_spawn");

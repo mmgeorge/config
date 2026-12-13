@@ -213,7 +213,9 @@ pub struct SubmitPrompt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub submission: Option<ComposerSubmission>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<serde_json::Value>,
+    pub target: Option<super::RootTarget>,
+    #[serde(rename = "_command", skip_serializing_if = "Option::is_none")]
+    pub command: Option<crate::command::CommandIdentity>,
 }
 
 impl SubmitPrompt {

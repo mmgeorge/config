@@ -136,7 +136,7 @@ pub struct Capability {
 /// and ordered capability observations publish later changes. Loading/failure state belongs
 /// to host discovery, not placeholder availability fields in this manifest. The host composes
 /// menus and Harness-owned workflow availability from these facts.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct CapabilityManifest {
     /// Identifies the selected provider.
     pub provider: ProviderId,

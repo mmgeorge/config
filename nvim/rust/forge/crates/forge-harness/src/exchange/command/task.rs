@@ -10,7 +10,7 @@ use super::{
 use crate::task::{Task, TaskId, TaskRevision, command::SessionAction};
 
 /// Manage the session task through the same FIFO as input and configuration.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "action", content = "request", rename_all = "snake_case")]
 pub(crate) enum TaskCommand {
     /// Replace current task work and confirm initial goal-input dispatch, not goal completion.
@@ -579,7 +579,7 @@ impl TaskSelection {
 }
 
 /// Commit automatic approval policy against its observed task revision.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct PlanAcceptancePolicy {
     /// Planning or executing task whose policy is being changed.
     pub(crate) target: TaskSelection,

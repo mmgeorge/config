@@ -1,9 +1,10 @@
 use forge_provider_api::terminal::{TerminalId, TerminalInventory, TerminalInventoryError};
 use forge_provider_runtime::terminal::{TerminalRow, terminal_identity};
-use serde_json::Value;
 
 /// Restrict the task list to shells that the binding can manage.
-pub(crate) fn parse_snapshot(tasks: &[Value]) -> Result<TerminalInventory, TerminalInventoryError> {
+pub(crate) fn parse_snapshot<'a>(
+    tasks: impl Iterator<Item = Task<'a>>,
+) -> Result<TerminalInventory, TerminalInventoryError> {
     forge_provider_runtime::terminal::parse_snapshot(background_shells(tasks).map(|task| {
         TerminalRow {
             id: task.id,
@@ -13,8 +14,8 @@ pub(crate) fn parse_snapshot(tasks: &[Value]) -> Result<TerminalInventory, Termi
 }
 
 /// Read cancellable Copilot task identities without requiring terminal display metadata.
-pub(crate) fn copilot_task_identities(
-    tasks: &[Value],
+pub(crate) fn copilot_task_identities<'a>(
+    tasks: impl Iterator<Item = Task<'a>>,
 ) -> Result<Vec<TerminalId>, TerminalInventoryError> {
     let mut identities = Vec::new();
     for task in background_shells(tasks) {
@@ -28,7 +29,7 @@ pub(crate) fn copilot_task_identities(
 
 #[derive(Default, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct Task<'a> {
+pub(crate) struct Task<'a> {
     #[serde(rename = "type")]
     kind: Option<&'a str>,
     status: Option<&'a str>,
@@ -43,15 +44,12 @@ struct Task<'a> {
 }
 
 /// Apply the same native ownership and liveness selection to display and collection.
-fn background_shells(tasks: &[Value]) -> impl Iterator<Item = Task<'_>> {
-    tasks
-        .iter()
-        .map(super::wire::fields::<Task>)
-        .filter(|task| {
-            task.kind == Some("shell")
-                && matches!(task.status, Some("running" | "idle"))
-                && task.execution_mode != Some("sync")
-                && (task.attachment_mode != Some("attached")
-                    || task.execution_mode == Some("background"))
-        })
+fn background_shells<'a>(tasks: impl Iterator<Item = Task<'a>>) -> impl Iterator<Item = Task<'a>> {
+    tasks.filter(|task| {
+        task.kind == Some("shell")
+            && matches!(task.status, Some("running" | "idle"))
+            && task.execution_mode != Some("sync")
+            && (task.attachment_mode != Some("attached")
+                || task.execution_mode == Some("background"))
+    })
 }

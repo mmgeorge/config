@@ -31,7 +31,7 @@ mod serial_group;
 mod supervisor;
 #[cfg(all(test, unix))]
 mod tests;
-mod tools;
+pub(crate) mod tools;
 pub(crate) use tools::model_check_operations;
 
 pub use activity::{CheckActivity, CheckCommandActivity, CheckStatus};

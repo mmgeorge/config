@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
+use forge_git::checkpoint::BaseFile;
 use sha2::{Digest, Sha256};
 
 /// Protect one state directory from cleanup while objects are in use.
@@ -21,8 +22,8 @@ pub struct ObjectStore {
 
 struct ObjectStorage {
     root: PathBuf,
-    cache: Mutex<HashMap<(PathBuf, String), SourceCapture>>,
-    baseline: Mutex<HashMap<String, String>>,
+    cache: Mutex<HashMap<(PathBuf, Option<BaseFile>), SourceCapture>>,
+    baseline: Mutex<HashMap<BaseFile, String>>,
     lease: Box<dyn ObjectLease>,
 }
 
@@ -114,15 +115,11 @@ impl ObjectStore {
         &self,
         source: &Path,
         root: &Path,
-        baseline: Option<&forge_git::checkpoint::BaseFile>,
+        baseline: Option<&BaseFile>,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<FileCapture>> {
         let stamp = source_stamp(source)?;
-        let baseline_key = baseline
-            .map(serde_json::to_string)
-            .transpose()?
-            .unwrap_or_default();
-        let cache_key = (source.to_owned(), baseline_key);
+        let cache_key = (source.to_owned(), baseline.cloned());
         if let Some(captured) = self
             .shared
             .cache
@@ -200,28 +197,23 @@ impl ObjectStore {
     pub(crate) fn matches_baseline(
         &self,
         root: &Path,
-        baseline: &forge_git::checkpoint::BaseFile,
+        baseline: &BaseFile,
         identity: &str,
     ) -> Result<bool> {
         Ok(self.baseline_identity(root, baseline)? == identity)
     }
 
     /// Identify Git content, treating a gitlink as a commit pointer rather than a blob.
-    pub(crate) fn baseline_identity(
-        &self,
-        root: &Path,
-        baseline: &forge_git::checkpoint::BaseFile,
-    ) -> Result<String> {
+    pub(crate) fn baseline_identity(&self, root: &Path, baseline: &BaseFile) -> Result<String> {
         if baseline.mode == 0o160000 {
             return Ok(crate::digest(baseline.object_id.as_bytes()));
         }
-        let key = serde_json::to_string(baseline)?;
         if let Some(digest) = self
             .shared
             .baseline
             .lock()
             .map_err(|_| anyhow::anyhow!("baseline cache poisoned"))?
-            .get(&key)
+            .get(baseline)
         {
             return Ok(digest.clone());
         }
@@ -239,16 +231,12 @@ impl ObjectStore {
         if cache.len() >= 65536 {
             cache.clear();
         }
-        cache.insert(key, digest.clone());
+        cache.insert(baseline.clone(), digest.clone());
         Ok(digest)
     }
 
     /// Publishes an existing Git source through a bounded writer without an object-sized copy.
-    pub(crate) fn put_git(
-        &self,
-        root: &Path,
-        source: &forge_git::checkpoint::BaseFile,
-    ) -> Result<String> {
+    pub(crate) fn put_git(&self, root: &Path, source: &BaseFile) -> Result<String> {
         let temporary = tempfile::NamedTempFile::new_in(&self.shared.root)?;
         let mut writer = DigestWriter {
             output: temporary,

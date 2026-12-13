@@ -89,7 +89,10 @@ impl MockOwnerFixture {
             .dispatch(
                 &self.session,
                 MockResponseCommand::Wait {
-                    id: hold["id"].as_str().context("hold identity")?.into(),
+                    id: match hold {
+                        crate::provider::mock_response::MockReply::Held { id } => id,
+                        _ => anyhow::bail!("missing provider hold"),
+                    },
                 },
             )
             .await?;
@@ -168,14 +171,14 @@ async fn stop_revokes_task_creation_while_control_is_held() -> Result<()> {
     }
     super::super::cancellation::apply(
         &fixture.controller,
-        &Request {
-            id: 2,
-            method: "session.active.turn.cancel".into(),
-            params: serde_json::to_value(StopGoal {
+        &Request::new(
+            2,
+            "session.active.turn.cancel",
+            StopGoal {
                 operation_id: "stop-waiting-goal",
                 foreground_id: None,
-            })?,
-        },
+            },
+        )?,
         &fixture.sink,
     )
     .await?;

@@ -3,7 +3,7 @@ use super::bootstrap::initialize;
 use super::owner_fixture::owner_transition_fixture;
 use crate::protocol::input::{ApplyInput, CancelTurn, InputIntent};
 use anyhow::{Context, Result};
-use forge_protocol::message::Request;
+use forge_protocol::RpcRequest;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -119,16 +119,15 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
     let paused = controller.coordinator.submissions.suspend(true, None)?;
     controller
         .input_request(
-            Request {
-                id: 2,
-                method: "session.active.input.apply".into(),
-                params: {
+            forge_protocol::RpcRequest::into_request(
+                {
                     let mut input =
                         ApplyInput::submit("held-followup", "Later", InputIntent::Queue);
                     input.operation.control_revision = paused.control_revision;
-                    serde_json::to_value(input)?
+                    input
                 },
-            },
+                2,
+            )?,
             crate::protocol::RuntimeMethod::SessionInputApply,
             &sink,
         )
@@ -161,14 +160,11 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
         },
     })?;
     let (receiving_exchange, target, reply) = if let Some(control) = control {
-        let request = Request {
-            id: 3,
-            method: "session.active.turn.cancel".into(),
-            params: serde_json::to_value(CancelTurn {
-                operation_id: Some("stop-with-question".into()),
-                restore_prompt_if_no_output: Some(true),
-            })?,
-        };
+        let request = CancelTurn {
+            operation_id: Some("stop-with-question".into()),
+            restore_prompt_if_no_output: Some(true),
+        }
+        .into_request(3)?;
         let mut stop = std::pin::pin!(super::super::cancellation::apply(
             &controller,
             &request,
@@ -255,7 +251,7 @@ async fn question_reply_uses_outbox(stop_before_delivery: bool) -> Result<()> {
 async fn document_projects_admitted_inputs_while_the_exchange_owner_is_busy() -> Result<()> {
     use crate::buffer::session::PresentationRequest;
     use forge_buffer::{
-        identity::{DocumentId, DocumentRevision, ViewId},
+        identity::{DocumentId, ViewId},
         width::WidthProfile,
     };
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -274,20 +270,16 @@ async fn document_projects_admitted_inputs_while_the_exchange_owner_is_busy() ->
             &fixture.sink,
         )
         .await?;
-    let revision = DocumentRevision(
-        opened["transcript"]["revision"]
-            .as_u64()
-            .context("transcript revision")?,
-    );
+    let revision = opened.into_open()?.transcript.revision;
     let (sink, mut frames) = forge_protocol::outbound::channel();
     let owner_busy = fixture.controller.broker.lock().await;
     let submit = |id, prompt: &'static str, intent| {
         fixture.controller.input_request(
-            Request {
+            forge_protocol::RpcRequest::into_request(
+                ApplyInput::submit(prompt, prompt, intent),
                 id,
-                method: "session.active.input.apply".into(),
-                params: serde_json::to_value(ApplyInput::submit(prompt, prompt, intent)).unwrap(),
-            },
+            )
+            .unwrap(),
             crate::protocol::RuntimeMethod::SessionInputApply,
             &sink,
         )
@@ -298,8 +290,8 @@ async fn document_projects_admitted_inputs_while_the_exchange_owner_is_busy() ->
     for wait in [first.as_mut(), steer.as_mut(), follow_up.as_mut()] {
         assert!(futures_util::poll!(wait).is_pending());
         let frame = frames.recv().await?.context("admission transport closed")?;
-        let event: serde_json::Value = serde_json::from_slice(frame.bytes())?;
-        assert_eq!(event["event"], "input_received");
+        let event: forge_protocol::message::SessionEvent = frame.decode()?;
+        assert_eq!(event.event, "input_received");
     }
     assert!(
         !fixture
@@ -319,14 +311,13 @@ async fn document_projects_admitted_inputs_while_the_exchange_owner_is_busy() ->
             &sink,
         )
         .await?;
-    assert_eq!(synced["can_interrupt_steering"], true);
-    let status = synced["status"]["block"]
-        .as_array()
-        .context("status blocks")?;
-    let lines: Vec<_> = status
+    let synced = synced.into_sync()?;
+    assert!(synced.can_interrupt_steering);
+    let lines: Vec<_> = synced
+        .status
+        .block
         .iter()
-        .flat_map(|block| block["text"].as_array().into_iter().flatten())
-        .filter_map(serde_json::Value::as_str)
+        .flat_map(|block| block.text.rows())
         .collect();
     let steering = lines
         .iter()
@@ -583,7 +574,7 @@ async fn steering_interrupt_checks_steer_consumption(timing: EchoTiming) -> Resu
                     &sink,
                 )
                 .await?;
-            assert_eq!(opened["can_interrupt_steering"], true);
+            assert!(opened.into_open()?.can_interrupt_steering);
             let selected = super::super::cancellation::capture_steering_interrupt(&controller)?
                 .context("reconnected document lost the steer")?;
             assert_eq!(selected.steering, captured.steering);
@@ -734,15 +725,14 @@ pub(super) async fn submit_input(
     service
         .dispatch(
             Some(session_id.to_owned()),
-            Request {
-                id: request_id,
-                method: "session.active.input.apply".into(),
-                params: {
+            forge_protocol::RpcRequest::into_request(
+                {
                     let mut input = ApplyInput::submit(input_id, text, InputIntent::Auto);
                     input.operation.control_revision = control_revision;
-                    serde_json::to_value(input)?
+                    input
                 },
-            },
+                request_id,
+            )?,
             sink,
         )
         .await

@@ -21,10 +21,12 @@ pub struct Envelope<'session> {
     pub request: Request,
 }
 
-pub fn routed(id: u64, session_id: Option<&str>, request: impl RpcRequest) -> Envelope<'_> {
+pub use forge_protocol::HostRequest;
+
+pub fn routed(id: u64, session_id: Option<&str>, request: impl HostRequest) -> Envelope<'_> {
     Envelope {
         session_id,
-        request: request.into_request(id).unwrap(),
+        request: Request::new(id, request.method(), request).unwrap(),
     }
 }
 
@@ -40,10 +42,10 @@ pub fn credit(bytes: usize, frames: usize) -> Request {
 
 /// Require a successful typed result while retaining host diagnostics on failure.
 pub fn result<T: DeserializeOwned>(response: &Response) -> T {
-    let value = response
-        .result()
-        .unwrap_or_else(|| panic!("unexpected RPC failure: {response:?}"));
-    T::deserialize(value).unwrap()
+    response
+        .decode_result()
+        .unwrap()
+        .unwrap_or_else(|| panic!("unexpected RPC failure: {response:?}"))
 }
 
 /// Start an isolated session with the built-in mock provider.

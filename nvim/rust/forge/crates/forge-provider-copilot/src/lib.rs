@@ -61,10 +61,11 @@ mod support;
 #[cfg(test)]
 mod test_client {
     use super::test_peer::{SdkPeer, streams};
-    use serde_json::Value;
     /// Connect a real SDK client to a deterministic handler for native protocol requests.
     pub(super) fn client(
-        handler: impl FnMut(&crate::test_peer::Request) -> Vec<Value> + Send + 'static,
+        handler: impl FnMut(&crate::test_peer::Request) -> Vec<super::test_peer::Outbound>
+        + Send
+        + 'static,
     ) -> (github_copilot_sdk::Client, SdkPeer) {
         let (reader, writer, peer) = streams(handler);
         (

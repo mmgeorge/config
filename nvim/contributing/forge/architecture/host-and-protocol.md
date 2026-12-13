@@ -158,6 +158,8 @@ The host projects the named session's saved timeline on a read worker and return
 
 Rust clients bind each typed request to its wire method and successful response through `forge_protocol::RpcRequest`. The owning feature supplies the request type. Harness operations live in `forge_harness::protocol`. Keep the method registry and recovery policy in the shared contract. The router retains the request identity through validation so a rejected operation can receive its own error.
 
+For a method with several action-specific replies, such as `session.active.document`, use `HostRequest` and select the reply type at the action call site. Read typed parameters through `Request::decode_params` or move them with `Request::take_params`. The transport keeps success payloads, error details, and event bodies private. Callers use `Response::decode_result`, `ProtocolError::details`, or the event’s `decode_payload` method. Producers pass typed bodies to the corresponding constructors. This keeps routing, event validation, and serialization in the protocol crate.
+
 Lua uses `forge.json` for decoding. `forge.protocol` validates identities and required fields before removing null object fields. Null array entries retain their positions. Reassembled snapshots can omit null object fields during decoding because the transfer has already identified the document and revision.
 
 `forge-protocol::message` owns `Request`, `Response`, `ProtocolError`, `SessionEvent`, and `Message`. A `Response` holds exactly one result or error, and a successful JSON null stays an explicit result. Deserialization rejects missing or duplicate IDs, unknown fields, and records that mix response and event fields.

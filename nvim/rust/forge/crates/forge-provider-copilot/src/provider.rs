@@ -2228,10 +2228,11 @@ impl forge_provider_api::provider::Provider for CopilotProvider {
                     Some(super::request::SessionRequest { session_id: id }),
                 ))
                 .await?;
-                let metrics = serde_json::from_value(reply.map_err(|error| {
-                    super::error::sdk_failure(operation, ProviderFailureKind::Runtime, &error)
-                })?)
-                .map_err(|_| native_failure(operation, ProviderFailureKind::Runtime))?;
+                let metrics = reply
+                    .map_err(|error| {
+                        super::error::sdk_failure(operation, ProviderFailureKind::Runtime, &error)
+                    })?
+                    .map_err(|_| native_failure(operation, ProviderFailureKind::Runtime))?;
                 let mut breakdown = super::usage::breakdown(metrics);
                 if include_token_credits {
                     match super::usage::token_credits(&client.inner, id).await {
@@ -5104,13 +5105,12 @@ mod callback_tests {
         github_copilot_sdk::hooks::HookActor,
     ) {
         let session = actor.unwrap_or("root-session");
-        let input = serde_json::from_value(crate::fixture::hook(
+        let input = crate::fixture::hook(
             session,
             "grep_search",
             crate::fixture::query("InvoiceError"),
-        ))
-        .unwrap();
-        let actor = serde_json::from_value(match actor {
+        );
+        let actor = match actor {
             Some(agent) => {
                 #[derive(serde::Serialize)]
                 #[serde(rename_all = "camelCase")]
@@ -5118,14 +5118,14 @@ mod callback_tests {
                     agent_id: &'a str,
                     agent_type: &'a str,
                 }
-                crate::test_peer::encode(Actor {
+                serde_json::from_value(crate::test_peer::encode(Actor {
                     agent_id: agent,
                     agent_type: "search-subagent",
-                })
+                }))
+                .unwrap()
             }
-            None => serde_json::Value::Object(Default::default()),
-        })
-        .unwrap();
+            None => github_copilot_sdk::hooks::HookActor::default(),
+        };
         (
             github_copilot_sdk::hooks::HookEvent::PreToolUse {
                 input,
@@ -5262,8 +5262,10 @@ mod callback_tests {
                 panic!("native callback omitted its decision");
             };
             assert_eq!(
-                serde_json::to_value(decision).unwrap(),
-                crate::fixture::decision("reject", Some(expected))
+                crate::fixture::Decision::from_sdk(decision),
+                crate::fixture::Decision::Reject {
+                    feedback: Some(expected.into())
+                }
             );
         }
     }

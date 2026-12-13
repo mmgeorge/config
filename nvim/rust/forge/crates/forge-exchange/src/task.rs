@@ -102,7 +102,7 @@ pub struct TaskTurnId {
 }
 
 /// Retains a terminal task result without retaining a task owner in the transcript.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct TaskOutcome {
     pub id: TaskId,
     pub kind: TaskKind,
@@ -111,7 +111,7 @@ pub struct TaskOutcome {
     pub summary: String,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskOutcomeState {
     Complete,

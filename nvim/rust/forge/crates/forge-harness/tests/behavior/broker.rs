@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use forge_harness::protocol::{
     configuration::ConfigureSession,
     input::SubmitPrompt,
-    session::{DeleteSession, RenameSession},
+    session::{DeleteSession, RenameSession, SessionPreviewRequest},
 };
 use forge_harness::task::{PermissionChange, PermissionSelection};
 use forge_harness::{
@@ -13,10 +13,10 @@ use forge_harness::{
     session::{AccessPolicy, ApprovalMode, SessionStore},
     storage::{SqliteStore, state},
 };
+use forge_protocol::RpcRequest;
 use forge_protocol::message::Request;
 use forge_provider_api::access::{DirectoryScope, WriteScope};
 use serde::Serialize;
-use serde_json::to_value;
 
 #[derive(Serialize)]
 struct InvalidEffort {
@@ -28,10 +28,6 @@ struct PermissionUpdate {
     change: PermissionChange,
     #[serde(skip_serializing_if = "Option::is_none")]
     permission_selection: Option<PermissionSelection>,
-}
-#[derive(Serialize)]
-struct SessionPreview {
-    session_id: String,
 }
 #[derive(Serialize)]
 struct ReviewEdit {
@@ -65,16 +61,8 @@ async fn access_configuration_is_atomic_persistent_and_independent_of_approvals(
         writable_directory: vec![writable.path().to_string_lossy().into_owned()],
         ..Default::default()
     };
-    let configure = |id, params| Request {
-        id,
-        method: "session.active.configure".into(),
-        params,
-    };
     let applied = broker
-        .dispatch(configure(
-            1,
-            to_value(ConfigureSession::default().access(policy))?,
-        ))
+        .dispatch(ConfigureSession::default().access(policy).into_request(1)?)
         .await;
     assert!(applied.response.error().is_none());
     let history = history(data.path())?;
@@ -89,34 +77,35 @@ async fn access_configuration_is_atomic_persistent_and_independent_of_approvals(
         .context("saved preference")?;
     assert_eq!(preference.access, stored.access);
     let applied = broker
-        .dispatch(configure(
-            2,
-            to_value(ConfigureSession::default().approval_mode(ApprovalMode::Allow))?,
-        ))
+        .dispatch(
+            ConfigureSession::default()
+                .approval_mode(ApprovalMode::Allow)
+                .into_request(2)?,
+        )
         .await;
     assert!(applied.response.error().is_none());
     assert_eq!(broker.snapshot()?.session.access, stored.access);
 
-    for (id, invalid) in [
-        (
+    for invalid in [
+        Request::new(
             3,
-            to_value(InvalidEffort {
+            ConfigureSession::METHOD,
+            InvalidEffort {
                 approval_mode: ApprovalMode::Deny,
                 effort: "",
-            })?,
-        ),
-        (
-            4,
-            to_value(ConfigureSession::default().access(AccessPolicy {
+            },
+        )?,
+        ConfigureSession::default()
+            .access(AccessPolicy {
                 sandbox: true,
                 write_access: WriteScope::Workspace,
                 writable_directory: vec!["relative".into()],
                 isolation_mode: Some("elevated".into()),
                 ..Default::default()
-            }))?,
-        ),
+            })
+            .into_request(4)?,
     ] {
-        let rejected = broker.dispatch(configure(id, invalid)).await;
+        let rejected = broker.dispatch(invalid).await;
         assert!(rejected.response.error().is_some());
         let session = broker.snapshot()?.session;
         assert_eq!(session.approval_mode, ApprovalMode::Allow);
@@ -140,27 +129,15 @@ async fn session_mutations_enforce_target_ownership() -> Result<()> {
     fs::create_dir_all(&plan_directory)?;
     let plan = plan_directory.join("preserved.md");
     fs::write(&plan, "preserve active plan")?;
-    for (id, method, params) in [
-        (
-            1,
-            "session.active.rename",
-            to_value(RenameSession::new(&target_id, "invalid"))?,
-        ),
-        (
-            2,
-            "session.delete",
-            to_value(DeleteSession {
-                session_id: target_id.clone(),
-            })?,
-        ),
+    for request in [
+        RenameSession::new(&target_id, "invalid").into_request(1)?,
+        DeleteSession {
+            session_id: target_id.clone(),
+        }
+        .into_request(2)?,
     ] {
-        let response = source
-            .dispatch(Request {
-                id,
-                method: method.into(),
-                params,
-            })
-            .await;
+        let method = request.method.clone();
+        let response = source.dispatch(request).await;
         assert!(
             response.response.error().is_some(),
             "{method} accepted a foreign owner"
@@ -173,23 +150,18 @@ async fn session_mutations_enforce_target_ownership() -> Result<()> {
     }
     let source_id = source.snapshot()?.session.id;
     let rename = source
-        .dispatch(Request {
-            id: 3,
-            method: "session.active.rename".into(),
-            params: to_value(RenameSession::new(&source_id, "owned rename"))?,
-        })
+        .dispatch(RenameSession::new(&source_id, "owned rename").into_request(3)?)
         .await;
     assert!(rename.response.error().is_none());
     assert_eq!(source.snapshot()?.session.name, "owned rename");
     drop(target);
     let deletion = source
-        .dispatch(Request {
-            id: 4,
-            method: "session.delete".into(),
-            params: to_value(DeleteSession {
+        .dispatch(
+            DeleteSession {
                 session_id: target_id.clone(),
-            })?,
-        })
+            }
+            .into_request(4)?,
+        )
         .await;
     assert!(deletion.response.error().is_none());
     assert!(history.load_session(&target_id)?.is_none());
@@ -286,7 +258,7 @@ async fn yolo_restores_sandbox_only_where_supported() -> Result<()> {
             (3, false, ApprovalMode::Allow),
             (4, supported, ApprovalMode::Ask),
         ] {
-            let params = to_value(PermissionUpdate {
+            let params = PermissionUpdate {
                 change: PermissionChange::ToggleYolo,
                 permission_selection: (id > 2).then_some(PermissionSelection {
                     sandbox,
@@ -294,13 +266,9 @@ async fn yolo_restores_sandbox_only_where_supported() -> Result<()> {
                     write_access: WriteScope::Full,
                     approval_mode: approval,
                 }),
-            })?;
+            };
             let result = broker
-                .dispatch(Request {
-                    id,
-                    method: "session.active.permission.set".into(),
-                    params,
-                })
+                .dispatch(Request::new(id, "session.active.permission.set", params)?)
                 .await;
             assert!(
                 result.response.error().is_none(),
@@ -391,11 +359,7 @@ async fn saved_preview() -> Result<forge_buffer::patch::BufferSnapshot> {
             .collect::<Vec<_>>()
             .join("\n");
         let prompt = broker
-            .dispatch(Request {
-                id,
-                method: "session.active.prompt.submit".into(),
-                params: to_value(SubmitPrompt::new(text))?,
-            })
+            .dispatch(SubmitPrompt::new(text).into_request(id)?)
             .await;
         assert!(prompt.response.error().is_none());
     }
@@ -404,20 +368,10 @@ async fn saved_preview() -> Result<forge_buffer::patch::BufferSnapshot> {
     drop(broker);
     let mut reader = open(request(workspace.path(), data.path()), 200)?;
     let preview = reader
-        .dispatch(Request {
-            id: 3,
-            method: "session.preview".into(),
-            params: to_value(SessionPreview { session_id })?,
-        })
+        .dispatch(SessionPreviewRequest::new(&session_id).into_request(3)?)
         .await;
     assert!(preview.response.error().is_none());
-    Ok(serde_json::from_value(
-        preview
-            .response
-            .result()
-            .context("missing preview")?
-            .clone(),
-    )?)
+    preview.response.decode_result()?.context("missing preview")
 }
 
 /// Refuse review edits outside the task command owner that records them.
@@ -432,10 +386,10 @@ async fn broker_refuses_review_edits_outside_the_task_command_owner() -> Result<
         (3, "session.active.plan.check.update"),
     ] {
         let result = broker
-            .dispatch(Request {
+            .dispatch(Request::new(
                 id,
-                method: method.into(),
-                params: to_value(ReviewEdit {
+                method,
+                ReviewEdit {
                     plan_id: "plan",
                     digest: "digest",
                     expected_version: 1,
@@ -443,8 +397,8 @@ async fn broker_refuses_review_edits_outside_the_task_command_owner() -> Result<
                     name: "New",
                     tests: Vec::new(),
                     enabled: Default::default(),
-                })?,
-            })
+                },
+            )?)
             .await;
         let error = result
             .response

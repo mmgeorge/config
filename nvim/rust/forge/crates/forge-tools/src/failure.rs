@@ -1,7 +1,7 @@
 use jsonschema::ValidationError;
 use jsonschema::error::ValidationErrorKind;
-use serde::Serialize;
-use serde_json::Value;
+use schemars::Schema;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 #[derive(Clone, Debug, Serialize)]
 pub struct ControlToolViolation {
@@ -9,7 +9,7 @@ pub struct ControlToolViolation {
     pub code: String,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expected_shape: Option<Value>,
+    pub expected_shape: Option<Expectation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
 }
@@ -33,7 +33,7 @@ impl std::error::Error for ControlToolArgumentError {}
 
 pub(crate) fn schema_violation_list(
     error: &ValidationError<'_>,
-    schema: &Value,
+    schema: &Schema,
 ) -> Vec<ControlToolViolation> {
     if let ValidationErrorKind::OneOfNotValid { context } | ValidationErrorKind::AnyOf { context } =
         error.kind()
@@ -41,9 +41,9 @@ pub(crate) fn schema_violation_list(
         && let Some(branch_error_list) = context.get(branch_index)
         && !branch_error_list.is_empty()
     {
-        let branch_hint = resolve_schema(branch_schema, schema)
+        let branch_hint = branch_schema
             .get("description")
-            .and_then(Value::as_str)
+            .and_then(|hint| hint.as_str())
             .map(str::to_owned);
         let mut violation_list = branch_error_list
             .iter()
@@ -63,12 +63,19 @@ pub(crate) fn schema_violation_list(
 
 fn relevant_union_branch<'a>(
     error: &ValidationError<'_>,
-    schema: &'a Value,
-) -> Option<(usize, &'a Value)> {
+    schema: &'a Schema,
+) -> Option<(usize, &'a Schema)> {
     let instance = error.instance();
     let branch_list = schema
+        .as_value()
         .pointer(&error.schema_path().to_string())?
-        .as_array()?;
+        .as_array()?
+        .iter()
+        .enumerate()
+        .filter_map(|(index, branch)| {
+            let branch: &Schema = branch.try_into().ok()?;
+            Some((index, resolve_schema(branch, schema)))
+        });
     if let Some(instance) = instance.as_object() {
         let discriminated = ["kind"]
             .into_iter()
@@ -79,9 +86,11 @@ fn relevant_union_branch<'a>(
             })
             .chain(instance.iter().map(|(name, value)| (name.as_str(), value)))
             .find_map(|(discriminator, value)| {
-                branch_list.iter().enumerate().find(|(_, branch)| {
-                    resolve_schema(branch, schema)
-                        .pointer(&format!("/properties/{discriminator}/const"))
+                branch_list.clone().find(|(_, branch)| {
+                    branch
+                        .get("properties")
+                        .and_then(|properties| properties.get(discriminator))
+                        .and_then(|property| property.get("const"))
                         == Some(value)
                 })
             });
@@ -89,10 +98,8 @@ fn relevant_union_branch<'a>(
             return discriminated;
         }
     }
-    let mut matching_branch_list = branch_list
-        .iter()
-        .enumerate()
-        .filter(|(_, branch)| schema_type_matches(resolve_schema(branch, schema), instance));
+    let mut matching_branch_list =
+        branch_list.filter(|(_, branch)| schema_type_matches(branch, error));
     let matching_branch = matching_branch_list.next()?;
     matching_branch_list
         .next()
@@ -100,16 +107,18 @@ fn relevant_union_branch<'a>(
         .then_some(matching_branch)
 }
 
-fn resolve_schema<'a>(candidate: &'a Value, root: &'a Value) -> &'a Value {
-    candidate
+fn resolve_schema<'a>(schema: &'a Schema, root: &'a Schema) -> &'a Schema {
+    schema
         .get("$ref")
-        .and_then(Value::as_str)
+        .and_then(|reference| reference.as_str())
         .and_then(|reference| reference.strip_prefix('#'))
-        .and_then(|pointer| root.pointer(pointer))
-        .unwrap_or(candidate)
+        .and_then(|pointer| root.as_value().pointer(pointer))
+        .and_then(|value| value.try_into().ok())
+        .unwrap_or(schema)
 }
 
-fn schema_type_matches(schema: &Value, instance: &Value) -> bool {
+fn schema_type_matches(schema: &Schema, error: &ValidationError<'_>) -> bool {
+    let instance = error.instance();
     let matches = |expected: &str| match expected {
         "array" => instance.is_array(),
         "boolean" => instance.is_boolean(),
@@ -120,37 +129,39 @@ fn schema_type_matches(schema: &Value, instance: &Value) -> bool {
         "string" => instance.is_string(),
         _ => false,
     };
-    match schema.get("type") {
-        Some(Value::String(expected)) => matches(expected),
-        Some(Value::Array(expected_list)) => {
-            expected_list.iter().filter_map(Value::as_str).any(matches)
-        }
-        _ => false,
+    match schema
+        .get("type")
+        .and_then(|keyword| ExpectedType::deserialize(keyword).ok())
+    {
+        Some(ExpectedType::Single(expected)) => matches(&expected),
+        Some(ExpectedType::Union(names)) => names.iter().any(|name| matches(name)),
+        None => false,
     }
 }
 
 /// Describe the part of the schema that rejected a tool invocation.
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Expectation<'a> {
-    Required(&'a Value),
-    #[serde(rename = "required")]
-    Missing([&'a Value; 1]),
-    Type(&'a Value),
-    Const(&'a Value),
-    Enum(&'a Value),
-    OneOf(&'a Value),
-    Keyword(&'a str),
+pub enum Expectation {
+    Required(Vec<String>),
+    Type(ExpectedType),
+    OneOf(Vec<Schema>),
+    Keyword(String),
     AllowedFields(Vec<String>),
+    /// Preserve the full schema keyword, including non-string alternatives.
+    #[serde(untagged)]
+    Constraint(Schema),
 }
 
-impl Expectation<'_> {
-    fn into_value(self) -> Value {
-        serde_json::to_value(self).expect("validation expectations contain only schema values")
-    }
+/// The schema keyword permits a single type name or a union of names.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum ExpectedType {
+    Single(String),
+    Union(Vec<String>),
 }
 
-fn schema_violation(error: &ValidationError<'_>, schema: &Value) -> ControlToolViolation {
+fn schema_violation(error: &ValidationError<'_>, schema: &Schema) -> ControlToolViolation {
     let path = schema_violation_path(error);
     let path = if path.is_empty() {
         "<arguments>".to_owned()
@@ -170,8 +181,11 @@ fn schema_violation(error: &ValidationError<'_>, schema: &Value) -> ControlToolV
             "missing_field",
             format!("Required field `{property}` is missing."),
             Some(
-                keyword_shape(error, schema, Expectation::Required)
-                    .unwrap_or_else(|| Expectation::Missing([property]).into_value()),
+                keyword_shape(error, schema, Expectation::Required).unwrap_or_else(|| {
+                    Expectation::Required(
+                        property.as_str().into_iter().map(str::to_owned).collect(),
+                    )
+                }),
             ),
         ),
         ValidationErrorKind::Type { .. } => (
@@ -179,16 +193,18 @@ fn schema_violation(error: &ValidationError<'_>, schema: &Value) -> ControlToolV
             error.to_string(),
             keyword_shape(error, schema, Expectation::Type),
         ),
-        ValidationErrorKind::Constant { expected_value } => (
-            "invalid_value",
-            error.to_string(),
-            Some(Expectation::Const(expected_value).into_value()),
-        ),
-        ValidationErrorKind::Enum { options } => (
-            "invalid_value",
-            error.to_string(),
-            Some(Expectation::Enum(options).into_value()),
-        ),
+        ValidationErrorKind::Constant { expected_value }
+        | ValidationErrorKind::Enum {
+            options: expected_value,
+        } => {
+            let mut constraint = Schema::from(true);
+            constraint.insert(error.kind().keyword().into(), expected_value.clone());
+            (
+                "invalid_value",
+                error.to_string(),
+                Some(Expectation::Constraint(constraint)),
+            )
+        }
         ValidationErrorKind::OneOfMultipleValid { .. }
         | ValidationErrorKind::OneOfNotValid { .. } => (
             "invalid_union_shape",
@@ -198,7 +214,7 @@ fn schema_violation(error: &ValidationError<'_>, schema: &Value) -> ControlToolV
         _ => (
             "schema_violation",
             error.to_string(),
-            Some(Expectation::Keyword(error.kind().keyword()).into_value()),
+            Some(Expectation::Keyword(error.kind().keyword().into())),
         ),
     };
     let hint = plan_edit_schema_hint(&path, code, error.kind());
@@ -295,26 +311,29 @@ fn unexpected_property_message(unexpected: &[String]) -> String {
     }
 }
 
-fn allowed_property_shape(error: &ValidationError<'_>, schema: &Value) -> Option<Value> {
+fn allowed_property_shape(error: &ValidationError<'_>, schema: &Schema) -> Option<Expectation> {
     let schema_path = error.schema_path().to_string();
     let object_path = schema_path
         .strip_suffix("/additionalProperties")
         .or_else(|| schema_path.strip_suffix("/unevaluatedProperties"))?;
     let allowed_field_list = schema
+        .as_value()
         .pointer(object_path)
         .and_then(|value| value.get("properties"))
-        .and_then(Value::as_object)?
+        .and_then(|properties| properties.as_object())?
         .keys()
         .cloned()
         .collect::<Vec<_>>();
-    Some(Expectation::AllowedFields(allowed_field_list).into_value())
+    Some(Expectation::AllowedFields(allowed_field_list))
 }
 
-fn keyword_shape<'a>(
+fn keyword_shape<T: serde::de::DeserializeOwned>(
     error: &ValidationError<'_>,
-    schema: &'a Value,
-    expectation: fn(&'a Value) -> Expectation<'a>,
-) -> Option<Value> {
+    schema: &Schema,
+    expectation: fn(T) -> Expectation,
+) -> Option<Expectation> {
     let keyword_path = error.schema_path().to_string();
-    Some(expectation(schema.pointer(&keyword_path)?).into_value())
+    Some(expectation(
+        T::deserialize(schema.as_value().pointer(&keyword_path)?).ok()?,
+    ))
 }

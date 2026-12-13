@@ -165,7 +165,7 @@ pub enum HistoryDisposition {
 }
 
 /// Represents one review comment anchored to an interaction diff.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ExchangeComment {
     pub id: String,
     pub exchange_id: String,

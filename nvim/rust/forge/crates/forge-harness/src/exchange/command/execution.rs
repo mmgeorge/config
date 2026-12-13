@@ -225,7 +225,7 @@ mod tests {
             existing.validate_target(None),
             Err(TaskCommandFailure::MissingTask)
         ));
-        let absent = PlanExecutionSelection::capture(&plan, None, request)?;
+        let absent = PlanExecutionSelection::capture(&plan, None, request.clone())?;
         assert!(matches!(
             absent.validate_target(Some(&task)),
             Err(TaskCommandFailure::Changed)
@@ -236,8 +236,8 @@ mod tests {
             absent.source().validate(&changed),
             Err(TaskCommandFailure::PlanChanged)
         ));
-        let restored: PlanExecutionSelection =
-            serde_json::from_value(serde_json::to_value(&existing)?)?;
+        let restored =
+            PlanExecutionSelection::try_from(StoredExecutionSelection::from(existing.clone()))?;
         assert_eq!(restored, existing);
         assert_eq!(
             restored.normalized_request().plan_id.as_deref(),
@@ -247,23 +247,25 @@ mod tests {
             restored.normalized_request().digest.as_deref(),
             Some("digest")
         );
-        let mut invalid = serde_json::to_value(&existing)?;
-        invalid["source"]["accepted_revision"] = 0.into();
-        assert!(serde_json::from_value::<PlanExecutionSelection>(invalid).is_err());
-        let mut invalid = serde_json::to_value(&existing)?;
-        invalid["source"]["state"] = "generating".into();
-        assert!(serde_json::from_value::<PlanExecutionSelection>(invalid).is_err());
-        let mut invalid = serde_json::to_value(&existing)?;
-        invalid["request"]["annotations"] =
-            serde_json::to_value([crate::plan::PlanAnnotationInput {
+        let mut invalid = plan.clone();
+        invalid.accepted_revision = Some(0);
+        assert!(PlanExecutionSelection::capture(&invalid, Some(&task), request.clone()).is_err());
+        invalid = plan;
+        invalid.state = crate::plan::PlanState::Generating;
+        assert!(PlanExecutionSelection::capture(&invalid, Some(&task), request).is_err());
+        let mut invalid = StoredExecutionSelection::from(existing);
+        invalid
+            .request
+            .annotations
+            .push(crate::plan::PlanAnnotationInput {
                 start_line: 0,
                 end_line: 1,
                 body: "Invalid range".into(),
                 attachments: Vec::new(),
                 thread_context: None,
                 diff: None,
-            }])?;
-        assert!(serde_json::from_value::<PlanExecutionSelection>(invalid).is_err());
+            });
+        assert!(PlanExecutionSelection::try_from(invalid).is_err());
         Ok(())
     }
 }

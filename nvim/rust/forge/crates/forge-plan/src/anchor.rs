@@ -181,7 +181,7 @@ pub struct ReviewDiffExcerpt {
 }
 
 /// Represents one canonical plan subject covered by a review comment.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct PlanAnnotationSubject {
     pub target: PlanReviewTarget,
     pub json_path: String,
@@ -190,7 +190,7 @@ pub struct PlanAnnotationSubject {
 }
 
 /// Represents one review comment anchored to an ordered canonical subject range.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct PlanAnnotation {
     pub subject: Vec<PlanAnnotationSubject>,
     pub label: String,

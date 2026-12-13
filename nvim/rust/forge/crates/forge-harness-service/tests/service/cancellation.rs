@@ -54,27 +54,10 @@ async fn conversation_undo_rewinds_native_history_and_keeps_provider_session() -
 }
 
 #[derive(Deserialize)]
-struct FrameHeader {
-    id: Option<u64>,
-    event: Option<String>,
-    error: Option<forge_protocol::message::ProtocolError>,
-}
-
-#[derive(Deserialize)]
-struct DocumentChanged {
-    payload: DocumentWake,
-}
-
-#[derive(Deserialize)]
 struct DocumentWake {
     revision: u64,
     #[serde(rename = "_live_owner_epoch")]
     epoch: String,
-}
-
-#[derive(Deserialize)]
-struct Reconnect {
-    result: Snapshot,
 }
 
 #[derive(Deserialize)]
@@ -117,24 +100,30 @@ async fn reconnect_during_a_running_turn_covers_every_sent_document_wake() -> Re
     let mut latest = None;
     let mut requested = None;
     let snapshot = loop {
-        let message = client.frame().await?;
-        let header = FrameHeader::deserialize(&message)?;
-        assert!(header.error.is_none(), "{message}");
-        if requested.is_some() && header.id == requested {
-            break Reconnect::deserialize(&message)?.result;
-        }
-        if header.event.as_deref() == Some("document_changed") {
-            let DocumentWake { revision, epoch } = DocumentChanged::deserialize(&message)?.payload;
-            if latest.as_ref().is_none_or(|(sent, _)| revision > *sent) {
-                latest = Some((revision, epoch));
+        use forge_protocol::message::Message;
+        match client.frame().await? {
+            Message::Response(response) => {
+                anyhow::ensure!(response.is_success(), "{response:?}");
+                if requested == Some(response.id) {
+                    break response
+                        .decode_result::<Snapshot>()?
+                        .context("missing snapshot")?;
+                }
             }
-            if requested.is_none() {
-                requested = Some(
-                    client
-                        .send_rpc(Some(session), forge_harness::protocol::input::GetState {})
-                        .await?,
-                );
+            Message::Event(event) if event.event == "document_changed" => {
+                let DocumentWake { revision, epoch } = event.decode_payload::<DocumentWake>()?;
+                if latest.as_ref().is_none_or(|(sent, _)| revision > *sent) {
+                    latest = Some((revision, epoch));
+                }
+                if requested.is_none() {
+                    requested = Some(
+                        client
+                            .send_rpc(Some(session), forge_harness::protocol::input::GetState {})
+                            .await?,
+                    );
+                }
             }
+            _ => {}
         }
     };
     let (sent, epoch) = latest.context("running turn sent no document wake")?;

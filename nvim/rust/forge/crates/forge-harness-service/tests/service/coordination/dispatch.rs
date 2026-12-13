@@ -62,7 +62,7 @@ async fn denied_command(turn: &HeldTurn, index: usize, command: &str) -> Result<
         semantics: Default::default(),
         name: "shell".into(),
         title: command.into(),
-        arguments: InspectableArguments::new(serde_json::to_value(ShellCommand { command })?),
+        arguments: InspectableArguments::capture(ShellCommand { command })?,
     };
     turn.item(
         &id,

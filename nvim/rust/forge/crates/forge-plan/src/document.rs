@@ -1009,101 +1009,91 @@ impl PlanDocument {
         validate_plan_submission(self)
     }
 
-    /// Serialize the semantic planning surface without Harness-derived state.
+    /// Serialize only authored state and the current artifact text.
     pub fn model_json(&self) -> Result<String> {
-        Ok(super::codec::to_string_pretty(&self.model_value()?)?)
+        self.render_for_model(false)
     }
 
     /// Include effective reviewer choices alongside the submitted artifacts.
     pub fn execution_json(&self) -> Result<String> {
-        let value = self.model_value()?;
-        if let Some(design) = &self.design {
-            #[derive(serde::Serialize)]
-            struct AcceptedChecks<'a> {
-                enabled: &'a [String],
-                disabled: &'a [String],
-                invocations: &'a [forge_checks::explicit::Invocation],
-                test_scopes: &'a std::collections::BTreeMap<String, crate::PlanTestScope>,
-                planned_cases: &'a [crate::PlanTestFile],
-                manual_actions: &'a [String],
-            }
-            #[derive(serde::Serialize)]
-            struct ExecutionPlan<'a> {
-                #[serde(flatten)]
-                plan: serde_json::Value,
-                accepted_checks: AcceptedChecks<'a>,
-            }
-            let accepted_checks = AcceptedChecks {
+        self.render_for_model(true)
+    }
+
+    fn render_for_model(&self, execution: bool) -> Result<String> {
+        #[derive(Serialize)]
+        struct AuthoredPlan<'a> {
+            schema_version: u32,
+            version: u64,
+            plan_id: &'a str,
+            title: &'a str,
+            overview: &'a str,
+            usage: &'a Option<PlanUsage>,
+            entity_changes: &'a [ProgramEntityChange],
+            dependencies: Vec<PlanDependencyChange>,
+            flows: &'a [PlanFlow],
+            stages: &'a [PlanStage],
+            assumptions: &'a [String],
+        }
+        let Some(design) = &self.design else {
+            let dependencies = self
+                .dependencies
+                .iter()
+                .cloned()
+                .map(|mut dependency| {
+                    dependency.resolved_version = None;
+                    dependency
+                })
+                .collect();
+            return Ok(super::codec::to_string_pretty(&AuthoredPlan {
+                schema_version: self.schema_version,
+                version: self.version,
+                plan_id: &self.plan_id,
+                title: &self.title,
+                overview: &self.overview,
+                usage: &self.usage,
+                entity_changes: &self.entity_changes,
+                dependencies,
+                flows: &self.flows,
+                stages: &self.stages,
+                assumptions: &self.assumptions,
+            })?);
+        };
+        #[derive(Serialize)]
+        struct AcceptedChecks<'a> {
+            enabled: &'a [String],
+            disabled: &'a [String],
+            invocations: &'a [forge_checks::explicit::Invocation],
+            test_scopes: &'a std::collections::BTreeMap<String, crate::PlanTestScope>,
+            planned_cases: &'a [crate::PlanTestFile],
+            manual_actions: &'a [String],
+        }
+        #[derive(Serialize)]
+        struct ModelPlan<'a> {
+            plan_id: &'a str,
+            version: u64,
+            title: &'a str,
+            request: &'a str,
+            declaration_files: crate::design::DesignFileInventory<'a>,
+            artifacts: std::collections::BTreeMap<&'static str, String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            accepted_checks: Option<AcceptedChecks<'a>>,
+        }
+        Ok(super::codec::to_string_pretty(&ModelPlan {
+            plan_id: &self.plan_id,
+            version: self.version,
+            title: &self.title,
+            request: &self.prompt,
+            declaration_files: design.file_inventory(),
+            artifacts: super::design_artifact::model_artifacts(&self.title, design, true)?,
+            accepted_checks: execution.then_some(AcceptedChecks {
                 enabled: &design.document.checks,
                 disabled: &design.document.disabled_checks,
                 invocations: &design.document.check_invocations,
                 test_scopes: &design.document.test_scopes,
                 planned_cases: &design.document.tests,
                 manual_actions: &design.document.manual_checks,
-            };
-            return Ok(super::codec::to_string_pretty(&serde_json::to_value(
-                ExecutionPlan {
-                    plan: value,
-                    accepted_checks,
-                },
-            )?)?);
-        }
-        Ok(super::codec::to_string_pretty(&value)?)
-    }
-
-    fn model_value(&self) -> Result<serde_json::Value> {
-        self.model_value_with(true)
-    }
-
-    /// Present the plan as the artifact text the agent edits, so a prompt never shows a parsed
-    /// document older than the agent's latest edit.
-    fn model_value_with(&self, include_verification: bool) -> Result<serde_json::Value> {
-        if let Some(design) = &self.design {
-            #[derive(serde::Serialize)]
-            struct ModelPlan<'a> {
-                plan_id: &'a str,
-                version: u64,
-                title: &'a str,
-                request: &'a str,
-                declaration_files: crate::design::DesignFileInventory<'a>,
-                artifacts: std::collections::BTreeMap<&'static str, String>,
-            }
-            return Ok(serde_json::to_value(ModelPlan {
-                plan_id: &self.plan_id,
-                version: self.version,
-                title: &self.title,
-                request: &self.prompt,
-                declaration_files: design.file_inventory(),
-                artifacts: super::design_artifact::model_artifacts(
-                    &self.title,
-                    design,
-                    include_verification,
-                )?,
-            })?);
-        }
-        let mut value = super::codec::to_value(self)?;
-        if let Some(object) = value.as_object_mut() {
-            object.remove("prompt");
-        }
-        hide_derived_state(&mut value);
-        Ok(value)
-    }
-}
-
-fn hide_derived_state(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::Array(item_list) => {
-            for item in item_list {
-                hide_derived_state(item);
-            }
-        }
-        serde_json::Value::Object(object) => {
-            object.remove("resolved_version");
-            for child in object.values_mut() {
-                hide_derived_state(child);
-            }
-        }
-        _ => {}
+            }),
+        })?)
     }
 }
 

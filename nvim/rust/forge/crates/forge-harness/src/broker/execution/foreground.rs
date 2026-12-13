@@ -29,7 +29,7 @@ pub(crate) enum TurnTransaction {
         transaction: Box<ForegroundTransaction>,
         admission: Box<ForegroundAdmission>,
     },
-    Done(DispatchResult),
+    Done(ForegroundResult),
     /// An internal, synchronous ownership transfer between dispatch phases.
     Transitioning,
 }
@@ -519,7 +519,8 @@ pub(crate) struct ForegroundTransaction {
     pub(crate) task_authority: Option<crate::tools::TaskAuthority>,
     pub(crate) agent_command_active: bool,
     pub(crate) pending_agent_launch: std::collections::VecDeque<PendingAgentLaunch>,
-    pub(crate) pending_agent_reply: Option<(tokio::sync::oneshot::Sender<Result<Value>>, Value)>,
+    pub(crate) pending_agent_reply:
+        Option<(tokio::sync::oneshot::Sender<Result<AgentReply>>, AgentReply)>,
     pub(in crate::broker) user_publication: Option<Arc<tokio::sync::Notify>>,
     pub(crate) session_events: Arc<crate::provider::session_execution::SessionObservationInbox>,
     pub(crate) delivery_sink: Option<publication::SessionUpdateSink>,
@@ -751,7 +752,7 @@ impl HarnessBroker {
     pub(crate) fn finish_foreground(
         &mut self,
         dispatch: TurnTransaction,
-    ) -> Result<DispatchResult> {
+    ) -> Result<ForegroundResult> {
         match dispatch {
             TurnTransaction::Done(result) => Ok(result),
             _ => anyhow::bail!("foreground dispatch has not settled"),

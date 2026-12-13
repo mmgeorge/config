@@ -210,6 +210,53 @@ pub struct Turn {
     streaming_message: BTreeSet<usize>,
 }
 
+impl PartialEq for Turn {
+    /// Compare published fields independently of resident state.
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            id,
+            provider,
+            state,
+            completed,
+            retained_provider_boundary: _,
+            resolved_model,
+            access_label,
+            started_at_ms,
+            completed_at_ms,
+            reported_duration_ms,
+            settled_reported_duration_ms: _,
+            measured_duration_ms: _,
+            model_activity: _,
+            estimated_model_active_ms: _,
+            native_model_active_spans: _,
+            errors,
+            usage_reports,
+            usage,
+            message,
+            item,
+            message_by_provider: _,
+            message_by_id: _,
+            tool_id: _,
+            reasoning_summary: _,
+            streaming_message: _,
+        } = self;
+        *state == other.state
+            && *completed_at_ms == other.completed_at_ms
+            && *id == other.id
+            && *provider == other.provider
+            && *completed == other.completed
+            && *resolved_model == other.resolved_model
+            && *access_label == other.access_label
+            && *started_at_ms == other.started_at_ms
+            && *reported_duration_ms == other.reported_duration_ms
+            && *errors == other.errors
+            && *usage_reports == other.usage_reports
+            && *usage == other.usage
+            && *message == other.message
+            && *item == other.item
+    }
+}
+
 /// Restore the lifecycle fields changed by synthetic terminal settlement.
 pub struct TurnFinishUndo {
     streaming: BTreeSet<usize>,

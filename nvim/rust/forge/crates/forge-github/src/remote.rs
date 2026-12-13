@@ -10,6 +10,7 @@ use crate::pull_request::{
 };
 
 mod api;
+pub use api::ReviewReceipt;
 pub(crate) use api::rest_prefix;
 pub use api::{CreationContext, GithubClient, PendingReviewExpected, ReviewSubmissionContext};
 

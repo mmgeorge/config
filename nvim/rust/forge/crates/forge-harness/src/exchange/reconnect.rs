@@ -5,13 +5,13 @@ use super::services::OwnerServices;
 
 /// Keep response content and its output barrier together until transport reports complete admission.
 pub(crate) struct ReconnectSnapshot {
-    response: serde_json::Value,
+    response: ReconnectResponse,
     confirmation: ReconnectConfirmation,
 }
 
 impl ReconnectSnapshot {
     /// Separate the complete RPC payload from its confirmation, which must survive the entire send.
-    pub(crate) fn into_parts(self) -> (serde_json::Value, ReconnectConfirmation) {
+    pub(crate) fn into_parts(self) -> (ReconnectResponse, ReconnectConfirmation) {
         (self.response, self.confirmation)
     }
 }
@@ -23,11 +23,11 @@ pub(crate) struct ReconnectConfirmation {
 
 /// Bind the input revision to the notification boundary held by the publication lease.
 #[derive(serde::Serialize)]
-struct ReconnectResponse {
+pub(crate) struct ReconnectResponse {
     #[serde(flatten)]
-    snapshot: crate::broker::BrokerSnapshot,
-    input: crate::input::InputSnapshot,
-    live_publication: super::publication::LivePublication,
+    pub(crate) snapshot: crate::broker::BrokerSnapshot,
+    pub(crate) input: crate::input::InputSnapshot,
+    pub(crate) live_publication: super::publication::LivePublication,
 }
 
 impl ReconnectConfirmation {
@@ -88,12 +88,11 @@ pub(super) fn capture(
         .input
         .snapshot()
         .map_err(ReconnectError::Snapshot)?;
-    let response = serde_json::to_value(ReconnectResponse {
+    let response = ReconnectResponse {
         snapshot,
         input,
         live_publication: live_boundary,
-    })
-    .map_err(|error| ReconnectError::Snapshot(error.into()))?;
+    };
     Ok(ReconnectSnapshot {
         response,
         confirmation: ReconnectConfirmation { lease },

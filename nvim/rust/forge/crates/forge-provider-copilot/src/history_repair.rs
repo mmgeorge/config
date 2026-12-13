@@ -3,9 +3,7 @@
 use super::request::SdkRequest;
 use forge_provider_api::{ProviderError, ProviderFailureKind, ProviderOperation};
 use github_copilot_sdk::SessionEvent;
-use github_copilot_sdk::rpc::{
-    EventLogReadRequest, EventsAgentScope, EventsCursorStatus, HistoryTruncateRequest,
-};
+use github_copilot_sdk::rpc::{EventsCursorStatus, HistoryTruncateRequest};
 use github_copilot_sdk::session_events::{
     AssistantMessageData, SessionEventType, ToolExecutionCompleteData,
 };
@@ -90,16 +88,7 @@ async fn read_history(session: &github_copilot_sdk::session::Session) -> Result<
         let page = session
             .rpc()
             .event_log()
-            .read(EventLogReadRequest {
-                agent_ids: None,
-                direction: None,
-                include_ephemeral: Some(false),
-                agent_scope: Some(EventsAgentScope::All),
-                cursor: cursor.clone(),
-                max: None,
-                types: Some(serde_json::Value::from("*")),
-                wait_ms: Some(0),
-            })
+            .read(super::request::history_page(cursor.clone()))
             .trace_request("session.eventLog.read")
             .await
             .map_err(|error| {
@@ -297,7 +286,7 @@ mod tests {
     use super::*;
 
     /// Build persisted protocol events with their native identity intact.
-    fn event(id: &str, kind: &str, data: serde_json::Value) -> SessionEvent {
+    fn event(id: &str, kind: &str, data: impl serde::Serialize) -> SessionEvent {
         crate::test_peer::event(id, None, None, kind, "2026-10-30T00:00:00Z", data)
     }
 
@@ -335,7 +324,7 @@ mod tests {
     }
 
     /// Build a persisted event with its native parent, as Copilot chains each record.
-    fn child(id: &str, parent: &str, kind: &str, data: serde_json::Value) -> SessionEvent {
+    fn child(id: &str, parent: &str, kind: &str, data: impl serde::Serialize) -> SessionEvent {
         crate::test_peer::event(id, Some(parent), None, kind, "2026-10-30T00:00:00Z", data)
     }
 
@@ -366,7 +355,7 @@ mod tests {
                 &id("tool"),
                 &id("request"),
                 "tool.execution_start",
-                crate::fixture::started(&id("call"), "powershell", None),
+                crate::fixture::started(&id("call"), "powershell", None::<()>),
             ),
             child(
                 &id("external"),
@@ -403,11 +392,16 @@ mod tests {
     #[test]
     fn delegated_call_interrupted_during_agent_startup_needs_no_repair() -> Result<()> {
         use crate::{fixture as input, test_peer::turn};
-        let delegated = |id: &str, parent: &str, kind: &str, data| {
+        fn delegated(
+            id: &str,
+            parent: &str,
+            kind: &str,
+            data: impl serde::Serialize,
+        ) -> SessionEvent {
             let mut event = child(id, parent, kind, data);
             event.agent_id = Some("search-agent".into());
             event
-        };
+        }
         let history = [
             child(
                 "request",
@@ -430,7 +424,7 @@ mod tests {
                 "search-start",
                 "declare",
                 "tool.execution_start",
-                input::started("search", "search_code_subagent", None),
+                input::started("search", "search_code_subagent", None::<()>),
             ),
             delegated(
                 "agent-started",
@@ -538,10 +532,7 @@ mod tests {
     /// Cut a dangling request as a whole until the request has produced completed work.
     #[test]
     fn repair_cuts_only_the_unanswered_suffix() -> Result<()> {
-        use crate::{
-            fixture as input,
-            test_peer::{encode, turn},
-        };
+        use crate::{fixture as input, test_peer::turn};
         use github_copilot_sdk::session_events::{
             HookEndData, HookStartData, SessionModelChangeData,
         };
@@ -568,31 +559,31 @@ mod tests {
                 "hook",
                 "start",
                 "hook.start",
-                encode(HookStartData {
+                HookStartData {
                     hook_invocation_id: "h".into(),
                     hook_type: "userPromptSubmitted".into(),
                     ..Default::default()
-                }),
+                },
             ),
             child(
                 "hook-end",
                 "hook",
                 "hook.end",
-                encode(HookEndData {
+                HookEndData {
                     hook_invocation_id: "h".into(),
                     hook_type: "userPromptSubmitted".into(),
                     success: true,
                     ..Default::default()
-                }),
+                },
             ),
             child(
                 "resume",
                 "hook-end",
                 "session.model_change",
-                encode(SessionModelChangeData {
+                SessionModelChangeData {
                     new_model: "gpt-5".into(),
                     ..Default::default()
-                }),
+                },
             ),
         ]);
         assert_eq!(repair_cut(&history)?, Some("request".into()));
@@ -606,7 +597,7 @@ mod tests {
             "reading",
             "read",
             "tool.execution_start",
-            input::started("view", "view", None),
+            input::started("view", "view", None::<()>),
         ));
         assert_eq!(repair_cut(&history)?, Some("request".into()));
         history.push(child(

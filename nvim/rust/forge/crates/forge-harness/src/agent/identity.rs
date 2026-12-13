@@ -19,7 +19,7 @@ impl AgentState {
 }
 
 /// Stores one reusable provider-backed agent identity and lifecycle.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Agent {
     pub id: String,
     pub session_id: String,

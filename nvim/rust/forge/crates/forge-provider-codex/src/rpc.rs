@@ -1,4 +1,5 @@
 use super::{CodexConnection, ReceivedMessage};
+use crate::protocol::{CallbackId, NativeMessage};
 use forge_provider_api::{
     ProviderError, ProviderFailure,
     error::{ProviderFailureKind, ProviderOperation},
@@ -26,13 +27,13 @@ struct Request<'a, P> {
 
 #[derive(Serialize)]
 struct Reply<'a, T> {
-    id: &'a Value,
+    id: &'a CallbackId,
     result: T,
 }
 
 #[derive(Serialize)]
 struct Rejection<'a> {
-    id: &'a Value,
+    id: &'a CallbackId,
     error: NativeError<'a>,
 }
 
@@ -50,9 +51,9 @@ struct RenameThread<'a> {
 }
 
 /// Distinguish a runtime that lacks a request method from every answered reply.
-pub(super) enum MethodReply {
+pub(super) enum MethodReply<Response> {
     /// The runtime answered the request; the value is its decoded `result`.
-    Answered(Value),
+    Answered(serde_json::Result<Response>),
     /// The runtime predates the method and rejected its name before reading the request.
     UnknownMethod,
     /// An older rate-limit method requires an account-wide request without parameters.
@@ -422,18 +423,30 @@ impl NativeRpc {
         params: impl Serialize,
         operation: ProviderOperation,
     ) -> Result<Response, ProviderError> {
-        let response = self.request(method, params, operation).await?;
-        serde_json::from_value(response)
+        self.request(method, params, operation)
+            .await?
             .map_err(|_| failure(operation, ProviderFailureKind::Protocol))
     }
 
-    /// Send a correlated request while the dispatcher routes its response independently.
-    pub(super) async fn request(
+    /// The operation only needs positive acknowledgement, regardless of payload.
+    pub(super) async fn acknowledge(
         &self,
         method: &str,
         params: impl Serialize,
         operation: ProviderOperation,
-    ) -> Result<Value, ProviderError> {
+    ) -> Result<(), ProviderError> {
+        self.request_typed::<serde::de::IgnoredAny>(method, params, operation)
+            .await
+            .map(drop)
+    }
+
+    /// Send a correlated request while the dispatcher routes its response independently.
+    pub(super) async fn request<Response: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+        operation: ProviderOperation,
+    ) -> Result<serde_json::Result<Response>, ProviderError> {
         match self.method_request(method, params, operation).await? {
             MethodReply::Answered(result) => Ok(result),
             MethodReply::UnknownMethod
@@ -447,12 +460,12 @@ impl NativeRpc {
 
     /// Send a request whose method an older runtime may not define, reporting that absence apart
     /// from every other rejection so the caller can fall back without guessing at error text.
-    pub(super) async fn method_request(
+    pub(super) async fn method_request<Response: serde::de::DeserializeOwned>(
         &self,
         method: &str,
         params: impl Serialize,
         operation: ProviderOperation,
-    ) -> Result<MethodReply, ProviderError> {
+    ) -> Result<MethodReply<Response>, ProviderError> {
         let request = self.send_request(method, params).await?;
         let id = request.id;
         let response = self.wait_reply(request, operation);
@@ -479,11 +492,11 @@ impl NativeRpc {
     }
 
     /// Await one request response without owning the native session reader lock.
-    pub(super) async fn wait_response(
+    pub(super) async fn wait_response<Response: serde::de::DeserializeOwned>(
         &self,
         request: PendingRequest,
         operation: ProviderOperation,
-    ) -> Result<Value, ProviderError> {
+    ) -> Result<serde_json::Result<Response>, ProviderError> {
         match self.wait_reply(request, operation).await? {
             MethodReply::Answered(result) => Ok(result),
             MethodReply::UnknownMethod
@@ -496,11 +509,11 @@ impl NativeRpc {
     }
 
     /// Await one request response, separating an unknown-method rejection from decoded results.
-    async fn wait_reply(
+    async fn wait_reply<Response: serde::de::DeserializeOwned>(
         &self,
         request: PendingRequest,
         operation: ProviderOperation,
-    ) -> Result<MethodReply, ProviderError> {
+    ) -> Result<MethodReply<Response>, ProviderError> {
         let result = self.receive_reply(request.id, operation).await;
         request
             .trace
@@ -509,11 +522,11 @@ impl NativeRpc {
     }
 
     /// Collect the correlated response and decode the native method result.
-    async fn receive_reply(
+    async fn receive_reply<Response: serde::de::DeserializeOwned>(
         &self,
         id: u64,
         operation: ProviderOperation,
-    ) -> Result<MethodReply, ProviderError> {
+    ) -> Result<MethodReply<Response>, ProviderError> {
         let receiver = self
             .responses
             .lock()
@@ -637,7 +650,7 @@ impl NativeRpc {
     }
 
     /// Receive the next unsolicited notification or server request in wire order.
-    pub(super) async fn receive(&self) -> Result<Value, ProviderError> {
+    pub(super) async fn receive(&self) -> Result<NativeMessage, ProviderError> {
         let receive = async {
             self.notifications
                 .lock()
@@ -648,6 +661,11 @@ impl NativeRpc {
                     failure(ProviderOperation::TurnStart, ProviderFailureKind::Transport)
                 })?
                 .and_then(decode_frame)
+                .and_then(|frame| {
+                    NativeMessage::deserialize(frame).map_err(|_| {
+                        failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                    })
+                })
         };
         match super::operations::current() {
             Some(context) => tokio::select! {
@@ -661,7 +679,7 @@ impl NativeRpc {
     /// Respond to a native server request without exposing its identity to Harness.
     pub(super) async fn respond(
         &self,
-        id: &Value,
+        id: &CallbackId,
         result: impl Serialize,
     ) -> Result<(), ProviderError> {
         let encoded = serde_json::to_string(&Reply { id, result })
@@ -673,7 +691,7 @@ impl NativeRpc {
     }
 
     /// Reject a native server request when no foreground invocation owns its callbacks.
-    pub(super) async fn reject_request(&self, id: &Value) -> Result<(), ProviderError> {
+    pub(super) async fn reject_request(&self, id: &CallbackId) -> Result<(), ProviderError> {
         let encoded = serde_json::to_string(&Rejection {
             id,
             error: NativeError {
@@ -839,7 +857,7 @@ impl RejectedRequest<'_> {
                 .is_some_and(|text| text.contains(&format!("unknown variant `{method}`")))
     }
 
-    fn usage_rejection(self) -> Option<MethodReply> {
+    fn usage_rejection<Response>(self) -> Option<MethodReply<Response>> {
         if self.result.is_some() {
             return None;
         }
@@ -870,19 +888,30 @@ impl RejectedRequest<'_> {
     }
 }
 
+/// A successful envelope may contain a malformed result. Preserve that distinction
+/// for callers that must reconcile an acknowledged mutation before reporting errors.
+fn response_payload<'de, D: serde::Deserializer<'de>, Response: Deserialize<'de>>(
+    input: D,
+) -> Result<Option<serde_json::Result<Response>>, D::Error> {
+    Ok(Some(
+        Response::deserialize(input).map_err(serde::de::Error::custom),
+    ))
+}
+
 #[derive(Deserialize)]
-struct NativeResponse<'a> {
-    #[serde(default, deserialize_with = "present")]
-    result: Option<Value>,
+#[serde(bound(deserialize = "Response: Deserialize<'de>"))]
+struct NativeResponse<'a, Response> {
+    #[serde(default, deserialize_with = "response_payload")]
+    result: Option<serde_json::Result<Response>>,
     #[serde(default, borrow, deserialize_with = "present")]
     error: Option<Option<RequestError<'a>>>,
 }
 
-fn decode_result(
+fn decode_result<Response: serde::de::DeserializeOwned>(
     message: &Value,
     operation: ProviderOperation,
     method: &str,
-) -> Result<Value, ProviderError> {
+) -> Result<serde_json::Result<Response>, ProviderError> {
     let response = NativeResponse::deserialize(message)
         .map_err(|_| failure(operation, ProviderFailureKind::Protocol))?;
     let error = match (response.result, response.error) {
@@ -1007,7 +1036,7 @@ mod tests {
         message: &str,
         expected: (ProviderFailureKind, ProviderPhase, FailureDisposition),
     ) {
-        let error = decode_result(
+        let error = decode_result::<()>(
             &serde_json::to_value(FailureFrame {
                 id: 17,
                 error: FailureDetails {
@@ -1161,8 +1190,8 @@ mod tests {
                 }),
             })
             .unwrap();
-            let error =
-                decode_result(&reply, ProviderOperation::ThreadOpen, "thread/resume").unwrap_err();
+            let error = decode_result::<()>(&reply, ProviderOperation::ThreadOpen, "thread/resume")
+                .unwrap_err();
             assert_eq!(error.message(), None);
             let failure = error.primary_failure().unwrap();
             assert_eq!(failure.kind(), ProviderFailureKind::Rejected);
@@ -1185,18 +1214,18 @@ mod tests {
                 .response_id(),
             None
         );
-        assert_eq!(
-            decode_result(
+        assert!(
+            decode_result::<()>(
                 &serde_json::to_value(Reply {
-                    id: &Value::from(17),
+                    id: &CallbackId::Number(17.into()),
                     result: ()
                 })
                 .unwrap(),
                 ProviderOperation::TurnStart,
                 "turn/start"
             )
-            .unwrap(),
-            Value::Null
+            .unwrap()
+            .is_ok()
         );
         for frame in [
             MalformedReply {
@@ -1224,8 +1253,8 @@ mod tests {
             },
         ] {
             let malformed = serde_json::to_value(frame).unwrap();
-            let error =
-                decode_result(&malformed, ProviderOperation::TurnStart, "turn/start").unwrap_err();
+            let error = decode_result::<()>(&malformed, ProviderOperation::TurnStart, "turn/start")
+                .unwrap_err();
             assert_eq!(error.message(), None);
             assert_eq!(
                 error.primary_failure().unwrap().kind(),

@@ -64,7 +64,7 @@ impl ReferenceLocation {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct ReferenceLine {
     text: String,
     text_highlight: Vec<Decoration>,
@@ -72,11 +72,11 @@ struct ReferenceLine {
 
 #[derive(Serialize)]
 /// One semantic reference paired with its immutable, unfolded review line.
-pub(super) struct ReferenceEntry<'entry> {
+pub(super) struct ReferenceEntry {
     #[serde(flatten)]
-    reference: &'entry PlanReference,
+    reference: PlanReference,
     #[serde(flatten)]
-    line: &'entry ReferenceLine,
+    line: ReferenceLine,
 }
 
 /// Caches full-line syntax independently of review folds, annotations, and viewport widths.
@@ -176,15 +176,15 @@ impl ReferenceContext {
         Ok(Self { row })
     }
 
-    /// Borrow a reference's display line without changing its navigation identity.
-    pub(super) fn entry<'entry>(
-        &'entry self,
-        reference: &'entry PlanReference,
-    ) -> Result<ReferenceEntry<'entry>> {
+    /// Retain the display line after releasing the review lock.
+    pub(super) fn entry(&self, reference: &PlanReference) -> Result<ReferenceEntry> {
         let line = self
             .row
             .get(&ReferenceLocation::reference(reference))
             .context("plan reference display line is unavailable")?;
-        Ok(ReferenceEntry { reference, line })
+        Ok(ReferenceEntry {
+            reference: reference.clone(),
+            line: line.clone(),
+        })
     }
 }

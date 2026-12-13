@@ -9,7 +9,6 @@ use forge_harness::{
     plan::{PlanRecord, PlanState},
     session::SessionStore,
 };
-use serde::Deserialize;
 
 const PLAN_REQUEST: &str = "Add an isolated callable\nKeep the rounding rule.";
 
@@ -101,7 +100,7 @@ async fn stale_acceptance_reports_changed_paths_without_revising_the_plan() -> R
     let error = refused.error().context("accepted a stale plan")?;
     assert_eq!(error.code, "plan_stale");
     let stale: forge_harness::protocol::plan::StalePaths =
-        serde_json::from_value(error.data.clone().context("missing stale paths")?)?;
+        error.details()?.context("missing stale paths")?;
     assert_eq!(stale.paths[0], paths[0]);
     let current = test
         .store
@@ -249,13 +248,6 @@ use forge_buffer::{
 };
 use forge_harness::buffer::session::PresentationRequest;
 
-#[derive(Deserialize)]
-pub(super) struct OpenReview {
-    pub snapshot: BufferSnapshot,
-    pub saved_source_digest: String,
-    pub annotation: Vec<forge_harness::plan::ReviewAnnotation>,
-}
-
 /// Save a real review comment against the currently displayed draft.
 pub(super) async fn save_comment(
     test: &forge_test::Test,
@@ -269,8 +261,8 @@ pub(super) async fn save_comment(
         .document(
             Some(test.session.clone()),
             PresentationRequest::PlanSaveAnnotations {
+                saved_source_digest: opened.saved_source_digest().to_owned(),
                 document: opened.snapshot.document,
-                saved_source_digest: opened.saved_source_digest,
                 annotation: vec![ReviewAnnotation {
                     id: "comment-1".into(),
                     parent_id: None,
@@ -297,7 +289,7 @@ async fn open_review(
     plan: &PlanRecord,
     name: &str,
     revision: Option<u32>,
-) -> Result<OpenReview> {
+) -> Result<forge_harness::service::OpenedReview> {
     let open = PresentationRequest::PlanOpen {
         document: DocumentId(name.into()),
         view: ViewId("plan".into()),
@@ -323,7 +315,10 @@ async fn open_review(
         .service
         .document(Some(test.session.clone()), open, &client.sink)
         .await?;
-    Ok(serde_json::from_value(opened)?)
+    opened
+        .into_review()?
+        .into_opened()
+        .context("missing opened review")
 }
 
 fn file_heading(snapshot: &BufferSnapshot, viewed: bool) -> &forge_buffer::block::BufferBlock {

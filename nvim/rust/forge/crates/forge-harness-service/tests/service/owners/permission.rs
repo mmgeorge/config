@@ -200,10 +200,9 @@ async fn stop_supersedes_a_write_scope_change_before_the_replacement_turn() -> R
         editor.stop(session, "stop-settings").await
     };
     let (change, _) = tokio::try_join!(change, stop)?;
-    if let Some(result) = change.result() {
-        use forge_harness::protocol::configuration::ConfigurationReceipt;
-        use serde::Deserialize;
-        let receipt = ConfigurationReceipt::deserialize(result)?;
+    if let Some(receipt) =
+        change.decode_result::<forge_harness::protocol::configuration::ConfigurationReceipt>()?
+    {
         assert_ne!(receipt.state, ConfigurationState::Completed, "{change:?}");
     }
     let exchanges = settled(&test.store, session, 1).await?;

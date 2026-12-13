@@ -109,6 +109,31 @@ pub struct Message {
     pub append_sequence: u64,
 }
 
+impl PartialEq for Message {
+    /// Compare published fields independently of resident state.
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            id,
+            provider_id,
+            content,
+            start,
+            pending_check_results,
+            state,
+            text,
+            opened_at_ms: _,
+            has_visible_text: _,
+            append_sequence: _,
+        } = self;
+        *id == other.id
+            && *provider_id == other.provider_id
+            && *content == other.content
+            && *start == other.start
+            && *pending_check_results == other.pending_check_results
+            && *state == other.state
+            && *text == other.text
+    }
+}
+
 /// Keep the previous frontier of a staged message append.
 #[derive(Debug)]
 pub struct MessageAppendUndo {

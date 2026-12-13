@@ -206,7 +206,7 @@ impl PlanFileStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
         self.reconcile_artifact_locked(prior)?;
-        let checksum = digest(&crate::plan::codec::to_vec(&reviewed.document)?);
+        let checksum = forge_plan::digest_serialized(&reviewed.document)?;
         let captured = self.capture_review_source(&prior.session_id, &prior.id, None, &checksum)?;
         anyhow::ensure!(
             captured.rendered == self.render_review(&captured.document)?
@@ -268,7 +268,7 @@ impl PlanFileStore {
             .lock()
             .map_err(|_| anyhow::anyhow!("plan mutation gate poisoned"))?;
         self.reconcile_artifact_locked(prior)?;
-        let checksum = digest(&crate::plan::codec::to_vec(&reviewed.document)?);
+        let checksum = forge_plan::digest_serialized(&reviewed.document)?;
         let current = self.capture_review_source(&prior.session_id, &prior.id, None, &checksum)?;
         anyhow::ensure!(
             current.rendered == self.render_review(&current.document)?

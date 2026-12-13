@@ -285,6 +285,10 @@ lifecycle evidence to the history writer by value. The writer borrows the
 record inside its transaction, and any dependent publication still waits
 for the commit result.
 
+The protocol removes command metadata before owner validation. For a fresh review, the captured editor selection takes precedence over caller hints. On retry, explicit caller fields take precedence over retained defaults so the owner can detect a conflicting selection. Resume and review admission reject unknown keys without retaining their contents.
+
+Plan question retries compare the typed answer before attachment rendering. The store writes that original request alongside the committed result. A replay validates the saved operation, owner, source, set and revision, then returns the saved active elicitation in both the response and notification. This preserves legacy owner names and omitted fields without reapplying the decision.
+
 For commands handled by the transport coordinator, the first response from the matching attempt shares its immutable outcome with the receipt. A repeated request gets a response with its own request ID and the same outcome. Status reads serialize the receipt with the original response ID.
 
 Settings, permission, model, resource, compaction, and cancellation commands
@@ -733,6 +737,8 @@ elapsed refresh and collection-only clock changes stay in memory. Durable
 lifecycle writes retain the observed timing needed to settle a detached owner.
 
 `settings.db` owns global and workspace choices, provider tuning and selection, model pins, resource selections, logging preferences, and receipts that prevent replay of persistent mutations. Session overrides and settings-application snapshots live in the versioned history database. The settings store validates its exact schema. An unsupported record or corrupt canonical schema reports its cause.
+
+For portable settings, imports, and resource toggles, `settings::receipt` retains the submitted method and typed parameters. It distinguishes an omitted choice from an explicit clear or default so a repeated operation ID cannot authorize a different edit. The store compares recognized request fields before checking the current revision. Unrecognized top-level parameters do not affect retry identity. When patching provider preferences, it preserves extension fields that the current host does not interpret.
 
 Startup validates `layout.json` before opening providers or storage owners. A positively recognized retired layout stops startup with an error requiring `:ForgeHistoryClear`. Under the layout gate, the command checks old leases, database owners, and repository process evidence before moving or deleting files. It keeps a compatible `settings.db` and permission rules at their existing paths. It moves incompatible settings databases and their SQLite sidecars, old provider selection, logging files, and legacy JSON subagent profiles to `retired-settings/` for manual recovery. Archive conflicts stop cleanup before any setting file moves. The interrupted-reset record lives outside the root and persists until cleanup publishes the canonical layout. Missing markers alone do not authorize deletion. Root aliases remain invalid, and cleanup removes generated junctions without entering their targets.
 

@@ -151,10 +151,9 @@ async fn resolved_chat_continuation_dispatches_without_entering_the_user_queue()
             },
         )
         .await?;
-    let id = held["id"]
-        .as_str()
-        .context("missing continuation hold")?
-        .to_owned();
+    let crate::provider::mock_response::MockReply::Held { id } = held else {
+        anyhow::bail!("missing continuation hold")
+    };
     let (sink, mut output) = forge_protocol::outbound::channel();
     let reader = tokio::spawn(async move {
         while output.recv().await?.is_some() {}
@@ -177,9 +176,8 @@ async fn resolved_chat_continuation_dispatches_without_entering_the_user_queue()
         .dispatch(session, MockResponseCommand::Wait { id: id.clone() })
         .await?;
     assert!(
-        continued["prompt"]
-            .as_str()
-            .is_some_and(|prompt| prompt.contains("Clarify the workspace"))
+        matches!(continued, crate::provider::mock_response::MockReply::Pending { prompt, .. }
+            if prompt.contains("Clarify the workspace"))
     );
     {
         let history = crate::storage::HistoryReader::current(&controller.data_root)?;

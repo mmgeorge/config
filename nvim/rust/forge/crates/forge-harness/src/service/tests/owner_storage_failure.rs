@@ -4,7 +4,7 @@ use super::bootstrap::initialize;
 use crate::protocol::configuration::{PermissionChange, PermissionCommand};
 use crate::storage::writer::{HistoryWriter, WriteScope};
 use anyhow::{Context, Result};
-use forge_protocol::message::Request;
+use forge_protocol::RpcRequest;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -96,27 +96,25 @@ async fn owner_permanent_storage_failure_releases_waiters_and_retains_cleanup() 
     controller.attach_input(&sink).await?;
     prompt::apply(
         &controller,
-        Request {
-            id: 50,
-            method: "session.active.prompt.submit".into(),
-            params: serde_json::to_value(crate::protocol::input::SubmitPrompt::identified(
+        forge_protocol::RpcRequest::into_request(
+            crate::protocol::input::SubmitPrompt::identified(
                 "cleanup-live-input",
                 "Wait for cleanup",
-            )?)?,
-        },
+            )?,
+            50,
+        )?,
         &sink,
     )
     .await?;
     invoked.notified().await;
     let before = controller.observer.snapshot()?.session.access;
-    let command = native_permission::decode_command(&Request {
-        id: 51,
-        method: "session.active.command.apply".into(),
-        params: serde_json::to_value(PermissionCommand::identified(
+    let command = native_permission::decode_command(
+        &PermissionCommand::identified(
             "owner-cleanup-timeout",
             PermissionChange::ToggleWriteEnabled,
-        ))?,
-    })?;
+        )
+        .into_request(51)?,
+    )?;
     let mut operation = Box::pin(
         controller
             .exchange_owner

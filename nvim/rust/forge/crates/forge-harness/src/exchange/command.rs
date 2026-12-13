@@ -54,7 +54,7 @@ impl From<forge_exchange::input::EmptyIdentity> for CommandDecodeError {
 }
 
 /// Admit a caller intent to the session FIFO; completion does not await an answer.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "command", content = "request", rename_all = "snake_case")]
 pub(crate) enum Command {
     /// Control children through their owned lifecycle and input paths.
@@ -124,7 +124,7 @@ pub(crate) enum CancelledInputPolicy {
 }
 
 /// Cancel the current exchange selected by the owner when this command starts.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub(crate) struct CancelExchangeRequest {
     /// Draft restoration policy, independent of native cancellation evidence.
     pub(crate) input: CancelledInputPolicy,
@@ -137,7 +137,7 @@ pub(crate) struct CancelExchangeRequest {
 }
 
 /// Preserve the editor's observed scope even when it was between foreground turns.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StopForeground {
     #[default]
@@ -198,7 +198,7 @@ impl StopForeground {
     clippy::large_enum_variant,
     reason = "A submitted input moves directly into the accepted command without an intermediate allocation."
 )]
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "action", content = "request", rename_all = "snake_case")]
 pub(crate) enum InputCommand {
     /// Durably accept content and return its input identity before native delivery.
@@ -222,7 +222,7 @@ pub(crate) enum InputCommand {
 }
 
 /// Preserve a model choice's explicit clearing separately from an omitted patch.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "change", content = "value", rename_all = "snake_case")]
 pub(crate) enum SelectionChange<T> {
     /// Preserve the stored selection.
@@ -241,7 +241,7 @@ impl<T> Default for SelectionChange<T> {
 }
 
 /// Select model behavior for one queued input, without arbitrary configuration keys.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct QueuedModelSettings {
     /// Omitted model choices preserve the session's committed model.
     pub(crate) model: Option<String>,
@@ -312,7 +312,7 @@ impl From<&QueuedModelSettings> for InputConfig {
 }
 
 /// Retain caller content without accepting forged provider delivery metadata.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct InputSubmission {
     /// Explicit editor intent, or ordinary conversation input when omitted.
     #[serde(default)]
@@ -356,7 +356,7 @@ pub(crate) struct InputRevision {
 }
 
 /// Acquire an edit identity after validating the selected input revision.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct InputEditRequest {
     /// Input and revision to reserve.
     pub(crate) input: InputRevision,
@@ -365,7 +365,7 @@ pub(crate) struct InputEditRequest {
 }
 
 /// Release one input from an edit identity without changing its content.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct InputEditRelease {
     /// Input whose reservation ends; no other input held by the edit changes.
     pub(crate) input: InputId,
@@ -374,7 +374,7 @@ pub(crate) struct InputEditRelease {
 }
 
 /// Replace one reserved input's draft without changing its delivery history.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct QueuedInputEdit {
     /// Input and revision observed when editing began.
     pub(crate) input: InputRevision,
@@ -387,7 +387,7 @@ pub(crate) struct QueuedInputEdit {
 }
 
 /// Commit all selected input edits or preserve all previous drafts on rejection.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct InputEditCommit {
     /// Reservation authorizing every supplied edit.
     pub(crate) edit: InputEditId,
@@ -396,7 +396,7 @@ pub(crate) struct InputEditCommit {
 }
 
 /// Resolve typed caller input policy when its command executes, or preserve an explicit legacy guard.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub(crate) enum InputControl {
     /// Reject a stale legacy caller observation rather than silently resuming delivery.
@@ -412,7 +412,7 @@ pub(crate) enum InputControl {
 }
 
 /// Retain the immutable normalized request independently of each RPC attempt.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct CommandRequest {
     /// Session-scoped idempotency identity.
     pub(crate) id: CommandId,
@@ -422,37 +422,39 @@ pub(crate) struct CommandRequest {
     pub(crate) input_control: InputControl,
 }
 
+#[derive(Deserialize)]
+struct SteeringIdentity {
+    #[serde(default, deserialize_with = "supplied_id")]
+    id: Option<CommandId>,
+}
+fn supplied_id<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<CommandId>, D::Error> {
+    CommandId::deserialize(input).map(Some)
+}
+#[derive(Deserialize)]
+pub(crate) struct SteeringFields {
+    #[serde(default)]
+    pub(crate) target: Option<crate::protocol::RootTarget>,
+    #[serde(default, deserialize_with = "supplied_id")]
+    operation_id: Option<CommandId>,
+    #[serde(rename = "_command")]
+    command: Option<SteeringIdentity>,
+    text: String,
+    #[serde(default)]
+    attachments: Vec<AttachmentSelection>,
+    input_id: Option<InputId>,
+}
+
 impl CommandRequest {
     /// Normalize legacy steering into durable session input without promising native delivery.
-    pub(crate) fn from_steering(params: serde_json::Value) -> Result<Self, CommandDecodeError> {
-        #[derive(Deserialize)]
-        struct SteeringIdentity {
-            #[serde(default, deserialize_with = "supplied_id")]
-            id: Option<CommandId>,
-        }
-        fn supplied_id<'de, D: serde::Deserializer<'de>>(
-            input: D,
-        ) -> Result<Option<CommandId>, D::Error> {
-            CommandId::deserialize(input).map(Some)
-        }
-        #[derive(Deserialize)]
-        struct SteeringFields {
-            #[serde(default, deserialize_with = "supplied_id")]
-            operation_id: Option<CommandId>,
-            #[serde(rename = "_command")]
-            command: Option<SteeringIdentity>,
-            text: String,
-            #[serde(default)]
-            attachments: Vec<AttachmentSelection>,
-            input_id: Option<InputId>,
-        }
+    pub(crate) fn from_steering(params: SteeringFields) -> Result<Self, CommandDecodeError> {
         let SteeringFields {
             operation_id,
             command,
             text,
             attachments,
             input_id,
-        } = serde_json::from_value(params)?;
+            ..
+        } = params;
         let id = operation_id
             .or_else(|| command.and_then(|command| command.id))
             .unwrap_or_else(|| {

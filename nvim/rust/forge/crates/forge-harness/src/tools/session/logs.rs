@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
-use serde_json::Value;
+use forge_trace::InspectionRecord;
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
@@ -18,7 +17,7 @@ pub(super) struct LogFilter {
 pub(super) struct LogSnapshot {
     segments: VecDeque<LogSegment>,
     filter: LogFilter,
-    next_record: Option<Value>,
+    next_record: Option<InspectionRecord>,
 }
 
 /// Reads captured bytes backwards without indexing or decoding the whole file.
@@ -28,23 +27,6 @@ struct LogSegment {
     buffer: Vec<u8>,
     trailing_newline: bool,
     pending: bool,
-}
-
-/// Decode the physical envelope used when one logical record spans log segments.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TraceChunk {
-    id: String,
-    sequence: usize,
-    part_count: usize,
-    payload_hex: String,
-}
-
-/// Only the common trace envelope participates in timestamp and event filters.
-#[derive(Default, Deserialize)]
-struct LogMetadata<'a> {
-    timestamp_ms: Option<i64>,
-    event: Option<&'a str>,
 }
 
 impl LogFilter {
@@ -86,30 +68,22 @@ impl LogFilter {
     }
 
     /// Check the same diagnostic metadata exposed in the session log response.
-    fn matches(&self, record: &Value) -> bool {
-        let LogMetadata {
-            timestamp_ms: timestamp,
-            event,
-        } = LogMetadata::deserialize(record).unwrap_or_default();
+    fn matches(&self, record: &InspectionRecord) -> bool {
         self.from_ms
-            .is_none_or(|from| timestamp.is_some_and(|at| at >= from))
+            .is_none_or(|from| record.timestamp_ms.is_some_and(|at| at >= from))
             && self
                 .to_ms
-                .is_none_or(|to| timestamp.is_some_and(|at| at <= to))
-            && self
-                .events
-                .as_ref()
-                .is_none_or(|events| event.is_some_and(|name| events.contains(name)))
-            && self.exchange_id.as_ref().is_none_or(|id| {
-                [
-                    "/payload/exchange_id",
-                    "/payload/data/exchange_id",
-                    "/payload/params/exchange_id",
-                ]
-                .into_iter()
-                .filter_map(|path| record.pointer(path).and_then(Value::as_str))
-                .all(|record_id| record_id == id.as_str())
+                .is_none_or(|to| record.timestamp_ms.is_some_and(|at| at <= to))
+            && self.events.as_ref().is_none_or(|events| {
+                record
+                    .event
+                    .as_ref()
+                    .is_some_and(|name| events.contains(name))
             })
+            && self
+                .exchange_id
+                .as_ref()
+                .is_none_or(|id| record.belongs_to(id))
     }
 
     /// Detect a query that can use unread bytes alone to advertise another page.
@@ -150,7 +124,7 @@ impl LogSnapshot {
     pub(super) fn next(
         &mut self,
         mut check_active: impl FnMut() -> Result<()>,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Option<InspectionRecord>> {
         if let Some(record) = self.next_record.take() {
             return Ok(Some(record));
         }
@@ -175,31 +149,27 @@ impl LogSnapshot {
     fn next_logical(
         &mut self,
         mut check_active: impl FnMut() -> Result<()>,
-    ) -> Result<Option<Value>> {
-        let Some(mut record) = self.next_physical(&mut check_active)? else {
+    ) -> Result<Option<InspectionRecord>> {
+        let Some(record) = self.next_physical(&mut check_active)? else {
             return Ok(None);
         };
-        let Some(envelope) = record.get_mut("trace_chunk") else {
+        let Some(chunk) = record.trace_chunk else {
             return Ok(Some(record));
         };
-        let chunk: TraceChunk =
-            serde_json::from_value(envelope.take()).context("decode session log chunk")?;
         ensure!(
             chunk.part_count > 0 && chunk.sequence == chunk.part_count - 1,
             "session log record is incomplete after rotation"
         );
         let mut fragments =
-            vec![hex::decode(&chunk.payload_hex).context("decode session log chunk bytes")?];
+            vec![hex::decode(chunk.payload_hex).context("decode session log chunk bytes")?];
         for expected in (0..chunk.sequence).rev() {
             check_active()?;
-            let mut next = self
+            let next = self
                 .next_physical(&mut check_active)?
                 .context("session log record is incomplete after rotation")?;
-            let envelope = next
-                .get_mut("trace_chunk")
+            let next = next
+                .trace_chunk
                 .context("session log chunk sequence was interrupted")?;
-            let next: TraceChunk =
-                serde_json::from_value(envelope.take()).context("decode session log chunk")?;
             ensure!(
                 next.id == chunk.id
                     && next.part_count == chunk.part_count
@@ -207,7 +177,7 @@ impl LogSnapshot {
                 "session log chunk sequence does not match its retained record"
             );
             fragments
-                .push(hex::decode(&next.payload_hex).context("decode session log chunk bytes")?);
+                .push(hex::decode(next.payload_hex).context("decode session log chunk bytes")?);
         }
         let bytes: Vec<u8> = fragments.into_iter().rev().flatten().collect();
         crate::codec::from_str(
@@ -221,7 +191,7 @@ impl LogSnapshot {
     fn next_physical(
         &mut self,
         mut check_active: impl FnMut() -> Result<()>,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Option<InspectionRecord>> {
         while let Some(segment) = self.segments.front_mut() {
             check_active()?;
             let Some(line) = segment.next_line(&mut check_active)? else {

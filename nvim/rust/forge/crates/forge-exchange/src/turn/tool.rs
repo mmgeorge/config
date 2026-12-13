@@ -137,6 +137,25 @@ impl TryFrom<ToolCallWire> for ToolCall {
     }
 }
 
+/// Compare retained facts independently of the storage handle and read diagnostics.
+impl PartialEq for ToolCall {
+    fn eq(&self, other: &Self) -> bool {
+        self.started_at_ms == other.started_at_ms
+            && self.completed_at_ms == other.completed_at_ms
+            && self.started_active_ms == other.started_active_ms
+            && self.completed_active_ms == other.completed_active_ms
+            && self.id == other.id
+            && self.kind == other.kind
+            && self.title == other.title
+            && self.command_shell == other.command_shell
+            && self.output == other.output
+            && self.status == other.status
+            && self.failed == other.failed
+            && self.change == other.change
+            && self.state == other.state
+    }
+}
+
 impl ToolCall {
     /// Get the diagnostic persisted with historical tool display facts.
     pub fn saved_diagnostic(&self) -> Option<&str> {
@@ -225,7 +244,7 @@ impl ToolCall {
 }
 
 /// Store tool items in admission order under checked normalized identities.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(try_from = "ToolStoreWire")]
 pub struct ToolStore {
     order: Vec<ItemId>,
@@ -1051,6 +1070,21 @@ impl ToolStore {
                     .get(item_id)
                     .is_some_and(|tool| execution.is_running_background(tool))
         })
+    }
+}
+
+/// Compare retained facts independently of the storage handle and read diagnostics.
+impl PartialEq for ToolExecution {
+    fn eq(&self, other: &Self) -> bool {
+        self.address == other.address
+            && self.item_id == other.item_id
+            && self.descriptor == other.descriptor
+            && self.input == other.input
+            && self.outcome == other.outcome
+            && self.kind == other.kind
+            && self.initial_descriptor == other.initial_descriptor
+            && self.final_snapshot == other.final_snapshot
+            && self.lifetime == other.lifetime
     }
 }
 

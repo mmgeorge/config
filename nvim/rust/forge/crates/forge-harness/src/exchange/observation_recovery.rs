@@ -240,18 +240,16 @@ impl ObservationRecovery {
                         services
                             .publications
                             .publish(
-                                forge_protocol::message::SessionEvent {
-                                    session_id: services.observer.session_id().into(),
-                                    event: "provider_event".into(),
-                                    payload: serde_json::to_value(
-                                        crate::exchange::notification::ProviderDiagnostic {
-                                            code: Some("recovered_observation_failure"),
-                                            text: &error.to_string(),
-                                            data: None,
-                                        },
-                                    )
-                                    .expect("provider diagnostic is serializable"),
-                                },
+                                forge_protocol::message::SessionEvent::new(
+                                    services.observer.session_id().into(),
+                                    forge_protocol::contract::SessionEventName::ProviderEvent,
+                                    crate::exchange::notification::ProviderDiagnostic {
+                                        code: Some("recovered_observation_failure"),
+                                        text: &error.to_string(),
+                                        data: None,
+                                    },
+                                )
+                                .expect("provider diagnostic is serializable"),
                                 None,
                             )
                             .map_err(|_| ProviderLifecycleFailure::StateUnavailable)?;

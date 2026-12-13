@@ -38,8 +38,17 @@ pub fn recording_path(file_name: &str) -> PathBuf {
 /// Panics when the recording is missing, unreadable, or different from the output. The new
 /// output is first written under the OS temporary directory, and the message names it.
 pub fn assert_matches_recording(file_name: &str, output: &impl serde::Serialize) {
-    let output = serde_json::to_value(output).expect("serialize recorded protocol result");
-    let normalized = normalize(&output);
+    assert_matches_recording_with_commits(file_name, output, &[]);
+}
+
+/// Stabilize repository-dependent commit IDs and their seven-character abbreviations.
+pub fn assert_matches_recording_with_commits(
+    file_name: &str,
+    output: &impl serde::Serialize,
+    commits: &[(&str, char)],
+) {
+    let mut normalized = serde_json::to_value(output).expect("serialize recorded protocol result");
+    normalize_value(&mut normalized, &mut HashMap::new(), commits);
     let recording = recording_path(file_name);
     let recorded = std::fs::read_to_string(&recording)
         .ok()
@@ -70,36 +79,40 @@ pub fn assert_matches_recording(file_name: &str, output: &impl serde::Serialize)
     );
 }
 
-/// Replaces values that change between identical runs with stable placeholders.
-fn normalize(output: &Value) -> Value {
-    let mut identifiers = HashMap::new();
-    normalize_value(output, &mut identifiers)
-}
-
-fn normalize_value(value: &Value, identifiers: &mut HashMap<String, String>) -> Value {
+/// Visit the encoded fields in canonical order so UUID numbering stays stable.
+fn normalize_value(
+    value: &mut Value,
+    identifiers: &mut HashMap<String, String>,
+    commits: &[(&str, char)],
+) {
     match value {
-        Value::Object(fields) => Value::Object(
-            fields
-                .iter()
-                .map(|(key, field)| {
-                    let normalized = match (key.as_str(), field) {
-                        (name, Value::Number(_)) if name.ends_with("_us") => Value::from(0),
-                        ("workspace", Value::String(_)) => Value::String("<workspace>".into()),
-                        _ => normalize_value(field, identifiers),
-                    };
-                    (key.clone(), normalized)
-                })
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| normalize_value(item, identifiers))
-                .collect(),
-        ),
-        Value::String(text) if is_relative_age(text) => Value::String("<relative time>".into()),
-        Value::String(text) => Value::String(replace_uuids(text, identifiers)),
-        other => other.clone(),
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                if key.ends_with("_us") && field.is_number() {
+                    *field = Value::from(0);
+                } else if key == "workspace" && field.is_string() {
+                    *field = Value::String("<workspace>".into());
+                } else {
+                    normalize_value(field, identifiers, commits);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_value(item, identifiers, commits);
+            }
+        }
+        Value::String(text) if is_relative_age(text) => *text = "<relative time>".into(),
+        Value::String(text) => {
+            *text = replace_uuids(text, identifiers);
+            for &(commit, marker) in commits {
+                let placeholder = marker.to_string().repeat(commit.len());
+                *text = text
+                    .replace(commit, &placeholder)
+                    .replace(&commit[..7], &placeholder[..7]);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 

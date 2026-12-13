@@ -4,7 +4,7 @@ use super::results::{
 use serde::{Deserialize, Serialize};
 
 /// Retain the structured outcome under the contract that produced it.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "category", rename_all = "snake_case")]
 pub enum AdapterResult {
     Tests(TestRunResult),

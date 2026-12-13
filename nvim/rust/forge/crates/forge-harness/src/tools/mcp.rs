@@ -1,30 +1,50 @@
 use super::ControlToolDefinition;
-use serde::Serialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+
+/// HTTP matches string and numeric IDs exactly and rejects malformed identities.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(untagged)]
+pub(crate) enum RequestId {
+    Text(String),
+    Unsigned(u64),
+    Signed(i64),
+    Fractional(f64),
+    #[default]
+    Null,
+    #[serde(skip_serializing)]
+    Malformed(serde::de::IgnoredAny),
+}
+
+impl RequestId {
+    pub(crate) fn valid(&self) -> bool {
+        matches!(
+            self,
+            Self::Text(_) | Self::Unsigned(_) | Self::Signed(_) | Self::Fractional(_)
+        )
+    }
+}
 
 /// Serialize exactly one JSON-RPC result or error while retaining the caller's ID.
 #[derive(Serialize)]
-pub(crate) struct Response<'a, T> {
+pub(crate) struct Response<T, Id = RequestId> {
     jsonrpc: &'static str,
-    id: &'a Value,
+    id: Id,
     #[serde(flatten)]
     outcome: Outcome<T>,
 }
 
-impl<'a, T> Response<'a, T> {
+impl<T, Id> Response<T, Id> {
     /// Create a successful response without converting its payload into JSON first.
-    pub(crate) fn success(id: &'a Value, result: T) -> Self {
+    pub(crate) fn success(id: Id, result: T) -> Self {
         Self {
             jsonrpc: "2.0",
             id,
             outcome: Outcome::Result(result),
         }
     }
-}
 
-impl<'a> Response<'a, ()> {
     /// Create a protocol failure with the existing MCP error code and message.
-    pub(crate) fn failure(id: &'a Value, code: i32, message: String) -> Self {
+    pub(crate) fn failure(id: Id, code: i32, message: String) -> Self {
         Self {
             jsonrpc: "2.0",
             id,
@@ -103,7 +123,7 @@ pub(crate) struct CallResult<T = ()> {
 
 impl<T: Serialize> CallResult<T> {
     /// Encode a structured result once as the text content required by MCP clients.
-    pub(crate) fn structured(payload: T) -> serde_json::Result<Self> {
+    pub(crate) fn structured(payload: T) -> anyhow::Result<Self> {
         let text = crate::codec::to_string(&payload)?;
         Ok(Self {
             content: [Content::Text { text }],

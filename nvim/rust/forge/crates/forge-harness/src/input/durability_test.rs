@@ -58,7 +58,7 @@ fn restart_steering_transfer_survives_reopen() -> Result<()> {
     for id in ["before", "clarification", "between", "follow-up", "after"] {
         queue.apply(queued_operation(id))?;
     }
-    let original_exchange = crate::codec::to_value(&exchange)?;
+    let original_exchange = exchange.clone();
     let selected = [
         crate::exchange::command::InputId::new("follow-up")?,
         crate::exchange::command::InputId::new("clarification")?,
@@ -84,7 +84,7 @@ fn restart_steering_transfer_survives_reopen() -> Result<()> {
             .collect::<Vec<_>>(),
         ["before", "between", "after"],
     );
-    assert_eq!(crate::codec::to_value(&exchange)?, original_exchange);
+    assert_eq!(exchange, original_exchange);
     assert!(exchange.input_node("clarification").is_none());
     assert!(exchange.input_nodes().next().is_none());
     database.execute_batch("DROP TRIGGER refuse_steering_transfer;")?;

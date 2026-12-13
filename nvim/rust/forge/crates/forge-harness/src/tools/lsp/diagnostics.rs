@@ -12,9 +12,11 @@ pub(super) async fn execute(
         .lsp
         .as_ref()
         .context("LSP tools require an enabled active editor interaction")?;
-    let arguments =
-        super::request::Arguments::parse(NAME, invocation.arguments).context("invalid_argument")?;
-    let diagnostic_paths = match (&arguments.path, &runtime.context.repository) {
+    let arguments = invocation
+        .request
+        .decode_lsp()
+        .context("invalid_argument")?;
+    let diagnostic_paths = match (&arguments.input.path, &runtime.context.repository) {
         (None, Some(repository)) => repository.diagnostic_paths().await?,
         (Some(path), Some(repository)) if scope.workspace.join(path).is_dir() => {
             repository.diagnostic_paths().await?
@@ -25,7 +27,7 @@ pub(super) async fn execute(
         .query_with_diagnostics(arguments, diagnostic_paths)
         .await?;
     Ok(crate::tools::ControlToolResult {
-        invocation: None,
+        effect: None,
         message,
     })
 }

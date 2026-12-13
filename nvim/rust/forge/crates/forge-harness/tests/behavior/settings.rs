@@ -13,19 +13,14 @@ use forge_test::{
 use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
 
-#[derive(Serialize)]
-struct ProviderPatch {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    model: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    effort: Option<Option<&'static str>>,
-}
-
 fn provider_patch(
     model: Option<&'static str>,
     effort: Option<Option<&'static str>>,
-) -> serde_json::Value {
-    serde_json::to_value(ProviderPatch { model, effort }).unwrap()
+) -> forge_harness::settings::ProviderPreferences {
+    forge_harness::settings::ProviderPreferences::tuning(
+        model.map(|model| Some(model.into())),
+        effort.map(|effort| effort.map(str::to_owned)),
+    )
 }
 
 #[derive(Default, Serialize)]
@@ -90,7 +85,7 @@ fn provider_patch_preserves_other_preferences_and_rejects_stale_writers() {
     let snapshot = first.get("workspace", "session", "fixture-gamma").unwrap();
     assert_eq!(snapshot.revision, 2);
     assert_eq!(
-        snapshot.provider,
+        snapshot.provider.unwrap(),
         provider_patch(Some("haiku"), Some(Some("high")))
     );
     assert!(
@@ -98,7 +93,7 @@ fn provider_patch_preserves_other_preferences_and_rejects_stale_writers() {
             .get("workspace", "session", "fixture-delta")
             .unwrap()
             .provider
-            .is_null()
+            .is_none()
     );
     first
         .save_provider(2, "fixture-gamma", &provider_patch(None, Some(None)))
@@ -107,7 +102,8 @@ fn provider_patch_preserves_other_preferences_and_rejects_stale_writers() {
         first
             .get("workspace", "session", "fixture-gamma")
             .unwrap()
-            .provider,
+            .provider
+            .unwrap(),
         provider_patch(Some("haiku"), None)
     );
 }
@@ -158,10 +154,12 @@ async fn native_policy_and_launch_changes_cannot_silently_widen_an_import() -> R
     providers.session(with_models(native)?);
     let host = service_with(&providers);
     let mut client = Client::new(&host);
-    host.initialize_services(1, initialize(&root)?)
-        .await?
-        .result()
-        .context("services failed to start")?;
+    anyhow::ensure!(
+        host.initialize_services(1, initialize(&root)?)
+            .await?
+            .is_success(),
+        "services failed to start"
+    );
     import_servers(&mut client, &source).await?;
 
     document
@@ -253,16 +251,19 @@ async fn unsupported_import_settings_are_blocked_without_disclosing_values() -> 
 
     let host = service_with(&MockProvider::default());
     let mut client = Client::new(&host);
-    host.initialize_services(1, initialize(&root)?)
-        .await?
-        .result()
-        .context("services failed to start")?;
+    anyhow::ensure!(
+        host.initialize_services(1, initialize(&root)?)
+            .await?
+            .is_success(),
+        "services failed to start"
+    );
     let response = client
         .rpc_response(None, PreviewImport::mcp(&source))
         .await?;
     assert!(!serde_json::to_string(&response)?.contains("PRIVATE_POLICY_VALUE"));
-    let preview: ImportPreview =
-        serde::Deserialize::deserialize(response.result().context("missing import preview")?)?;
+    let preview: ImportPreview = response
+        .decode_result()?
+        .context("missing import preview")?;
     for key in unsupported {
         let reason = preview
             .candidate

@@ -16,7 +16,7 @@ pub struct DeclarationInput {
 #[derive(Clone)]
 /// Correlates opt-in declaration jump timings with one review input.
 pub struct DeclarationTrace {
-    store: Arc<dyn crate::diagnostics::PlanTrace>,
+    store: Arc<forge_trace::TraceStore>,
     session: Arc<str>,
     identity: DeclarationInput,
 }
@@ -24,7 +24,7 @@ pub struct DeclarationTrace {
 impl DeclarationTrace {
     /// Capture identity only when the existing Harness log is enabled.
     pub fn new(
-        store: Arc<dyn crate::diagnostics::PlanTrace>,
+        store: Arc<forge_trace::TraceStore>,
         session: &str,
         identity: DeclarationInput,
     ) -> Option<Self> {
@@ -91,11 +91,9 @@ impl DeclarationStage {
             status,
             duration_ms,
         };
-        if let Ok(payload) = serde_json::to_value(event) {
-            self.trace
-                .store
-                .record_ref(&self.trace.session, "declaration.jump", &payload);
-        }
+        self.trace
+            .store
+            .record(&self.trace.session, "declaration.jump", event);
     }
 }
 

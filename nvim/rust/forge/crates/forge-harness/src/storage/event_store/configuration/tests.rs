@@ -4,11 +4,6 @@ use crate::{settings::SettingScope, storage::test::session as fixture_session};
 
 use super::*;
 
-#[derive(serde::Serialize)]
-struct EffortSetting<'a> {
-    effort: &'a str,
-}
-
 #[test]
 fn recovery_replays_the_settings_half_once_and_forks_only_overrides() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -43,7 +38,10 @@ fn recovery_replays_the_settings_half_once_and_forks_only_overrides() -> Result<
             session_tools: Some(true),
             ..PortableSettings::default()
         }),
-        provider_setting: Some(serde_json::to_value(EffortSetting { effort: "high" })?),
+        provider_setting: Some(crate::settings::ProviderPreferences::tuning(
+            None,
+            Some(Some("high".into())),
+        )),
     };
     let transaction = connection.transaction()?;
     commit_effect(&transaction, &source, intent.clone(), None)?;
@@ -58,7 +56,10 @@ fn recovery_replays_the_settings_half_once_and_forks_only_overrides() -> Result<
     )?;
     assert_eq!(revision(&connection)?, revision_before + 2);
     let mut conflicting = intent.clone();
-    conflicting.provider_setting = Some(serde_json::to_value(EffortSetting { effort: "low" })?);
+    conflicting.provider_setting = Some(crate::settings::ProviderPreferences::tuning(
+        None,
+        Some(Some("low".into())),
+    ));
     assert!(
         SettingsStore::recover_configuration_with_session_layer(
             &mut connection,

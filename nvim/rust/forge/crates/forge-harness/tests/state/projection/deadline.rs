@@ -1,40 +1,24 @@
 use anyhow::Result;
 use forge_plan::{
-    diagnostics::PlanTrace,
     resolution_deadline::{LIMIT, ResolutionDeadline, ResolutionTimeout},
-    submission_trace::{SubmissionLog, measure, observe},
+    submission_trace::{SubmissionLog, SubmissionObserver, SubmissionStage, measure, observe},
 };
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-#[derive(serde::Deserialize)]
-struct SubmissionStage {
-    plan_id: String,
-    operation_id: String,
-    stage_item: Option<String>,
-    status: String,
-    remaining_ms: f64,
-    duration_ms: f64,
-}
-
 #[derive(Default)]
 struct Stages(Mutex<Vec<SubmissionStage>>);
 
-impl PlanTrace for Stages {
+impl SubmissionObserver for Stages {
     fn is_enabled(&self) -> bool {
         true
     }
 
-    fn record_ref(&self, session: &str, event: &str, payload: &serde_json::Value) {
+    fn observe(&self, session: &str, stage: SubmissionStage) {
         assert_eq!(session, "session");
-        if event == "plan.submit.stage" {
-            self.0
-                .lock()
-                .unwrap()
-                .push(serde::Deserialize::deserialize(payload).expect("submission stage"));
-        }
+        self.0.lock().unwrap().push(stage);
     }
 }
 

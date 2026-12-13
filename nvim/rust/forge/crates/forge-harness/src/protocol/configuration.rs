@@ -121,7 +121,7 @@ impl ConfigurationReceipt {
         id: CommandId,
         action: ConfigurationAction,
         result: Result<CommandResult, ExecuteCommandError>,
-    ) -> serde_json::Result<Response> {
+    ) -> anyhow::Result<Response> {
         let mut receipt = Self {
             id: id.as_str().to_owned(),
             action,
@@ -184,6 +184,6 @@ impl ConfigurationReceipt {
                 ));
             }
         }
-        Response::success(request.id, receipt)
+        Ok(Response::success(request.id, receipt)?)
     }
 }

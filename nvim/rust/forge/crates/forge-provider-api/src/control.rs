@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 /// Describe one host tool independently of its native provider transport.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ControlToolDefinition {
     /// Stable tool name advertised to the model.
     pub name: &'static str,
@@ -13,15 +13,11 @@ pub struct ControlToolDefinition {
     pub description: &'static str,
     /// JSON Schema for the tool's arguments.
     #[serde(rename = "inputSchema")]
-    pub input_schema: Value,
+    pub input_schema: schemars::Schema,
 }
 
-impl ControlToolDefinition {
-    /// Encode the standard MCP tool-list entry.
-    pub fn mcp_value(&self) -> Value {
-        serde_json::to_value(self).expect("tool definitions must serialize as JSON")
-    }
-}
+// Schema compares its JSON object or boolean structurally. Replay keys require total equality.
+impl Eq for ControlToolDefinition {}
 
 /// Identify one provider-authenticated tool request within its invocation scope.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -75,6 +71,28 @@ pub struct ToolCall {
     pub name: String,
     /// Arguments supplied by the model, shared with receipts and validated by the tool owner.
     pub arguments: Arc<Value>,
+}
+
+impl ToolCall {
+    /// Compare the model input after the transport has matched the call identity.
+    /// A later native item correlation does not change the requested operation.
+    pub fn same_input(&self, other: &Self) -> bool {
+        self.name == other.name && self.arguments == other.arguments
+    }
+
+    /// Create a host call before the adapter correlates it with a native tool item.
+    pub fn new(
+        id: ToolCallId,
+        name: impl Into<String>,
+        arguments: impl Serialize,
+    ) -> serde_json::Result<Self> {
+        Ok(Self {
+            id,
+            item_id: None,
+            name: name.into(),
+            arguments: Arc::new(serde_json::to_value(arguments)?),
+        })
+    }
 }
 
 /// Classify a completed host tool call for the provider's native result.

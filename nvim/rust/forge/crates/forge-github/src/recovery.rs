@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::model::GithubRepositoryId;
 use crate::publication::publish_json;
+use crate::remote::ReviewReceipt;
 
 pub const MAX_RECOVERY_RECORDS: usize = 64;
 
@@ -65,11 +65,22 @@ pub struct RecoveryCapture {
 pub enum RecoveryPhase {
     Prepared,
     DispatchPossible,
-    Confirmed { result: Value },
-    Rejected { diagnostic: String },
-    OutcomeUnknown { diagnostic: String },
-    UserLinked { result: Value, diagnostic: String },
-    UserClosedUnknown { diagnostic: String },
+    Confirmed {
+        result: ReviewReceipt,
+    },
+    Rejected {
+        diagnostic: String,
+    },
+    OutcomeUnknown {
+        diagnostic: String,
+    },
+    UserLinked {
+        result: ReviewReceipt,
+        diagnostic: String,
+    },
+    UserClosedUnknown {
+        diagnostic: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -80,7 +91,7 @@ pub struct RecoveryRecord {
     pub capture: RecoveryCapture,
     pub reserved_bytes: usize,
     pub state: RecoveryPhase,
-    pub confirmed_steps: Vec<Value>,
+    pub confirmed_steps: Vec<ReviewReceipt>,
 }
 
 #[derive(Clone, Debug)]
@@ -294,7 +305,7 @@ impl RecoveryStore {
 }
 
 impl RecoveryLease {
-    pub(crate) fn confirmed_step(&mut self, result: Value) -> Result<()> {
+    pub(crate) fn confirmed_step(&mut self, result: ReviewReceipt) -> Result<()> {
         ensure!(
             matches!(self.record.state, RecoveryPhase::DispatchPossible)
                 && self.record.confirmed_steps.len() < 4,
@@ -347,7 +358,7 @@ impl RecoveryLease {
     }
 
     /// Records explicit user attribution after the remote owner verifies an exact result identity.
-    pub(crate) fn user_linked(&mut self, result: Value) -> Result<()> {
+    pub(crate) fn user_linked(&mut self, result: ReviewReceipt) -> Result<()> {
         let diagnostic = self.unresolved_diagnostic()?;
         self.publish(RecoveryPhase::UserLinked { result, diagnostic })
     }
@@ -508,6 +519,27 @@ fn read_record(path: &Path) -> Result<RecoveryRecord> {
     record.resource.validate()?;
     record.capture.validate()?;
     Ok(record)
+}
+
+/// Fields required to restore an authored comment after a confirmed GitHub write.
+#[derive(Deserialize)]
+pub struct ConfirmedComment {
+    pub node_id: String,
+    pub id: u64,
+    pub body: String,
+    pub html_url: String,
+}
+
+impl RecoveryPhase {
+    /// Interpret the retained remote body only for operations that return a comment.
+    pub fn confirmed_comment(&self) -> Result<ConfirmedComment> {
+        match self {
+            Self::Confirmed { result } | Self::UserLinked { result, .. } => result
+                .confirmed_comment()
+                .context("invalid confirmed GitHub comment"),
+            _ => bail!("comment write is not confirmed"),
+        }
+    }
 }
 
 #[cfg(test)]

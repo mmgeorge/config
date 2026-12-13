@@ -27,6 +27,7 @@ mod notification;
 mod pull_request;
 mod review;
 mod review_mutation;
+pub use review_mutation::ReviewReceipt;
 mod source;
 mod submission;
 pub use submission::{PendingReviewExpected, ReviewSubmissionContext};
@@ -86,7 +87,6 @@ pub(super) struct ApiRequest {
     endpoint: ApiEndpoint,
     body: Option<Vec<u8>>,
     accept: &'static str,
-    all_pages: bool,
 }
 
 #[derive(Serialize)]
@@ -122,7 +122,6 @@ impl ApiRequest {
             endpoint: ApiEndpoint::Graphql,
             body: Some(serde_json::to_vec(payload).expect("serialize GraphQL request")),
             accept: DEFAULT_ACCEPT,
-            all_pages: false,
         }
     }
 
@@ -134,7 +133,6 @@ impl ApiRequest {
             endpoint: ApiEndpoint::Rest(route.into()),
             body: None,
             accept: DEFAULT_ACCEPT,
-            all_pages: false,
         }
     }
 
@@ -150,12 +148,6 @@ impl ApiRequest {
 
     pub(super) fn with_accept(mut self, accept: &'static str) -> Self {
         self.accept = accept;
-        self
-    }
-
-    /// Follows `Link: rel="next"` and returns every page as one JSON array of page bodies.
-    pub(super) fn all_pages(mut self) -> Self {
-        self.all_pages = true;
         self
     }
 
@@ -354,6 +346,40 @@ impl GithubClient {
         request: ApiRequest,
         decode: impl FnOnce(ApiResponse) -> std::result::Result<Response, RemoteFailure>,
     ) -> Result<std::result::Result<Response, RemoteFailure>> {
+        let _permit = self.admit().await?;
+        Ok(decode(self.exchange(&request, request.url()).await?))
+    }
+
+    /// Follow REST pagination under one admission permit and decode each page at the HTTP boundary.
+    async fn pages<Page: serde::de::DeserializeOwned>(
+        &self,
+        request: ApiRequest,
+    ) -> Result<std::result::Result<Vec<Page>, RemoteFailure>> {
+        let _permit = self.admit().await?;
+        let api_root = rest_prefix(&request.hostname);
+        let mut pages = Vec::new();
+        let mut url = request.url();
+        loop {
+            let response = self.exchange(&request, url).await?;
+            let next = next_page(&response.headers);
+            if !response.status.is_success() || !response.body.is_empty() {
+                match response.into_json() {
+                    Ok(page) => pages.push(page),
+                    Err(failure) => return Ok(Err(failure)),
+                }
+            }
+            let Some(next) = next else {
+                return Ok(Ok(pages));
+            };
+            ensure!(
+                next.starts_with(&api_root),
+                "GitHub pagination left the API host: {next}"
+            );
+            url = next;
+        }
+    }
+
+    async fn admit(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
         let not_sent = |kind, message: String| RequestNotSent { kind, message };
         if self.closed.load(Ordering::SeqCst) {
             return Err(not_sent(
@@ -362,53 +388,12 @@ impl GithubClient {
             )
             .into());
         }
-        let _permit = self.admission.acquire().await.map_err(|_| {
+        Ok(self.admission.acquire().await.map_err(|_| {
             not_sent(
                 RemoteFailureKind::Busy,
                 "GitHub client is shutting down".into(),
             )
-        })?;
-        if !request.all_pages {
-            return Ok(decode(self.exchange(&request, request.url()).await?));
-        }
-        let api_root = rest_prefix(&request.hostname);
-        let mut page_body = Vec::new();
-        let mut url = request.url();
-        loop {
-            let response = self.exchange(&request, url).await?;
-            if !response.status.is_success() {
-                return Ok(decode(response));
-            }
-            let next = next_page(&response.headers);
-            if !response.body.is_empty() {
-                page_body.push(response.body);
-            }
-            match next {
-                Some(next) => {
-                    ensure!(
-                        next.starts_with(&api_root),
-                        "GitHub pagination left the API host: {next}"
-                    );
-                    url = next;
-                }
-                None => break,
-            }
-        }
-        let mut body = Vec::with_capacity(page_body.iter().map(Vec::len).sum::<usize>() + 2);
-        body.push(b'[');
-        for (index, page) in page_body.into_iter().enumerate() {
-            if index > 0 {
-                body.push(b',');
-            }
-            body.extend(page);
-        }
-        body.push(b']');
-        Ok(decode(ApiResponse {
-            status: StatusCode::OK,
-            headers: HeaderMap::new(),
-            graphql: false,
-            body,
-        }))
+        })?)
     }
 
     /// Sends one HTTP exchange, refreshing a rejected token once.

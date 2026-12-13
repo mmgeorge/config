@@ -2,7 +2,6 @@ use super::bootstrap::{initialize, service};
 use crate::plan::WorkspaceDesign;
 use crate::storage::SqliteStore;
 use anyhow::{Context, Result};
-use forge_protocol::message::Request;
 
 use std::time::Duration;
 
@@ -50,8 +49,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
             &sink,
         )
         .await?;
-    let status_document: forge_buffer::identity::DocumentId =
-        serde_json::from_value(published["status"]["document"].clone())?;
+    let status_document = published.into_open()?.status.document;
     let files = crate::plan::PlanFileStore::new(&controller.data_root, root.path())?;
     let mut document = crate::plan::test_fixture("acceptance-fixture", "Retain planning ownership");
     let mut design = crate::plan::DeclarationDesign::open(root.path())?;
@@ -111,14 +109,13 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
     service
         .dispatch(
             Some(session_id.clone()),
-            Request {
-                id: 2,
-                method: "session.active.prompt.submit".into(),
-                params: serde_json::to_value(crate::protocol::input::SubmitPrompt::identified(
+            forge_protocol::RpcRequest::into_request(
+                crate::protocol::input::SubmitPrompt::identified(
                     "planning-response-input",
                     "Explain the proposed implementation.",
-                )?)?,
-            },
+                )?,
+                2,
+            )?,
             &sink,
         )
         .await?;
@@ -222,10 +219,7 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                             TestPromptStep::Barrier {
                                 id: TestHoldId::new("implement-ready")?,
                             },
-                            TestPromptStep::ToolCall {
-                                name: "plan_complete".into(),
-                                arguments: serde_json::to_value(super::super::Empty {})?,
-                            },
+                            TestPromptStep::tool("plan_complete", super::super::Empty {})?,
                             TestPromptStep::CollectionBarrier {
                                 id: TestHoldId::new("implement-collected")?,
                             },
@@ -379,14 +373,14 @@ async fn plan_acceptance_case(cancel: bool) -> Result<()> {
                             .iter()
                             .any(|text| text == "Progress from an earlier Verify scan")
                     );
-                    requested_progress = Some(serde_json::to_vec(progress)?);
+                    requested_progress = Some(progress.clone());
                     tokio::time::pause();
                     tokio::time::advance(Duration::from_secs(6)).await;
                     tokio::time::resume();
                 } else {
                     // Reaching native collection proves the owner processed the turn after
                     // the interval elapsed. No periodic scan may rewrite pending evidence.
-                    assert_eq!(requested_progress, Some(serde_json::to_vec(progress)?));
+                    assert_eq!(requested_progress, Some(progress.clone()));
                 }
             }
             assert_eq!(

@@ -504,11 +504,13 @@ fn opening(connection: &Connection, exchange_id: i64) -> Result<HandoffOpening> 
 }
 
 fn generated_kind(json: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(json)
-        .ok()?
-        .get("kind")?
-        .as_str()
-        .map(str::to_owned)
+    #[derive(serde::Deserialize)]
+    struct Generated {
+        kind: String,
+    }
+    serde_json::from_str::<Generated>(json)
+        .ok()
+        .map(|generated| generated.kind)
 }
 
 /// Name the files an exchange's prompt attached, without their contents.

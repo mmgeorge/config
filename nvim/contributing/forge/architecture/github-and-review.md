@@ -12,7 +12,7 @@ Every GitHub read and write runs through one `GithubClient` owned by `ForgeRunti
 
 Responses are classified from documented signals rather than message text: 401 is `Unauthorized`; 429, or 403 with an exhausted `x-ratelimit-remaining` or a `retry-after` header, is `RateLimited`; 404 is `NotFound`; and the GraphQL error types `RATE_LIMITED` and `NOT_FOUND` map the same way. Any other failure status, or a GraphQL response that reports errors, is `Transport`. A request that fails during admission, token lookup, or connection establishment is marked not sent, and a mutation that fails that way is `Rejected`. Any later failure leaves the write `Uncertain`, which the remote queue holds for reconciliation. The two REST collections that `gh --paginate` used to merge follow `Link: rel="next"` within the API host; every other collection pages through its own cursor.
 
-Decoders keep complete collections without count limits and treat an empty collection as success. Missing fields, malformed JSON, invalid pagination, and failed responses stay errors. Failure diagnostics keep at most 64 KiB, and that budget never applies to successful content.
+The client decodes each commit or user page into typed records under one admission permit. Decoders keep complete collections without count limits and treat an empty collection as success. Missing fields, malformed JSON, invalid pagination, and failed responses stay errors. Failure diagnostics keep at most 64 KiB, and that budget never applies to successful content.
 
 `github.pull_request.creation.context` resolves the repository from the checkout's Git remotes, as `gh` does: a remote marked `gh-resolved = base` wins, then `upstream`, `github`, and `origin`. It reads the canonical name and node identity through GraphQL.
 
@@ -61,6 +61,8 @@ Responses larger than one transport frame use request-correlated segmented deliv
 Save and Done update the host's local grouping before asking `forge-github` to mark the notification read or done. An uncertain write keeps the local grouping and returns the recovery record. The document serializes the notification number as a decimal string so Lua preserves the full identity.
 
 ## Remote mutations
+
+The GitHub adapter decodes pull requests, requested reviewers, pending comments, numbered issues and milestones, reviews, and empty acknowledgements into `ReviewReceipt`. The recovery journal keeps the untagged response shape for confirmed steps and user-linked results. Reconciliation reads the typed receipt directly, including the creation URL, comment identity and text, and lifecycle state.
 
 `RemoteQueue` orders every write by normalized hostname, repository, and issue or PR number. It admits at most 64 operations and 64 resources, with FIFO order per resource and independent progress across resources. A running operation keeps ownership across multi-step transitions. `GithubService.run_mutation` owns queue admission, task retention, and shutdown, and keeps active writes after their response receivers drop.
 

@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::client_generation::ClientGeneration;
-use super::event_decoder::CopilotEventDecoder;
+use super::event_decoder::{CopilotEventDecoder, ReplayDigest};
 use super::event_stream::{ObservationTimes, SessionEventStream};
 
 /// Retain decoder identity and output after the prompt's host result has returned.
@@ -149,7 +149,7 @@ impl SessionIntake {
                             }
                             if event.agent_id.is_none() && matches!(event.event_type.as_str(),
                                 "session.mcp_servers_loaded" | "session.mcp_server_status_changed" | "session.mcp_server_removed" | "session.mcp_server_needs_reconnect") {
-                                statuses.lock().expect("MCP status lock poisoned").observe(&event.event_type, &event.data);
+                                statuses.lock().expect("MCP status lock poisoned").observe(&event);
                                 continue;
                             }
                             if event.event_type == "session.error" && event.agent_id.is_none()
@@ -403,11 +403,12 @@ async fn decode_retained(
 /// Deduplicate session errors without assigning them to whichever turn is currently visible.
 async fn publish_session_error(
     writer: &AdapterActivityWriter,
-    observed: &mut HashMap<String, serde_json::Value>,
+    observed: &mut HashMap<String, ReplayDigest>,
     event: &SessionEvent,
 ) -> Result<(), ProviderError> {
+    let digest = ReplayDigest::payload(event);
     if let Some(previous) = observed.get(&event.id) {
-        if previous != &event.data {
+        if previous != &digest {
             return Err(ProviderError::Observation(ObservationFailure::Protocol));
         }
         return Ok(());
@@ -418,10 +419,10 @@ async fn publish_session_error(
     writer
         .send_wait(super::error::session_error(
             writer.scope().thread_id().clone(),
-            &event.data,
+            super::wire::fields(&event.data),
         ))
         .await?;
-    observed.insert(event.id.clone(), event.data.clone());
+    observed.insert(event.id.clone(), digest);
     Ok(())
 }
 
@@ -439,7 +440,7 @@ mod tests {
     use github_copilot_sdk::Client;
 
     /// Construct native envelopes without contacting a billable provider.
-    fn event(id: &str, kind: &str, contents: serde_json::Value) -> SessionEvent {
+    fn event(id: &str, kind: &str, contents: impl serde::Serialize) -> SessionEvent {
         crate::test_peer::event(id, None, None, kind, "2026-11-05T00:00:00Z", contents)
     }
 
@@ -505,11 +506,11 @@ mod tests {
                 message: &'a str,
                 data: &'a str,
             }
-            crate::test_peer::encode(SessionError {
+            SessionError {
                 error_type: "unfamiliar",
                 message: "  δ\nnext  ",
                 data: "private",
-            })
+            }
         });
         for _ in 0..2 {
             publish_session_error(&writer, &mut observed, &diagnostic).await?;
@@ -544,10 +545,10 @@ mod tests {
                     current_tokens: u64,
                     token_limit: u64,
                 }
-                crate::test_peer::encode(Usage {
+                Usage {
                     current_tokens: 68000,
                     token_limit: 272000,
-                })
+                }
             }),
         )
         .await?;
@@ -618,7 +619,7 @@ mod tests {
                 event(
                     id,
                     "model.tool_execution",
-                    crate::test_peer::encode(Execution {
+                    Execution {
                         tool_call_id: "read",
                         tool_result: ToolResult {
                             result_type: result,
@@ -627,7 +628,7 @@ mod tests {
                                 content: instruction,
                             }],
                         },
-                    }),
+                    },
                 ),
             )
             .await?;
@@ -661,11 +662,11 @@ mod tests {
                     events_removed: u64,
                     event_ids: [&'a str; 2],
                 }
-                crate::test_peer::encode(Truncation {
+                Truncation {
                     up_to_event_id: "input",
                     events_removed: 2,
                     event_ids: ["input", "answer"],
-                })
+                }
             }),
         )
         .await?;
@@ -709,7 +710,7 @@ mod tests {
                 .send(event(
                     id,
                     "assistant.streaming_delta",
-                    serde_json::Value::Object(Default::default()),
+                    crate::test_peer::Empty {},
                 ))
                 .await?;
         }
@@ -718,7 +719,7 @@ mod tests {
             .send(event(
                 "third",
                 "assistant.streaming_delta",
-                serde_json::Value::Object(Default::default()),
+                crate::test_peer::Empty {},
             ))
             .await?;
         for id in ["first", "second", "third"] {
@@ -747,10 +748,10 @@ mod tests {
                             reasoning_id: &'a str,
                             delta_content: &'a str,
                         }
-                        crate::test_peer::encode(Delta {
+                        Delta {
                             reasoning_id: "summary",
                             delta_content: "Inspecting",
-                        })
+                        }
                     }),
                 )
                 .await?;
@@ -764,10 +765,10 @@ mod tests {
                         reasoning_id: &'a str,
                         content: &'a str,
                     }
-                    crate::test_peer::encode(Reasoning {
+                    Reasoning {
                         reasoning_id: "summary",
                         content: "Inspecting the status adapter.",
-                    })
+                    }
                 }),
             )
             .await?;

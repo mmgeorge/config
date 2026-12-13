@@ -230,15 +230,15 @@ impl RepositoryWriteGateway {
                         CommandStream::Stdout => "stdout",
                         CommandStream::Stderr => "stderr",
                     };
-                    let message = Message::RequestEvent(RequestEvent {
+                    let message = Message::RequestEvent(RequestEvent::new(
                         request_id,
-                        event: "repository.write.progress".into(),
-                        payload: serde_json::to_value(Progress {
+                        forge_protocol::contract::RequestEventName::RepositoryWriteProgress,
+                        Progress {
                             stream,
                             sequence: progress.sequence,
                             bytes: STANDARD.encode(progress.bytes),
-                        })?,
-                    });
+                        },
+                    )?);
                     runtime.block_on(async {
                         tokio::time::timeout(Duration::from_secs(2), sink.send_wait(message))
                             .await

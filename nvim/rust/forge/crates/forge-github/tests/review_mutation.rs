@@ -4,6 +4,7 @@ use forge_github::model::{GithubRepositoryId, IssueDetail};
 use forge_github::pull_request::{
     PullRequestMutation, PullRequestMutationOutcome, PullRequestState, PullRequestTarget,
 };
+use forge_github::remote::ReviewReceipt;
 use forge_github::remote::{
     IssueDetailRequest, IssuePage, IssuePageRequest, RemoteActor, RemoteFailureKind,
 };
@@ -17,19 +18,20 @@ use forge_github::{
     },
     service::GithubService,
 };
-use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{future::Future, pin::Pin, sync::Arc};
 
-#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
-struct RemoteIdentity {
-    id: u64,
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Review {
+    batched_operation: Option<String>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Milestone {
-    number: u64,
-    title: String,
+impl forge_github::draft::ReviewPartition for Review {
+    fn merge(&mut self, incoming: Self) {
+        if incoming.batched_operation.is_some() {
+            self.batched_operation = incoming.batched_operation;
+        }
+    }
 }
 
 struct Remote {
@@ -116,8 +118,8 @@ impl GithubReviewWriteRemote for Remote {
         &self,
         _: ReviewMutationRequest,
         id: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, RemoteFailure>> + Send + '_>> {
-        Box::pin(async move { Ok(serde_json::to_value(RemoteIdentity { id }).unwrap()) })
+    ) -> Pin<Box<dyn Future<Output = Result<ReviewReceipt, RemoteFailure>> + Send + '_>> {
+        Box::pin(async move { Ok(ReviewReceipt::review(id, None, None)) })
     }
     fn validate_review_write(
         &self,
@@ -149,11 +151,8 @@ impl GithubReviewWriteRemote for Remote {
             if milestone {
                 assert_eq!(record.confirmed_steps.len(), call);
                 if call == 1 {
-                    assert_eq!(
-                        <Milestone as serde::Deserialize>::deserialize(&record.confirmed_steps[0])
-                            .unwrap()
-                            .number,
-                        55
+                    assert!(
+                        matches!(&record.confirmed_steps[0], ReviewReceipt::Issue(issue) if issue.number == 55)
                     );
                     assert!(matches!(
                         request.mutation,
@@ -166,12 +165,8 @@ impl GithubReviewWriteRemote for Remote {
                 assert_eq!(record.confirmed_steps.len(), call);
                 if call == 1 {
                     assert_eq!(
-                        <RemoteIdentity as serde::Deserialize>::deserialize(
-                            &record.confirmed_steps[0]
-                        )
-                        .unwrap()
-                        .id,
-                        7
+                        record.confirmed_steps[0],
+                        ReviewReceipt::review(7, None, None)
                     );
                 }
             } else {
@@ -185,17 +180,9 @@ impl GithubReviewWriteRemote for Remote {
                     message: "connection lost".into(),
                 })
             } else if milestone && call == 0 {
-                ReviewMutationOutcome::Confirmed(
-                    serde_json::to_value(Milestone {
-                        number: 55,
-                        title: "Release".into(),
-                    })
-                    .unwrap(),
-                )
+                ReviewMutationOutcome::Confirmed(ReviewReceipt::milestone(55, "Release".into()))
             } else {
-                ReviewMutationOutcome::Confirmed(
-                    serde_json::to_value(RemoteIdentity { id: 7 }).unwrap(),
-                )
+                ReviewMutationOutcome::Confirmed(ReviewReceipt::review(7, None, None))
             }
         })
     }
@@ -222,8 +209,8 @@ async fn second_step_uncertainty_retains_first_confirmation_and_never_replays() 
     assert!(matches!(result.state, RecoveryPhase::OutcomeUnknown { .. }));
     assert_eq!(result.confirmed_steps.len(), 1);
     assert_eq!(
-        <RemoteIdentity as serde::Deserialize>::deserialize(&result.confirmed_steps[0]).unwrap(),
-        RemoteIdentity { id: 7 }
+        result.confirmed_steps[0],
+        ReviewReceipt::review(7, None, None)
     );
     assert_eq!(remote.calls.load(Ordering::SeqCst), 2);
     assert!(
@@ -309,31 +296,19 @@ async fn durable_dispatch_precedes_one_attempt_and_confirmation_requires_exact_a
             .await
             .is_err()
     );
-    let mut draft = forge_github::draft::DraftFields::new("owner/repo".into(), 1);
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct ReviewDraft {
-        review_comments: Vec<String>,
-        review_comment_text: String,
-    }
-    draft
-        .apply(ReviewDraft {
-            review_comments: Vec::new(),
-            review_comment_text: "newer unsent text".into(),
-        })
-        .unwrap();
+    let mut draft = forge_github::draft::DraftFields::<Review>::new("owner/repo".into(), 1);
+    draft.review_comments = Some(Vec::new());
+    draft.review_comment_text = Some("newer unsent text".into());
     service
         .recovery_settle_draft(result.resource.clone(), result.capture.operation_id, draft)
         .await
         .unwrap();
     let saved = service
-        .review_draft(result.resource)
+        .review_draft::<Review>(result.resource)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        saved.project::<ReviewDraft>().unwrap().review_comment_text,
-        "newer unsent text"
-    );
+    assert_eq!(saved.review_comment_text.unwrap(), "newer unsent text");
     assert!(remote.store.inspect(&request().resource).unwrap().is_none());
 }
 

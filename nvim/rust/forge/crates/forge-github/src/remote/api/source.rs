@@ -102,14 +102,9 @@ impl GithubClient {
                 request.repository.repository_name(),
                 request.commit
             ),
-        )
-        .all_pages();
-        remote_result(
-            self.send(api_request, move |response| {
-                decode_commit_pages(response.into_json()?, &request.commit)
-            })
-            .await,
-        )
+        );
+        let pages = remote_result(self.pages(api_request).await)?;
+        decode_commit_pages(pages, &request.commit)
     }
 
     pub(super) async fn read_source_at(

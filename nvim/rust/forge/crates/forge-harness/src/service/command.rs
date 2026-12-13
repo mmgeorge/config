@@ -34,7 +34,7 @@ struct RollbackPreview<'a> {
 #[serde(untagged)]
 pub(super) enum ReviewRefresh {
     Updated {
-        review: Value,
+        review: Box<forge_plan_review::review_document::ReviewDelivery>,
     },
     Reload {
         review_reload_required: bool,
@@ -44,17 +44,24 @@ pub(super) enum ReviewRefresh {
 }
 
 #[derive(serde::Serialize)]
-struct CompletedCommand<'a> {
+pub(super) struct CompletedCommand<'a> {
     sequence: u64,
     revision: u64,
     #[serde(flatten)]
-    body: Value,
+    body: CommandReplyBody<'a>,
     command_result: &'a CommandResult,
 }
 
 #[derive(serde::Serialize)]
 #[serde(untagged)]
 enum CommandReplyBody<'a> {
+    Agent(Box<owner_commands::AgentReply>),
+    Rollback(RollbackPreview<'a>),
+    Restored(crate::protocol::rollback::RestoreResult),
+    Receipt(CommandReceipt<'a>),
+    Timeouts(crate::protocol::settings::Timeouts),
+    Input(Box<crate::input::InputUpdate>),
+    Result(&'a CommandResult),
     Edited {
         plan: &'a crate::plan::PlanRecord,
         #[serde(flatten)]
@@ -123,11 +130,11 @@ struct CommandReceipt<'a> {
 
 impl SessionController {
     /// Project immutable completion evidence using only retained outcomes and immutable input receipts.
-    pub(super) fn command_response(
+    pub(super) fn command_response<'a>(
         &self,
         command: &crate::exchange::command::Command,
-        result: &CommandResult,
-    ) -> Result<Value> {
+        result: &'a CommandResult,
+    ) -> Result<CompletedCommand<'a>> {
         self.command_response_with_review(
             command,
             result,
@@ -138,18 +145,18 @@ impl SessionController {
         )
     }
 
-    pub(super) fn command_response_with_review(
+    pub(super) fn command_response_with_review<'a>(
         &self,
         command: &crate::exchange::command::Command,
-        result: &CommandResult,
+        result: &'a CommandResult,
         refresh: ReviewRefresh,
-    ) -> Result<Value> {
+    ) -> Result<CompletedCommand<'a>> {
         use crate::exchange::command::{
             Command, CommandOutcome, ConfigurationOutcome, TaskCommandOutcome,
         };
         use crate::exchange::rollback::{PreparedRollbackToken, RollbackOutcome};
         let receipt = |action, ask_model| {
-            serde_json::to_value(CommandReceipt {
+            CommandReplyBody::Receipt(CommandReceipt {
                 id: result.id.as_str(),
                 state: CommandCompletionState::for_outcome(&result.outcome),
                 outcome: &result.outcome,
@@ -158,7 +165,9 @@ impl SessionController {
             })
         };
         let response = match &result.outcome {
-            CommandOutcome::Agent(outcome) => owner_commands::agent_response(outcome)?,
+            CommandOutcome::Agent(outcome) => {
+                CommandReplyBody::Agent(Box::new(owner_commands::agent_response(outcome)))
+            }
             CommandOutcome::Rollback(RollbackOutcome::Prepared {
                 token,
                 files,
@@ -170,74 +179,76 @@ impl SessionController {
                     }
                     PreparedRollbackToken::Conversation { .. } => None,
                 };
-                serde_json::to_value(RollbackPreview {
+                CommandReplyBody::Rollback(RollbackPreview {
                     preview_id,
                     files: *files,
                     warning_count: warnings.len(),
                     warnings: &warnings[..warnings.len().min(50)],
                     next_offset: (warnings.len() > 50).then_some(50),
-                })?
+                })
             }
             CommandOutcome::Rollback(RollbackOutcome::Restored) => {
-                serde_json::to_value(crate::protocol::rollback::RestoreResult { restored: true })?
+                CommandReplyBody::Restored(crate::protocol::rollback::RestoreResult {
+                    restored: true,
+                })
             }
             CommandOutcome::Task(TaskCommandOutcome::PlanEdited { plan, .. }) => {
-                serde_json::to_value(CommandReplyBody::Edited { plan, refresh })?
+                CommandReplyBody::Edited { plan, refresh }
             }
-            CommandOutcome::Task(_) => receipt(None, None)?,
-            CommandOutcome::Compacted(_) => receipt(Some(CommandAction::Compact), None)?,
-            CommandOutcome::Cancelled(_) => serde_json::to_value(CommandReplyBody::Cancelled {
+            CommandOutcome::Task(_) => receipt(None, None),
+            CommandOutcome::Compacted(_) => receipt(Some(CommandAction::Compact), None),
+            CommandOutcome::Cancelled(_) => CommandReplyBody::Cancelled {
                 cancel_requested: true,
                 collected: true,
                 command_id: result.id.as_str(),
                 outcome: &result.outcome,
-            })?,
+            },
             CommandOutcome::Configured(ConfigurationOutcome::CheckEditing { enabled }) => {
-                serde_json::to_value(CommandReplyBody::CheckEditing {
+                CommandReplyBody::CheckEditing {
                     check_editing: *enabled,
-                })?
+                }
             }
             CommandOutcome::Configured(ConfigurationOutcome::TuiTest { enabled }) => {
-                serde_json::to_value(CommandReplyBody::TuiTest { tui_test: *enabled })?
+                CommandReplyBody::TuiTest { tui_test: *enabled }
             }
             CommandOutcome::Configured(ConfigurationOutcome::CheckPreferences {
                 check_timing,
                 automatic_checks,
                 checks_deferred,
-            }) => serde_json::to_value(CommandReplyBody::Preferences {
+            }) => CommandReplyBody::Preferences {
                 check_timing,
                 automatic_checks: *automatic_checks,
                 checks_deferred: *checks_deferred,
-            })?,
+            },
             CommandOutcome::Configured(ConfigurationOutcome::CheckOverrides {
                 scope,
                 overrides,
                 configuration,
-            }) => serde_json::to_value(CommandReplyBody::Overrides {
+            }) => CommandReplyBody::Overrides {
                 configured: true,
                 revision: &configuration.digest,
                 snapshot: configuration,
                 overrides,
                 task_id: scope.task_id(),
-            })?,
+            },
             CommandOutcome::Configured(ConfigurationOutcome::InputTimeouts {
                 approval_timeout,
                 tool_timeout,
-            }) => serde_json::to_value(crate::protocol::settings::Timeouts {
+            }) => CommandReplyBody::Timeouts(crate::protocol::settings::Timeouts {
                 approval_timeout: *approval_timeout,
                 tool_timeout: *tool_timeout,
-            })?,
+            }),
             CommandOutcome::Configured(ConfigurationOutcome::Settings { ask_model, .. }) => {
-                receipt(Some(CommandAction::Configure), Some(ask_model))?
+                receipt(Some(CommandAction::Configure), Some(ask_model))
             }
             CommandOutcome::Configured(ConfigurationOutcome::ExecutionPolicy { .. }) => {
-                receipt(Some(CommandAction::Permission), None)?
+                receipt(Some(CommandAction::Permission), None)
             }
             CommandOutcome::Input { .. } => match command {
                 Command::Input(_) => {
                     match self.coordinator.submissions.operation(result.id.as_str())? {
-                        Some(receipt) => serde_json::to_value(receipt)?,
-                        None => serde_json::to_value(result)?,
+                        Some(receipt) => CommandReplyBody::Input(Box::new(receipt)),
+                        None => CommandReplyBody::Result(result),
                     }
                 }
                 Command::Task(_)
@@ -251,16 +262,13 @@ impl SessionController {
                 }
             },
         };
-        if !response.is_object() {
-            return Ok(response);
-        }
         // Some command bodies carry a domain revision of their own.
-        Ok(serde_json::to_value(CompletedCommand {
+        Ok(CompletedCommand {
             sequence: result.sequence,
             revision: result.revision,
             body: response,
             command_result: result,
-        })?)
+        })
     }
 }
 
@@ -281,7 +289,7 @@ enum StatusProgress<'a> {
         #[serde(flatten)]
         state: CommandCompletionState,
         outcome: &'a crate::exchange::command::CommandOutcome,
-        response: StatusResult,
+        response: StatusResult<'a>,
     },
     Rejected {
         #[serde(flatten)]
@@ -302,8 +310,8 @@ enum PendingStatus<'a> {
 }
 
 #[derive(serde::Serialize)]
-struct StatusResult {
-    result: Value,
+struct StatusResult<'a> {
+    result: CompletedCommand<'a>,
 }
 
 #[derive(serde::Serialize)]
@@ -338,6 +346,7 @@ pub(super) async fn respond_status(
             .status_response(id.as_str(), request.id)?,
         Some(record) => {
             let message;
+            let result;
             let progress = match &record.state {
                 CommandState::Queued { .. } => StatusProgress::Pending(PendingStatus::Queued),
                 CommandState::Active { task_commit, .. } => {
@@ -349,7 +358,7 @@ pub(super) async fn respond_status(
                     outcome: Ok(outcome),
                     ..
                 } => {
-                    let result = CommandResult {
+                    result = CommandResult {
                         id: record.request.id.clone(),
                         sequence: record.sequence,
                         revision: record.state.revision(),

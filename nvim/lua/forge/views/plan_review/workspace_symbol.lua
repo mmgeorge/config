@@ -100,10 +100,12 @@ function M.request(query, current, receive)
                 or location.range.start.line < 0 or location.range.start.character < 0 then
                 failures[#failures + 1] = client.name .. ": symbol has no resolved file location"
               else
-                local path = source.canonical(vim.uri_to_fname(location.uri))
+                local filename = vim.uri_to_fname(location.uri)
+                local path = vim.fs.normalize(vim.uv.fs_realpath(filename) or filename)
+                local identity = source.canonical(path)
                 local position = location.range.start
-                local key = path .. ":" .. position.line .. ":" .. position.character
-                if source.inside(path, query.workspace) and not excluded[path] and not seen[key] then
+                local key = identity .. ":" .. position.line .. ":" .. position.character
+                if source.inside(path, query.workspace) and not excluded[identity] and not seen[key] then
                   seen[key] = true
                   choices[#choices + 1] = { path = path, position = position, encoding = client.offset_encoding or "utf-16", capture = captures[symbol.kind] }
                 end

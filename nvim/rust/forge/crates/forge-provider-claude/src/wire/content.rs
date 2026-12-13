@@ -3,34 +3,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Decode a tagged payload whose tag the CLI may extend beyond the variants this adapter types.
-///
-/// Known tags decode strictly into their typed variant so a malformed known payload is a protocol
-/// error, while a tag this adapter does not interpret keeps its raw payload and never fails.
-pub(crate) fn decode_tagged<Known: serde::de::DeserializeOwned>(
-    value: Value,
-    known_tags: &[&str],
-) -> Result<Tagged<Known>, serde_json::Error> {
-    let tag = super::TypeTag::deserialize(&value)
-        .map(|tag| tag.kind)
-        .unwrap_or_default();
-    if known_tags.contains(&tag.as_str()) {
-        Ok(Tagged::Known(serde_json::from_value(value)?))
-    } else {
-        Ok(Tagged::Other {
-            kind: tag,
-            payload: value,
-        })
-    }
-}
-
-/// Hold either a typed payload or the raw payload of a tag this adapter does not interpret.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Tagged<Known> {
-    Known(Known),
-    Other { kind: String, payload: Value },
-}
-
 /// A content block of an assistant or user message.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ContentBlock {
@@ -44,7 +16,6 @@ pub(crate) enum ContentBlock {
     /// tool results, citations-only documents, or compaction blocks.
     Other {
         kind: String,
-        payload: Value,
     },
 }
 
@@ -68,6 +39,36 @@ pub(crate) struct ToolUseBlock {
     pub name: String,
     #[serde(default)]
     pub input: Value,
+}
+
+/// Read the built-in tool fields without copying the arbitrary MCP payload.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct ToolInput<'a> {
+    #[serde(borrow, deserialize_with = "super::optional_text")]
+    pub command: Option<&'a str>,
+    #[serde(borrow, deserialize_with = "super::optional_text")]
+    pub file_path: Option<&'a str>,
+    #[serde(borrow, deserialize_with = "super::optional_text")]
+    pub notebook_path: Option<&'a str>,
+    #[serde(borrow, deserialize_with = "super::optional_text")]
+    pub query: Option<&'a str>,
+    #[serde(borrow, deserialize_with = "super::optional_text")]
+    pub url: Option<&'a str>,
+    #[serde(borrow, deserialize_with = "super::optional_text")]
+    pub pattern: Option<&'a str>,
+    #[serde(borrow, deserialize_with = "super::optional_text")]
+    pub path: Option<&'a str>,
+}
+
+impl<'a> ToolInput<'a> {
+    pub(crate) fn read(input: &'a Value) -> Self {
+        if input.is_object() {
+            <Self as serde::Deserialize>::deserialize(input).unwrap_or_default()
+        } else {
+            Self::default()
+        }
+    }
 }
 
 /// The result of one tool invocation, reported in a CLI-authored user message.
@@ -109,13 +110,17 @@ impl ToolResultBlock {
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum KnownContentBlock {
+enum NativeBlock {
     Text(TextBlock),
     Thinking(ThinkingBlock),
     RedactedThinking {},
     ToolUse(ToolUseBlock),
     ToolResult(ToolResultBlock),
     Image {},
+    #[serde(untagged)]
+    Other(super::TypeTag),
+    #[serde(untagged)]
+    Untagged(serde::de::IgnoredAny),
 }
 
 const CONTENT_BLOCK_TAGS: &[&str] = &[
@@ -129,20 +134,23 @@ const CONTENT_BLOCK_TAGS: &[&str] = &[
 
 impl<'de> Deserialize<'de> for ContentBlock {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        Ok(
-            match decode_tagged::<KnownContentBlock>(value, CONTENT_BLOCK_TAGS)
-                .map_err(serde::de::Error::custom)?
-            {
-                Tagged::Known(KnownContentBlock::Text(block)) => Self::Text(block),
-                Tagged::Known(KnownContentBlock::Thinking(block)) => Self::Thinking(block),
-                Tagged::Known(KnownContentBlock::RedactedThinking {}) => Self::RedactedThinking,
-                Tagged::Known(KnownContentBlock::ToolUse(block)) => Self::ToolUse(block),
-                Tagged::Known(KnownContentBlock::ToolResult(block)) => Self::ToolResult(block),
-                Tagged::Known(KnownContentBlock::Image {}) => Self::Image,
-                Tagged::Other { kind, payload } => Self::Other { kind, payload },
+        Ok(match NativeBlock::deserialize(deserializer)? {
+            NativeBlock::Text(block) => Self::Text(block),
+            NativeBlock::Thinking(block) => Self::Thinking(block),
+            NativeBlock::RedactedThinking {} => Self::RedactedThinking,
+            NativeBlock::ToolUse(block) => Self::ToolUse(block),
+            NativeBlock::ToolResult(block) => Self::ToolResult(block),
+            NativeBlock::Image {} => Self::Image,
+            NativeBlock::Untagged(_) => Self::Other {
+                kind: String::new(),
             },
-        )
+            NativeBlock::Other(super::TypeTag { kind }) => {
+                if CONTENT_BLOCK_TAGS.contains(&kind.as_str()) {
+                    return Err(serde::de::Error::custom("malformed Claude content block"));
+                }
+                Self::Other { kind }
+            }
+        })
     }
 }
 

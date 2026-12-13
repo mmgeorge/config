@@ -212,16 +212,13 @@ async fn large_stage_and_unstage_use_one_command_per_selection() {
         } else {
             assert!(staged.is_empty());
         }
-        let trace = serde_json::to_value(store.writes.trace(None)).unwrap();
-        let completed = trace["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|event| {
-                event["operation_id"] == outcome.operation.value() && event["phase"] == "completed"
-            })
-            .unwrap();
-        assert_eq!(completed["command_count"], 1);
+        assert_eq!(
+            store
+                .writes
+                .trace(None)
+                .completed_command_count(outcome.operation),
+            Some(1)
+        );
     }
 }
 

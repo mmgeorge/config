@@ -2,6 +2,7 @@ use super::*;
 use crate::exchange::{Exchange, ExchangeOutcome};
 use crate::session::SessionStore;
 use crate::storage::SqliteStore;
+use serde::Deserialize;
 
 fn session(id: &str, workspace: &Path) -> HarnessSession {
     crate::storage::test::session(id, workspace.to_str().unwrap())
@@ -33,6 +34,63 @@ struct SelectTool<'a> {
     exchange_id: &'a str,
     turn_id: &'a str,
     tool_call_id: &'a str,
+}
+
+#[derive(Serialize)]
+struct ListExchanges {}
+
+#[derive(Deserialize)]
+struct Page<T> {
+    items: T,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct ExchangeRow {
+    session_id: String,
+    exchange_id: String,
+    messages: Vec<Message>,
+    state: Option<ExchangeState>,
+    final_answer_available: Option<bool>,
+    history: Option<HistoryDisposition>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ExchangeDetail {
+    Summary(ExchangeRow),
+    Activity { kind: String },
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct Message {
+    role: String,
+    text: String,
+    intent: Option<InputIntent>,
+}
+
+#[derive(Deserialize)]
+struct SearchHit {
+    excerpt: String,
+    history: Option<HistoryDisposition>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolRow {
+    name: String,
+    session_id: String,
+    exchange_id: String,
+    turn_id: String,
+    tool_call_id: String,
+    status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "field", rename_all = "snake_case", deny_unknown_fields)]
+enum ToolFieldRow {
+    NormalizedChanges {
+        value: forge_provider_api::ProviderChangeSet,
+    },
 }
 
 fn save_completed(
@@ -87,16 +145,18 @@ impl Fixture {
         })
     }
 
-    fn invoke(&self, name: &str, args: Value) -> Result<Value> {
-        let arguments = Arc::new(args);
-        crate::tools::validate_arguments(&crate::tools::ControlToolInvocation {
-            item_id: None,
-            call_id: None,
-            task_permit: None,
-            name: name.into(),
-            arguments: Arc::clone(&arguments),
-        })?;
-        crate::codec::from_str(&self.scope.read(name, &arguments)?).map_err(Into::into)
+    fn invoke<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+        args: impl Serialize,
+    ) -> Result<T> {
+        use forge_provider_api::control::{ToolCall, ToolCallId};
+        let call = ToolCall::new(ToolCallId::new("inspection")?, name, args)?;
+        let tool = forge_tools::ToolRequest::from(call);
+        tool.validate()?;
+        let request = tool.decode()?;
+        let page: Page<T> = crate::codec::from_str(&self.scope.read(name, request)?.message)?;
+        Ok(page.items)
     }
 }
 
@@ -145,25 +205,16 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
         store.save_event_exchange_close(&source)?;
     }
 
-    let list = || {
-        fixture.invoke(
-            "harness_session_exchange_list",
-            Value::Object(Default::default()),
-        )
-    };
-    let listed = list()?;
-    let rows = listed["items"].as_array().context("listed rows")?;
+    let list =
+        || fixture.invoke::<Vec<ExchangeRow>>("harness_session_exchange_list", ListExchanges {});
+    let rows = list()?;
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[1]["exchange_id"], source.id);
+    assert_eq!(rows[1].exchange_id, source.id);
     assert_eq!(
-        rows[1]["messages"]
-            .as_array()
-            .context("conversation messages")?
+        rows[1]
+            .messages
             .iter()
-            .map(|message| (
-                message["role"].as_str().unwrap(),
-                message["text"].as_str().unwrap()
-            ))
+            .map(|message| (message.role.as_str(), message.text.as_str()))
             .collect::<Vec<_>>(),
         [
             ("harness", "Goal started: Initial parity"),
@@ -172,30 +223,39 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
         ]
     );
     for row in &rows[1..] {
-        let selected = fixture.invoke(
+        let selected = fixture.invoke::<Vec<ExchangeDetail>>(
             "harness_session_exchange",
-            serde_json::to_value(SelectExchange {
-                exchange_id: row["exchange_id"].as_str().unwrap(),
-            })?,
+            SelectExchange {
+                exchange_id: &row.exchange_id,
+            },
         )?;
-        assert_eq!(&selected["items"][0], row);
+        let ExchangeDetail::Summary(summary) = &selected[0] else {
+            anyhow::bail!("exchange detail must begin with its summary");
+        };
+        assert_eq!(summary, row);
+        assert_eq!(
+            selected
+                .iter()
+                .filter(|item| matches!(item, ExchangeDetail::Activity { kind } if kind == "tool"))
+                .count(),
+            2
+        );
     }
 
     let search = || {
-        fixture.invoke(
+        fixture.invoke::<Vec<SearchHit>>(
             "harness_session_search",
-            serde_json::to_value(SearchMessages {
+            SearchMessages {
                 query: "parity",
                 search_in: ["messages"],
-            })?,
+            },
         )
     };
     let matches = search()?;
-    let matches = matches["items"].as_array().context("search hits")?;
     assert_eq!(
         matches
             .iter()
-            .map(|hit| hit["excerpt"].as_str().unwrap())
+            .map(|hit| hit.excerpt.as_str())
             .collect::<Vec<_>>(),
         [
             "Goal started: Initial parity",
@@ -205,38 +265,44 @@ async fn inspection_lists_and_searches_multiple_turns_under_one_exchange() -> Re
     );
     for address in [&initial, &follow_up] {
         let turn = source.turn_by_address(address).context("tool turn")?;
-        let detail = fixture.invoke(
-            "harness_session_tool",
-            serde_json::to_value(SelectTool {
-                exchange_id: &source.id,
-                turn_id: turn.id(),
-                tool_call_id: "tool",
-            })?,
-        )?;
-        assert_eq!(detail["items"][0]["name"], "echo parity");
-        assert!(!detail.to_string().contains("parity output"));
+        let (detail, ToolFieldRow::NormalizedChanges { value }) = fixture
+            .invoke::<(ToolRow, ToolFieldRow)>(
+                "harness_session_tool",
+                SelectTool {
+                    exchange_id: &source.id,
+                    turn_id: turn.id(),
+                    tool_call_id: "tool",
+                },
+            )?;
+        assert_eq!(detail.name, "echo parity");
+        assert_eq!(detail.session_id, source.session_id);
+        assert_eq!(detail.exchange_id, source.id);
+        assert_eq!(detail.turn_id, turn.id());
+        assert_eq!(detail.tool_call_id, "tool");
+        assert!(!detail.status.is_empty());
+        assert!(value.is_empty());
     }
 
     let owner = store.acquire_session_lease(&fixture.scope.session.id, "inspection-fixture")?;
     store.record_rollback(&owner, std::slice::from_ref(&source.id))?;
-    assert_eq!(
-        list()?["items"]
-            .as_array()
-            .context("current history")?
-            .len(),
-        1
-    );
-    let direct = fixture.invoke(
+    assert_eq!(list()?.len(), 1);
+    let direct = fixture.invoke::<Vec<ExchangeDetail>>(
         "harness_session_exchange",
-        serde_json::to_value(SelectExchange {
+        SelectExchange {
             exchange_id: &source.id,
-        })?,
+        },
     )?;
-    assert_eq!(direct["items"][0]["history"], "rolled_back");
+    let ExchangeDetail::Summary(summary) = &direct[0] else {
+        anyhow::bail!("rolled-back exchange must begin with its summary");
+    };
+    assert_eq!(summary.history, Some(HistoryDisposition::RolledBack));
     let retired = search()?;
-    let retired = retired["items"].as_array().context("retired search hits")?;
     assert_eq!(retired.len(), matches.len());
-    assert!(retired.iter().all(|hit| hit["history"] == "rolled_back"));
+    assert!(
+        retired
+            .iter()
+            .all(|hit| hit.history == Some(HistoryDisposition::RolledBack))
+    );
     Ok(())
 }
 

@@ -318,10 +318,10 @@ async fn cross_provider_handoff_shares_finished_history_only_on_first_assignment
     test.provider()
         .turn([tool(
             "agent_spawn",
-            serde_json::to_value(SpawnAgentRequest {
+            SpawnAgentRequest {
                 access: Some(SpawnAccess::Read),
                 ..worker("Inspect the workspace.")
-            })?,
+            },
         )])
         .await?;
     test.client

@@ -137,8 +137,7 @@ fn commentary_tool_groups_retain_order_after_reload_and_admission_rollback() -> 
         }))
     };
     assert!(exchange.observe_event(&item_event(&first, "one", tool()), 2)?);
-    let mut exchange: Exchange =
-        forge_protocol::codec::from_value(forge_protocol::codec::to_value(&exchange)?)?;
+    let mut exchange: Exchange = serde_json::from_slice(&serde_json::to_vec(&exchange)?)?;
     assert!(exchange.observe_event(&item_event(&first, "two", tool()), 3)?);
     let first_id = exchange.turn_by_address(&first).unwrap().id().to_owned();
     let one = ItemId::new("one")?;
@@ -218,7 +217,7 @@ fn failed_child_admission_removes_only_the_staged_delegation() -> Result<()> {
         last_activity_at_ms: None,
         completed_at_ms: None,
     };
-    let prior = forge_protocol::codec::to_value(&exchange)?;
+    let prior = exchange.clone();
     let order = exchange.source_node_count();
     let error = exchange
         .commit_agent_task::<()>(&task, |staged| {
@@ -230,7 +229,7 @@ fn failed_child_admission_removes_only_the_staged_delegation() -> Result<()> {
         })
         .unwrap_err();
     assert_eq!(error.to_string(), "child admission refused");
-    assert_eq!(forge_protocol::codec::to_value(&exchange)?, prior);
+    assert_eq!(exchange, prior);
     assert_eq!(exchange.source_node_count(), order);
     assert!(!exchange.has_content_node("parent:agent:child-agent:spawn"));
     exchange.commit_agent_task(&task, |_| Ok(()))?;
@@ -280,7 +279,7 @@ fn failed_execution_content_restores_report_position_and_entry() -> Result<()> {
         )
         .unwrap_err();
     assert_eq!(error.to_string(), "execution commit refused");
-    assert!(exchange.projected_json_eq(&previous)?);
+    assert_eq!(exchange, previous);
     assert_eq!(position(&exchange, report_id), Some(0));
     assert_eq!(position(&exchange, "new"), None);
 

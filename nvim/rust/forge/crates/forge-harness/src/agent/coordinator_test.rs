@@ -120,7 +120,7 @@ async fn send_interrupt(
     work: &AgentWork,
     source: AgentSource,
     target: AgentTarget,
-) -> tokio::sync::oneshot::Receiver<anyhow::Result<serde_json::Value>> {
+) -> tokio::sync::oneshot::Receiver<anyhow::Result<crate::agent::AgentReply>> {
     let (response, receiver) = tokio::sync::oneshot::channel();
     coordinator
         .sender()

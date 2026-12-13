@@ -14,16 +14,26 @@ pub(crate) type PeerHandler = Box<dyn FnMut(&Request) -> Vec<Message> + Send>;
 /// Create the handler state for one connection, so each launch starts a fresh native session.
 pub(crate) type PeerHandlerFactory = Box<dyn Fn() -> PeerHandler + Send + Sync>;
 
+/// Correlate peer messages while distinguishing notifications from numeric IDs.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
+pub(crate) enum RequestId {
+    Number(serde_json::Number),
+    Text(String),
+    #[default]
+    Notification,
+}
+
 /// The peer can send replies, notifications and independent requests.
 #[derive(Serialize)]
 #[serde(untagged)]
 pub(crate) enum Message {
     Reply {
-        id: Value,
+        id: RequestId,
         result: Value,
     },
     Failure {
-        id: Value,
+        id: RequestId,
         error: Failure,
     },
     Call {
@@ -39,7 +49,7 @@ pub(crate) enum Message {
 #[serde(default)]
 pub(crate) struct Request {
     pub(crate) method: String,
-    pub(crate) id: Value,
+    pub(crate) id: RequestId,
     pub(crate) params: Parameters,
     pub(crate) result: Option<agent_client_protocol::schema::v1::RequestPermissionResponse>,
 }
@@ -53,7 +63,7 @@ pub(crate) struct Parameters {
     pub(crate) config_id: String,
     pub(crate) value: String,
     pub(crate) prompt: Vec<agent_client_protocol::schema::v1::ContentBlock>,
-    pub(crate) system_prompt: Option<Value>,
+    pub(crate) system_prompt: Option<serde::de::IgnoredAny>,
     #[serde(rename = "_meta")]
     pub(crate) meta: Option<Metadata>,
 }
@@ -198,7 +208,7 @@ impl InMemoryPeer {
 }
 
 /// Send a serialized result for a single request.
-pub(crate) fn reply(id: &Value, result: impl Serialize) -> Message {
+pub(crate) fn reply(id: &RequestId, result: impl Serialize) -> Message {
     Message::Reply {
         id: id.clone(),
         result: serde_json::to_value(result).unwrap(),
@@ -207,7 +217,7 @@ pub(crate) fn reply(id: &Value, result: impl Serialize) -> Message {
 
 /// Send an error with optional sensitive diagnostics.
 pub(super) fn failure(
-    id: &Value,
+    id: &RequestId,
     code: i32,
     message: impl Into<String>,
     sensitive: bool,

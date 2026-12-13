@@ -303,7 +303,10 @@ impl CopilotTerminalMonitor {
                             .trace_request("session.tasks.list")
                             .await
                             .context("list Copilot background terminals")?;
-                        Ok(crate::task::parse_snapshot(&result.tasks).map_err(|error| {
+                        Ok(crate::task::parse_snapshot(
+                            result.tasks.iter().map(crate::wire::fields),
+                        )
+                        .map_err(|error| {
                             ProviderError::from(
                                 forge_provider_api::ProviderFailure::terminal_inventory(
                                     forge_provider_api::ProviderOperation::TerminalList,

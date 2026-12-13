@@ -8,20 +8,23 @@ pub(super) async fn respond(
     request: Request,
     sink: &MessageSender,
 ) -> Result<()> {
-    let cursor = match request.params.get("publication_cursor") {
-        None | Some(Value::Null) => None,
-        Some(value) => match value.as_u64().filter(|value| *value > 0) {
-            Some(cursor) => Some(cursor),
-            None => {
-                sink.send_response(Response::failure(
-                    request.id,
-                    "reconnect_invalid_cursor",
-                    "Publication cursor must be a positive integer",
-                ))
-                .await?;
-                return Ok(());
-            }
-        },
+    #[derive(Deserialize)]
+    struct Reconnect {
+        publication_cursor: Option<std::num::NonZeroU64>,
+    }
+    let cursor = match request.decode_params::<Option<Reconnect>>() {
+        Ok(query) => query
+            .and_then(|query| query.publication_cursor)
+            .map(std::num::NonZeroU64::get),
+        Err(_) => {
+            sink.send_response(Response::failure(
+                request.id,
+                "reconnect_invalid_cursor",
+                "Publication cursor must be a positive integer",
+            ))
+            .await?;
+            return Ok(());
+        }
     };
     let snapshot = match controller.exchange_owner.reconnect_snapshot(cursor).await {
         Ok(snapshot) => snapshot,
@@ -36,22 +39,12 @@ pub(super) async fn respond(
         }
     };
     let (payload, confirmation) = snapshot.into_parts();
-    #[derive(serde::Deserialize, Default, serde::Serialize)]
-    struct Publication {
-        receipt_id: Option<String>,
+    #[derive(serde::Serialize)]
+    struct Acknowledgment<'a> {
+        receipt_id: Option<&'a str>,
         after: Option<u64>,
         through: Option<u64>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Snapshot {
-        owner_publication: Option<Publication>,
-        runtime_epoch: Option<String>,
-    }
-    #[derive(serde::Serialize)]
-    struct Acknowledgment {
-        #[serde(flatten)]
-        publication: Publication,
-        runtime_epoch: Option<String>,
+        runtime_epoch: &'a str,
     }
     #[derive(serde::Serialize)]
     struct ConfirmationFailure {
@@ -63,11 +56,16 @@ pub(super) async fn respond(
         request_id: u64,
         error: String,
     }
-    let snapshot = <Snapshot as serde::Deserialize>::deserialize(&payload)?;
-    let acknowledgment = serde_json::to_value(Acknowledgment {
-        publication: snapshot.owner_publication.unwrap_or_default(),
-        runtime_epoch: snapshot.runtime_epoch,
-    })?;
+    let acknowledgment = SessionEvent::new(
+        controller.observer.session_id().to_owned(),
+        forge_protocol::contract::SessionEventName::PublicationConfirmed,
+        Acknowledgment {
+            receipt_id: None,
+            after: None,
+            through: None,
+            runtime_epoch: &payload.snapshot.runtime_epoch,
+        },
+    )?;
     sink.send_response(Response::success(request.id, payload)?)
         .await?;
     // The response has already completed; a lost confirmation must never produce a second RPC reply.
@@ -86,14 +84,7 @@ pub(super) async fn respond(
         );
         return Ok(());
     }
-    if let Err(error) = sink
-        .send_event(SessionEvent {
-            session_id: controller.observer.session_id().to_owned(),
-            event: "publication_confirmed".into(),
-            payload: acknowledgment,
-        })
-        .await
-    {
+    if let Err(error) = sink.send_event(acknowledgment).await {
         controller.trace.record(
             controller.observer.session_id(),
             "exchange.reconnect.acknowledgment_lost",

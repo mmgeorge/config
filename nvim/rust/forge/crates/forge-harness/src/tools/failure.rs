@@ -1,7 +1,7 @@
 use crate::plan::{PlanDocument, PlanMutationError, PlanValidationError, PlanViolation};
 use crate::tools::ToolError;
+use forge_tools::Expectation;
 use forge_tools::{ControlToolArgumentError, ControlToolViolation};
-use serde_json::Value;
 use std::error::Error;
 use std::fmt::Write as _;
 
@@ -28,6 +28,7 @@ pub(crate) fn control_tool_failure_text(
     {
         return format!("plan_submit: error[harness_plan_resolution_timeout]: {timeout}");
     }
+    let mut mutation_expectation = None;
     let (phase, mut violation) = if let Some(argument_error) =
         find_error::<ControlToolArgumentError>(error)
     {
@@ -36,13 +37,14 @@ pub(crate) fn control_tool_failure_text(
             argument_error.violation.clone(),
         )
     } else if let Some(mutation_error) = find_error::<PlanMutationError>(error) {
+        mutation_expectation = Some(&mutation_error.expected_shape);
         (
             failure_phase(tool),
             vec![ControlToolViolation {
                 path: mutation_error.path.clone(),
                 code: mutation_error.code.clone(),
                 message: mutation_error.message.clone(),
-                expected_shape: Some(mutation_error.expected_shape.clone()),
+                expected_shape: None,
                 hint: Some(mutation_error.hint.clone()),
             }],
         )
@@ -130,21 +132,14 @@ pub(crate) fn control_tool_failure_text(
     let filesystem_planning = tool == "plan_submit" && authoring_directory.is_some();
     if filesystem_planning {
         for item in &mut violation {
-            if let Some(fields) = item
-                .expected_shape
-                .as_mut()
-                .and_then(|shape| shape.get_mut("allowed_fields"))
-                .and_then(Value::as_array_mut)
-            {
+            if let Some(Expectation::AllowedFields(fields)) = &mut item.expected_shape {
                 fields.retain(|field| {
                     !matches!(
                         field.as_str(),
-                        Some(
-                            "expected_version"
-                                | "authoring_snapshot"
-                                | "resolution_remaining"
-                                | "reason"
-                        )
+                        "expected_version"
+                            | "authoring_snapshot"
+                            | "resolution_remaining"
+                            | "reason"
                     )
                 });
             }
@@ -188,7 +183,12 @@ pub(crate) fn control_tool_failure_text(
         if let Some(hint) = &item.hint {
             let _ = writeln!(text, "  hint: {hint}");
         }
-        if let Some(shape) = &item.expected_shape {
+        let expected = item
+            .expected_shape
+            .as_ref()
+            .map(crate::codec::to_string)
+            .or_else(|| mutation_expectation.map(crate::codec::to_string));
+        if let Some(Ok(shape)) = expected {
             let _ = writeln!(text, "  expected: {shape}");
         }
     }

@@ -792,6 +792,87 @@ pub struct Exchange {
     pub closed_input_consumption: Vec<forge_provider_api::InvocationScope>,
 }
 
+impl PartialEq for Exchange {
+    /// Compare published fields independently of resident state.
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            opening,
+            input_message_id,
+            provider_retry,
+            check_owner,
+            finalization_error,
+            collection,
+            cancellation_requested,
+            stop_unrecorded_provider_work,
+            agent_id,
+            id,
+            session_id,
+            ordinal,
+            prompt,
+            opening_access_label,
+            approval_mode,
+            phase,
+            checkpoint_before,
+            checkpoint_after,
+            attributed_diff_text,
+            checkpoint_diff_text,
+            attributed_matches_checkpoint,
+            provider_checkpoint_id,
+            approval_resolution,
+            tool_timeout,
+            host_file_changes,
+            check_setup,
+            created_at_ms,
+            node_list,
+            entry,
+            tool_counter: _,
+            content_index: _,
+            turn,
+            turn_by_invocation: _,
+            question,
+            clock,
+            metrics,
+            comment,
+            closed_input_consumption,
+        } = self;
+        *phase == other.phase
+            && *created_at_ms == other.created_at_ms
+            && *checkpoint_before == other.checkpoint_before
+            && *checkpoint_after == other.checkpoint_after
+            && *clock == other.clock
+            && *opening == other.opening
+            && *input_message_id == other.input_message_id
+            && *provider_retry == other.provider_retry
+            && *check_owner == other.check_owner
+            && *finalization_error == other.finalization_error
+            && *collection == other.collection
+            && *cancellation_requested == other.cancellation_requested
+            && *stop_unrecorded_provider_work == other.stop_unrecorded_provider_work
+            && *agent_id == other.agent_id
+            && *id == other.id
+            && *session_id == other.session_id
+            && *ordinal == other.ordinal
+            && *prompt == other.prompt
+            && *opening_access_label == other.opening_access_label
+            && *approval_mode == other.approval_mode
+            && *attributed_diff_text == other.attributed_diff_text
+            && *checkpoint_diff_text == other.checkpoint_diff_text
+            && *attributed_matches_checkpoint == other.attributed_matches_checkpoint
+            && *provider_checkpoint_id == other.provider_checkpoint_id
+            && *approval_resolution == other.approval_resolution
+            && *tool_timeout == other.tool_timeout
+            && *host_file_changes == other.host_file_changes
+            && *check_setup == other.check_setup
+            && *node_list == other.node_list
+            && *entry == other.entry
+            && *turn == other.turn
+            && *question == other.question
+            && *metrics == other.metrics
+            && *comment == other.comment
+            && *closed_input_consumption == other.closed_input_consumption
+    }
+}
+
 impl forge_plan::ExchangeBoundary for Exchange {
     fn exchange_id(&self) -> &str {
         &self.id
@@ -862,20 +943,6 @@ impl Exchange {
             question: super::ExchangeQuestion::None,
             clock,
         })
-    }
-
-    /// Compare the visible records of two projections, excluding runtime state.
-    pub fn projected_json_eq(&self, next: &Self) -> Result<bool, serde_json::Error> {
-        if self.state() != next.state()
-            || self.node_list.len() != next.node_list.len()
-            || self.turn.len() != next.turn.len()
-            || self.created_at_ms != next.created_at_ms
-            || self.checkpoint_before != next.checkpoint_before
-            || self.checkpoint_after != next.checkpoint_after
-        {
-            return Ok(false);
-        }
-        forge_protocol::codec::json_eq(self, next)
     }
 }
 
@@ -2704,7 +2771,7 @@ impl Exchange {
         let id = event.request_id().as_str();
         if let Some(&position) = self.content_index.approval_resolution.get(id) {
             anyhow::ensure!(
-                forge_protocol::codec::json_eq(&self.approval_resolution[position], event)?,
+                &self.approval_resolution[position] == event,
                 "permission terminal resolution cannot change"
             );
             return Ok(false);

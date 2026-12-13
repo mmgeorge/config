@@ -9,7 +9,6 @@ use forge_provider_api::testing::{
     ProviderTestControl, TestControlCommand, TestControlResult, TestHoldId, TestPromptScript,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::PromptMode;
 
@@ -125,7 +124,7 @@ impl MockResponseControl {
         &self,
         session_id: &str,
         command: MockResponseCommand,
-    ) -> Result<Value> {
+    ) -> Result<MockReply> {
         let owner = ThreadOwner::root(session_id);
         let command = match command {
             MockResponseCommand::Hold { mode, any_session } => TestControlCommand::Hold {
@@ -187,6 +186,6 @@ impl MockResponseControl {
             TestControlResult::Configured => MockReply::Configured { configured: true },
             TestControlResult::History { checkpoints } => MockReply::History { checkpoints },
         };
-        Ok(serde_json::to_value(reply)?)
+        Ok(reply)
     }
 }

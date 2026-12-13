@@ -274,7 +274,7 @@ impl HarnessBroker {
         }
         self.save_session_completion_metadata()?;
         events.push(self.event(
-            "exchange_complete",
+            forge_protocol::contract::SessionEventName::ExchangeComplete,
             ExchangeStatus {
                 id: &state.exchange.id,
                 state: state.exchange.state(),

@@ -35,7 +35,7 @@ impl<SubscriberType: tracing::Subscriber> Layer<SubscriberType> for CapturedErro
 }
 
 async fn catalog_peer(
-    handler: impl FnMut(&test_peer::Request) -> Vec<serde_json::Value> + Send + 'static,
+    handler: impl FnMut(&test_peer::Request) -> Vec<test_peer::Outbound> + Send + 'static,
 ) -> (
     CopilotProvider,
     QueryContext,

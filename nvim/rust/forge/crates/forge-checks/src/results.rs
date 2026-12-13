@@ -163,7 +163,7 @@ pub struct Diagnostic {
 }
 
 /// Preserve target coverage even when execution ends before a terminal event.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TargetResult {
     pub id: TargetId,
     pub status: Option<TargetStatus>,
@@ -171,7 +171,7 @@ pub struct TargetResult {
 }
 
 /// Retain structured results, truncation counts, and the actual termination cause.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DiagnosticResult {
     pub selection: PathSelection,
     pub widened: Option<String>,
@@ -239,7 +239,7 @@ pub enum FormatStatus {
 }
 
 /// Preserve a declared file even when the formatter never reports its outcome.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FormatFileResult {
     pub path: String,
     pub status: Option<FormatStatus>,
@@ -248,7 +248,7 @@ pub struct FormatFileResult {
 }
 
 /// Retain formatting coverage, bounded detail text, and independent failure causes.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FormatResult {
     pub operation: FormatOperation,
     pub selection: PathSelection,
@@ -351,6 +351,20 @@ pub struct CaseResult {
     pub output_truncated_bytes: u64,
 }
 
+/// Resident output may be attached or evicted without changing the recorded case result.
+impl PartialEq for CaseResult {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.status == other.status
+            && self.duration_ms == other.duration_ms
+            && self.failures == other.failures
+            && self.item == other.item
+            && self.output_truncated_bytes == other.output_truncated_bytes
+    }
+}
+
+impl Eq for CaseResult {}
+
 impl CaseResult {
     /// Borrow the transient output while this case remains resident.
     pub fn output(&self) -> Option<&forge_stream::ToolOutputText> {
@@ -371,7 +385,7 @@ impl CaseResult {
 }
 
 /// Preserve the result and failure causes of one adapter test run.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TestRunResult {
     pub selection: TestSelection,
     /// Preserve the discovered hierarchy used to group cases without interpreting IDs.

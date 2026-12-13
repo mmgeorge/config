@@ -1181,7 +1181,7 @@ mod tests {
         broker.session.provider_session_id = Some("context-conversation".into());
         broker.session.context_usage = ContextUsage::reported(900, 4000);
         assert_eq!(measure_successor(&mut broker, "before-manual", 900), None);
-        let capability = serde_json::to_value(&broker.capability)?;
+        let capability = broker.capability.clone();
         let resolved_model = broker.session.resolved_model.clone();
         let document = DocumentId("live-compaction".into());
         {
@@ -1228,7 +1228,7 @@ mod tests {
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
         let (_terminal, failure, _) = settlement?;
         assert!(failure.is_none());
-        assert_eq!(serde_json::to_value(&broker.capability)?, capability);
+        assert_eq!(broker.capability, capability);
         assert!(broker.session.native_compact);
         assert_eq!(broker.session.resolved_model, resolved_model);
         assert_eq!(broker.session.context_usage.as_ref().unwrap().used, 100);
@@ -1283,7 +1283,7 @@ mod tests {
                 .any(|update| matches!(update, SessionUpdate::ContextCompacted { .. }))
         );
         assert_eq!(broker.session.context_usage.as_ref().unwrap().used, 100);
-        assert_eq!(serde_json::to_value(&broker.capability)?, capability);
+        assert_eq!(broker.capability, capability);
         Ok(())
     }
 }

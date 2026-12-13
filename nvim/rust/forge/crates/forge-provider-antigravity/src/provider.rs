@@ -1650,11 +1650,11 @@ impl AcpProvider {
             .await?;
             let parameter = acp::NewSessionRequest::new(workspace);
             let session = connection
-                .request("session/new", parameter)
+                .request_decoded("session/new", parameter)
                 .await
                 .map_err(|error| crate::native_error::acp(error, ProviderOperation::ModelList))?;
             let vision = initialized.agent_capabilities.prompt_capabilities.image;
-            let session = serde_json::from_value(session).map_err(|_| {
+            let session = session.map_err(|_| {
                 ProviderError::failure(ProviderOperation::ModelList, ProviderFailureKind::Protocol)
             })?;
             Ok(super::conversation::decode_model_catalog(&session, vision))
@@ -3141,7 +3141,23 @@ struct AntigravityUsageBucket {
     name: String,
     window: String,
     remaining_fraction: Option<f64>,
-    reset_time: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "reset_time_text")]
+    reset_time: Option<String>,
+}
+
+fn reset_time_text<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum ResetTime {
+        Text(String),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(
+        match <ResetTime as serde::Deserialize>::deserialize(input)? {
+            ResetTime::Text(text) => Some(text),
+            ResetTime::Other(_) => None,
+        },
+    )
 }
 
 /// Decode only the CLI's structured usage result and mark an exact, unique model match.
@@ -3198,8 +3214,7 @@ fn normalize_usage(
                     status: None,
                     resets_at: bucket
                         .reset_time
-                        .as_ref()
-                        .and_then(serde_json::Value::as_str)
+                        .as_deref()
                         .and_then(antigravity_reset_time),
                     reset_estimated: false,
                     observed_at,
@@ -3444,23 +3459,29 @@ mod tests {
             name: window.into(),
             window: window.into(),
             remaining_fraction: Some(0.75),
-            reset_time: Some(reset_time),
+            reset_time,
         };
         let group = |members: &str, buckets| AntigravityUsageGroup {
             name: members.into(),
             description: Some(format!("Models within this group: {members}")),
             buckets,
         };
+        let non_text_reset =
+            reset_time_text(serde::de::value::U64Deserializer::<serde::de::value::Error>::new(0))
+                .unwrap();
         let data = || AntigravityUsageData {
             groups: vec![
                 group(
                     "Gemini 4 Neon, Gemini 4 Carbon",
                     vec![
-                        bucket("weekly", "1970-01-01T00:00:00Z".into()),
-                        bucket("5h", "2026-01-01T00:00:00Z".into()),
+                        bucket("weekly", Some("1970-01-01T00:00:00Z".into())),
+                        bucket("5h", Some("2026-01-01T00:00:00Z".into())),
                     ],
                 ),
-                group("Gemini 4 Neon Plus, Shared", vec![bucket("5h", 0.into())]),
+                group(
+                    "Gemini 4 Neon Plus, Shared",
+                    vec![bucket("5h", non_text_reset.clone())],
+                ),
                 group("Shared", vec![]),
             ],
         };

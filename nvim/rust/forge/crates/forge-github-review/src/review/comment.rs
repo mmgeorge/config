@@ -208,8 +208,7 @@ impl ReviewDocument {
     }
 
     pub(crate) fn restore_comments(&mut self, draft: &super::DraftFields) -> Result<()> {
-        let comments = draft.project::<super::draft::Comments>()?;
-        for stored in comments.native_comments {
+        for stored in draft.review.native_comments.clone().unwrap_or_default() {
             ensure!(
                 stored.identity == stored.field.comment,
                 "stored comment field identity differs from its owner"

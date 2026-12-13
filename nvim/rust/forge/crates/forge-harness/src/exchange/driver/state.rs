@@ -16,7 +16,7 @@ use super::{
     ActiveCommand, ActiveTurn, AutomaticPublication, CollectedCancellation, CollectedInput,
     DeferredPublications, DriverWake, FailedForeground, QueuedTurn,
 };
-use crate::broker::DispatchResult;
+use crate::broker::ForegroundResult;
 
 /// Own every task, queue, and retained resource the driver loop keeps between update steps.
 pub(super) struct DriverState {
@@ -77,7 +77,7 @@ pub(super) struct DriverState {
     /// The publication stream of the running automatic check.
     pub(super) automatic_publication: Option<AutomaticPublication>,
     /// The response of a repair turn that automatic checks started.
-    pub(super) automatic_repair: Option<oneshot::Receiver<anyhow::Result<DispatchResult>>>,
+    pub(super) automatic_repair: Option<oneshot::Receiver<anyhow::Result<ForegroundResult>>>,
 }
 
 /// Own the background jobs whose results the driver must collect before it restarts the provider

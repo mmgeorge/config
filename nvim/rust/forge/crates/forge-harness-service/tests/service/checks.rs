@@ -326,11 +326,6 @@ impl CheckFile {
             branch_prefix: None,
         })
     }
-
-    // The check writer hashes the document in map order.
-    fn canonical_bytes(&self) -> Result<Vec<u8>> {
-        Ok(serde_json::to_vec(&serde_json::to_value(self)?)?)
-    }
 }
 
 /// Delete only the named check at the revision the editor confirmed.
@@ -344,13 +339,13 @@ async fn check_deletion_preserves_other_definitions_and_rejects_stale_requests()
         "remove",
     )?;
     original.other = Some(OtherSettings { setting: true });
-    let source = original.canonical_bytes()?;
+    original.checks[0].ignore = Some(false);
+    let source = serde_json::to_vec(&original)?;
     let revision = forge_plan::digest(&source);
     std::fs::write(&path, &source)?;
     let service = service();
     let opened = service.open_session(1, initialize(&fixture)?).await?;
-    let snapshot: SessionSnapshot =
-        serde_json::from_value(opened.result().context("session result missing")?.clone())?;
+    let snapshot: SessionSnapshot = opened.decode_result()?.context("session result missing")?;
     let session_id = &snapshot.session.id;
     let mut client = Client::new(&service);
     for (check_id, expected_revision, error) in [
@@ -380,6 +375,8 @@ async fn check_deletion_preserves_other_definitions_and_rejects_stale_requests()
         }
     }
     original.checks.remove(1);
+    original.other = None;
+    original.checks[0].ignore = None;
     let saved: CheckFile = serde_json::from_slice(&std::fs::read(&path)?)?;
     assert_eq!(saved, original);
     service.sessions.shutdown(Duration::from_secs(5)).await?;
@@ -393,9 +390,9 @@ async fn check_ignore_updates_preferences_and_execution_catalog() -> Result<()> 
     let legacy = fixture.path().join(".forge.json");
     let path = fixture.path().join(forge_checks::config::CHECK_CONFIG_PATH);
     let mut file = CheckFile::new(Definition::build("build", vec!["unused".into()])?, "tests")?;
-    let shared_config = file.canonical_bytes()?;
+    let shared_config = serde_json::to_vec(&file)?;
     file.branch_prefix = Some("work/".into());
-    let legacy_source = file.canonical_bytes()?;
+    let legacy_source = serde_json::to_vec(&file)?;
     std::fs::write(&legacy, &legacy_source)?;
     let service = service();
     let mut client = Client::new(&service);

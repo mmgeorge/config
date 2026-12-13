@@ -305,7 +305,7 @@ async fn resident_exchange() -> Result<()> {
             },
             &fixture.sink,
         )).await?;
-        assert!(synchronized["snapshot"].is_null());
+        assert!(synchronized.into_sync()?.snapshot.is_none());
         assert_eq!(*fixture.writer.commits().borrow(), before_snapshot, "redraw committed a history write");
         let finish_check = crate::checks::hold_tool_check(
             fixture.controller.checks.clone(), &resident, &resident.turn[0].provider().scope,
@@ -437,13 +437,13 @@ async fn resident_stop(output_free: bool) -> Result<()> {
         }
         Box::pin(fixture.service.dispatch(
             Some(fixture.session.clone()),
-            forge_protocol::message::Request {
-                id: 2,
-                method: "session.active.command.apply".into(),
-                params: serde_json::to_value(GoalCommand::Resume {
+            forge_protocol::message::Request::new(
+                2,
+                "session.active.command.apply",
+                GoalCommand::Resume {
                     operation_id: "resume-resident-goal",
-                })?,
-            },
+                },
+            )?,
             &fixture.sink,
         ))
         .await?;
@@ -486,15 +486,10 @@ async fn resident_stop(output_free: bool) -> Result<()> {
             let control_revision = fixture.controller.coordinator.submissions.snapshot()?.control_revision;
             fixture.service.dispatch(
                 Some(fixture.session.clone()),
-                forge_protocol::message::Request {
-                    id: 3,
-                    method: "session.active.input.apply".into(),
-                    params:{
+                forge_protocol::RpcRequest::into_request({
                         let mut input=ApplyInput::submit("queued-input","Keep this queued draft",InputIntent::Queue);
                         input.operation.control_revision=control_revision;
-                        serde_json::to_value(input)?
-                    },
-                },
+                        input}, 3)?,
                 &fixture.sink,
             ).await?;
         }
@@ -619,14 +614,14 @@ async fn late_cancelled_goal_preserves_transcript_order() -> Result<()> {
         .await?;
     Box::pin(fixture.service.dispatch(
         Some(fixture.session.clone()),
-        forge_protocol::message::Request {
-            id: 2,
-            method: "session.active.goal.set".into(),
-            params: serde_json::to_value(super::super::GoalFixture {
+        forge_protocol::message::Request::new(
+            2,
+            "session.active.goal.set",
+            super::super::GoalFixture {
                 operation_id: "ordered-goal",
                 objective: "First goal",
-            })?,
-        },
+            },
+        )?,
         &fixture.sink,
     ))
     .await?;
@@ -890,16 +885,15 @@ impl LiveHistoryFixture {
     }
 
     async fn snapshot(&self) -> Result<BufferSnapshot> {
-        Ok(serde_json::from_value(
-            Box::pin(self.service.document(
-                Some(self.session.clone()),
-                PresentationRequest::Snapshot {
-                    document: self.document.clone(),
-                },
-                &self.sink,
-            ))
-            .await?,
-        )?)
+        Box::pin(self.service.document(
+            Some(self.session.clone()),
+            PresentationRequest::Snapshot {
+                document: self.document.clone(),
+            },
+            &self.sink,
+        ))
+        .await?
+        .into_snapshot()
     }
 
     async fn wait_for_usage(&self, used: u64) -> Result<()> {

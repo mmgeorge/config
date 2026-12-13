@@ -2,12 +2,12 @@ use std::fmt;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use forge_exchange::checks::facts::CheckRunFacts;
 use rusqlite::{
     Connection, OptionalExtension, Row, ToSql, params,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::{CheckpointRecord, ObjectStore, ReferenceScope, StorageKind, checkpoint_identity};
 
@@ -104,7 +104,7 @@ pub struct ArtifactReference {
     /// Referenced artifact row and content address.
     pub artifact: Artifact,
     /// Reference-specific facts.
-    pub details: Option<Value>,
+    pub details: Option<CheckRunFacts>,
 }
 
 /// Store content and allocate an artifact for a direct owner in its transaction.
@@ -155,7 +155,7 @@ pub fn reference_put(
     objects: &ObjectStore,
     scope: ReferenceScope<'_>,
     ordinal: u64,
-    details: Option<&Value>,
+    details: Option<&CheckRunFacts>,
     bytes: &[u8],
 ) -> Result<Artifact> {
     ensure!(
@@ -176,7 +176,7 @@ pub fn reference_record(
     connection: &Connection,
     scope: ReferenceScope<'_>,
     ordinal: u64,
-    details: Option<&Value>,
+    details: Option<&CheckRunFacts>,
     content: ArtifactContent,
 ) -> Result<Artifact> {
     ensure!(

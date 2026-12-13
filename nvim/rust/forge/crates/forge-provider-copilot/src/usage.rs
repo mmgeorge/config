@@ -18,13 +18,13 @@ use std::collections::BTreeMap;
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AccountIdentity<'a> {
+struct AccountIdentity {
     #[serde(rename = "type")]
     kind: AuthInfoType,
-    host: &'a str,
-    login: &'a str,
-    registration_id: Option<&'a str>,
-    env_var: Option<&'a str>,
+    host: String,
+    login: String,
+    registration_id: Option<String>,
+    env_var: Option<String>,
 }
 
 /// Normalize optional billing fields without converting missing amounts to zero.
@@ -117,7 +117,7 @@ pub(super) async fn token_credits(
         ))
         .await?
         .map_err(|_| failure())?;
-        let batch: EventsReadResult = serde_json::from_value(reply).map_err(|_| failure())?;
+        let batch: EventsReadResult = reply.map_err(|_| failure())?;
         if batch.cursor_status != github_copilot_sdk::rpc::EventsCursorStatus::Ok {
             return Ok(None);
         }
@@ -244,14 +244,13 @@ async fn account_quota(session: &Session) -> Option<AccountGetQuotaResult> {
     struct CurrentAuth {}
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct Account<'a> {
-        #[serde(borrow)]
-        auth_info: AccountIdentity<'a>,
+    struct Account {
+        auth_info: AccountIdentity,
     }
 
     let client = session.client();
     // The generated SDK keeps the session's identity lookup private.
-    let session_auth = super::request::call(
+    let session_identity: AccountIdentity = super::request::call(
         client,
         "session.gitHubAuth.getCurrentAuthInfo",
         Some(super::request::SessionRequest {
@@ -259,12 +258,14 @@ async fn account_quota(session: &Session) -> Option<AccountGetQuotaResult> {
         }),
     )
     .await
+    .ok()?
     .ok()?;
-    let session_identity = AccountIdentity::deserialize(&session_auth).ok()?;
-    let client_auth = super::request::call(client, "account.getCurrentAuth", Some(CurrentAuth {}))
-        .await
-        .ok()?;
-    let client_identity = Account::deserialize(&client_auth).ok()?.auth_info;
+    let client_identity =
+        super::request::call::<Account>(client, "account.getCurrentAuth", Some(CurrentAuth {}))
+            .await
+            .ok()?
+            .ok()?
+            .auth_info;
     if !matches!(
         session_identity.kind,
         AuthInfoType::User
@@ -276,13 +277,13 @@ async fn account_quota(session: &Session) -> Option<AccountGetQuotaResult> {
         || session_identity.host.is_empty()
         || !session_identity
             .host
-            .eq_ignore_ascii_case(client_identity.host)
+            .eq_ignore_ascii_case(&client_identity.host)
         || session_identity.registration_id != client_identity.registration_id
         || session_identity.env_var != client_identity.env_var
         || session_identity.login.is_empty()
         || !session_identity
             .login
-            .eq_ignore_ascii_case(client_identity.login)
+            .eq_ignore_ascii_case(&client_identity.login)
     {
         return None;
     }

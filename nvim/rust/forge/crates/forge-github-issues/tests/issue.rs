@@ -99,7 +99,13 @@ impl GithubReviewWriteRemote for Remote {
         &self,
         _: ReviewMutationRequest,
         _: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<forge_github::remote::ReviewReceipt, RemoteFailure>>
+                + Send
+                + '_,
+        >,
+    > {
         unimplemented!()
     }
     fn validate_review_write(

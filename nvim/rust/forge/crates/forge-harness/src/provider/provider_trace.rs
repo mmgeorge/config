@@ -12,8 +12,6 @@ impl ProviderTrace for BindingTrace {
             .as_ref()
             .map(|scope| scope.owner().session_id().to_string())
             .unwrap_or_else(|| record.binding_id.as_str().to_owned());
-        if let Ok(payload) = serde_json::to_value(&record) {
-            self.0.record(&owner, "provider.lifecycle", payload);
-        }
+        self.0.record(&owner, "provider.lifecycle", &record);
     }
 }

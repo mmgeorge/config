@@ -25,17 +25,18 @@ fn borrowed_publication_replaces_the_stamp_without_mutating_the_event() {
             body: "reference".into(),
             stamp: prior.map(|sequence| Stamp { sequence }),
         };
-        let event = SessionEvent {
-            session_id: "session".into(),
-            event: "exchange_updated".into(),
-            payload: serde_json::to_value(payload).unwrap(),
-        };
+        let event = SessionEvent::new(
+            "session".into(),
+            forge_protocol::contract::SessionEventName::ExchangeUpdated,
+            payload,
+        )
+        .unwrap();
         sender.try_send_publication(&event, sequence).unwrap();
         sender.try_send_event(&event).unwrap();
         for expected in [Some(sequence.get()), prior] {
             let frame = receiver.try_recv().unwrap();
-            let event: SessionEvent = serde_json::from_slice(frame.bytes()).unwrap();
-            let payload: Payload = serde_json::from_value(event.payload).unwrap();
+            let event: SessionEvent = frame.decode().unwrap();
+            let payload: Payload = event.decode_payload().unwrap();
             assert_eq!(payload.stamp.map(|stamp| stamp.sequence), expected);
             assert_eq!(payload.body, "reference");
         }
@@ -65,14 +66,7 @@ async fn inline_overflow_publishes_no_partial_frame() {
             matches!(receiver.try_recv(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
     }
-    #[derive(Deserialize)]
-    struct Traffic {
-        frames: usize,
-        wire_bytes: usize,
-    }
-    let traffic = Traffic::deserialize(serde_json::to_value(timing).unwrap()).unwrap();
-    assert_eq!(traffic.frames, 0);
-    assert_eq!(traffic.wire_bytes, 0);
+    assert!(!timing.has_traffic());
     sender.send_wait(42).await.unwrap();
     assert_eq!(receiver.try_recv().unwrap().bytes(), b"42\n");
 }

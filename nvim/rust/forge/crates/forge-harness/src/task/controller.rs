@@ -1011,8 +1011,8 @@ impl SessionTaskController {
                 if let Some(control) = control.filter(|_| deferred.is_none()) {
                     effects.terminal_commit = Some(crate::storage::TerminalCommit {
                         id: control.request_id.clone(),
-                        result: serde_json::to_value((
-                            &goal,
+                        result: crate::storage::TerminalResult::Goal(Box::new((
+            goal.clone(),
                             decision,
                             crate::goal::GoalRecord {
                                 id: permit.task_id().as_str().into(),
@@ -1023,7 +1023,7 @@ impl SessionTaskController {
                                 created_at_ms,
                                 updated_at_ms: now_ms,
                             },
-                        ))?,
+                        ))),
                     });
                 }
                 Ok(((goal, decision), effects))

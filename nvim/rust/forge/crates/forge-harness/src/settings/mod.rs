@@ -3,6 +3,7 @@ mod catalog;
 mod import;
 mod model_selection;
 mod provider_features;
+mod receipt;
 mod resources;
 mod store;
 pub use ask_model::AskModel;
@@ -13,9 +14,10 @@ pub use import::ImportKind;
 pub(crate) use import::{ImportedResource, NativeImport};
 pub(crate) use model_selection::ValidatedModelSelection;
 pub(crate) use provider_features::ProviderFeatures;
+pub(crate) use receipt::SettingsRequest;
 pub(crate) use resources::{SessionResources, select_skills};
 pub use store::{
-    ApplicationState, PortableSettings, SettingScope, SettingsApplication, SettingsSnapshot,
-    SettingsStore,
+    ApplicationState, BackgroundModel, BackgroundPreferences, PortableSettings,
+    ProviderPreferences, SettingScope, SettingsApplication, SettingsSnapshot, SettingsStore,
 };
 pub(crate) use store::{IntentCommit, SettingTarget};

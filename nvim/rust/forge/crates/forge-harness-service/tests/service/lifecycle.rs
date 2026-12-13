@@ -71,7 +71,7 @@ async fn selecting_a_model_only_changes_the_new_session() -> Result<()> {
     let source = &test.session;
     let store = &test.store;
     let before = store.load_session(source)?.context("source missing")?;
-    let preferences = serde_json::to_value(store.load_preference(&before.workspace, "mock")?)?;
+    let preferences = store.load_preference(&before.workspace, "mock")?;
     for (params, model, effort) in [
         (
             NewSessionRequest {
@@ -110,7 +110,7 @@ async fn selecting_a_model_only_changes_the_new_session() -> Result<()> {
         assert_eq!(saved.effort, effort);
     }
     assert_eq!(
-        serde_json::to_value(store.load_preference(&before.workspace, "mock")?)?,
+        store.load_preference(&before.workspace, "mock")?,
         preferences
     );
     let after = store.load_session(source)?.context("source missing")?;
@@ -158,7 +158,9 @@ async fn session_list_reports_live_ownership() -> Result<()> {
     let options = initialize(&fixture)?;
     let data_root = std::path::Path::new(&options.data_root);
     let opened = host.open_session(1, options.clone()).await?;
-    let source = SessionSnapshot::deserialize(opened.result().context("session did not open")?)?
+    let source = opened
+        .decode_result::<SessionSnapshot>()?
+        .context("session did not open")?
         .session
         .id;
     let saved = prepare_new_session(
@@ -268,29 +270,37 @@ async fn reset_notice_is_reported_by_one_session_start() -> Result<()> {
 
     let first = service();
     let services = first.initialize_services(1, initialize(&fixture)?).await?;
-    let services = services
-        .result()
+    let services_notice = services
+        .decode_result::<ResetNotice>()?
         .context("services initialization failed")?;
-    assert!(ResetNotice::deserialize(services)?.storage_notice.is_none());
+    assert!(services_notice.storage_notice.is_none());
     assert!(
         pending.exists(),
         "services-only startup consumed the notice"
     );
     let opened = first.open_session(2, initialize(&fixture)?).await?;
-    let opened = opened.result().context("first session start failed")?;
+    let opened_notice = opened
+        .decode_result::<ResetNotice>()?
+        .context("first session start failed")?;
     assert_eq!(
-        ResetNotice::deserialize(opened)?.storage_notice.as_deref(),
+        opened_notice.storage_notice.as_deref(),
         Some("Forge reset the old Harness storage layout.")
     );
-    let session_id = SessionSnapshot::deserialize(opened)?.session.id;
+    let session_id = opened
+        .decode_result::<SessionSnapshot>()?
+        .context("missing session")?
+        .session
+        .id;
     first.sessions.shutdown(Duration::from_secs(5)).await?;
 
     let restarted = service();
     let mut options = initialize(&fixture)?;
     options.session_id = Some(session_id);
     let reopened = restarted.open_session(3, options).await?;
-    let reopened = reopened.result().context("second session start failed")?;
-    let notice = ResetNotice::deserialize(reopened)?.storage_notice;
+    let reopened_notice = reopened
+        .decode_result::<ResetNotice>()?
+        .context("second session start failed")?;
+    let notice = reopened_notice.storage_notice;
     assert!(
         notice.is_none(),
         "the reset notice was reported again: {notice:?}"

@@ -15,6 +15,7 @@ use super::process::{
 use super::session::ClaudeSessionState;
 use super::transport::{ClaudeTransport, FrameHandler, TransportFailure};
 use super::wire::content::InputBlock;
+use super::wire::control::ControlReply;
 use super::wire::control::{
     FlagSettings, Hook, Hooks, InboundControlRequest, Initialize, InitializeResponse,
     OutboundControl,
@@ -35,7 +36,6 @@ use forge_provider_api::{
     ProviderOperation, ProviderPhase,
 };
 use forge_provider_runtime::error::{LockUnpoisoned, failure};
-use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -162,7 +162,7 @@ impl FrameHandler for ProcessFrames {
         &self,
         request: InboundControlRequest,
         cancelled: CancellationToken,
-    ) -> Result<Value, String> {
+    ) -> Result<ControlReply, String> {
         FrameHandler::control(&*self.state, request, cancelled).await
     }
 
@@ -529,12 +529,12 @@ impl ClaudeConversation {
             .map_err(|error| transport_error(ProviderOperation::TurnStart, error))
     }
 
-    /// Send one control request under the requesting operation.
-    pub(crate) async fn request(
+    /// A successful frame can still contain an invalid body. Let each operation classify that failure.
+    pub(crate) async fn request<T: serde::de::DeserializeOwned + Send + 'static>(
         &self,
         operation: ProviderOperation,
         request: OutboundControl,
-    ) -> Result<Value, ProviderError> {
+    ) -> Result<serde_json::Result<T>, ProviderError> {
         self.transport()
             .await
             .request(request)
@@ -542,21 +542,32 @@ impl ClaudeConversation {
             .map_err(|error| transport_error(operation, error))
     }
 
+    /// Setters and interrupts require only successful completion of the control request.
+    pub(crate) async fn acknowledge(
+        &self,
+        operation: ProviderOperation,
+        request: OutboundControl,
+    ) -> Result<(), ProviderError> {
+        self.request::<serde::de::IgnoredAny>(operation, request)
+            .await?
+            .map(|_| ())
+            .map_err(|_| failure(operation, ProviderFailureKind::Protocol))
+    }
+
     /// Interrupt the running turn and discard input queued behind it.
     pub(crate) async fn interrupt(&self) -> Result<(), ProviderError> {
-        self.request(
+        self.acknowledge(
             ProviderOperation::TurnInterrupt,
             OutboundControl::Interrupt {
                 cancel_queued: Some(true),
             },
         )
         .await
-        .map(|_| ())
     }
 
     /// Ask the CLI to list the host tools again after the invocation's set changed.
     pub(crate) async fn host_tools_changed(&self) -> Result<(), ProviderError> {
-        self.request(
+        self.acknowledge(
             ProviderOperation::TurnStart,
             OutboundControl::McpMessage {
                 server_name: super::tool_targets::HOST_TOOL_SERVER.to_owned(),
@@ -564,7 +575,6 @@ impl ClaudeConversation {
             },
         )
         .await
-        .map(|_| ())
     }
 
     /// Ask the CLI for its context accounting, giving up when `cancellation` fires or the answer
@@ -577,7 +587,7 @@ impl ClaudeConversation {
     /// answer came. An abandoned request leaves its waiter registered, and the late answer then
     /// finds no receiver.
     async fn context_accounting(&self, cancellation: &CancellationToken) -> Option<Accounting> {
-        let request = self.request(
+        let request = self.request::<Accounting>(
             ProviderOperation::TurnStart,
             OutboundControl::GetContextUsage {},
         );
@@ -587,7 +597,7 @@ impl ClaudeConversation {
             answer = tokio::time::timeout(CONTEXT_USAGE_DEADLINE, request) => answer,
         };
         match answer {
-            Ok(Ok(usage)) => serde_json::from_value(usage).ok(),
+            Ok(Ok(usage)) => usage.ok(),
             Ok(Err(error)) => {
                 tracing::warn!(?error, "Claude context usage unavailable");
                 None
@@ -626,7 +636,8 @@ impl ClaudeConversation {
                 FailureDisposition::Unchanged,
             )),
             result = async {
-                let reply = self.request(OPERATION, OutboundControl::GetContextUsage {}).await?;
+                let reply = self.request::<Accounting>(OPERATION, OutboundControl::GetContextUsage {}).await?
+                    .map_err(|_| failure(OPERATION, ProviderFailureKind::Protocol))?;
                 decode_context_breakdown(reply, &self.workspace().await)
             } => result,
         }
@@ -664,7 +675,7 @@ impl ClaudeConversation {
         let mut options = self.options.write().await;
         let model = model.map(str::to_owned);
         if options.model != model {
-            self.request(
+            self.acknowledge(
                 operation,
                 OutboundControl::SetModel {
                     model: model.clone().filter(|model| model != "default"),
@@ -680,7 +691,7 @@ impl ClaudeConversation {
         }
         let effort = effort.map(str::to_owned);
         if options.effort != effort {
-            self.request(
+            self.acknowledge(
                 operation,
                 OutboundControl::ApplyFlagSettings {
                     settings: FlagSettings {
@@ -692,7 +703,7 @@ impl ClaudeConversation {
             options.effort = effort;
         }
         if options.planning != planning {
-            self.request(
+            self.acknowledge(
                 operation,
                 OutboundControl::SetPermissionMode {
                     mode: if planning { "plan" } else { "default" }.to_owned(),
@@ -892,7 +903,7 @@ async fn launch(
             return Err(initialization_failure(error, frames.startup_refusal()));
         }
     };
-    let initialized: InitializeResponse = serde_json::from_value(initialized).map_err(|_| {
+    let initialized: InitializeResponse = initialized.map_err(|_| {
         failure(
             ProviderOperation::ThreadOpen,
             ProviderFailureKind::Initialization,
@@ -968,7 +979,6 @@ pub(crate) async fn fork_session(
             ProviderOperation::ThreadFork,
         )
         .await
-        .map(|_| ())
     }
     .await;
     let collected = live.transport.shutdown().await;
@@ -1070,11 +1080,9 @@ fn context_window(reply: &Accounting) -> Option<ContextUsage> {
 }
 
 fn decode_context_breakdown(
-    reply: Value,
+    reply: Accounting,
     workspace: &str,
 ) -> Result<forge_provider_api::context::ContextBreakdown, ProviderError> {
-    let reply = serde_json::from_value(reply)
-        .map_err(|_| failure(ProviderOperation::Inspect, ProviderFailureKind::Protocol))?;
     let usage = context_window(&reply)
         .ok_or_else(|| failure(ProviderOperation::Inspect, ProviderFailureKind::Protocol))?;
     let categories = reply

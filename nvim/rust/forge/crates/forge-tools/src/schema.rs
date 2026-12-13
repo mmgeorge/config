@@ -1,6 +1,5 @@
 //! JSON Schema vocabulary shared by the control tool families.
 use serde::Serialize;
-use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Name each field once while assembling a tool's input contract.
@@ -66,8 +65,8 @@ enum Items {
 #[derive(Clone, Serialize)]
 #[serde(untagged)]
 pub(crate) enum Schema {
-    /// Profile constraints come from the host and can include arbitrary JSON Schema keywords.
-    Generated(Value),
+    Generated(schemars::Schema),
+    Profile(crate::agents::ProfileSchema),
     Field(Field),
 }
 
@@ -89,8 +88,11 @@ impl Schema {
     }
 
     /// Serialize only at the provider contract boundary.
-    pub(crate) fn into_value(self) -> Value {
-        serde_json::to_value(self).expect("tool schema fields always serialize")
+    pub(crate) fn into_schema(self) -> schemars::Schema {
+        serde_json::to_value(self)
+            .expect("tool schema fields always serialize")
+            .try_into()
+            .expect("a tool schema is an object")
     }
 
     fn new(shape: Shape) -> Self {
@@ -166,27 +168,26 @@ pub(crate) fn unique_list(items: Schema, maximum: u64) -> Schema {
 }
 
 /// Inline references for provider clients that accept only self-contained tool schemas.
-pub(crate) fn input_schema<T: schemars::JsonSchema>() -> Value {
+pub(crate) fn input_schema<T: schemars::JsonSchema>() -> schemars::Schema {
     let settings = schemars::generate::SchemaSettings::default().with(|settings| {
         settings.inline_subschemas = true;
     });
     let mut schema = settings.into_generator().into_root_schema_for::<T>();
     schema.remove("$schema");
     schema.remove("title");
-    schema.to_value()
+    schema
 }
 
 /// Build a strict object schema with explicit required properties.
 pub(crate) fn strict_object_input_schema(
     fields: impl IntoIterator<Item = (&'static str, Schema)>,
     required: &[&'static str],
-) -> Value {
+) -> Schema {
     Schema::new(Shape::Object {
         properties: fields.into_iter().collect(),
         required: Some(required.to_vec()),
         additional_properties: false,
     })
-    .into_value()
 }
 
 fn string(

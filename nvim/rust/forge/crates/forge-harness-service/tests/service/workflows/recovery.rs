@@ -280,7 +280,7 @@ fn host_loss_does_not_treat_offline_edits_as_a_closing_checkpoint() -> Result<()
         );
         options.session_id = Some(session.clone());
         let reopened = host.open_session(3, options).await?;
-        reopened.result().context("reopen failed")?;
+        anyhow::ensure!(reopened.is_success(), "reopen failed");
         let response = client
             .rpc_response(Some(&session), PrepareRollback::new(id))
             .await?;

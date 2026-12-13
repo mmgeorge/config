@@ -9,7 +9,7 @@ use forge_shell::shell::{CommandHighlight, CommandShell};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 /// Preserves command context and source coordinates for formatting and scoped approval markers.
 pub struct ApprovalCommand {
     /// Retains the complete script payload with shell launchers removed for presentation.
@@ -111,7 +111,7 @@ approval_identity!(
 );
 
 /// Identify the exact owner addressed by a permission request.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ApprovalScope {
     /// Authorize one identified item.
     Item {
@@ -133,7 +133,7 @@ pub enum ApprovalScope {
     },
 }
 /// Preserve a target decision separately from its policy source.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub enum PermissionDecision {
     /// Permit the displayed authority scope.
     Allow { scope: PermissionRuleScope },
@@ -193,7 +193,7 @@ impl ApprovalRuleCategory {
     }
 }
 /// Identify the authority responsible for a committed decision.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub enum ApprovalDecisionSource {
     User,
     SavedPolicy,
@@ -201,7 +201,7 @@ pub enum ApprovalDecisionSource {
     Timeout,
 }
 /// Explain why no permission decision committed.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ApprovalCancellationReason {
     UserCancelled,
     TurnInterrupted,
@@ -210,13 +210,13 @@ pub enum ApprovalCancellationReason {
     PersistenceFailed(ProviderFailure),
 }
 /// Record a concrete validated saved rule.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct ApprovalRulePattern {
     pub category: ApprovalRuleCategory,
     pub pattern: String,
 }
 /// Offer a concrete permission decision and exactly its disclosed effects.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(try_from = "RawApprovalChoice")]
 pub struct PermissionApprovalChoice {
     choice_id: ApprovalChoiceId,
@@ -318,7 +318,7 @@ impl TryFrom<RawApprovalChoice> for PermissionApprovalChoice {
     }
 }
 /// Preserve one independently identified target and its concrete choices.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct PermissionApprovalTarget {
     pub target_id: ApprovalTargetId,
     pub target: PermissionTarget,
@@ -328,7 +328,7 @@ pub struct PermissionApprovalTarget {
     pub choices: Vec<PermissionApprovalChoice>,
 }
 /// Present the original permission request without native event authority.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct PermissionApprovalRequest {
     pub request_id: ApprovalRequestId,
     pub scope: ApprovalScope,
@@ -337,7 +337,7 @@ pub struct PermissionApprovalRequest {
     pub deadline: Option<InputDeadline>,
 }
 /// Record the committed decision and effects for one target.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct ResolvedPermissionTarget {
     pub target_id: ApprovalTargetId,
     pub decision: PermissionDecision,
@@ -346,7 +346,7 @@ pub struct ResolvedPermissionTarget {
     pub directory_grants: Vec<DirectoryGrant>,
 }
 /// Resolve one approval without implying every target was allowed.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct PermissionApprovalResolution {
     pub request_id: ApprovalRequestId,
     pub scope: ApprovalScope,
@@ -354,7 +354,7 @@ pub struct PermissionApprovalResolution {
     pub resolved_at_ms: i64,
 }
 /// End a pending request without fabricating a denied user decision.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PermissionApprovalCancellation {
     pub request_id: ApprovalRequestId,
     pub scope: ApprovalScope,
@@ -362,7 +362,7 @@ pub struct PermissionApprovalCancellation {
     pub cancelled_at_ms: i64,
 }
 /// Announce a successfully persisted grant with its original ownership.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct DirectoryAccessGrant {
     pub request_id: ApprovalRequestId,
     pub scope: ApprovalScope,
@@ -370,7 +370,7 @@ pub struct DirectoryAccessGrant {
     pub granted_at_ms: i64,
 }
 /// Publish exactly one host permission lifecycle transition.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub enum PermissionApprovalEvent {
     Requested(PermissionApprovalRequest),
     Resolved(PermissionApprovalResolution),

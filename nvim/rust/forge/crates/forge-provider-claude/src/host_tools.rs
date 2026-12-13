@@ -9,31 +9,35 @@ use forge_provider_api::control::ControlToolDefinition;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// One decoded MCP message sent to the host tool server.
-pub(crate) enum HostToolMessage {
-    Immediate(Value),
-    Call {
-        id: Value,
-        name: String,
-        arguments: Value,
-        tool_use_id: Option<String>,
-    },
+/// Missing IDs identify notifications. An explicit null is echoed in the response.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
+pub(crate) enum RequestId {
+    Text(String),
+    Number(serde_json::Number),
+    Null,
 }
 
-#[derive(Default, Deserialize)]
+/// One decoded MCP message sent to the host tool server.
+pub(crate) enum HostToolMessage {
+    Immediate(Envelope),
+    Call { id: RequestId, call: Call },
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
-struct Request {
+pub(crate) struct Request {
     #[serde(deserialize_with = "present_id")]
-    id: Option<Value>,
+    id: Option<RequestId>,
     #[serde(deserialize_with = "super::wire::optional_field")]
     method: Option<String>,
     #[serde(deserialize_with = "super::wire::optional_field")]
     params: Option<Call>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
-struct Call {
+pub(crate) struct Call {
     #[serde(deserialize_with = "super::wire::optional_field")]
     name: Option<String>,
     #[serde(default = "super::wire::empty_object")]
@@ -42,42 +46,70 @@ struct Call {
     metadata: Option<Metadata>,
 }
 
-#[derive(Deserialize)]
+impl Call {
+    pub(crate) fn name(&self) -> &str {
+        self.name.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn tool_use_id(&self) -> Option<&str> {
+        self.metadata.as_ref()?.tool_use_id.as_deref()
+    }
+
+    /// Forward arguments unchanged to the tool selected by name.
+    pub(crate) fn into_invocation(
+        self,
+        item_id: Option<forge_provider_api::ItemId>,
+    ) -> Result<forge_provider_api::control::ToolCall, String> {
+        let id = self
+            .metadata
+            .and_then(|metadata| metadata.tool_use_id)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        Ok(forge_provider_api::control::ToolCall {
+            id: forge_provider_api::control::ToolCallId::new(id)
+                .map_err(|error| error.to_string())?,
+            item_id,
+            name: self.name.unwrap_or_default(),
+            arguments: self.arguments.into(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 struct Metadata {
     #[serde(rename = "claudecode/toolUseId")]
     tool_use_id: Option<String>,
 }
 
 #[derive(Serialize)]
-struct Envelope<'a> {
-    mcp_response: Response<'a>,
+pub(crate) struct Envelope {
+    mcp_response: Response,
 }
 
 #[derive(Serialize)]
-struct Response<'a> {
+struct Response {
     jsonrpc: &'static str,
-    id: Value,
+    id: RequestId,
     #[serde(flatten)]
-    outcome: Outcome<'a>,
+    outcome: Outcome,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Outcome<'a> {
-    Result(Reply<'a>),
+enum Outcome {
+    Result(Reply),
     Error { code: i32, message: &'static str },
 }
 
 #[derive(Serialize)]
 #[serde(untagged, rename_all_fields = "camelCase")]
-enum Reply<'a> {
+enum Reply {
     Initialize {
         protocol_version: &'static str,
         capabilities: Capabilities,
         server_info: ServerInfo,
     },
     List {
-        tools: &'a [ControlToolDefinition],
+        tools: Vec<ControlToolDefinition>,
     },
     Call {
         content: [Text; 1],
@@ -113,26 +145,25 @@ struct Text {
 /// Preserve an explicit null id, which is distinct from a notification.
 fn present_id<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(deserializer).map(Some)
+) -> Result<Option<RequestId>, D::Error> {
+    RequestId::deserialize(deserializer).map(Some)
 }
 
-fn response(id: Value, outcome: Outcome<'_>) -> Value {
-    serde_json::to_value(Envelope {
+fn response(id: RequestId, outcome: Outcome) -> Envelope {
+    Envelope {
         mcp_response: Response {
             jsonrpc: "2.0",
             id,
             outcome,
         },
-    })
-    .expect("MCP responses contain only JSON-compatible fields")
+    }
 }
 
 /// Decode one MCP message against the tools the current invocation authorizes.
-pub(crate) fn handle(message: Value, tools: &[ControlToolDefinition]) -> HostToolMessage {
-    let Request { id, method, params } = serde_json::from_value(message).unwrap_or_default();
+pub(crate) fn handle(message: Request, tools: &[ControlToolDefinition]) -> HostToolMessage {
+    let Request { id, method, params } = message;
     let notification = id.is_none();
-    let id = id.unwrap_or_else(|| 0.into());
+    let id = id.unwrap_or_else(|| RequestId::Number(0.into()));
     let reply = match method.as_deref() {
         Some("initialize") => Reply::Initialize {
             protocol_version: "2025-06-18",
@@ -144,22 +175,17 @@ pub(crate) fn handle(message: Value, tools: &[ControlToolDefinition]) -> HostToo
                 version: env!("CARGO_PKG_VERSION"),
             },
         },
-        Some("tools/list") => Reply::List { tools },
+        Some("tools/list") => Reply::List {
+            tools: tools.to_vec(),
+        },
         Some("tools/call") => {
-            let Call {
-                name,
-                arguments,
-                metadata,
-            } = params.unwrap_or_else(|| Call {
-                name: None,
-                arguments: super::wire::empty_object(),
-                metadata: None,
-            });
             return HostToolMessage::Call {
                 id,
-                name: name.unwrap_or_default(),
-                arguments,
-                tool_use_id: metadata.and_then(|metadata| metadata.tool_use_id),
+                call: params.unwrap_or_else(|| Call {
+                    name: None,
+                    arguments: super::wire::empty_object(),
+                    metadata: None,
+                }),
             };
         }
         Some("ping") => Reply::Acknowledge {},
@@ -178,7 +204,7 @@ pub(crate) fn handle(message: Value, tools: &[ControlToolDefinition]) -> HostToo
 }
 
 /// Encode a completed tool call.
-pub(crate) fn call_result(id: Value, outcome: Result<String, String>) -> Value {
+pub(crate) fn call_result(id: RequestId, outcome: Result<String, String>) -> Envelope {
     let (text, is_error) = match outcome {
         Ok(text) => (text, false),
         Err(text) => (text, true),
@@ -192,16 +218,16 @@ pub(crate) fn call_result(id: Value, outcome: Result<String, String>) -> Value {
     )
 }
 
-/// Build the notification that makes the CLI list the tools again.
-pub(crate) fn list_changed() -> Value {
-    #[derive(Serialize)]
-    struct Notification {
-        jsonrpc: &'static str,
-        method: &'static str,
-    }
-    serde_json::to_value(Notification {
+/// Notify the CLI that the current invocation exposes a different tool list.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct ListChanged {
+    jsonrpc: &'static str,
+    method: &'static str,
+}
+
+pub(crate) fn list_changed() -> ListChanged {
+    ListChanged {
         jsonrpc: "2.0",
         method: "notifications/tools/list_changed",
-    })
-    .expect("static MCP notification serializes")
+    }
 }

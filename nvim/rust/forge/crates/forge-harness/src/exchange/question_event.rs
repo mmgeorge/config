@@ -50,9 +50,9 @@ impl QuestionToolCall {
     }
     /// Derive one durable operation identity across replay without trusting provider payload fields.
     pub(crate) fn operation_id(&self) -> QuestionOperationId {
-        let encoded = serde_json::to_vec(&(&self.scope, &self.call_id))
+        let digest = forge_plan::digest_serialized(&(&self.scope, &self.call_id))
             .expect("authenticated question identities have fixed serialization");
-        QuestionOperationId(format!("question-tool:{}", crate::plan::digest(&encoded)))
+        QuestionOperationId(format!("question-tool:{digest}"))
     }
 }
 

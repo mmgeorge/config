@@ -5,6 +5,8 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub type CheckInputMap = BTreeMap<String, CheckInput>;
+/// Project definitions supply the input names and types at runtime. Array elements
+/// and object members have no fixed schema, even when retained in a saved invocation.
 pub type CheckInputValues = BTreeMap<String, Value>;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -118,10 +120,8 @@ pub(super) fn resolve(
             .cloned()
             .or_else(|| {
                 input.source.map(|source| match source {
-                    CheckInputSource::Workspace => {
-                        Value::String(workspace.to_string_lossy().into_owned())
-                    }
-                    CheckInputSource::ChangedFiles => Value::from(files.to_vec()),
+                    CheckInputSource::Workspace => Value::from(workspace.to_string_lossy()),
+                    CheckInputSource::ChangedFiles => Value::from(files),
                 })
             })
             .or_else(|| input.default.clone());
@@ -140,7 +140,8 @@ pub(super) fn resolve(
 pub(super) fn argument(value: &Value) -> Result<String> {
     let text = match value {
         Value::String(text) => text.clone(),
-        Value::Bool(_) | Value::Number(_) => value.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => number.to_string(),
         _ => bail!("command argument inputs must be scalar values"),
     };
     ensure!(!text.contains('\0'), "command argument contains NUL");

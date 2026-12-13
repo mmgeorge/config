@@ -138,7 +138,7 @@ impl SessionTaskController {
             let effects = crate::storage::TaskEffects {
                 terminal_commit: terminal_request.map(|id| crate::storage::TerminalCommit {
                     id,
-                    result: record.response(),
+                    result: crate::storage::TerminalResult::Execution(record.status_response()),
                 }),
                 plan: vec![plan],
                 plan_amendment,

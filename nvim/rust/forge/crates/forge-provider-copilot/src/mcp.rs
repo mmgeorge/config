@@ -5,7 +5,7 @@ use forge_provider_api::{SanitizedMessage, catalog::McpStatus};
 use futures_util::{FutureExt, StreamExt, stream};
 use github_copilot_sdk::rpc::{McpDisableRequest, McpStartServerRequest};
 use github_copilot_sdk::session_events::McpServerStatus;
-use serde_json::Value;
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -17,11 +17,12 @@ pub(super) struct StatusMap {
 
 impl StatusMap {
     /// Apply a native update to its server without replacing observations for other servers.
-    pub(super) fn observe(&mut self, kind: &str, data: &Value) {
+    pub(super) fn observe(&mut self, event: &github_copilot_sdk::SessionEvent) {
+        let kind = event.event_type.as_str();
+        let data = &event.data;
         if kind == "session.mcp_servers_loaded" {
-            if let Ok(loaded) = serde_json::from_value::<
-                github_copilot_sdk::session_events::SessionMcpServersLoadedData,
-            >(data.clone())
+            if let Ok(loaded) =
+                github_copilot_sdk::session_events::SessionMcpServersLoadedData::deserialize(data)
             {
                 for server in loaded.servers {
                     self.rows.insert(
@@ -48,9 +49,7 @@ impl StatusMap {
         };
         let (status, error) = match kind {
             "session.mcp_server_status_changed" => {
-                let Ok(change) = serde_json::from_value::<
-                    github_copilot_sdk::session_events::SessionMcpServerStatusChangedData,
-                >(data.clone()) else {
+                let Ok(change) = github_copilot_sdk::session_events::SessionMcpServerStatusChangedData::deserialize(data) else {
                     return;
                 };
                 (
@@ -391,34 +390,46 @@ mod tests {
             status: Option<&'static str>,
         }
         let mut statuses = StatusMap::default();
-        statuses.observe(
+        statuses.observe(&crate::test_peer::event(
+            "mcp",
+            None,
+            None,
             "session.mcp_servers_loaded",
-            &crate::test_peer::encode(Servers {
+            "2026-11-02T00:00:00Z",
+            Servers {
                 servers: ["a", "b"].map(|name| Server {
                     name,
                     status: "pending",
                 }),
-            }),
-        );
-        statuses.observe(
+            },
+        ));
+        statuses.observe(&crate::test_peer::event(
+            "mcp",
+            None,
+            None,
             "session.mcp_server_status_changed",
-            &crate::test_peer::encode(Status {
+            "2026-11-02T00:00:00Z",
+            Status {
                 server_name: "a",
                 status: Some("connected"),
-            }),
-        );
+            },
+        ));
         statuses.seed("a".into(), McpServerStatus::Pending, None);
         assert_eq!(statuses.get("a"), (McpStatus::Connected, None));
         assert_eq!(statuses.get("b"), (McpStatus::Loading, None));
         statuses.start_failed("b", "handshake closed");
         assert_eq!(statuses.get("b").0, McpStatus::Failed);
-        statuses.observe(
+        statuses.observe(&crate::test_peer::event(
+            "mcp",
+            None,
+            None,
             "session.mcp_server_removed",
-            &crate::test_peer::encode(Status {
+            "2026-11-02T00:00:00Z",
+            Status {
                 server_name: "a",
                 status: None,
-            }),
-        );
+            },
+        ));
         assert_eq!(statuses.get("a").0, McpStatus::Unavailable);
     }
 

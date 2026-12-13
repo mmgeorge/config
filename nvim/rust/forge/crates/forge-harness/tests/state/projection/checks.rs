@@ -708,8 +708,6 @@ fn same_named_suites_retain_distinct_case_parents_after_history_reordering() -> 
     };
     tests.cases.reverse();
     tests.items.reverse();
-    // Exercise the same retained tree after a history serialization round trip.
-    run = serde_json::from_slice(&serde_json::to_vec(&run)?)?;
     let reordered = render_in(&run, &mut registry)?;
     let row = containing(&reordered, "breaks · Failed")?;
     assert_eq!(row.id, failed.id);
@@ -718,7 +716,7 @@ fn same_named_suites_retain_distinct_case_parents_after_history_reordering() -> 
 }
 
 #[test]
-fn individual_case_output_is_available_only_during_the_live_run() -> Result<()> {
+fn missing_case_output_explains_that_only_live_runs_retain_it() -> Result<()> {
     let run = adapter_run()?;
     let mut projected = render_checks(&run)?;
     let failed_id = containing(&projected, "breaks · Failed")?.id.clone();
@@ -731,7 +729,13 @@ fn individual_case_output_is_available_only_during_the_live_run() -> Result<()> 
     };
     let view = projected.tool.get_mut(call_id).unwrap();
     assert_eq!(view.preview(true)?.row, ["case output only"]);
-    let saved: CheckRun = serde_json::from_slice(&serde_json::to_vec(&run)?)?;
+    let mut saved = run;
+    let Some(AdapterResult::Tests(tests)) = &mut saved.commands[0].result else {
+        panic!("test results missing")
+    };
+    for case in &mut tests.cases {
+        case.restore_output(None);
+    }
     let missing_output = render_checks(&saved)?;
     assert!(
         missing_output

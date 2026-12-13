@@ -6,17 +6,18 @@ use std::time::Duration;
 use crate::protocol::lsp::{Analysis, Declaration};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::sync::{Semaphore, oneshot, watch};
 
 use crate::permissions::{
     document::PermissionDecision,
     matcher::{CompiledPermissionDocument, PermissionRequest, PermissionTarget},
 };
-use forge_protocol::{message::SessionEvent, outbound::MessageSender};
+use forge_protocol::{contract::SessionEventName, message::SessionEvent, outbound::MessageSender};
 
+use super::mutation_error::{self, MutationError};
 use super::render::Reply;
 use super::request::Arguments;
+use super::transaction::Prepared;
 
 #[derive(Clone, Copy, Default)]
 struct SelectionState {
@@ -35,11 +36,17 @@ impl Default for Selection {
 struct Pending {
     session: String,
     scope: Arc<LspScope>,
-    result: oneshot::Sender<Result<Value>>,
+    result: PendingReply,
     lifetime: watch::Sender<()>,
     upload: Option<AnalysisUpload>,
     response_upload: String,
-    mutation: bool,
+}
+
+/// Each request owner receives only its own editor result. Distinguish transport failures from
+/// malformed rename preparations so mutation diagnostics retain their original category.
+enum PendingReply {
+    Query(oneshot::Sender<Result<Reply>>),
+    Mutation(oneshot::Sender<mutation_error::Result<Prepared>>),
 }
 
 struct AnalysisUpload {
@@ -67,10 +74,10 @@ enum MutationControl {
 }
 
 #[derive(Serialize)]
-struct EditorQuery<'a> {
+struct EditorQuery<'a, T> {
     id: &'a str,
     workspace: &'a Path,
-    arguments: Value,
+    arguments: T,
 }
 
 #[derive(Deserialize, Default)]
@@ -84,6 +91,64 @@ struct Transfer<'a> {
 
 fn chunk<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<&'de str>, D::Error> {
     <&str>::deserialize(input).map(Some)
+}
+
+/// Read only upload controls before consuming a pending response. Other result
+/// shapes belong to the pending query or mutation decoder, including invalid ones.
+#[derive(Deserialize, Default)]
+struct UploadHeader<'a> {
+    #[serde(borrow, default, deserialize_with = "upload_controls")]
+    result: Transfer<'a>,
+}
+
+fn upload_controls<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Transfer<'de>, D::Error> {
+    struct Controls;
+
+    impl<'de> serde::de::Visitor<'de> for Controls {
+        type Value = Transfer<'de>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("editor result or mutation upload")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            Transfer::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+
+        fn visit_seq<S: serde::de::SeqAccess<'de>>(
+            self,
+            mut items: S,
+        ) -> Result<Self::Value, S::Error> {
+            while items.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(Transfer::default())
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(Transfer::default())
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(Transfer::default())
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(Transfer::default())
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(Transfer::default())
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(Transfer::default())
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(Transfer::default())
+        }
+    }
+    input.deserialize_any(Controls)
+}
+
+/// The pending request selects the concrete result after upload admission.
+#[derive(Deserialize)]
+struct EditorResult<T> {
+    result: T,
 }
 
 struct Flight {
@@ -105,12 +170,14 @@ impl Drop for Flight {
         {
             let _ = self
                 .sender
-                .send_control(forge_protocol::message::Message::Event(SessionEvent {
-                    session_id: self.session.clone(),
-                    event: "lsp.cancel".into(),
-                    payload: serde_json::to_value(Cancel { id: &self.id })
-                        .expect("LSP cancellation contains only an ID"),
-                }));
+                .send_control(forge_protocol::message::Message::Event(
+                    SessionEvent::new(
+                        self.session.clone(),
+                        SessionEventName::LspCancel,
+                        Cancel { id: &self.id },
+                    )
+                    .expect("LSP cancellation contains only an ID"),
+                ));
         }
     }
 }
@@ -229,7 +296,10 @@ impl LspService {
                 request.session == session,
                 "LSP response belongs to another session"
             );
-            (request.scope.clone(), request.mutation)
+            (
+                request.scope.clone(),
+                matches!(request.result, PendingReply::Mutation(_)),
+            )
         };
         let mut allowed = std::collections::BTreeMap::new();
         for path in paths {
@@ -390,13 +460,13 @@ impl LspService {
     pub(crate) fn respond(
         &self,
         session: &str,
-        id: &str,
-        result: Value,
-        failure: Option<String>,
+        frame: &forge_protocol::message::Request,
     ) -> Result<()> {
+        let crate::protocol::lsp::Respond { id, failure, .. } =
+            frame
+                .decode_params::<crate::protocol::lsp::Respond<Option<serde::de::IgnoredAny>>>()?;
         let mut pending = self.pending.lock().unwrap();
-        let std::collections::hash_map::Entry::Occupied(entry) = pending.entry(id.to_owned())
-        else {
+        let std::collections::hash_map::Entry::Occupied(entry) = pending.entry(id) else {
             anyhow::bail!("LSP request is no longer active");
         };
         let request = entry.get();
@@ -405,8 +475,8 @@ impl LspService {
             "LSP response belongs to another session"
         );
         request.scope.check()?;
-        let transfer = if failure.is_none() && result.is_object() {
-            Transfer::deserialize(&result)?
+        let transfer = if failure.is_none() {
+            frame.decode_params::<UploadHeader<'_>>()?.result
         } else {
             Transfer::default()
         };
@@ -420,17 +490,49 @@ impl LspService {
             request.response_upload.push_str(chunk);
             return Ok(());
         }
-        let result = if transfer.mutation_complete {
-            serde_json::from_str(&request.response_upload).context("invalid mutation response")?
-        } else {
-            result
-        };
-        let result = match failure {
-            Some(failure) => Err(anyhow::anyhow!(failure)),
-            None => Ok(result),
-        };
+        let uploaded = transfer.mutation_complete;
+        if uploaded {
+            // Reject incomplete JSON without consuming the pending request. A well-formed
+            // response with a wrong shape belongs to the waiting tool's error path.
+            crate::codec::from_str::<serde::de::IgnoredAny>(&request.response_upload)
+                .context("invalid mutation response")?;
+        }
         let request = entry.remove();
-        let _ = request.result.send(result);
+        drop(pending);
+        match request.result {
+            PendingReply::Query(sender) => {
+                let reply = match failure {
+                    Some(failure) => Err(anyhow::anyhow!(failure)),
+                    None => {
+                        let decoded = if uploaded {
+                            crate::codec::from_str(&request.response_upload)
+                        } else {
+                            frame
+                                .decode_params::<EditorResult<Reply>>()
+                                .map(|response| response.result)
+                        };
+                        decoded.context("invalid editor LSP response")
+                    }
+                };
+                let _ = sender.send(reply);
+            }
+            PendingReply::Mutation(sender) => {
+                let preparation = match failure {
+                    Some(failure) => Err(MutationError::Service(anyhow::anyhow!(failure))),
+                    None => {
+                        let decoded = if uploaded {
+                            crate::codec::from_str(&request.response_upload)
+                        } else {
+                            frame
+                                .decode_params::<EditorResult<Prepared>>()
+                                .map(|response| response.result)
+                        };
+                        decoded.map_err(MutationError::Json)
+                    }
+                };
+                let _ = sender.send(preparation);
+            }
+        }
         Ok(())
     }
 }
@@ -561,32 +663,33 @@ impl LspScope {
     pub(super) async fn mutation_request(
         self: &Arc<Self>,
         id: &str,
-        mutation: Value,
-    ) -> Result<Value> {
-        self.check()?;
+        mutation: forge_tools::lsp::rename::Request,
+    ) -> mutation_error::Result<Prepared> {
+        self.check().map_err(MutationError::Service)?;
         let _slot = self
             .service
             .slots
             .try_acquire()
-            .context("busy: All LSP request slots are occupied.")?;
+            .context("busy: All LSP request slots are occupied.")
+            .map_err(MutationError::Service)?;
         let sender = self
             .service
             .sender
             .lock()
             .unwrap()
             .clone()
-            .context("disconnected: No editor connection.")?;
+            .context("disconnected: No editor connection.")
+            .map_err(MutationError::Service)?;
         let (complete, result) = oneshot::channel();
         self.service.pending.lock().unwrap().insert(
             id.into(),
             Pending {
                 session: self.session.clone(),
                 scope: self.clone(),
-                result: complete,
+                result: PendingReply::Mutation(complete),
                 lifetime: watch::channel(()).0,
                 upload: None,
                 response_upload: String::new(),
-                mutation: true,
             },
         );
         let flight = Flight {
@@ -595,42 +698,43 @@ impl LspScope {
             id: id.into(),
             sender: sender.clone(),
         };
-        let event = SessionEvent {
-            session_id: self.session.clone(),
-            event: "lsp.mutation".into(),
-            payload: serde_json::to_value(Mutation {
+        let event = SessionEvent::new(
+            self.session.clone(),
+            SessionEventName::LspMutation,
+            Mutation {
                 id,
                 workspace: &self.workspace,
                 mutation,
-            })?,
-        };
+            },
+        )?;
         let received = tokio::time::timeout(Duration::from_secs(335), async {
-            sender.send_event(event).await?;
+            sender.send_event(event).await.map_err(|error| MutationError::Service(error.into()))?;
             tokio::select! {
-                result = result => result.context("disconnected: Editor closed during rename.")?,
-                failure = self.invalidated() => Err(failure),
+                result = result => result.context("disconnected: Editor closed during rename.").map_err(MutationError::Service)?,
+                failure = self.invalidated() => Err(MutationError::Service(failure)),
             }
         })
         .await
-        .context("timeout: Editor rename request expired.")
-        .and_then(|result| result);
+        .context("timeout: Editor rename request expired.");
         drop(flight);
-        received
+        received.map_err(MutationError::Service)?
     }
 
     /// Release editor preparation even when an awaiting caller has been cancelled.
     pub(super) fn release_mutation(&self, id: &str, committed: bool) {
         if let Some(sender) = self.service.sender.lock().unwrap().clone() {
-            let _ = sender.send_control(forge_protocol::message::Message::Event(SessionEvent {
-                session_id: self.session.clone(),
-                event: "lsp.mutation".into(),
-                payload: serde_json::to_value(Mutation {
-                    id,
-                    workspace: &self.workspace,
-                    mutation: MutationControl::Release { committed },
-                })
+            let _ = sender.send_control(forge_protocol::message::Message::Event(
+                SessionEvent::new(
+                    self.session.clone(),
+                    SessionEventName::LspMutation,
+                    Mutation {
+                        id,
+                        workspace: &self.workspace,
+                        mutation: MutationControl::Release { committed },
+                    },
+                )
                 .expect("LSP workspace came from an editor string"),
-            }));
+            ));
         }
     }
 
@@ -646,7 +750,7 @@ impl LspScope {
         diagnostic_paths: Vec<PathBuf>,
     ) -> Result<String> {
         self.check()?;
-        if let Some(selection) = &mut arguments.workspace {
+        if let Some(selection) = &mut arguments.input.workspace {
             let path = self.authorize(selection.path()).await?;
             ensure!(
                 path.is_dir(),
@@ -658,8 +762,8 @@ impl LspScope {
                     .replace('\\', "/"),
             )?;
         }
-        if let Some(path) = &arguments.path {
-            arguments.path = Some(
+        if let Some(path) = &arguments.input.path {
+            arguments.input.path = Some(
                 self.authorize(path)
                     .await?
                     .to_string_lossy()
@@ -667,7 +771,7 @@ impl LspScope {
                     .replace('\\', "/"),
             );
         }
-        for target in [&mut arguments.from, &mut arguments.to]
+        for target in [&mut arguments.input.from, &mut arguments.input.to]
             .into_iter()
             .flatten()
         {
@@ -699,11 +803,10 @@ impl LspScope {
             Pending {
                 session: self.session.clone(),
                 scope: self.clone(),
-                result: complete,
+                result: PendingReply::Query(complete),
                 lifetime: watch::channel(()).0,
                 upload: None,
                 response_upload: String::new(),
-                mutation: false,
             },
         );
         let flight = Flight {
@@ -721,16 +824,16 @@ impl LspScope {
                 );
             }
         }
-        let editor_arguments = diagnostic_arguments(&arguments, paths)?;
-        let event = SessionEvent {
-            session_id: self.session.clone(),
-            event: "lsp.request".into(),
-            payload: serde_json::to_value(EditorQuery {
+        let editor_arguments = diagnostic_arguments(&arguments, paths);
+        let event = SessionEvent::new(
+            self.session.clone(),
+            SessionEventName::LspRequest,
+            EditorQuery {
                 id: &id,
                 workspace: &self.workspace,
                 arguments: editor_arguments,
-            })?,
-        };
+            },
+        )?;
         let timeout = if arguments.operation == crate::tools::lsp::request::Operation::Paths {
             345
         } else {
@@ -745,8 +848,7 @@ impl LspScope {
         }).await.context("timeout: Editor did not complete LSP startup and query within its deadline.").and_then(|result| result);
         drop(flight);
         self.check()?;
-        let reply: Reply =
-            serde_json::from_value(received?).context("invalid editor LSP response")?;
+        let reply = received?;
         for row in reply.rows.iter().chain(&reply.omitted_visibility) {
             self.authorize(&row.path).await?;
             if let Some(path) = &row.excerpt_path {
@@ -780,20 +882,21 @@ impl Drop for LspLease {
 }
 
 /// Include host-authorized refresh paths only in diagnostic editor requests.
-fn diagnostic_arguments(arguments: &Arguments, paths: Vec<PathBuf>) -> Result<Value> {
-    #[derive(Serialize)]
-    struct Query<'a> {
-        #[serde(flatten)]
-        arguments: &'a Arguments,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        diagnostic_paths: Option<Vec<PathBuf>>,
-    }
+#[derive(Serialize)]
+struct DiagnosticQuery<'a> {
+    #[serde(flatten)]
+    arguments: &'a Arguments,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostic_paths: Option<Vec<PathBuf>>,
+}
+
+fn diagnostic_arguments(arguments: &Arguments, paths: Vec<PathBuf>) -> DiagnosticQuery<'_> {
     let diagnostic_paths =
         (arguments.operation == super::request::Operation::Diagnostics).then_some(paths);
-    Ok(serde_json::to_value(Query {
+    DiagnosticQuery {
         arguments,
         diagnostic_paths,
-    })?)
+    }
 }
 
 pub(super) fn display_path(path: &str, workspace: &Path) -> String {
@@ -829,7 +932,7 @@ pub(super) fn single_line(text: &str, maximum: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arguments, diagnostic_arguments};
+    use super::diagnostic_arguments;
     use serde::Serialize;
     use std::path::PathBuf;
 
@@ -851,11 +954,17 @@ mod tests {
                 language: "rust",
             },
         };
-        let arguments =
-            Arguments::parse("lsp_diagnostics", serde_json::to_value(selector).unwrap())
-                .expect("valid diagnostic selector");
-        let value = diagnostic_arguments(&arguments, vec![PathBuf::from("<workspace>/lib.rs")])
-            .expect("diagnostic arguments serialize");
+        use forge_provider_api::control::{ToolCall, ToolCallId};
+        let call = ToolCall::new(
+            ToolCallId::new("diagnostic-refresh").unwrap(),
+            forge_tools::lsp::DIAGNOSTICS,
+            selector,
+        )
+        .unwrap();
+        let arguments = forge_tools::ToolRequest::from(call)
+            .decode_lsp()
+            .expect("valid diagnostic selector");
+        let value = diagnostic_arguments(&arguments, vec![PathBuf::from("<workspace>/lib.rs")]);
         forge_test_support::protocol::assert_matches_recording(
             "lsp-diagnostic-refresh.json",
             &value,

@@ -66,7 +66,7 @@ pub enum CommandAnalysisFailure {
     Incomplete(String),
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 /// Carries a syntax capture in zero-based, end-exclusive source byte coordinates.
 pub struct CommandHighlight {
     /// Locates the captured token in the unformatted command.

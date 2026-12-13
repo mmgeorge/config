@@ -16,8 +16,8 @@ use super::super::{
     artifact::{
         ReferenceScope, StorageKind,
         record::{
-            ArtifactContent, ArtifactId, artifact_get, artifact_replace, reference_insert,
-            reference_list, reference_put,
+            ArtifactContent, ArtifactId, artifact_replace, reference_insert, reference_list,
+            reference_put,
         },
     },
     exchange::ExchangeOwner,
@@ -293,18 +293,10 @@ pub(super) fn write(
         {
             owner.collect(connection, completed_at, exit_code)?;
         }
-        let previous = existing
-            .as_ref()
-            .and_then(|record| record.result.as_ref())
-            .map(|result| result.artifact_id);
-        let encoded = forge_protocol::codec::to_vec(run)?;
-        if let Some(previous) = previous {
-            let artifact = artifact_get(connection, previous)?
-                .context("committed check has no result artifact")?;
-            ensure!(
-                artifact.read(objects, None)? == encoded,
-                "check result changed after collection"
-            );
+        if let Some(record) = existing
+            && let Some(previous) = record.load_result(connection, objects, owner.exchange)?
+        {
+            ensure!(&previous == run, "check result changed after collection");
             return Ok(Vec::new());
         }
         persist_finished_run(connection, objects, owner, run, completed_at)?;
@@ -587,9 +579,7 @@ fn write_record(
     run: &CheckRun,
     role: &'static str,
 ) -> Result<()> {
-    let details = forge_protocol::codec::to_value(
-        forge_exchange::checks::facts::CheckRunFacts::capture(run),
-    )?;
+    let details = forge_exchange::checks::facts::CheckRunFacts::capture(run);
     reference_put(
         connection,
         objects,

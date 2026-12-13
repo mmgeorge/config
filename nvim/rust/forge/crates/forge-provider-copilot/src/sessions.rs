@@ -14,7 +14,6 @@ use forge_provider_api::session::McpLaunch;
 use forge_provider_api::terminal::TerminalInventory;
 use forge_provider_api::trace::ProviderTrace;
 use forge_provider_api::{Compaction, ProviderError, ProviderEventSink, ThreadId};
-use serde_json::Value;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -110,7 +109,7 @@ struct SessionBinding<P> {
     session: Arc<CopilotSession>,
     history: SessionHistory,
     repair: Option<HistoryRepair>,
-    tool_schema: Vec<Value>,
+    tool_schema: Vec<ControlToolDefinition>,
     compaction: Option<CompactionMonitor>,
     _mcp_startup: McpStartup,
     _profile: Option<Arc<P>>,
@@ -215,13 +214,10 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
         if let Some(binding) = active.as_mut().filter(|binding| {
             selection.reuse == SessionReuse::Compatible
                 && !binding.session.client_stopped()
-                && selection.tools.as_ref().is_none_or(|tools| {
-                    tools
-                        .iter()
-                        .map(|tool| tool.mcp_value())
-                        .collect::<Vec<_>>()
-                        == binding.tool_schema
-                })
+                && selection
+                    .tools
+                    .as_ref()
+                    .is_none_or(|tools| tools == &binding.tool_schema)
         }) {
             binding.session.ensure_healthy()?;
             if binding.compaction.is_none() {
@@ -259,12 +255,7 @@ impl<P: Send + Sync + 'static> CopilotSessions<P> {
         let mut prepared = prepare().await?;
         prepared.options.reasoning_effort = reasoning_effort;
         prepared.options.session_id = retained_id.clone();
-        let tool_schema = prepared
-            .options
-            .tools
-            .iter()
-            .map(|tool| tool.mcp_value())
-            .collect();
+        let tool_schema = prepared.options.tools.clone();
         if active.is_some() {
             super::operation::dispatch_for(forge_provider_api::ProviderOperation::ThreadConfigure)?;
             self.disconnect(&selection.execution_owner, &mut active)

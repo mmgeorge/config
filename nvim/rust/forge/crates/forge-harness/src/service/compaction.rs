@@ -54,8 +54,9 @@ pub(super) fn decode_command(request: &Request) -> Result<CommandRequest> {
         #[serde(rename = "action")]
         _action: Option<Action>,
     }
-    let Selection { operation_id, .. } =
-        serde_json::from_value::<Option<Selection>>(request.params.clone())?.unwrap_or_default();
+    let Selection { operation_id, .. } = request
+        .decode_params::<Option<Selection>>()?
+        .unwrap_or_default();
     Ok(CommandRequest {
         id: CommandId::new(operation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()))?,
         command: Command::CompactContext(ContextCompactionRequest::default()),

@@ -28,12 +28,17 @@ pub struct Harness {
     permissions: CompiledPermissionDocument,
 }
 
+enum SkillSource {
+    Instructions(String),
+    Markdown(String),
+}
+
 #[derive(Default)]
 pub struct HarnessBuilder {
     profiles: Vec<String>,
     checks: Vec<Definition>,
     ignored: BTreeSet<String>,
-    documents: Vec<(String, String)>,
+    documents: Vec<(String, SkillSource)>,
     files: Vec<(String, PathBuf, String)>,
     disabled: BTreeSet<String>,
     permissions: Option<PermissionDocument>,
@@ -61,14 +66,16 @@ impl HarnessBuilder {
     }
 
     /// Register a bundle named after the skill, with default frontmatter.
-    pub fn skill(self, name: &str, instructions: &str) -> Self {
-        let quoted = serde_json::Value::String(name.into());
-        self.skill_document(name, format!("---\nname: {quoted}\n---\n{instructions}"))
+    pub fn skill(mut self, name: &str, instructions: &str) -> Self {
+        self.documents
+            .push((name.into(), SkillSource::Instructions(instructions.into())));
+        self
     }
 
     /// Register a complete SKILL.md, including provider targets and invocation settings.
     pub fn skill_document(mut self, bundle: &str, markdown: impl Into<String>) -> Self {
-        self.documents.push((bundle.into(), markdown.into()));
+        self.documents
+            .push((bundle.into(), SkillSource::Markdown(markdown.into())));
         self
     }
 
@@ -105,10 +112,25 @@ impl HarnessBuilder {
         let mut files = HashMap::new();
         let mut skills = Vec::new();
         let mut settings = PortableSettings::default();
-        for (bundle, text) in self.documents {
+        for (bundle, document) in self.documents {
             let source = bundle_path(&bundle)?.join("SKILL.md");
-            let skill =
-                SkillResource::parse(&source, &text, Some(ResourceScope::Workspace), "memory")?;
+            let (skill, text) = match document {
+                SkillSource::Instructions(instructions) => {
+                    let skill = SkillResource::in_memory(&source, bundle.clone())?;
+                    // Validation excludes quotes and newlines. Preserve the virtual file for skill reads.
+                    let text = format!("---\nname: \"{bundle}\"\n---\n{instructions}");
+                    (skill, text)
+                }
+                SkillSource::Markdown(text) => {
+                    let skill = SkillResource::parse(
+                        &source,
+                        &text,
+                        Some(ResourceScope::Workspace),
+                        "memory",
+                    )?;
+                    (skill, text)
+                }
+            };
             ensure!(
                 files.insert(source, text).is_none(),
                 "duplicate skill directory {bundle}"

@@ -444,19 +444,21 @@ pub(crate) async fn validate_version(
             .unwrap_or_else(|| "SDK-managed Copilot".into()),
         semver::Version::new(1, 0, 103),
     );
-    let status = super::operation::wait(super::request::call(client, "status.get", None::<()>))
-        .await?
-        .map_err(|error| {
-            tracing::error!(target: "forge::provider", event_name = "provider.version.failed",
+    let status = super::operation::wait(super::request::call::<Status>(
+        client,
+        "status.get",
+        None::<()>,
+    ))
+    .await?
+    .map_err(|error| {
+        tracing::error!(target: "forge::provider", event_name = "provider.version.failed",
                 provider = "copilot", error = %forge_provider_runtime::error::Diagnostic(&error));
-            requirement.probe_failed(forge_provider_api::version::RuntimeProbeFailure::Unavailable)
-        })?;
+        requirement.probe_failed(forge_provider_api::version::RuntimeProbeFailure::Unavailable)
+    })?;
     #[derive(serde::Deserialize)]
     struct Status {
         version: Option<String>,
     }
-    let version = serde_json::from_value::<Status>(status)
-        .ok()
-        .and_then(|status| status.version);
+    let version = status.ok().and_then(|status| status.version);
     Ok(requirement.validate(version.as_deref())?)
 }

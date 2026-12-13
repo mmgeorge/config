@@ -89,7 +89,7 @@ async fn queue_edits_reject_stale_revisions_and_keep_other_reservations() -> Res
 #[tokio::test]
 async fn rejected_prompt_insert_preserves_existing_drafts() -> Result<()> {
     let mut test = Test::new().await?;
-    let hold = test.client.hold_turn(&test.session).await?;
+    rejected_delivery(&mut test).await?;
     let before = test
         .client
         .queue(&test.session, "first", "Retain this draft")
@@ -110,7 +110,6 @@ async fn rejected_prompt_insert_preserves_existing_drafts() -> Result<()> {
         "command_outcome_uncommitted",
         "{refused:?}"
     );
-    // The held turn may publish its acceptance while the failed draft is rolled back.
     let after = test.client.rpc(Some(&test.session), GetInput {}).await?;
     let retained = message(&after, "first")?;
     let original = message(&before, "first")?;
@@ -119,14 +118,10 @@ async fn rejected_prompt_insert_preserves_existing_drafts() -> Result<()> {
     assert_eq!(retained.delivery(), original.delivery());
     assert!(message(&after, "refused-draft").is_err());
     assert_eq!(after.control_revision, before.control_revision);
-    test.provider().cancel_hold(&hold).await?;
     test.shutdown().await
 }
 
-/// Only an explicit retry resumes a failed draft. Forged control input must leave the pause intact.
-#[tokio::test]
-async fn failed_delivery_retry_resumes_the_original_prompt_before_queued_work() -> Result<()> {
-    let mut test = Test::new().await?;
+async fn rejected_delivery(test: &mut Test) -> Result<InputSnapshot> {
     test.provider()
         .outcome(
             [],
@@ -145,6 +140,14 @@ async fn failed_delivery_retry_resumes_the_original_prompt_before_queued_work() 
         }
         tokio::task::yield_now().await;
     };
+    Ok(failed)
+}
+
+/// Only an explicit retry resumes a failed draft. Forged control input must leave the pause intact.
+#[tokio::test]
+async fn failed_delivery_retry_resumes_the_original_prompt_before_queued_work() -> Result<()> {
+    let mut test = Test::new().await?;
+    let failed = rejected_delivery(&mut test).await?;
     assert!(failed.suspended);
     let snapshot = test
         .client

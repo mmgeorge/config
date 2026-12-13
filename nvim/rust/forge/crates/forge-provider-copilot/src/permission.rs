@@ -1,20 +1,19 @@
 use forge_provider_api::access::DirectoryOperation;
 use forge_provider_api::permissions::{PermissionRequest, PermissionTarget};
-use forge_provider_runtime::permission_input::{
-    normalize_permission_payload, provider_path, provider_shell,
-};
-use serde_json::Value;
+use forge_provider_runtime::permission_input::PermissionInput;
 
 #[derive(Default, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct Notification {
-    #[serde(deserialize_with = "super::wire::present")]
-    permission_request: Option<Value>,
+struct Notification<'a> {
+    #[serde(borrow, deserialize_with = "super::wire::present")]
+    permission_request: Option<super::wire::Row<Permission<'a>>>,
 }
 
 #[derive(Default, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Permission<'a> {
+    #[serde(flatten)]
+    input: PermissionInput,
     #[serde(borrow, deserialize_with = "super::wire::optional")]
     kind: Option<&'a str>,
     #[serde(borrow, deserialize_with = "super::wire::optional")]
@@ -48,17 +47,17 @@ struct Permission<'a> {
 }
 
 /// Normalize one Copilot SDK permission callback into the Harness permission model.
-pub fn permission_from_copilot(
+fn permission_from_copilot(
     id: String,
     kind: &str,
-    params: Value,
-    _workspace: &str,
+    data: &PermissionRequestData,
 ) -> PermissionRequest {
-    // Notifications wrap the same request that older RPC calls sent directly.
-    let params = super::wire::fields::<Notification>(&params)
-        .permission_request
-        .unwrap_or(params);
-    let request: Permission = super::wire::fields(&params);
+    // SDK notifications wrap the same permission body that older calls passed directly.
+    let notification = super::wire::fields::<Notification>(&data.extra);
+    let request = match notification.permission_request {
+        Some(body) => body.0.unwrap_or_default(),
+        None => super::wire::fields(&data.extra),
+    };
     let kind = request.kind.unwrap_or(kind);
     let target_list = match kind {
         "shell" => vec![
@@ -72,17 +71,17 @@ pub fn permission_from_copilot(
                 .map_or(PermissionTarget::Unknown, |command| {
                     PermissionTarget::Command {
                         command: command.to_owned(),
-                        shell: provider_shell(&params),
+                        shell: request.input.shell(),
                     }
                 }),
         ],
-        "write" => vec![provider_path(&params).map_or(
+        "write" => vec![request.input.path().map_or(
             PermissionTarget::UnknownFile {
                 operation: DirectoryOperation::Write,
             },
             |path| PermissionTarget::Write { path },
         )],
-        "read" => vec![provider_path(&params).map_or(
+        "read" => vec![request.input.path().map_or(
             PermissionTarget::UnknownFile {
                 operation: DirectoryOperation::Read,
             },
@@ -133,7 +132,7 @@ pub fn permission_from_copilot(
                     }
                 }),
         ],
-        _ => normalize_permission_payload(&params),
+        _ => request.input.targets(),
     };
     PermissionRequest {
         id,
@@ -248,8 +247,7 @@ impl PermissionHandler for Callback {
     ) -> PermissionResult {
         let kind = permission_kind(data.kind);
         let tool_call_id = data.tool_call_id.clone();
-        let params = serde_json::to_value(data).unwrap_or(Value::Null);
-        let request = permission_from_copilot(request_id.to_string(), kind, params, "");
+        let request = permission_from_copilot(request_id.to_string(), kind, &data);
         let Some(tool_call_id) = tool_call_id.as_deref() else {
             return PermissionResult::reject(None);
         };
@@ -360,21 +358,23 @@ mod tests {
         for (response, expected) in [
             (
                 PermissionResponse::Allow,
-                crate::fixture::decision("approve-once", None),
+                crate::fixture::Decision::ApproveOnce {},
             ),
             (
                 PermissionResponse::Deny {
                     reason: Some("Policy denied this write.".into()),
                 },
-                crate::fixture::decision("reject", Some("Policy denied this write.")),
+                crate::fixture::Decision::Reject {
+                    feedback: Some("Policy denied this write.".into()),
+                },
             ),
             (
                 PermissionResponse::Deny { reason: None },
-                crate::fixture::decision("reject", None),
+                crate::fixture::Decision::Reject { feedback: None },
             ),
             (
                 PermissionResponse::Cancelled,
-                crate::fixture::decision("reject", None),
+                crate::fixture::Decision::Reject { feedback: None },
             ),
         ] {
             let callback = handler(Arc::new(PermissionPolicy {
@@ -405,7 +405,7 @@ mod tests {
             let PermissionResult::Decision { decision, .. } = result else {
                 panic!("native callback omitted its decision");
             };
-            assert_eq!(serde_json::to_value(decision).unwrap(), expected);
+            assert_eq!(crate::fixture::Decision::from_sdk(decision), expected);
         }
     }
 
@@ -420,12 +420,7 @@ mod tests {
             let result = callback
                 .on_hook_with_actor(
                     HookEvent::PreToolUse {
-                        input: serde_json::from_value(crate::fixture::hook(
-                            "native",
-                            "read",
-                            Value::Object(Default::default()),
-                        ))
-                        .unwrap(),
+                        input: crate::fixture::hook("native", "read", crate::test_peer::Empty {}),
                         ctx: github_copilot_sdk::hooks::HookContext {
                             session_id: SessionId::new("native"),
                         },

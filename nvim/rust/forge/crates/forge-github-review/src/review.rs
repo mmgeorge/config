@@ -9,13 +9,14 @@ mod restore;
 mod reviewer;
 pub(crate) use comment::{CommentRequest, CommentSettlement, PreparedComment};
 pub use comment::{ReviewCommentCommand, ReviewCommentSnapshot};
-pub(crate) use draft::{
-    DraftFields, DraftOwner, DraftWrite, OwnedDraftPatch, clear_submission_capture, draft_revision,
-    stored_submission_operation,
-};
 pub use draft::{
-    ReviewDraftApplyDelivery, ReviewDraftApplyOutcome, ReviewDraftComment, ReviewDraftOperation,
-    ReviewDraftRevision, ReviewDraftState, ReviewSubmissionPhase, ReviewSubmissionState,
+    DraftFields, ReviewDraftApplyDelivery, ReviewDraftApplyOutcome, ReviewDraftComment,
+    ReviewDraftOperation, ReviewDraftRevision, ReviewDraftState, ReviewFields,
+    ReviewSubmissionPhase, ReviewSubmissionState, SavedReviewProgress, StoredSummary,
+};
+pub(crate) use draft::{
+    DraftOwner, DraftWrite, OwnedDraftPatch, clear_submission_capture, draft_revision,
+    stored_submission_operation,
 };
 use forge_buffer::editable::EditAcknowledgement;
 use forge_buffer::identity::{DocumentId, EditSequence, RegionId, RegionRevision};
@@ -58,7 +59,7 @@ impl ReviewVerdict {
     }
 }
 
-#[derive(Debug, Serialize, serde::Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize, Eq, PartialEq)]
 pub struct ReviewField {
     pub region: RegionId,
     pub revision: RegionRevision,
@@ -100,14 +101,7 @@ struct StoredProgress<'a> {
     comparison: Option<crate::service::ReviewComparisonIdentity>,
 }
 
-#[derive(Serialize, PartialEq)]
-struct StoredSummary {
-    mode: ReviewMode,
-    summary: ReviewField,
-    viewed_file: [String; 0],
-}
-
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct StoredComment {
     identity: crate::comments::CommentId,
@@ -508,7 +502,8 @@ impl ReviewDocument {
                 Ok(StoredSummary {
                     mode: ReviewMode::Batched,
                     summary,
-                    viewed_file: [],
+                    viewed_file: Some(Vec::new()),
+                    comparison: None,
                 })
             })
             .transpose()

@@ -51,6 +51,8 @@ Capture uses the declaration width from the active draft or accepted amendment r
 
 The tool and the broker share one minute of processing time for plan resolution. CPU-bound analysis runs on a read-only worker. Recursive lookups check the deadline as they traverse declarations, and the owner checks expiry before committing the result. Expiry leaves the draft editable and tells the agent to stop and report a Harness bug.
 
+Harness supplies its session trace store to the plan analysis cache and declaration jumps. Submission processing sends typed timing records to a `SubmissionObserver`. The session trace store implements this interface and owns serialization.
+
 At Trace level, filter the session log to `plan.submit.stage`. Each stage records `started` before work runs, then `completed`, `failed`, or `interrupted`, with wall time (`duration_ms`) and processing budget left (`remaining_ms`). Group records by `operation_id` within a plan. The live tool and broker use the same tool call ID. File-level records identify the relative proposal path in `stage_item`. Submission validates named checks without running test discovery. Stage times nest, so do not sum them. If a timeout drops the caller while a blocking worker finishes, its last started stage identifies the work in flight and its finish can arrive later.
 
 Rust wildcard lookup tracks the unresolved leading name in its package, scope, and namespace. When another wildcard leads back to that lookup with as many or more path segments still to resolve, the resolver stops that branch. Other branches can still provide a definition. Missing evidence in an incomplete package produces an unverified reference.

@@ -1682,7 +1682,7 @@ fn advance_revision(state: &mut QuestionState) -> Result<u64> {
 
 /// Derive a stable wait receipt key from the exact ordered question identities.
 fn wait_result_key(ids: &[QuestionId]) -> std::result::Result<String, QuestionWaitError> {
-    Ok(crate::plan::digest(&serde_json::to_vec(ids)?))
+    Ok(forge_plan::digest_serialized(ids)?)
 }
 
 /// Encode the complete durable creation intent, including answer destination and task attribution.
@@ -2497,7 +2497,7 @@ mod tests {
                 draft(QuestionRequirement::Required),
             ],
         )?;
-        let before = serde_json::to_value(controller.snapshot()?)?;
+        let before = controller.snapshot()?;
         let batch = QuestionBatch::try_from(batch::AnswerBatch {
             operation_id: "stale-batch".into(),
             answers: vec![
@@ -2506,7 +2506,7 @@ mod tests {
             ],
         })?;
         assert!(controller.apply_batch(batch).is_err());
-        assert_eq!(serde_json::to_value(controller.snapshot()?)?, before);
+        assert_eq!(controller.snapshot()?, before);
         assert!(controller.outbox()?.is_empty());
         let connection = crate::storage::test::raw_connection(root.path())?;
         let refuse_receipt = {
@@ -2528,7 +2528,7 @@ mod tests {
             .apply(answer.clone())
             .expect_err("receipt write must fail");
         assert!(format!("{failure:#}").contains("test receipt write failed"));
-        assert_eq!(serde_json::to_value(controller.snapshot()?)?, before);
+        assert_eq!(controller.snapshot()?, before);
         assert!(controller.outbox()?.is_empty());
         assert!(controller.replay_mutation(&answer)?.is_none());
 
@@ -2541,10 +2541,7 @@ mod tests {
             .apply(answer.clone())
             .expect_err("answer and send must commit together");
         assert!(format!("{failure:#}").contains("test pending input write failed"));
-        assert_eq!(
-            serde_json::to_value(journal::snapshot(&connection, "session")?)?,
-            before
-        );
+        assert_eq!(journal::snapshot(&connection, "session")?, before);
         assert!(controller.outbox()?.is_empty());
         assert!(controller.replay_mutation(&answer)?.is_none());
 

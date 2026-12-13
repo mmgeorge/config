@@ -13,7 +13,7 @@ impl HarnessBroker {
     )> {
         self.require_restore_recovered()?;
         self.with_publication_sink(&sink, |broker| {
-            let result = (serde_json::to_value(broker.snapshot()?)?, Vec::new());
+            let result = (CommandReply::snapshot(broker.snapshot()?), Vec::new());
             broker.begin_automatic_checks(result, PromptMode::Chat, None)
         })
     }
@@ -32,11 +32,11 @@ impl HarnessBroker {
         let label = input.text();
         self.with_publication_sink(&scoped, |broker| {
             let mut dispatch = broker.begin_foreground_dispatch(
-                Request {
-                    id: request_id,
-                    method: "session.active.prompt.submit".into(),
-                    params: serde_json::to_value(PromptParameters { text: &label })?,
-                },
+                Request::new(
+                    request_id,
+                    "session.active.prompt.submit",
+                    PromptParameters { text: &label },
+                )?,
                 sink,
             )?;
             let TurnTransaction::Admitting(admission) = &mut dispatch else {

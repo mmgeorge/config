@@ -2,10 +2,13 @@
 use super::{SessionParent, row::SessionRow};
 use crate::state_code::StateCode;
 use anyhow::{Result, ensure};
-use forge_exchange::agent::{AgentSelection, AgentSource};
-use forge_provider_api::{ProviderId, ServiceTier, access::AccessPolicy};
+use forge_exchange::agent::{AgentSelection, AgentSource, BuiltinAgentId};
+use forge_provider_api::{
+    ProviderId, ServiceTier,
+    access::{AccessPolicy, WriteScope},
+};
 use rusqlite::{Connection, Row, params};
-use serde::{Deserialize, Serialize, de::value::StrDeserializer};
+use serde::{Deserialize, de::value::StrDeserializer};
 
 /// Capture the child's identity and invocation defaults at spawn.
 #[derive(Clone, Debug)]
@@ -50,14 +53,24 @@ pub fn create_subagent<Task, Settings>(
             selection.model,
             StateCode(selection.service_tier),
             captured.nickname,
-            scalar_encode(captured.source)?,
+            match captured.source {
+                AgentSource::Root => "root",
+                AgentSource::Model => "model",
+                AgentSource::User => "user",
+            },
             selection.instructions,
-            selection.builtin.map(scalar_encode).transpose()?,
+            selection
+                .builtin
+                .map(|BuiltinAgentId::PlanImplementor| "plan-implementor"),
             selection.forked,
             selection.reasoning_effort,
             selection.context_window,
-            scalar_encode(selection.approval_mode)?,
-            scalar_encode(selection.access.write_access)?,
+            selection.approval_mode.label(),
+            match selection.access.write_access {
+                WriteScope::Off => "off",
+                WriteScope::Workspace => "workspace",
+                WriteScope::Full => "full",
+            },
         ],
     )?;
     Ok(())
@@ -99,13 +112,6 @@ pub fn decode_subagent(row: &Row<'_>) -> Result<SubagentSelection> {
             approval_mode: scalar_decode(row.get_ref("approval_mode")?.as_str()?)?,
         },
     })
-}
-
-fn scalar_encode(value: impl Serialize) -> Result<String> {
-    match serde_json::to_value(value)? {
-        serde_json::Value::String(value) => Ok(value),
-        _ => anyhow::bail!("captured subagent setting is not a string"),
-    }
 }
 
 fn scalar_decode<'value, Value: Deserialize<'value>>(value: &'value str) -> Result<Value> {

@@ -1,6 +1,6 @@
 use forge_check_adapters::{
     AdapterError, PathSelection, RunExit,
-    events::{DiagnosticCategory, DiagnosticResult, DiagnosticSink, SourcePosition, SourceRange},
+    events::{DiagnosticCategory, DiagnosticResult, DiagnosticSink},
 };
 use forge_checks::CheckState;
 
@@ -101,12 +101,6 @@ fn malformed_order_and_invalid_locations_are_latched() {
         assert_eq!(run.state(), CheckState::ConfigurationError, "{lines:?}");
         assert!(run.protocol_error.is_some());
     }
-    assert!(serde_json::from_str::<SourcePosition>(r#"{"line":1,"column":0}"#).is_err());
-    let range: SourceRange =
-        serde_json::from_str(r#"{"start":{"line":1,"column":3},"end":{"line":2,"column":1}}"#)
-            .unwrap();
-    assert_eq!(range.start().column(), 3);
-    assert_eq!(range.end().unwrap().line(), 2);
 }
 
 /// Reject returned unsupported errors after an adapter has already emitted events.

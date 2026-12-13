@@ -10,6 +10,7 @@ use forge_github::comment::*;
 use forge_github::metadata::RepositoryUsers;
 use forge_github::model::{GithubRepositoryId, IssueDetail};
 use forge_github::pull_request::*;
+use forge_github::remote::ReviewReceipt;
 use forge_github::remote::{
     GithubRemote, IssueDetailRequest, IssuePage, IssuePageRequest, RemoteFailure, RemoteFailureKind,
 };
@@ -18,7 +19,6 @@ use forge_github_review::service::ReviewService;
 use tokio::sync::Semaphore;
 
 use serde::Serialize;
-use serde_json::Value;
 
 use forge_github::review_api::{
     Branch, BranchRepository, ChangedFile, CommitDetails, CommitRecord, CommitSignature, Overview,
@@ -93,51 +93,28 @@ fn commit_record(sha: &str, message: &str, date: &str) -> ReviewRecord {
 }
 
 #[derive(Serialize)]
-struct ReviewTransition<'a> {
-    action: &'a str,
+struct ReviewTransition {
+    action: &'static str,
     delivery: forge_github_review::service::ReviewActionDelivery,
-    expected: &'a forge_github_review::service::ReviewMaterialization,
+    expected: forge_github_review::service::ReviewMaterialization,
 }
 
 #[derive(Serialize)]
 struct Recording {
-    initial: Value,
-    transition: Vec<Value>,
+    initial: forge_github_review::service::ReviewMaterialization,
+    transition: Vec<ReviewTransition>,
 }
 
-#[derive(Serialize)]
-struct CommentReceipt<'a> {
-    id: u64,
-    node_id: &'a str,
-    body: &'a str,
-    html_url: &'a str,
-    user: Actor,
-}
-
-#[derive(Serialize)]
-struct Actor {
-    node_id: &'static str,
-}
-
-/// Report the authenticated user's comment in the REST response shape.
-fn comment_receipt(state: &CommentState) -> Value {
-    serde_json::to_value(CommentReceipt {
-        id: state.database_id,
-        node_id: &state.id,
-        body: &state.body,
-        html_url: &state.url,
-        user: Actor {
-            node_id: "ACTOR_test",
+fn comment_receipt(state: &CommentState) -> ReviewReceipt {
+    ReviewReceipt::comment(
+        forge_github::recovery::ConfirmedComment {
+            id: state.database_id,
+            node_id: state.id.clone(),
+            body: state.body.clone(),
+            html_url: state.url.clone(),
         },
-    })
-    .unwrap()
-}
-
-#[derive(Serialize)]
-struct Submission {
-    id: u64,
-    state: &'static str,
-    body: &'static str,
+        "ACTOR_test".into(),
+    )
 }
 
 #[derive(Serialize)]
@@ -350,15 +327,6 @@ fn commit_file(root: &std::path::Path, path: &str, contents: &[u8], message: &st
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(file, contents).unwrap();
     forge_git::test_support::stage_and_commit(root, &[path], message).to_string()
-}
-
-fn stable_commit_ids(recording: serde_json::Value, commit: &[(&str, char)]) -> serde_json::Value {
-    let mut json = serde_json::to_string(&recording).unwrap();
-    for (oid, digit) in commit {
-        json = json.replace(oid, &digit.to_string().repeat(40));
-        json = json.replace(&oid[..7], &digit.to_string().repeat(7));
-    }
-    serde_json::from_str(&json).unwrap()
 }
 
 async fn open_sections(
@@ -642,14 +610,14 @@ async fn diff_transitions(
     document: &DocumentId,
     directory: &std::path::Path,
     view: &forge_buffer::identity::ViewId,
-    mut frame: forge_github_review::service::ReviewMaterialization,
+    initial: &forge_github_review::service::ReviewMaterialization,
     first_commit: Option<&str>,
     mut check: impl FnMut(usize, &forge_github_review::service::ReviewMaterialization),
-) -> Vec<serde_json::Value> {
+) -> Vec<ReviewTransition> {
     use forge_buffer::{block::TextPosition, identity::InputSequence, input::DocumentInput};
 
     let first_sequence = if first_commit.is_some() { 3 } else { 2 };
-    let mut transitions = Vec::new();
+    let mut transitions: Vec<ReviewTransition> = Vec::new();
     for (sequence, action) in [
         "toggle_presentation",
         "source_expand",
@@ -660,6 +628,9 @@ async fn diff_transitions(
     .into_iter()
     .enumerate()
     {
+        let frame = transitions
+            .last()
+            .map_or(initial, |transition| &transition.expected);
         let selected = if action == "source_expand" {
             frame
                 .snapshot
@@ -694,15 +665,13 @@ async fn diff_transitions(
         for patch in &delivery.patch {
             patch.validate().unwrap();
         }
-        frame = review_frame(service, document).await;
-        let event = serde_json::to_value(ReviewTransition {
+        let expected = review_frame(service, document).await;
+        check(sequence, &expected);
+        transitions.push(ReviewTransition {
             action,
             delivery,
-            expected: &frame,
-        })
-        .unwrap();
-        check(sequence, &frame);
-        transitions.push(event);
+            expected,
+        });
     }
     transitions
 }
@@ -799,13 +768,13 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
             .iter()
             .any(|block| block.text.row(0) == Some("    new_private();"))
     );
-    let initial = serde_json::to_value(&frame).unwrap();
+    let initial = frame;
     let transition = diff_transitions(
         &service,
         &document,
         &directory,
         &view,
-        frame,
+        &initial,
         None,
         |sequence, frame| {
             let contains = |text: &str| {
@@ -860,16 +829,13 @@ async fn file_diff_controls_share_visibility_and_preserve_lazy_source_actions() 
     .await;
     assert!(remote.writes.lock().unwrap().is_empty());
     assert!(remote.inline_creation.lock().unwrap().is_empty());
-    forge_test_support::protocol::assert_matches_recording(
+    forge_test_support::protocol::assert_matches_recording_with_commits(
         "review-semantic.json",
-        &stable_commit_ids(
-            serde_json::to_value(Recording {
-                initial,
-                transition,
-            })
-            .unwrap(),
-            &[(&base, 'a'), (&head, 'b')],
-        ),
+        &Recording {
+            initial,
+            transition,
+        },
+        &[(&base, 'a'), (&head, 'b')],
     );
 }
 
@@ -1175,7 +1141,7 @@ impl forge_github::review_mutation::GithubReviewWriteRemote for TestRemote {
         &self,
         request: forge_github::review_mutation::ReviewMutationRequest,
         _: u64,
-    ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, RemoteFailure>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<ReviewReceipt, RemoteFailure>> + Send + '_>> {
         Box::pin(async move {
             if matches!(
                 request.mutation,
@@ -1236,7 +1202,7 @@ impl forge_github::review_mutation::GithubReviewWriteRemote for TestRemote {
                     message: "observed fields do not match captured intent".into(),
                 });
             }
-            Ok(serde_json::to_value(state).unwrap())
+            Ok(ReviewReceipt::PullRequest(state))
         })
     }
     fn validate_review_write(
@@ -1284,15 +1250,14 @@ impl forge_github::review_mutation::GithubReviewWriteRemote for TestRemote {
                 if self.uncertain.load(Ordering::Acquire) {
                     return ReviewMutationOutcome::OutcomeUnknown(failure());
                 }
-                return ReviewMutationOutcome::Confirmed(
-                    serde_json::to_value(RequestedReviewers {
+                return ReviewMutationOutcome::Confirmed(ReviewReceipt::Requested(
+                    RequestedReviewers {
                         users: vec![RequestedUser {
                             login: "bob".into(),
                         }],
                         teams: vec![],
-                    })
-                    .unwrap(),
-                );
+                    },
+                ));
             }
             if matches!(request.mutation, ReviewMutation::ReviewSubmit { .. }) {
                 self.submission.lock().unwrap().push(request.clone());
@@ -1306,14 +1271,11 @@ impl forge_github::review_mutation::GithubReviewWriteRemote for TestRemote {
                 if self.uncertain.load(Ordering::Acquire) {
                     return ReviewMutationOutcome::OutcomeUnknown(failure());
                 }
-                return ReviewMutationOutcome::Confirmed(
-                    serde_json::to_value(Submission {
-                        id: 901,
-                        state: "COMMENTED",
-                        body: "summary",
-                    })
-                    .unwrap(),
-                );
+                return ReviewMutationOutcome::Confirmed(ReviewReceipt::review(
+                    901,
+                    Some("COMMENTED".into()),
+                    Some("summary".into()),
+                ));
             }
             if let ReviewMutation::InlineCreate { body, .. }
             | ReviewMutation::ReplyCreate { body, .. } = &request.mutation
@@ -1375,7 +1337,7 @@ impl forge_github::review_mutation::GithubReviewWriteRemote for TestRemote {
             if let Some(outcome) = comment_outcome {
                 return match outcome {
                     CommentMutationOutcome::Confirmed(state) => ReviewMutationOutcome::Confirmed(
-                        state.map_or(serde_json::Value::Null, |state| comment_receipt(&state)),
+                        state.as_ref().map_or(ReviewReceipt::Empty, comment_receipt),
                     ),
                     CommentMutationOutcome::Rejected(failure) => {
                         ReviewMutationOutcome::Rejected(failure)
@@ -1393,7 +1355,7 @@ impl forge_github::review_mutation::GithubReviewWriteRemote for TestRemote {
                 };
                 return match self.mutate_pull_request(target(), mutation).await {
                     PullRequestMutationOutcome::Confirmed(state) => {
-                        ReviewMutationOutcome::Confirmed(serde_json::to_value(state).unwrap())
+                        ReviewMutationOutcome::Confirmed(ReviewReceipt::PullRequest(state))
                     }
                     PullRequestMutationOutcome::Rejected(failure) => {
                         ReviewMutationOutcome::Rejected(failure)
@@ -1414,7 +1376,7 @@ impl forge_github::review_mutation::GithubReviewWriteRemote for TestRemote {
                 .await
             {
                 PullRequestMutationOutcome::Confirmed(state) => {
-                    ReviewMutationOutcome::Confirmed(serde_json::to_value(state).unwrap())
+                    ReviewMutationOutcome::Confirmed(ReviewReceipt::PullRequest(state))
                 }
                 PullRequestMutationOutcome::Rejected(failure) => {
                     ReviewMutationOutcome::Rejected(failure)
@@ -2046,31 +2008,15 @@ async fn old_review_markers_do_not_discard_the_batched_summary() {
     use forge_buffer::change::{ChangeLine, ChangeRange, ChangeScope, ChangeTarget};
     use forge_buffer::identity::RegionRevision;
     use forge_diff_view::presentation::file_review::ReviewProgress;
-    use forge_github::draft::DraftFields;
     use forge_github::recovery::{RecoveryResource, RecoveryResourceKind};
+    use forge_github_review::review::{
+        DraftFields, ReviewFields, SavedReviewProgress, StoredSummary,
+    };
     use forge_github_review::review::{ReviewField, ReviewMode};
-    #[derive(Serialize, serde::Deserialize, Debug, PartialEq)]
-    struct LegacyReview {
-        batched: LegacySummary,
-        #[serde(deserialize_with = "serde::Deserialize::deserialize")]
-        batched_operation: Option<String>,
-        #[serde(deserialize_with = "serde::Deserialize::deserialize")]
-        batched_capture: Option<forge_github::review_mutation::ReviewMutation>,
-    }
-    #[derive(Serialize, serde::Deserialize, Debug, PartialEq)]
-    struct LegacySummary {
-        mode: ReviewMode,
-        viewed_file: [String; 1],
-        summary: ReviewField,
-    }
-    #[derive(Serialize, serde::Deserialize)]
-    struct ProgressDraft<T> {
-        review_progress_v2: T,
-    }
-    #[derive(Serialize, serde::Deserialize, Debug, PartialEq)]
-    struct ViewedProgress {
-        progress: ReviewProgress,
-        comparison: forge_github_review::service::ReviewComparisonIdentity,
+    #[derive(Serialize)]
+    struct InvalidDraft {
+        batched: StoredSummary,
+        review_progress_v2: InvalidProgress,
     }
     #[derive(Serialize)]
     struct InvalidProgress {
@@ -2085,24 +2031,23 @@ async fn old_review_markers_do_not_discard_the_batched_summary() {
         number: target().number,
     };
     let mut draft = DraftFields::new("owner/repo".into(), 7);
-    let legacy = LegacyReview {
-        batched: LegacySummary {
-            mode: ReviewMode::Batched,
-            viewed_file: ["src/lib.rs".into()],
-            summary: ReviewField {
-                region: RegionId("review_summary".into()),
-                revision: RegionRevision(1),
-                sequence: EditSequence(1),
-                text: "Keep this finding".into(),
-                baseline: String::new(),
-                dirty: true,
-                uncertain: false,
-            },
+    let legacy = StoredSummary {
+        mode: ReviewMode::Batched,
+        viewed_file: Some(vec!["src/lib.rs".into()]),
+        comparison: None,
+        summary: ReviewField {
+            region: RegionId("review_summary".into()),
+            revision: RegionRevision(1),
+            sequence: EditSequence(1),
+            text: "Keep this finding".into(),
+            baseline: String::new(),
+            dirty: true,
+            uncertain: false,
         },
-        batched_operation: None,
-        batched_capture: None,
     };
-    draft.apply(&legacy).unwrap();
+    draft.review.batched = Some(Some(legacy.clone()));
+    draft.review.batched_operation = Some(None);
+    draft.review.batched_capture = Some(None);
     store
         .review_draft_write(resource.clone(), draft.clone())
         .await
@@ -2117,9 +2062,41 @@ async fn old_review_markers_do_not_discard_the_batched_summary() {
     );
     assert_eq!(resumed.snapshot.summary.unwrap().text, "Keep this finding");
     assert_eq!(
-        store.review_draft(resource.clone()).await.unwrap(),
+        store
+            .review_draft::<ReviewFields>(resource.clone())
+            .await
+            .unwrap(),
         Some(draft.clone())
     );
+    // An issue-only update at the same number must leave review-owned fields intact.
+    let issue = forge_github::draft::IssueDraft {
+        version: 2,
+        fresh_required: false,
+        node_id: "issue-7".into(),
+        operation_id: None,
+        field: ["title", "body", "assignees"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name.to_owned(),
+                    forge_github::draft::IssueDraftField {
+                        text: format!("Unsent {name}"),
+                        baseline: String::new(),
+                        revision: 1,
+                        sequence: 1,
+                        remote: None,
+                        uncertain: false,
+                        pending: None,
+                    },
+                )
+            })
+            .collect(),
+    };
+    let issue_patch = DraftFields::for_issue(&resource.repository, resource.number, issue.clone());
+    store
+        .review_draft_write(resource.clone(), issue_patch)
+        .await
+        .unwrap();
     service.show_overview(&restored.document).await.unwrap();
     assert!(
         service
@@ -2129,13 +2106,23 @@ async fn old_review_markers_do_not_discard_the_batched_summary() {
             .is_none()
     );
     change(&service, &restored.document, "title", "Edited title").await;
-    let saved = store.review_draft(resource.clone()).await.unwrap().unwrap();
+    let saved = store
+        .review_draft::<ReviewFields>(resource.clone())
+        .await
+        .unwrap()
+        .unwrap();
     // A PR field edit writes only published fields, so the stored review draft is untouched.
-    assert_eq!(saved.project::<LegacyReview>().unwrap(), legacy);
+    assert_eq!(saved.issue_document, Some(issue));
+    assert_eq!(saved.review.batched, Some(Some(legacy.clone())));
+    assert_eq!(saved.review.batched_operation, Some(None));
+    assert_eq!(saved.review.batched_capture, Some(None));
     let resumed = service.begin_batched(&restored.document).await.unwrap();
     assert_eq!(resumed.snapshot.summary.unwrap().text, "Keep this finding");
     assert_eq!(
-        store.review_draft(resource.clone()).await.unwrap(),
+        store
+            .review_draft::<ReviewFields>(resource.clone())
+            .await
+            .unwrap(),
         Some(saved)
     );
     service.close_document(&restored.document).unwrap();
@@ -2154,19 +2141,15 @@ async fn old_review_markers_do_not_discard_the_batched_summary() {
         true,
         true,
     );
-    let progress = ViewedProgress {
+    let progress = SavedReviewProgress {
         progress,
-        comparison: forge_github_review::service::ReviewComparisonIdentity {
+        comparison: Some(forge_github_review::service::ReviewComparisonIdentity {
             base_commit: "a".repeat(40),
             head_commit: "b".repeat(40),
-        },
+        }),
     };
     let mut progress_patch = DraftFields::new("owner/repo".into(), 7);
-    progress_patch
-        .apply(ProgressDraft {
-            review_progress_v2: &progress,
-        })
-        .unwrap();
+    progress_patch.review.review_progress_v2 = Some(Some(progress.clone()));
     store
         .review_draft_write(resource.clone(), progress_patch)
         .await
@@ -2174,21 +2157,21 @@ async fn old_review_markers_do_not_discard_the_batched_summary() {
     let reopened = service.open_pr(remote.clone(), target()).await.unwrap();
     change(&service, &reopened.document, "title", "Second title").await;
     service.close_document(&reopened.document).unwrap();
-    let saved = store.review_draft(resource.clone()).await.unwrap().unwrap();
-    assert_eq!(
-        saved
-            .project::<ProgressDraft<ViewedProgress>>()
-            .unwrap()
-            .review_progress_v2,
-        progress
-    );
-    let mut invalid = DraftFields::new("owner/repo".into(), 7);
-    invalid
-        .apply(ProgressDraft {
-            review_progress_v2: InvalidProgress { progress: [] },
-        })
+    let saved = store
+        .review_draft::<ReviewFields>(resource.clone())
+        .await
+        .unwrap()
         .unwrap();
-    store.review_draft_write(resource, invalid).await.unwrap();
+    assert_eq!(saved.review.review_progress_v2, Some(Some(progress)));
+    let invalid = InvalidDraft {
+        batched: legacy,
+        review_progress_v2: InvalidProgress { progress: [] },
+    };
+    let path = remote
+        .recovery
+        .path()
+        .join("forge/github/github.com/repos/owner/repo/reviews/7/review.json");
+    serde_json::to_writer(std::fs::File::create(path).unwrap(), &invalid).unwrap();
     let error = service.open_pr(remote, target()).await.unwrap_err();
     assert!(
         error
@@ -3236,13 +3219,13 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
         assert!(contains(&frame, text), "{text}");
     }
     assert!(!contains(&frame, "sparse_current"));
-    let initial = serde_json::to_value(&frame).unwrap();
+    let initial = frame;
     let transitions = diff_transitions(
         &service,
         &document,
         &directory,
         &view,
-        frame,
+        &initial,
         Some(&first),
         |sequence, frame| {
             assert!(
@@ -3306,16 +3289,13 @@ async fn commit_diff_controls_isolate_immutable_sources_and_preserve_them_on_ref
     assert!(remote.inline_creation.lock().unwrap().is_empty());
     assert_eq!(diff.analysis_pool().usage().admitted_jobs, 0);
     assert_eq!(syntax.usage().active_jobs, 0);
-    forge_test_support::protocol::assert_matches_recording(
+    forge_test_support::protocol::assert_matches_recording_with_commits(
         "review-commit-semantic.json",
-        &stable_commit_ids(
-            serde_json::to_value(Recording {
-                initial,
-                transition: transitions,
-            })
-            .unwrap(),
-            &[(&second, 'a'), (&head, 'b'), (&first, 'f')],
-        ),
+        &Recording {
+            initial,
+            transition: transitions,
+        },
+        &[(&second, 'a'), (&head, 'b'), (&first, 'f')],
     );
 }
 
@@ -3510,7 +3490,7 @@ async fn rejected_walkthrough_publishes_read_rows_and_reports_every_bad_entry() 
             &document,
             directory.clone(),
             head.clone(),
-            serde_json::to_value([
+            serde_json::to_string(&[
                 WalkthroughEntry {
                     path: "source.rs",
                     symbol: "unchanged",
@@ -3530,8 +3510,7 @@ async fn rejected_walkthrough_publishes_read_rows_and_reports_every_bad_entry() 
                     comment: " ",
                 },
             ])
-            .unwrap()
-            .to_string(),
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -3600,14 +3579,13 @@ async fn walkthrough_rejects_an_answer_for_an_earlier_head() {
             &document,
             directory.clone(),
             base.clone(),
-            serde_json::to_value([WalkthroughEntry {
+            serde_json::to_string(&[WalkthroughEntry {
                 path: "source.rs",
                 symbol: "",
                 title: None,
                 comment: "Whole file.",
             }])
-            .unwrap()
-            .to_string(),
+            .unwrap(),
         )
         .await
         .unwrap_err();
@@ -3626,7 +3604,7 @@ async fn save_walkthrough(
             review.head.clone(),
             format!(
                 "```json\n{}\n```",
-                serde_json::to_value([
+                serde_json::to_string(&[
                     WalkthroughEntry {
                         path: "source.rs",
                         symbol: "hidden",

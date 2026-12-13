@@ -1,42 +1,47 @@
 use super::configuration::script_checks;
 use anyhow::Result;
 use forge_checks::invocation::{resolve, validate};
-use forge_checks::{CheckCategory, CheckInput, CheckInputType, CheckNames, CheckOperation};
+use forge_checks::{
+    CheckCategory, CheckInput, CheckInputSource, CheckInputType, CheckNames, CheckOperation,
+};
 use std::{collections::BTreeMap, path::Path};
 
 /// Expand complete argv bindings while preserving shell metacharacters as literal values.
 #[test]
 fn custom_inputs_preserve_argument_boundaries_and_reject_shell_bindings() -> Result<()> {
+    let input = |kind, source| CheckInput {
+        kind,
+        description: "Literal argument".into(),
+        required: true,
+        default: None,
+        source,
+    };
     let mut operation = CheckOperation {
         command: "tool".into(),
-        args: Some(vec!["{values}".into(), "prefix-{values}".into()]),
+        args: Some(vec![
+            "{values}".into(),
+            "{count}".into(),
+            "{enabled}".into(),
+            "prefix-{values}".into(),
+        ]),
         prepare: false,
-        inputs: Some(
-            [(
+        inputs: Some(BTreeMap::from([
+            (
                 "values".into(),
-                CheckInput {
-                    kind: CheckInputType::Array,
-                    description: "Literal values".into(),
-                    required: true,
-                    default: None,
-                    source: None,
-                },
-            )]
-            .into(),
-        ),
+                input(CheckInputType::Array, Some(CheckInputSource::ChangedFiles)),
+            ),
+            ("count".into(), input(CheckInputType::Integer, None)),
+            ("enabled".into(), input(CheckInputType::Boolean, None)),
+        ])),
     };
     let selection = CheckSelection::Inputs {
-        inputs: BTreeMap::from([(
-            "values".into(),
-            serde_json::to_value((
-                "with spaces",
-                "$(never-execute); \"quoted\" & literal",
-                42,
-                true,
-            ))?,
-        )]),
+        inputs: BTreeMap::from([("count".into(), 42.into()), ("enabled".into(), true.into())]),
     };
-    let resolved = resolve(Path::new("."), ".", &operation, &selection, &[])?;
+    let files = [
+        "with spaces".into(),
+        "$(never-execute); \"quoted\" & literal".into(),
+    ];
+    let resolved = resolve(Path::new("."), ".", &operation, &selection, &files)?;
     assert_eq!(resolved.len(), 1);
     assert_eq!(
         resolved[0].args,
@@ -61,36 +66,20 @@ fn custom_inputs_preserve_argument_boundaries_and_reject_shell_bindings() -> Res
 /// Automatic inclusions cannot expand the set of checks allowed to modify source.
 #[test]
 fn preparation_rejects_implicit_targets() {
-    #[derive(serde::Serialize)]
-    struct Preparation {
-        apply: bool,
-        all: bool,
-        ids: Vec<&'static str>,
-        include: Vec<&'static str>,
-    }
-    for request in [
-        Preparation {
-            apply: true,
-            all: true,
-            ids: vec![],
-            include: vec![],
-        },
-        Preparation {
-            apply: true,
-            all: false,
-            ids: vec![],
-            include: vec!["format"],
-        },
-        Preparation {
-            apply: true,
-            all: false,
-            ids: vec!["format"],
-            include: vec!["lint"],
-        },
+    use forge_checks::RunRequestWire;
+    for (all, ids, include) in [
+        (true, vec![], vec![]),
+        (false, vec![], vec!["format".into()]),
+        (false, vec!["format".into()], vec!["lint".into()]),
     ] {
-        assert!(
-            serde_json::from_value::<RunRequest>(serde_json::to_value(request).unwrap()).is_err()
-        );
+        let request = RunRequestWire {
+            apply: true,
+            all,
+            ids,
+            include,
+            ..Default::default()
+        };
+        assert!(RunRequest::try_from(request).is_err());
     }
 }
 

@@ -150,6 +150,8 @@ pub trait CheckRows {
     /// Derive the same stable target key used by the parent document.
     fn source_key(source: &[u8]) -> String;
 
+    fn item_key(check: &str, item: &str) -> serde_json::Result<String>;
+
     /// Attach a case or command to the document's live identity and tool-output registry.
     fn check_leaf(&mut self, leaf: &summary::CheckLeaf<'_>, label: &str) -> Result<()>;
 

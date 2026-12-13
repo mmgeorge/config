@@ -194,37 +194,37 @@ fn steered_turn() -> (forge_exchange::Exchange, forge_provider_api::TurnAddress)
     (exchange, address)
 }
 
-/// Session-relative labels must retain their original jump targets across storage.
+/// Session-relative labels must retain their original jump targets.
 fn assert_edit_navigation(exchange: &forge_exchange::Exchange, original: &str) {
     use super::{TranscriptAction, project_exchange_at};
-    let saved = serde_json::from_value(serde_json::to_value(exchange).unwrap()).unwrap();
-    for exchange in [exchange, &saved] {
-        let tree = project_exchange_at(exchange, 12).unwrap();
-        let file = tree
-            .entry
-            .block
-            .iter()
-            .find(|block| block.text.row(0) == Some("Modified <session>/files/src/edit.rs +1 -1"))
-            .expect("session edit label");
-        assert!(file.metadata.fold[0].expand_children);
-        let body = tree
-            .entry
-            .block
-            .iter()
-            .find(|block| block.text.row(0) == Some("old"))
-            .expect("edit hunk");
-        assert_eq!(body.text.wire_rows(), ["old", "new", "context"]);
-        let gutter: String = body.metadata.gutter[1]
-            .chunk
-            .iter()
-            .map(|chunk| chunk.text.as_str())
-            .collect();
-        assert!(gutter.contains("20") && gutter.contains('+'));
-        assert!(tree.action.values().any(|action| matches!(action, TranscriptAction::File { path, line: 20, .. } if path == original)));
-        assert!(
-            !tree.action.values().any(
-                |action| matches!(action, TranscriptAction::File { path, .. } if path == "gone")
-            )
-        );
-    }
+    let tree = project_exchange_at(exchange, 12).unwrap();
+    let file = tree
+        .entry
+        .block
+        .iter()
+        .find(|block| block.text.row(0) == Some("Modified <session>/files/src/edit.rs +1 -1"))
+        .expect("session edit label");
+    assert!(file.metadata.fold[0].expand_children);
+    let body = tree
+        .entry
+        .block
+        .iter()
+        .find(|block| block.text.row(0) == Some("old"))
+        .expect("edit hunk");
+    assert_eq!(body.text.wire_rows(), ["old", "new", "context"]);
+    let gutter: String = body.metadata.gutter[1]
+        .chunk
+        .iter()
+        .map(|chunk| chunk.text.as_str())
+        .collect();
+    assert!(gutter.contains("20") && gutter.contains('+'));
+    assert!(tree.action.values().any(
+        |action| matches!(action, TranscriptAction::File { path, line: 20, .. } if path == original)
+    ));
+    assert!(
+        !tree
+            .action
+            .values()
+            .any(|action| matches!(action, TranscriptAction::File { path, .. } if path == "gone"))
+    );
 }

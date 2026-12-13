@@ -17,7 +17,6 @@ use github_copilot_sdk::rpc::*;
 use github_copilot_sdk::session_events::{ReasoningSummary, SkillSource};
 use github_copilot_sdk::types::ContextTier;
 use github_copilot_sdk::{DeliveryMode, SessionId, SetModelOptions};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -236,14 +235,9 @@ impl CopilotSession {
                 .rpc()
                 .event_log()
                 .read(EventLogReadRequest {
-                    agent_ids: None,
-                    agent_scope: Some(EventsAgentScope::All),
-                    cursor,
                     direction: Some(EventsReadDirection::Forward),
-                    include_ephemeral: Some(false),
                     max: Some(100),
-                    types: Some(Value::from("*")),
-                    wait_ms: Some(0),
+                    ..super::request::history_page(cursor)
                 })
                 .trace_request("session.eventLog.read")
                 .await
@@ -353,8 +347,8 @@ impl CopilotSession {
         .await;
         match response {
             Ok(response) => {
-                let response: github_copilot_sdk::rpc::QueueWithdrawMessageResult =
-                    serde_json::from_value(response).map_err(|_| {
+                let response: github_copilot_sdk::rpc::QueueWithdrawMessageResult = response
+                    .map_err(|_| {
                         forge_provider_api::ProviderFailure::new(
                             forge_provider_api::ProviderOperation::TurnInterrupt,
                             forge_provider_api::ProviderFailureKind::Protocol,
@@ -434,12 +428,13 @@ impl CopilotSession {
         &self,
     ) -> Result<forge_provider_api::terminal::TerminalInventory, ProviderError> {
         let tasks = self.native_terminal_tasks().await?;
-        let inventory = crate::task::parse_snapshot(&tasks.tasks).map_err(|error| {
-            forge_provider_api::ProviderFailure::terminal_inventory(
-                forge_provider_api::ProviderOperation::TerminalList,
-                error,
-            )
-        })?;
+        let inventory = crate::task::parse_snapshot(tasks.tasks.iter().map(crate::wire::fields))
+            .map_err(|error| {
+                forge_provider_api::ProviderFailure::terminal_inventory(
+                    forge_provider_api::ProviderOperation::TerminalList,
+                    error,
+                )
+            })?;
         Ok(inventory)
     }
 
@@ -469,12 +464,14 @@ impl CopilotSession {
     /// Stop every detached shell before closing the entire binding.
     pub async fn terminate_all(&self) -> Result<(), ProviderError> {
         let tasks = self.native_terminal_tasks().await?;
-        let identities = crate::task::copilot_task_identities(&tasks.tasks).map_err(|error| {
-            forge_provider_api::ProviderFailure::terminal_inventory(
-                forge_provider_api::ProviderOperation::TerminalTerminate,
-                error,
-            )
-        })?;
+        let identities =
+            crate::task::copilot_task_identities(tasks.tasks.iter().map(crate::wire::fields))
+                .map_err(|error| {
+                    forge_provider_api::ProviderFailure::terminal_inventory(
+                        forge_provider_api::ProviderOperation::TerminalTerminate,
+                        error,
+                    )
+                })?;
         for id in identities {
             self.terminate_terminal(id.as_str()).await?;
         }
@@ -698,13 +695,15 @@ impl CopilotSession {
     pub async fn terminate_terminal(&self, id: &str) -> Result<(), ProviderError> {
         let result: Result<()> = async {
             let inventory = self.native_terminal_tasks().await?;
-            let identities =
-                crate::task::copilot_task_identities(&inventory.tasks).map_err(|error| {
-                    ProviderError::from(forge_provider_api::ProviderFailure::terminal_inventory(
-                        forge_provider_api::ProviderOperation::TerminalTerminate,
-                        error,
-                    ))
-                })?;
+            let identities = crate::task::copilot_task_identities(
+                inventory.tasks.iter().map(crate::wire::fields),
+            )
+            .map_err(|error| {
+                ProviderError::from(forge_provider_api::ProviderFailure::terminal_inventory(
+                    forge_provider_api::ProviderOperation::TerminalTerminate,
+                    error,
+                ))
+            })?;
             anyhow::ensure!(
                 identities.iter().any(|terminal| terminal.as_str() == id),
                 "Background terminal is no longer running"

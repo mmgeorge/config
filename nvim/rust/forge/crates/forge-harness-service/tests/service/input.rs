@@ -147,11 +147,6 @@ async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
         let receipt = client.rpc(Some(&session), first).await?;
         assert!(receipt.error.is_none(), "{receipt:?}");
         #[derive(Deserialize)]
-        struct Notification {
-            event: String,
-            payload: Diagnostic,
-        }
-        #[derive(Deserialize)]
         struct Diagnostic {
             text: String,
             data: Option<Details>,
@@ -161,16 +156,11 @@ async fn reopening_recalls_drafts_without_replaying_the_queue() -> Result<()> {
             severity: Option<String>,
         }
         let warning = client
-            .wait_for_frame(|message| {
-                Notification::deserialize(message).is_ok_and(|notice| {
-                    notice.event == "provider_event"
-                        && notice.payload.text.contains("missing.txt not attached:")
-                })
+            .wait_for_event::<Diagnostic>(|name, notice| {
+                name == "provider_event" && notice.text.contains("missing.txt not attached:")
             })
             .await?;
-        let warning = Notification::deserialize(warning)?;
         let details = warning
-            .payload
             .data
             .context("missing attachment diagnostic details")?;
         assert_eq!(details.severity.as_deref(), Some("warning"));

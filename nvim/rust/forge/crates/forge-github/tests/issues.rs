@@ -119,7 +119,7 @@ fn completion_recovery_observes_committed_revisions_after_interrupted_publicatio
         );
         assert_eq!(fs::read(&output)?, published);
     }
-    fs::write(&output, "{\"repo\":")?;
+    fs::write(&output, &published[..published.len() / 2])?;
     assert!(
         reopened
             .reconcile_snapshot(SnapshotState::Open, &output)?

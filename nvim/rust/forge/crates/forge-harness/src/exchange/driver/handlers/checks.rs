@@ -304,7 +304,7 @@ impl ExchangeDriver {
         _update_step: u64,
         _foreground_status: &TurnStatus,
         _closed: &mut bool,
-        wake: Result<DispatchResult>,
+        wake: Result<ForegroundResult>,
     ) -> WakeEnd {
         let DriverEnv { broker, .. } = env;
         let DriverState {
@@ -315,16 +315,11 @@ impl ExchangeDriver {
         let result = wake;
         *automatic_repair = None;
         if let Some(checks) = automatic_checks.as_mut() {
-            let result = result.and_then(|result| {
-                if result.response.error().is_some() {
-                    return Err(anyhow::anyhow!("automatic repair foreground failed"));
+            let result = result.and_then(|result| match result.response {
+                crate::broker::PreparedResponse::Success(_, reply) => Ok((reply, result.event)),
+                crate::broker::PreparedResponse::Failure(_) => {
+                    Err(anyhow::anyhow!("automatic repair foreground failed"))
                 }
-                let value = result
-                    .response
-                    .result()
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("automatic repair result is missing"))?;
-                Ok((value, result.event))
             });
             let result = match result {
                 Ok(result) if !self.commands.storage_unavailable() => {

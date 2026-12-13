@@ -53,11 +53,15 @@ pub(in crate::storage) fn answer_plan(
 
     stored::require_transaction(connection).map_err(PlanQuestionAnswerError::State)?;
     let operation = request.operation_id();
-    let encoded = request.encode_receipt()?;
+    let original = request.receipt();
     let previous = stored::plan_answer_receipt(connection, session_id, operation)
         .map_err(PlanQuestionAnswerError::State)?;
     if let Some((previous_request, result)) = previous {
-        if previous_request != encoded {
+        let previous = crate::codec::from_str::<crate::plan::question_answer::AnswerPlanQuestion>(
+            &previous_request,
+        )
+        .map_err(PlanQuestionAnswerError::ReceiptCodec)?;
+        if &previous != original {
             return Err(PlanQuestionAnswerError::IdentityConflict);
         }
         return PlanQuestionAnswerCommit::recover(request, &result);
@@ -88,7 +92,7 @@ pub(in crate::storage) fn answer_plan(
         )
         .map_err(PlanQuestionAnswerError::State)?;
         let result = PlanQuestionAnswerCommit::new(request, elicitation)?;
-        stored::retain_plan_answer(connection, session_id, operation, encoded, &result)
+        stored::retain_plan_answer(connection, session_id, operation, original, &result)
             .map_err(PlanQuestionAnswerError::State)?;
         return Ok(result);
     }
@@ -140,7 +144,7 @@ pub(in crate::storage) fn answer_plan(
         super::session::set_task(connection, session_id, Some(task), now)
             .map_err(PlanQuestionAnswerError::State)?;
     }
-    stored::retain_plan_answer(connection, session_id, operation, encoded, &result)
+    stored::retain_plan_answer(connection, session_id, operation, original, &result)
         .map_err(PlanQuestionAnswerError::State)?;
     Ok(result)
 }

@@ -90,10 +90,7 @@ pub(super) async fn apply(
             ));
         }
     };
-    Ok(ControlToolResult {
-        invocation: None,
-        message: serde_json::to_string(&snapshot)?,
-    })
+    ControlToolResult::structured(snapshot)
 }
 
 impl crate::question::QuestionDraft {

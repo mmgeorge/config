@@ -10,7 +10,7 @@ pub enum BuiltinAgentId {
     PlanImplementor,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 /// Persists a child's resolved provider selection and inherited execution authority.
 pub struct AgentSelection {
     /// Captures the selected profile so later edits cannot change this child.
@@ -109,6 +109,29 @@ pub struct AgentMessage {
     pub attached_task_id: Option<String>,
     /// Records durable admission time.
     pub created_at_ms: i64,
+}
+
+impl PartialEq for AgentMessage {
+    /// Compare published fields independently of resident state.
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            id,
+            ordinal,
+            message,
+            delivery,
+            task_id,
+            outcome,
+            attached_task_id: _,
+            created_at_ms,
+        } = self;
+        *id == other.id
+            && *ordinal == other.ordinal
+            && *message == other.message
+            && *delivery == other.delivery
+            && *task_id == other.task_id
+            && *outcome == other.outcome
+            && *created_at_ms == other.created_at_ms
+    }
 }
 
 impl AgentMessage {

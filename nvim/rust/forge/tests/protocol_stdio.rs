@@ -54,7 +54,7 @@ impl HostProcess {
     }
 
     async fn send(&mut self, request: impl serde::Serialize) {
-        let mut frame = serde_json::to_vec(&request).unwrap();
+        let mut frame = forge_protocol::codec::to_vec(&request).unwrap();
         frame.push(b'\n');
         self.input
             .as_mut()
@@ -71,7 +71,7 @@ impl HostProcess {
         assert!(frame.len() <= forge_protocol::MAX_FRAME_BYTES);
         self.bytes += frame.len();
         self.frames += 1;
-        let message: Message = serde_json::from_slice(&frame).unwrap();
+        let message: Message = forge_protocol::codec::from_slice(&frame).unwrap();
         if return_credit && self.input.is_some() {
             self.send(credit(self.bytes, self.frames)).await;
         }
@@ -124,7 +124,7 @@ impl HostProcess {
             }
             assert!(frame.len() <= forge_protocol::MAX_FRAME_BYTES);
             assert!(messages.len() < forge_protocol::MAX_PENDING_FRAMES * 2);
-            messages.push(serde_json::from_slice(&frame).unwrap());
+            messages.push(forge_protocol::codec::from_slice(&frame).unwrap());
         }
         let status = self.process.wait().await.unwrap();
         (messages, status)
@@ -160,8 +160,7 @@ async fn mismatched_editors_receive_the_embedded_version_before_host_exit() {
                 error.message,
                 "Forge client and host wire versions differ. Rebuild Forge and restart the client."
             );
-            let mismatch: VersionMismatch =
-                serde_json::from_value(error.data.clone().unwrap()).unwrap();
+            let mismatch: VersionMismatch = error.details().unwrap().unwrap();
             assert_eq!(mismatch.expected_version, forge::WIRE_VERSION);
             assert!(host.process.wait().await.unwrap().success());
         })

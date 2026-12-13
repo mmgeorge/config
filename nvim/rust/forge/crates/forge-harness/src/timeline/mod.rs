@@ -23,7 +23,7 @@ pub use forge_exchange::timeline::{SessionEventKind, SessionEventRecord};
 
 /// Owns one projected timeline entry and the exchanges placed beneath it.
 /// Live patches identify this entry so the renderer can borrow it from its owner.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TimelineEntry {
     /// Retains a fork-time view without admitting its source exchanges as child execution state.
@@ -400,7 +400,7 @@ fn project_replacement(
     questions: Option<crate::question::QuestionRows>,
 ) -> Result<bool> {
     let replacement = crate::plan::event::replacement_exchange(current, incoming, questions)?;
-    if current.projected_json_eq(&replacement)? {
+    if *current == replacement {
         current.metrics.user_wait_resume = replacement.metrics.user_wait_resume;
         return Ok(false);
     }

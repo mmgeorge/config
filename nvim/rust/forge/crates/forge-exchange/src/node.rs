@@ -75,6 +75,123 @@ pub enum ExchangeNode {
     },
 }
 
+impl PartialEq for ExchangeNode {
+    /// Report content loads independently. Its durable reference identifies the published node.
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::TimelineEvent { event }, Self::TimelineEvent { event: other_event }) => {
+                event == other_event
+            }
+            (
+                Self::SkillRead { id, turn_id, read },
+                Self::SkillRead {
+                    id: other_id,
+                    turn_id: other_turn_id,
+                    read: other_read,
+                },
+            ) => id == other_id && turn_id == other_turn_id && read == other_read,
+            (
+                Self::InstructionRead { id, turn_id, read },
+                Self::InstructionRead {
+                    id: other_id,
+                    turn_id: other_turn_id,
+                    read: other_read,
+                },
+            ) => id == other_id && turn_id == other_turn_id && read == other_read,
+            (
+                Self::Compaction { id, compaction },
+                Self::Compaction {
+                    id: other_id,
+                    compaction: other_compaction,
+                },
+            ) => id == other_id && compaction == other_compaction,
+            (
+                Self::ImplementationReport {
+                    id,
+                    reference,
+                    report: _,
+                },
+                Self::ImplementationReport {
+                    id: other_id,
+                    reference: other_reference,
+                    report: _,
+                },
+            ) => id == other_id && reference == other_reference,
+            (
+                Self::VerificationResult { id, result },
+                Self::VerificationResult {
+                    id: other_id,
+                    result: other_result,
+                },
+            ) => id == other_id && result == other_result,
+            (
+                Self::QuestionPresented {
+                    id,
+                    question,
+                    answer,
+                },
+                Self::QuestionPresented {
+                    id: other_id,
+                    question: other_question,
+                    answer: other_answer,
+                },
+            ) => id == other_id && question == other_question && answer == other_answer,
+            (
+                Self::QuestionWithdrawn {
+                    id,
+                    question,
+                    reason,
+                    answer,
+                },
+                Self::QuestionWithdrawn {
+                    id: other_id,
+                    question: other_question,
+                    reason: other_reason,
+                    answer: other_answer,
+                },
+            ) => {
+                id == other_id
+                    && question == other_question
+                    && reason == other_reason
+                    && answer == other_answer
+            }
+            (Self::PlanEvent { event }, Self::PlanEvent { event: other_event }) => {
+                event == other_event
+            }
+            (
+                Self::TurnContent { id, turn_id, item },
+                Self::TurnContent {
+                    id: other_id,
+                    turn_id: other_turn_id,
+                    item: other_item,
+                },
+            ) => id == other_id && turn_id == other_turn_id && item == other_item,
+            (Self::AgentReference { agent }, Self::AgentReference { agent: other_agent }) => {
+                agent == other_agent
+            }
+            (
+                Self::ExchangeInput { prompt },
+                Self::ExchangeInput {
+                    prompt: other_prompt,
+                },
+            ) => prompt == other_prompt,
+            (
+                Self::PlanCommentResolution { resolution },
+                Self::PlanCommentResolution {
+                    resolution: other_resolution,
+                },
+            ) => resolution == other_resolution,
+            (
+                Self::ArtifactChange { change },
+                Self::ArtifactChange {
+                    change: other_change,
+                },
+            ) => change == other_change,
+            _ => false,
+        }
+    }
+}
+
 /// Prefixes the identity of a question row a question snapshot projects into an exchange.
 ///
 /// Stored question rows take their exchange's identity as prefix, so the two never collide.
@@ -197,7 +314,7 @@ impl ExchangeNode {
 }
 
 /// Represents inline review comments resolved by one submitted plan revision.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct PlanCommentResolution {
     pub id: String,
     pub annotation: Vec<PlanAnnotation>,
@@ -205,7 +322,7 @@ pub struct PlanCommentResolution {
 }
 
 /// Represents one canonical artifact delta produced by an interaction.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ArtifactChange {
     pub id: String,
     pub path: String,
@@ -236,7 +353,7 @@ impl PlanSubmissionNodes {
 }
 
 /// Owns published verification evidence independently of the current execution task.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct VerificationResult {
     pub status: forge_plan::VerificationStatus,
     /// Holds the summary the agent passed to `plan_complete`.
@@ -253,7 +370,7 @@ pub struct VerificationResult {
     pub evidence_sources: std::collections::BTreeMap<String, crate::turn::ToolAddress>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 /// Identifies immutable declaration revisions and their separate task and description delta.
 pub struct DeclarationRevision {
     /// Rationale supplied with this revision.
@@ -319,6 +436,35 @@ pub struct ExchangeInput {
     pub consumption: InputConsumption,
 }
 
+impl PartialEq for ExchangeInput {
+    /// Compare published fields independently of resident state.
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            saved_steer_id: _,
+            access_label: _,
+            adopted_attachments,
+            steering_attachments: _,
+            question,
+            intent,
+            id,
+            text,
+            created_at_ms,
+            submission_id,
+            restarted_submission,
+            consumption,
+        } = self;
+        *adopted_attachments == other.adopted_attachments
+            && *question == other.question
+            && *intent == other.intent
+            && *id == other.id
+            && *text == other.text
+            && *created_at_ms == other.created_at_ms
+            && *submission_id == other.submission_id
+            && *restarted_submission == other.restarted_submission
+            && *consumption == other.consumption
+    }
+}
+
 impl ExchangeInput {
     /// Get the files owned by this input before a native continuation.
     pub fn restart_attachments(&self) -> &[crate::input::InputAttachment] {
@@ -371,7 +517,7 @@ impl InputConsumption {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 /// Retains the question identity and submitted decisions independently of picker focus.
 pub struct QuestionInput {
     pub set_id: String,
@@ -389,7 +535,7 @@ pub struct ActiveWait {
 }
 
 /// Records the task and causal exchange independently of the reusable child identity.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Delegation {
     pub id: String,
     pub parent_exchange_id: String,
@@ -406,7 +552,7 @@ impl Delegation {
     }
 }
 
-#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq)]
 /// Retains a confirmed selected-skill read and its originating provider tool.
 pub struct SkillRead {
     /// Identifies the selected catalog definition, independently of profile aliases.

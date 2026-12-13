@@ -1,8 +1,8 @@
+use crate::schema::Schema;
 use crate::schema::{choices, integer, pattern, strict_object_input_schema};
-use serde_json::Value;
 
 /// Build shared repository pagination and diff selection inputs.
-pub(super) fn input_schema(diff: bool, file: bool) -> Value {
+pub(super) fn input_schema(diff: bool, file: bool) -> Schema {
     let mut properties = vec![("offset", integer(Some(0), None, None))];
     if diff {
         properties.push(("side", choices(&["staged", "unstaged"], None)));

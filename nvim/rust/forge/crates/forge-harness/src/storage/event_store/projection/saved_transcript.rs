@@ -11,7 +11,6 @@ use forge_buffer::{
 use forge_harness_storage::projection as persisted;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::buffer::{projection::ProjectedEntry, sections, session::preview_snapshot};
 use crate::storage::SqliteStore;
@@ -603,7 +602,7 @@ fn text_version(body: &super::DocumentTextBody) -> Result<String> {
 }
 
 fn fingerprint(value: &impl Serialize) -> Result<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
+    Ok(forge_plan::digest_serialized(value)?)
 }
 
 fn keep_available_sections(

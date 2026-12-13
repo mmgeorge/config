@@ -255,10 +255,10 @@ pub(super) struct Tool {
     pub(super) kind: Option<String>,
     pub(super) raw_input: Value,
     pub(super) raw_output: Value,
-    pub(super) locations: Value,
-    pub(super) content: Value,
+    pub(super) locations: Option<Reported<Vec<Reported<Location>>>>,
+    pub(super) content: Option<Reported<Vec<Reported<Block>>>>,
     #[serde(rename = "_meta")]
-    pub(super) meta: Value,
+    pub(super) meta: Option<Reported<ToolMetadata>>,
     #[serde(flatten)]
     extensions: std::collections::BTreeMap<String, Value>,
 }
@@ -270,9 +270,9 @@ impl Tool {
             || self.title.is_some()
             || self.kind.is_some()
             || !self.raw_input.is_null()
-            || !self.locations.is_null()
-            || !self.content.is_null()
-            || !self.meta.is_null()
+            || self.locations.is_some()
+            || self.content.is_some()
+            || self.meta.is_some()
     }
 
     /// Preserve the last non-null value of each field across partial frames.
@@ -284,12 +284,12 @@ impl Tool {
         self.name = update.name.or(self.name.take());
         self.title = update.title.or(self.title.take());
         self.kind = update.kind.or(self.kind.take());
+        self.locations = update.locations.or(self.locations.take());
+        self.content = update.content.or(self.content.take());
+        self.meta = update.meta.or(self.meta.take());
         for (field, replacement) in [
             (&mut self.raw_input, update.raw_input),
             (&mut self.raw_output, update.raw_output),
-            (&mut self.locations, update.locations),
-            (&mut self.content, update.content),
-            (&mut self.meta, update.meta),
         ] {
             if !replacement.is_null() {
                 *field = replacement;
@@ -304,8 +304,27 @@ impl Tool {
     }
 }
 
+/// Malformed permission requests cancel without granting access. Unsupported methods
+/// invalidate the binding instead of receiving a permission-shaped response.
+pub(super) enum ClientRequest {
+    Permission(Box<Permission>),
+    MalformedPermission,
+    Unsupported,
+}
+
+impl ClientRequest {
+    pub(super) fn decode(method: &str, params: &Value) -> Self {
+        match method {
+            "session/request_permission" => Box::<Permission>::deserialize(params)
+                .map(Self::Permission)
+                .unwrap_or(Self::MalformedPermission),
+            _ => Self::Unsupported,
+        }
+    }
+}
+
 /// Read the authority offered by the current permission request.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Permission {
     pub(super) session_id: String,
@@ -314,28 +333,111 @@ pub(super) struct Permission {
 }
 
 /// Keep unrecognized option kinds so they still participate in ID uniqueness checks.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PermissionOption {
     pub(super) option_id: String,
     pub(super) kind: String,
 }
 
-/// Select applicable events before interpreting the payload at the owning session.
+/// Route by session and update kind before validating any method-specific evidence.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Notification {
     #[serde(default)]
     pub(super) session_id: String,
-    #[serde(default)]
-    pub(super) update: Value,
+    #[serde(default, rename = "update", deserialize_with = "update_kind")]
+    pub(super) kind: UpdateKind,
 }
 
-/// Preserve the name of unknown updates for a diagnostic.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Update<'a> {
-    pub(super) session_update: &'a str,
+#[serde(field_identifier, rename_all = "snake_case")]
+pub(super) enum UpdateKind {
+    AvailableCommandsUpdate,
+    ConfigOptionUpdate,
+    CurrentModeUpdate,
+    CompactionUpdate,
+    CompactionSummaryChunk,
+    UsageUpdate,
+    SubagentSpawned,
+    SubagentStateUpdate,
+    AgentMessageChunk,
+    AgentThoughtChunk,
+    Plan,
+    ToolCall,
+    ToolCallUpdate,
+    SessionInfoUpdate,
+    UserMessageChunk,
+    Notice,
+    Other(String),
+}
+
+impl Default for UpdateKind {
+    fn default() -> Self {
+        Self::Other(String::new())
+    }
+}
+
+fn update_kind<'de, D: serde::Deserializer<'de>>(input: D) -> Result<UpdateKind, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Tag {
+        session_update: UpdateKind,
+    }
+    Ok(Tag::deserialize(input)
+        .map(|tag| tag.session_update)
+        .unwrap_or_default())
+}
+
+/// An admitted update. Incomplete compactions still produce a warning at the owning thread.
+pub(super) enum SessionUpdate<'a> {
+    AvailableCommands,
+    Configuration(Catalog),
+    Message { thought: bool, chunk: Chunk<'a> },
+    Tool(Box<Tool>),
+    Compaction(Option<Compaction<'a>>),
+    Summary(Chunk<'a>),
+    Usage(Window),
+    Notice(Notice<'a>),
+    Ignored,
+    Unsupported(String),
+}
+
+impl UpdateKind {
+    /// Borrow only the fields the session consumes. A malformed tool or catalog must
+    /// fail the observation, while malformed optional display data can be ignored.
+    pub(super) fn decode(self, parameter: &Value) -> serde_json::Result<SessionUpdate<'_>> {
+        #[derive(Deserialize)]
+        struct Payload<T> {
+            update: T,
+        }
+        fn body<'a, T: Deserialize<'a>>(parameter: &'a Value) -> serde_json::Result<T> {
+            Ok(Payload::<T>::deserialize(parameter)?.update)
+        }
+        Ok(match self {
+            Self::AvailableCommandsUpdate => SessionUpdate::AvailableCommands,
+            Self::ConfigOptionUpdate => SessionUpdate::Configuration(body(parameter)?),
+            Self::AgentMessageChunk | Self::AgentThoughtChunk => SessionUpdate::Message {
+                thought: matches!(self, Self::AgentThoughtChunk),
+                chunk: body(parameter).unwrap_or_default(),
+            },
+            Self::ToolCall | Self::ToolCallUpdate => SessionUpdate::Tool(body(parameter)?),
+            Self::CompactionUpdate => SessionUpdate::Compaction(body(parameter).ok()),
+            Self::CompactionSummaryChunk => {
+                SessionUpdate::Summary(body(parameter).unwrap_or_default())
+            }
+            Self::UsageUpdate => SessionUpdate::Usage(body(parameter).unwrap_or_default()),
+            Self::Notice => SessionUpdate::Notice(body(parameter).unwrap_or_default()),
+            // The host tracks steers itself. A live user chunk cannot identify a submission.
+            Self::Plan
+            | Self::CurrentModeUpdate
+            | Self::SessionInfoUpdate
+            | Self::UserMessageChunk
+            | Self::SubagentSpawned
+            | Self::SubagentStateUpdate => SessionUpdate::Ignored,
+            Self::Other(kind) => SessionUpdate::Unsupported(kind),
+        })
+    }
 }
 
 /// Read a piece of model output or a compaction summary.
@@ -395,35 +497,133 @@ pub(super) struct CommandOutput<'a> {
     pub(super) exit_code: Option<i64>,
 }
 
-/// Inspect the parts of a tool content block used for display and permission checks.
-#[derive(Deserialize, Serialize)]
+/// Keep malformed evidence so it can invalidate prior approvals and fail authorization.
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(untagged)]
+pub(super) enum Reported<T> {
+    Valid(T),
+    Malformed(Value),
+}
+
+impl<T> Reported<T> {
+    pub(super) fn checked(&self) -> anyhow::Result<&T> {
+        match self {
+            Self::Valid(value) => Ok(value),
+            Self::Malformed(_) => anyhow::bail!("malformed ACP tool evidence"),
+        }
+    }
+}
+
+/// Display can use individual valid rows even when other evidence is malformed.
+pub(super) fn display_rows<T>(
+    collection: &Option<Reported<Vec<Reported<T>>>>,
+) -> impl Iterator<Item = &T> {
+    collection
+        .iter()
+        .filter_map(|rows| rows.checked().ok())
+        .flatten()
+        .filter_map(|row| row.checked().ok())
+}
+
+/// An omitted field and an explicit null differ when comparing approval snapshots.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Default)]
+pub(super) struct ToolMetadata {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) mcp: Option<Option<Identity>>,
+    #[serde(flatten)]
+    pub(super) extensions: std::collections::BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Default)]
+pub(super) struct Identity {
+    pub(super) server: String,
+    pub(super) tool: String,
+    #[serde(flatten)]
+    pub(super) extensions: std::collections::BTreeMap<String, Value>,
+}
+
+/// Preserve unknown block types without accepting malformed known blocks.
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub(super) enum Block<'a> {
+pub(super) enum Block {
     Diff {
-        path: &'a str,
-        #[serde(rename = "newText")]
-        new_text: Option<&'a str>,
-        #[serde(rename = "oldText")]
-        old_text: Option<&'a str>,
+        path: String,
+        #[serde(
+            rename = "newText",
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        new_text: Option<Option<String>>,
+        #[serde(
+            rename = "oldText",
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        old_text: Option<Option<String>>,
+        #[serde(flatten)]
+        extensions: std::collections::BTreeMap<String, Value>,
     },
     Content {
-        #[serde(borrow)]
-        content: Option<Body<'a>>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        content: Option<Option<Body>>,
+        #[serde(flatten)]
+        extensions: std::collections::BTreeMap<String, Value>,
     },
-    #[serde(other)]
-    Other,
+    #[serde(untagged)]
+    Other(ExtensionBlock),
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+pub(super) struct ExtensionBlock {
+    #[serde(rename = "type", deserialize_with = "extension_kind")]
+    kind: String,
+    #[serde(flatten)]
+    extensions: std::collections::BTreeMap<String, Value>,
+}
+
+fn extension_kind<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let kind = String::deserialize(input)?;
+    match kind.as_str() {
+        "diff" | "content" => Err(serde::de::Error::custom("invalid ACP tool content")),
+        _ => Ok(kind),
+    }
 }
 
 /// Read plain text only from a block explicitly identified as text.
-#[derive(Deserialize, Serialize)]
-pub(super) struct Body<'a> {
+#[derive(Clone, Deserialize, Serialize, PartialEq, Default)]
+pub(super) struct Body {
     #[serde(rename = "type")]
-    pub(super) kind: &'a str,
-    pub(super) text: Option<&'a str>,
+    pub(super) kind: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) text: Option<Option<String>>,
+    #[serde(flatten)]
+    pub(super) extensions: std::collections::BTreeMap<String, Value>,
 }
 
-/// Resolve locations attached to a native tool or its arguments.
-#[derive(Deserialize, Serialize)]
-pub(super) struct Location<'a> {
-    pub(super) path: &'a str,
+/// Resolve locations attached to a native tool.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Default)]
+pub(super) struct Location {
+    pub(super) path: String,
+    #[serde(flatten)]
+    pub(super) extensions: std::collections::BTreeMap<String, Value>,
 }

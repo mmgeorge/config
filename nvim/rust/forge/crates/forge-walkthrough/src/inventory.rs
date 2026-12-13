@@ -44,7 +44,7 @@ struct Entity {
     #[serde(rename = "changeType", default)]
     action: String,
     #[serde(rename = "entityId", alias = "parent_id", default)]
-    identity: serde_json::Value,
+    identity: Option<String>,
     #[serde(rename = "startLine", alias = "start_line")]
     line: Option<usize>,
     #[serde(rename = "oldStartLine", alias = "old_start_line")]
@@ -175,7 +175,7 @@ impl SemInventory {
                 action.to_owned(),
                 kind.clone(),
                 path.raw().to_vec(),
-                entity.identity.to_string(),
+                entity.identity,
                 entity.name.clone(),
             );
             if !seen.insert(identity) {

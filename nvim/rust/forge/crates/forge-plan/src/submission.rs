@@ -103,13 +103,13 @@ impl TryFrom<RawSubmissionWarnings> for SubmissionWarnings {
 /// Bind line locations to exact artifact text and the reviewer-owned selection inputs.
 fn fingerprint(design: &DeclarationDesign) -> Result<String> {
     let tests = crate::design_artifact_text(crate::PlanArtifact::Tests, "", design)?;
-    Ok(crate::digest(&serde_json::to_vec(&(
+    Ok(crate::digest_serialized(&(
         tests,
         &design.document.tests,
         &design.document.checks,
         &design.document.disabled_checks,
         &design.document.test_scopes,
-    ))?))
+    ))?)
 }
 
 #[cfg(test)]

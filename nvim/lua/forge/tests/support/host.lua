@@ -1,12 +1,6 @@
--- The real Forge host's lifecycle in an integration case: redirect `stdpath("data")` and optionally
+-- Only provider_smoke.test.lua launches Forge. Redirect `stdpath("data")` and optionally
 -- `stdpath("config")` to temporary directories, make `forge.builder` hand out the pinned executable
 -- lease, launch through `vim.system`, and stop the host and wait until its process is collected.
---
---   local host = dofile("nvim/lua/forge/tests/support/host.lua")
---   local started = host.start({ config = true })
---   require("forge").setup({ harness = { provider = "mock" } })
---   ...
---   assert(host.stop(), "host process was not collected")
 --
 -- `start` registers a stop with `MiniTest.finally` before it creates any temporary directory, so a
 -- failing case stops its host before the host's data directory is deleted. A case that asserts
@@ -51,7 +45,11 @@ function host.start(options)
     return function() end
   end })
   local client = require("forge.client")
-  client._host_set_launcher_for_test(vim.system)
+  client._host_set_launcher_for_test(function(command, settings, on_exit)
+    -- The Claude adapter prioritizes this override over the configured offline peer.
+    settings.env = vim.tbl_extend("force", settings.env or {}, { CLAUDE_CODE_EXECUTABLE = "" })
+    return vim.system(command, settings, on_exit)
+  end)
   return { data = data, config = config, executable = executable, client = client }
 end
 

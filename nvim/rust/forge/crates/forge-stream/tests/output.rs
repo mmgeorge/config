@@ -12,11 +12,7 @@ fn rollback_cannot_cross_streams_or_replacements() {
     original.replace("γ");
     assert!(!original.restore_append(checkpoint));
     assert_eq!(original, "γ");
-    assert_eq!(serde_json::to_string(&snapshot).unwrap(), "\"αβ\"");
-    assert_eq!(
-        serde_json::from_str::<ToolOutputText>("\"αβ\"").unwrap(),
-        snapshot
-    );
+    assert_eq!(snapshot, "αβ");
 }
 
 /// Recover both a partial UTF-8 tail and the hash state after crossing several chunks.

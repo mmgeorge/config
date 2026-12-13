@@ -14,10 +14,9 @@ use forge_harness::{
 use forge_harness_service::HarnessService;
 use forge_protocol::{
     RpcRequest,
-    message::{Request, Response},
+    message::{Message, Request, Response, SessionEvent},
     outbound::{self, MessageReceiver, MessageSender},
 };
-use serde_json::Value;
 
 use std::sync::Arc;
 
@@ -26,7 +25,7 @@ pub struct Client {
     pub service: Arc<HarnessService>,
     pub sink: MessageSender,
     output: MessageReceiver,
-    pending: std::collections::VecDeque<Value>,
+    pending: std::collections::VecDeque<Message>,
     next_id: u64,
 }
 
@@ -54,11 +53,10 @@ impl Client {
         request: R,
     ) -> Result<R::Response> {
         let response = self.rpc_response(session, request).await?;
-        let result = response
-            .result()
-            .with_context(|| format!("{} failed: {:?}", R::METHOD, response.error()))?;
-        serde::Deserialize::deserialize(result)
-            .with_context(|| format!("decode {} reply", R::METHOD))
+        response
+            .decode_result()
+            .with_context(|| format!("decode {} reply", R::METHOD))?
+            .with_context(|| format!("{} failed: {:?}", R::METHOD, response.error()))
     }
 
     /// Retain the envelope for assertions about protocol errors.
@@ -92,52 +90,85 @@ impl Client {
         Ok(id)
     }
 
-    pub fn buffered_frames(&self) -> impl Iterator<Item = &Value> {
-        self.pending.iter()
+    pub fn buffered_events(&self) -> impl Iterator<Item = &SessionEvent> {
+        self.pending.iter().filter_map(|message| match message {
+            Message::Event(event) => Some(event),
+            _ => None,
+        })
     }
 
     /// Begin observing future publications after the caller has drained earlier replies.
     pub fn discard_buffered_notifications(&mut self) {
-        self.pending.retain(|frame| frame.get("id").is_some());
+        self.pending
+            .retain(|frame| matches!(frame, Message::Response(_)));
     }
 
     /// Observe the next idle publication after a held turn has been released.
     pub async fn wait_for_idle_event(&mut self) -> Result<()> {
         use forge_harness::exchange::{ActivityPhase, ActivitySnapshot};
-        use serde::Deserialize;
-        #[derive(Deserialize)]
-        #[serde(tag = "event", content = "payload", rename_all = "snake_case")]
-        enum Publication {
-            ActivityChanged { activity: ActivitySnapshot },
+        #[derive(serde::Deserialize)]
+        struct ActivityChanged {
+            activity: ActivitySnapshot,
         }
-        self.wait_for_frame(|frame| {
-            Publication::deserialize(frame).is_ok_and(
-                |Publication::ActivityChanged { activity }| activity.phase == ActivityPhase::Idle,
-            )
+        self.wait_for_event::<ActivityChanged>(|name, update| {
+            name == "activity_changed" && update.activity.phase == ActivityPhase::Idle
         })
         .await?;
         Ok(())
     }
 
     pub async fn response(&mut self, id: u64) -> Result<Response> {
-        let frame = self.wait_for_frame(|message| message["id"] == id).await?;
-        serde_json::from_value(frame).with_context(|| format!("decode response for request {id}"))
+        self.wait_for_frame(|frame| match frame {
+            Message::Response(response) if response.id == id => Some(response.clone()),
+            _ => None,
+        })
+        .await
     }
 
-    pub async fn frame(&mut self) -> Result<Value> {
-        self.wait_for_frame(|_| true).await
+    pub async fn frame(&mut self) -> Result<Message> {
+        if let Some(message) = self.pending.pop_front() {
+            return Ok(message);
+        }
+        self.receive().await
+    }
+
+    async fn receive(&mut self) -> Result<Message> {
+        let frame = self.output.recv().await?.context("service output closed")?;
+        Ok(frame.decode()?)
+    }
+
+    /// Decode a matching session notification without consuming unrelated replies or events.
+    pub async fn wait_for_event<T: serde::de::DeserializeOwned>(
+        &mut self,
+        matches: impl Fn(&str, &T) -> bool,
+    ) -> Result<T> {
+        self.wait_for_frame(|frame| {
+            let Message::Event(event) = frame else {
+                return None;
+            };
+            event
+                .decode_payload::<T>()
+                .ok()
+                .filter(|payload| matches(&event.event, payload))
+        })
+        .await
     }
 
     /// Preserve interleaved notifications and other replies in wire order.
-    pub async fn wait_for_frame(&mut self, matches: impl Fn(&Value) -> bool) -> Result<Value> {
-        if let Some(index) = self.pending.iter().position(&matches) {
-            return self.pending.remove(index).context("missing buffered frame");
+    async fn wait_for_frame<T>(&mut self, select: impl Fn(&Message) -> Option<T>) -> Result<T> {
+        if let Some((index, selected)) = self
+            .pending
+            .iter()
+            .enumerate()
+            .find_map(|(index, message)| select(message).map(|selected| (index, selected)))
+        {
+            self.pending.remove(index);
+            return Ok(selected);
         }
         loop {
-            let frame = self.output.recv().await?.context("service output closed")?;
-            let message = serde_json::from_slice(frame.bytes())?;
-            if matches(&message) {
-                return Ok(message);
+            let message = self.receive().await?;
+            if let Some(selected) = select(&message) {
+                return Ok(selected);
             }
             self.pending.push_back(message);
         }
@@ -153,7 +184,7 @@ impl Client {
         let data_root = std::path::PathBuf::from(&options.data_root);
         let opened = self.service.open_session(1, options).await?;
         let snapshot: forge_harness::protocol::session::SessionSnapshot =
-            serde_json::from_value(opened.result().context("session did not open")?.clone())?;
+            opened.decode_result()?.context("session did not open")?;
         let session = snapshot.session.id;
         self.service
             .sessions
@@ -307,12 +338,11 @@ impl Client {
         let mut opened = std::collections::HashSet::new();
         let mut sequence = 0;
         let text = loop {
-            let snapshot: BufferSnapshot = serde_json::from_value(
-                call(PresentationRequest::Snapshot {
-                    document: document.clone(),
-                })
-                .await?,
-            )?;
+            let reply = call(PresentationRequest::Snapshot {
+                document: document.clone(),
+            })
+            .await?;
+            let snapshot: BufferSnapshot = reply.into_snapshot()?;
             let folded = snapshot
                 .block
                 .iter()

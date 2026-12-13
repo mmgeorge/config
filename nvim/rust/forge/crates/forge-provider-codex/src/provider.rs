@@ -6,6 +6,7 @@ use super::{
     runtime::CodexRuntime,
     security::CodexSecurity,
 };
+use crate::protocol::NativeMessage;
 use async_trait::async_trait;
 use forge_provider_api::{
     AdapterActivity, OperationContext, ProviderError, ProviderFailure, ProviderModel,
@@ -27,7 +28,6 @@ use forge_provider_api::{
 };
 use forge_provider_runtime::error::{LockUnpoisoned, now_ms};
 use serde::Deserialize;
-use serde_json::Value;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -395,7 +395,7 @@ impl CodexProvider {
                 "thread/start"
             };
             match rpc
-                .request(method, parameters, ProviderOperation::ThreadOpen)
+                .request::<ThreadReply>(method, parameters, ProviderOperation::ThreadOpen)
                 .await
             {
                 Err(error) if resume.is_some() && lacks_saved_conversation(&error) => {
@@ -406,14 +406,14 @@ impl CodexProvider {
                 result => break result?,
             }
         };
-        let result = ThreadReply::deserialize(&result)
+        let mut result = result
             .map_err(|_| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol))?;
         let thread_id = result
             .thread
             .as_ref()
-            .and_then(|thread| thread.id)
-            .or(result.thread_id)
-            .or(result.legacy_id)
+            .and_then(|thread| thread.id.as_deref())
+            .or(result.thread_id.as_deref())
+            .or(result.legacy_id.as_deref())
             .map(str::to_owned)
             .or_else(|| resume.as_ref().map(|id| id.as_str().to_owned()))
             .ok_or_else(|| failure(ProviderOperation::ThreadOpen, ProviderFailureKind::Protocol))?;
@@ -430,14 +430,7 @@ impl CodexProvider {
         let capabilities = negotiated_capabilities(&validated);
         let mut normalization = CodexNormalization::default();
         normalization.instructions.initialize(
-            result
-                .instruction_sources
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .copied()
-                .map(str::to_owned)
-                .collect(),
+            result.instruction_sources.take().unwrap_or_default(),
             Vec::new(),
             &request.workspace,
         );
@@ -459,7 +452,7 @@ impl CodexProvider {
             workspace: request.workspace,
             model: Mutex::new(request.configuration.model.clone()),
             native_confirmation: Mutex::new(native_model_confirmation(&result)?),
-            native_model_provider: Mutex::new(result.model_provider.map(str::to_owned)),
+            native_model_provider: Mutex::new(result.model_provider),
             runtime: Mutex::new(runtime),
             rpc: RpcHandle::from_shared(rpc),
             sink,
@@ -1029,9 +1022,9 @@ impl CodexProvider {
                 NativeHistory::Established(_) => "thread/resume",
             };
             let applied = next_rpc
-                .request(method, parameters, ProviderOperation::ThreadConfigure)
+                .request::<ThreadReply>(method, parameters, ProviderOperation::ThreadConfigure)
                 .await?;
-            let applied = ThreadReply::deserialize(&applied).map_err(|_| {
+            let applied = applied.map_err(|_| {
                 failure(
                     ProviderOperation::ThreadConfigure,
                     ProviderFailureKind::Protocol,
@@ -1040,7 +1033,7 @@ impl CodexProvider {
             let next_id = applied
                 .thread
                 .as_ref()
-                .and_then(|thread| thread.id)
+                .and_then(|thread| thread.id.as_deref())
                 .ok_or_else(|| {
                     failure(
                         ProviderOperation::ThreadConfigure,
@@ -1060,7 +1053,7 @@ impl CodexProvider {
                     ProviderFailureKind::HistoryConflict,
                 ));
             }
-            let model_provider = applied.model_provider.map(str::to_owned);
+            let model_provider = applied.model_provider.clone();
             Ok::<_, ProviderError>((
                 model,
                 access,
@@ -1192,20 +1185,16 @@ impl CodexProvider {
         }
         let thread_id = session.history_id().as_str().to_owned();
         let rpc = session.rpc.lock().await;
-        let turn_ids = |history: &Value| {
-            ThreadHistory::deserialize(history)
-                .ok()
-                .map(|read| read.thread.turns)
-                .map(|turns| {
-                    turns
-                        .iter()
-                        .filter_map(|turn| turn.id)
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                })
+        let turn_ids = |history: Option<ThreadHistory>| {
+            history.map(|read| read.thread.turns).map(|turns| {
+                turns
+                    .into_iter()
+                    .filter_map(|turn| turn.id)
+                    .collect::<Vec<_>>()
+            })
         };
         let history = rpc
-            .request(
+            .request::<ThreadHistory>(
                 "thread/read",
                 requests::ReadThread {
                     thread_id: &thread_id,
@@ -1214,7 +1203,7 @@ impl CodexProvider {
                 OPERATION,
             )
             .await?;
-        let Some(turns) = turn_ids(&history) else {
+        let Some(turns) = turn_ids(history.ok()) else {
             return Err(failure(OPERATION, ProviderFailureKind::Protocol));
         };
         let retained = match &request.after {
@@ -1236,7 +1225,7 @@ impl CodexProvider {
         super::operations::mark_changed();
         super::operations::check()?;
         *session.rollback.lock().await = None;
-        rpc.request(
+        rpc.acknowledge(
             "thread/revert",
             requests::Revert {
                 thread_id: &thread_id,
@@ -1246,7 +1235,7 @@ impl CodexProvider {
         )
         .await?;
         let history = rpc
-            .request(
+            .request::<ThreadHistory>(
                 "thread/read",
                 requests::ReadThread {
                     thread_id: &thread_id,
@@ -1255,7 +1244,7 @@ impl CodexProvider {
                 OPERATION,
             )
             .await?;
-        if turn_ids(&history).as_deref() != Some(&turns[..retained]) {
+        if turn_ids(history.ok()).as_deref() != Some(&turns[..retained]) {
             return Err(
                 ProviderFailure::new(OPERATION, ProviderFailureKind::Protocol)
                     .at_phase(
@@ -1328,7 +1317,7 @@ impl CodexProvider {
         }
         let rpc = session.rpc.lock().await;
         let history = rpc
-            .request(
+            .request::<ThreadHistory>(
                 "thread/read",
                 requests::ReadThread {
                     thread_id: &authorization.thread_id,
@@ -1337,10 +1326,7 @@ impl CodexProvider {
                 ProviderOperation::InputRetract,
             )
             .await?;
-        let Some(turns) = ThreadHistory::deserialize(&history)
-            .ok()
-            .map(|read| read.thread.turns)
-        else {
+        let Some(turns) = history.ok().map(|read| read.thread.turns) else {
             return Ok(Outcome::Unknown);
         };
         let Some(turn) = turns.last() else {
@@ -1349,18 +1335,13 @@ impl CodexProvider {
         if !retractable_turn(turn, &request) {
             return Ok(Outcome::Unavailable(Unavailable::HistoryBoundaryChanged));
         }
-        let previous = turns
-            .iter()
-            .rev()
-            .nth(1)
-            .and_then(|turn| turn.id)
-            .map(str::to_owned);
+        let previous = turns.iter().rev().nth(1).and_then(|turn| turn.id.clone());
         // Record uncertainty before native mutation; a lost response never authorizes a second rollback.
         super::operations::mark_changed();
         super::operations::check()?;
         session.fenced.store(true, Ordering::Release);
         if let Err(error) = rpc
-            .request(
+            .acknowledge(
                 "thread/revert",
                 requests::Revert {
                     thread_id: &authorization.thread_id,
@@ -1386,7 +1367,7 @@ impl CodexProvider {
             return Ok(Outcome::Unknown);
         }
         let history = match rpc
-            .request(
+            .request::<ThreadHistory>(
                 "thread/read",
                 requests::ReadThread {
                     thread_id: &authorization.thread_id,
@@ -1402,14 +1383,14 @@ impl CodexProvider {
                 return Ok(Outcome::Unknown);
             }
         };
-        let checked = ThreadHistory::deserialize(&history)
+        let checked = history
             .ok()
             .map(|read| read.thread.turns)
             .is_some_and(|turns| {
                 !turns
                     .iter()
-                    .any(|turn| turn.id == Some(request.boundary.as_str()))
-                    && turns.last().and_then(|turn| turn.id) == previous.as_deref()
+                    .any(|turn| turn.id.as_deref() == Some(request.boundary.as_str()))
+                    && turns.last().and_then(|turn| turn.id.as_deref()) == previous.as_deref()
             });
         if !checked {
             invalidate_retraction(
@@ -1539,7 +1520,7 @@ impl CodexProvider {
             .rpc
             .lock()
             .await
-            .request("turn/steer", params, ProviderOperation::TurnSteer)
+            .acknowledge("turn/steer", params, ProviderOperation::TurnSteer)
             .await;
         if let Err(error) = result {
             if matches!(&error, ProviderError::Failure { failure, .. } if failure.disposition() == forge_provider_api::FailureDisposition::Unchanged && (failure.kind() == ProviderFailureKind::Rejected || failure.phase() == forge_provider_api::ProviderPhase::Admission))
@@ -1720,7 +1701,7 @@ impl CodexProvider {
             .rpc
             .lock()
             .await
-            .request(
+            .request::<TerminalTermination>(
                 "thread/backgroundTerminals/terminate",
                 requests::Terminate {
                     thread_id: thread_id.as_str(),
@@ -1729,10 +1710,7 @@ impl CodexProvider {
                 ProviderOperation::TerminalTerminate,
             )
             .await?;
-        if !matches!(
-            TerminalTermination::deserialize(&result),
-            Ok(TerminalTermination { terminated: true })
-        ) {
+        if !matches!(result, Ok(TerminalTermination { terminated: true })) {
             return Err(failure(
                 ProviderOperation::TerminalTerminate,
                 ProviderFailureKind::Rejected,
@@ -1997,18 +1975,17 @@ impl CodexProvider {
         );
         let result = async {
             let value = rpc
-                .request("thread/fork", parameters, ProviderOperation::ThreadFork)
+                .request::<ThreadReply>("thread/fork", parameters, ProviderOperation::ThreadFork)
                 .await?;
-            let id = ThreadReply::deserialize(&value)
+            let id = value
                 .ok()
                 .and_then(|reply| reply.thread?.id)
                 .ok_or_else(|| {
                     failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol)
                 })?;
-            let id =
-                forge_provider_api::ProviderSessionId::try_from(id.to_owned()).map_err(|_| {
-                    failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol)
-                })?;
+            let id = forge_provider_api::ProviderSessionId::try_from(id).map_err(|_| {
+                failure(ProviderOperation::ThreadFork, ProviderFailureKind::Protocol)
+            })?;
             let operation = super::operations::current()
                 .expect("fork retains its operation owner")
                 .context
@@ -2247,11 +2224,16 @@ impl CodexProvider {
             let Some(connection) = runtime.connect_for_usage(&rpc).await.ok().flatten() else {
                 return Vec::new();
             };
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct UsageReply {
+                thread_usage: CodexThreadUsage,
+            }
             let estimate_rpc = NativeRpc::new(connection);
             let read = async {
                 initialize_connection(&estimate_rpc, &self.command, operation).await?;
                 estimate_rpc
-                    .method_request(
+                    .method_request::<UsageReply>(
                         "account/usage/read",
                         requests::Thread {
                             thread_id: thread.as_str(),
@@ -2270,14 +2252,7 @@ impl CodexProvider {
             let cleanup = estimate_rpc.close().await;
             match (reply, cleanup) {
                 (Some(MethodReply::Answered(reply)), Ok(())) => {
-                    #[derive(Deserialize)]
-                    #[serde(rename_all = "camelCase")]
-                    struct UsageReply {
-                        thread_usage: CodexThreadUsage,
-                    }
-                    let usage = UsageReply::deserialize(&reply)
-                        .ok()
-                        .map(|reply| reply.thread_usage);
+                    let usage = reply.ok().map(|reply| reply.thread_usage);
                     decode_codex_session_usage(usage.as_ref(), thread.as_str(), now_ms() / 1000)
                 }
                 _ => Vec::new(),
@@ -3596,7 +3571,7 @@ async fn read_codex_quota(
         // Old parsers can silently ignore threadId. Require proof that the selector is parsed
         // before trusting limits on a thread whose account differs from the server default.
         let probe = rpc
-            .method_request(
+            .method_request::<serde::de::IgnoredAny>(
                 method,
                 requests::Thread {
                     thread_id: "invalid",
@@ -3614,7 +3589,7 @@ async fn read_codex_quota(
         reply = rpc.method_request(method, (), operation).await?;
     }
     match reply {
-        MethodReply::Answered(reply) => serde_json::from_value(reply)
+        MethodReply::Answered(reply) => reply
             .map(decode_codex_usage)
             .map_err(|_| failure(ProviderOperation::UsageRead, ProviderFailureKind::Protocol)),
         MethodReply::UnknownMethod | MethodReply::UsageUnavailable => Ok(None),
@@ -3627,10 +3602,10 @@ async fn read_codex_quota(
 async fn same_codex_account(rpc: &NativeRpc, workspace: &str) -> Result<bool, ProviderError> {
     let operation = ProviderOperation::UsageRead;
     let defaults = rpc
-        .request("config/read", requests::Empty {}, operation)
+        .request::<AccountScope>("config/read", requests::Empty {}, operation)
         .await?;
     let project = rpc
-        .request(
+        .request::<AccountScope>(
             "config/read",
             requests::ReadConfig {
                 cwd: workspace,
@@ -3639,10 +3614,7 @@ async fn same_codex_account(rpc: &NativeRpc, workspace: &str) -> Result<bool, Pr
             operation,
         )
         .await?;
-    let (Ok(defaults), Ok(project)) = (
-        AccountScope::deserialize(defaults),
-        AccountScope::deserialize(project),
-    ) else {
+    let (Ok(defaults), Ok(project)) = (defaults, project) else {
         return Ok(false);
     };
     Ok(codex_account_scope_matches(&defaults, &project))
@@ -4065,51 +4037,49 @@ fn decode_codex_session_usage(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ThreadReply<'a> {
-    #[serde(borrow)]
-    thread: Option<NativeIdentity<'a>>,
-    thread_id: Option<&'a str>,
+struct ThreadReply {
+    thread: Option<NativeIdentity>,
+    thread_id: Option<String>,
     #[serde(rename = "thread_id")]
-    legacy_id: Option<&'a str>,
-    model_provider: Option<&'a str>,
+    legacy_id: Option<String>,
+    model_provider: Option<String>,
     #[serde(default, deserialize_with = "reported_model")]
-    model: Option<Option<&'a str>>,
-    #[serde(borrow)]
-    instruction_sources: Option<Vec<&'a str>>,
+    model: Option<Option<String>>,
+    instruction_sources: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
-struct NativeIdentity<'a> {
-    id: Option<&'a str>,
+struct NativeIdentity {
+    id: Option<String>,
     #[serde(default, deserialize_with = "reported_model")]
-    model: Option<Option<&'a str>>,
+    model: Option<Option<String>>,
 }
 
 // An explicit null overrides any model reported at the other level.
 fn reported_model<'de, D: serde::Deserializer<'de>>(
     input: D,
-) -> Result<Option<Option<&'de str>>, D::Error> {
-    Option::<&str>::deserialize(input).map(Some)
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(input).map(Some)
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct TurnReply<'a> {
-    turn_id: Option<&'a str>,
-    #[serde(borrow)]
-    turn: Option<NativeIdentity<'a>>,
+struct TurnReply {
+    turn_id: Option<String>,
+    turn: Option<NativeIdentity>,
     #[serde(default, deserialize_with = "reported_model")]
-    model: Option<Option<&'a str>>,
+    model: Option<Option<String>>,
 }
 
 fn native_model_confirmation(
-    snapshot: &ThreadReply<'_>,
+    snapshot: &ThreadReply,
 ) -> Result<Option<forge_provider_api::ResolvedModel>, ProviderError> {
     resolve_native_model(
         snapshot
             .model
-            .or_else(|| snapshot.thread.as_ref()?.model)
-            .flatten(),
+            .as_ref()
+            .or_else(|| snapshot.thread.as_ref()?.model.as_ref())
+            .and_then(Option::as_deref),
         ProviderOperation::ThreadOpen,
     )
 }
@@ -4176,7 +4146,7 @@ struct CodexTurnDriver {
     native_address: NativeTurnAddress,
     submissions: Arc<Mutex<Vec<forge_provider_api::CoveredInput>>>,
     cancel: Mutex<Option<mpsc::UnboundedReceiver<()>>>,
-    initial_messages: Mutex<Option<Vec<Value>>>,
+    initial_messages: Mutex<Option<Vec<NativeMessage>>>,
     cleanup_errors: Arc<Mutex<Vec<ProviderError>>>,
 }
 
@@ -4348,7 +4318,7 @@ struct CodexBinding {
     sink: ProviderEventSink,
     stream: Mutex<Option<ProviderEventStream>>,
     normalization: Mutex<CodexNormalization>,
-    pending_messages: Mutex<std::collections::VecDeque<Value>>,
+    pending_messages: Mutex<std::collections::VecDeque<NativeMessage>>,
     mcp_context: Mutex<super::protocol::McpContext>,
     resources: Mutex<CodexResources>,
     profile: Mutex<Option<forge_provider_runtime::profile::ResourceProfile>>,
@@ -4417,7 +4387,7 @@ impl CodexBinding {
             .rpc
             .lock()
             .await
-            .request(
+            .request::<ThreadHistory>(
                 "thread/read",
                 requests::ReadThread {
                     thread_id: history.as_str(),
@@ -4426,13 +4396,13 @@ impl CodexBinding {
                 operation,
             )
             .await?;
-        Ok(ThreadHistory::deserialize(&reply).is_ok_and(|read| {
-            read.thread.id == Some(history.as_str())
+        Ok(reply.is_ok_and(|read| {
+            read.thread.id.as_deref() == Some(history.as_str())
                 && read
                     .thread
                     .turns
                     .iter()
-                    .any(|turn| turn.id == Some(checkpoint.as_str()))
+                    .any(|turn| turn.id.as_deref() == Some(checkpoint.as_str()))
         }))
     }
 
@@ -4869,7 +4839,7 @@ async fn interrupt_native(
             .rpc
             .lock()
             .await
-            .request(
+            .acknowledge(
                 "turn/interrupt",
                 requests::Interrupt {
                     thread_id,
@@ -4891,7 +4861,7 @@ async fn interrupt_native(
                 .rpc
                 .lock()
                 .await
-                .request(
+                .acknowledge(
                     "turn/interrupt",
                     requests::Interrupt {
                         thread_id: &thread_id,
@@ -4945,16 +4915,17 @@ async fn initialize_connection(
         provider = "codex", phase = "initialize");
     let result = async {
         let initialized = rpc
-            .request("initialize", requests::Initialize::FORGE, operation)
+            .request::<Initialization>("initialize", requests::Initialize::FORGE, operation)
             .await?;
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
-        struct Initialization<'a> {
-            user_agent: &'a str,
+        struct Initialization {
+            user_agent: String,
         }
-        let reported = Initialization::deserialize(&initialized)
+        let reported = initialized
+            .as_ref()
             .ok()
-            .map(|reply| reply.user_agent)
+            .map(|reply| reply.user_agent.as_str())
             .and_then(|agent| agent.split_whitespace().next())
             .and_then(|product| product.split_once('/').map(|(_, version)| version));
         let requirement = forge_provider_api::version::RuntimeRequirement::new(
@@ -4993,19 +4964,6 @@ fn negotiated_capabilities(
 }
 
 #[derive(Deserialize, Default)]
-struct NativeNotice<'a> {
-    method: Option<&'a str>,
-    #[serde(default, deserialize_with = "callback_id")]
-    id: Option<Value>,
-    #[serde(borrow)]
-    params: Option<NoticeParameters<'a>>,
-}
-
-fn callback_id<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(input).map(Some)
-}
-
-#[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct NoticeParameters<'a> {
     thread_id: Option<&'a str>,
@@ -5024,12 +4982,6 @@ impl<'a> NoticeParameters<'a> {
     fn turn_id(&self) -> Option<&'a str> {
         self.turn.as_ref().and_then(|turn| turn.id).or(self.turn_id)
     }
-}
-
-#[derive(Deserialize)]
-struct CompletionNotice<'a> {
-    #[serde(borrow)]
-    params: CompletionParameters<'a>,
 }
 
 #[derive(Deserialize)]
@@ -5052,12 +5004,9 @@ struct Completion {
     category: Option<forge_provider_api::retry::RetryCategory>,
 }
 
-impl CompletionNotice<'_> {
+impl CompletionParameters<'_> {
     fn into_completion(self) -> Completion {
-        let error = self
-            .params
-            .turn
-            .map_or(self.params.error, |turn| turn.error);
+        let error = self.turn.map_or(self.error, |turn| turn.error);
         Completion {
             message: error
                 .as_ref()
@@ -5069,40 +5018,34 @@ impl CompletionNotice<'_> {
 }
 
 #[derive(Deserialize)]
-struct ThreadHistory<'a> {
-    #[serde(borrow)]
-    thread: LoggedThread<'a>,
+struct ThreadHistory {
+    thread: LoggedThread,
 }
 
 #[derive(Deserialize)]
-struct LoggedThread<'a> {
-    id: Option<&'a str>,
-    #[serde(borrow)]
-    turns: Vec<LoggedTurn<'a>>,
+struct LoggedThread {
+    id: Option<String>,
+    turns: Vec<LoggedTurn>,
 }
 
 #[derive(Deserialize)]
-struct LoggedTurn<'a> {
-    id: Option<&'a str>,
-    status: Option<&'a str>,
-    #[serde(borrow)]
-    items: Option<Vec<LoggedItem<'a>>>,
+struct LoggedTurn {
+    id: Option<String>,
+    status: Option<String>,
+    items: Option<Vec<LoggedItem>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct LoggedItem<'a> {
-    r#type: Option<&'a str>,
-    client_id: Option<&'a str>,
+struct LoggedItem {
+    r#type: Option<String>,
+    client_id: Option<String>,
 }
 
 /// Check that a whole-turn rollback removes exactly one identified cancelled host input.
-fn retractable_turn(
-    turn: &LoggedTurn<'_>,
-    request: &forge_provider_api::InputRetractRequest,
-) -> bool {
-    if turn.id != Some(request.boundary.as_str())
-        || !matches!(turn.status, Some("interrupted" | "cancelled"))
+fn retractable_turn(turn: &LoggedTurn, request: &forge_provider_api::InputRetractRequest) -> bool {
+    if turn.id.as_deref() != Some(request.boundary.as_str())
+        || !matches!(turn.status.as_deref(), Some("interrupted" | "cancelled"))
     {
         return false;
     }
@@ -5111,7 +5054,7 @@ fn retractable_turn(
     };
     let inputs = items
         .iter()
-        .filter(|item| item.r#type == Some("userMessage"))
+        .filter(|item| item.r#type.as_deref() == Some("userMessage"))
         .collect::<Vec<_>>();
     // Codex records the user message only once the turn begins sampling, so an interrupt
     // before then leaves the turn without one. The rollback authorization already proved that
@@ -5120,7 +5063,7 @@ fn retractable_turn(
     match inputs.as_slice() {
         [] => true,
         [input] => {
-            input.client_id
+            input.client_id.as_deref()
                 == Some(native_input_id(&request.submission_id, &request.attempt_id).as_str())
         }
         _ => false,
@@ -5227,7 +5170,7 @@ async fn read_binding_terminals(
                 .rpc
                 .lock()
                 .await
-                .request(
+                .request::<TerminalPage>(
                     "thread/backgroundTerminals/list",
                     requests::Terminals {
                         thread_id: thread_id.as_str(),
@@ -5237,7 +5180,7 @@ async fn read_binding_terminals(
                     ProviderOperation::TerminalList,
                 )
                 .await?;
-            let page = TerminalPage::deserialize(&page).map_err(|_| {
+            let page = page.map_err(|_| {
                 forge_provider_api::ProviderFailure::terminal_inventory(
                     ProviderOperation::TerminalList,
                     forge_provider_api::terminal::TerminalInventoryError::MissingInventory,
@@ -5404,7 +5347,7 @@ async fn release_native_thread_writer(
         let mut closed = rpc.closed_threads();
         let prior_close = closed.borrow_and_update().get(target).copied();
         let response = rpc
-            .request(
+            .request::<UnsubscribeReply>(
                 "thread/unsubscribe",
                 requests::Thread {
                     thread_id: target.as_str(),
@@ -5413,13 +5356,11 @@ async fn release_native_thread_writer(
             )
             .await?;
         #[derive(Deserialize)]
-        struct UnsubscribeReply<'a> {
-            status: &'a str,
+        struct UnsubscribeReply {
+            status: String,
         }
         if !matches!(
-            UnsubscribeReply::deserialize(&response)
-                .ok()
-                .map(|reply| reply.status),
+            response.as_ref().ok().map(|reply| reply.status.as_str()),
             Some("unsubscribed" | "notSubscribed" | "notLoaded")
         ) {
             return Err(uncertain(ProviderFailureKind::Protocol));
@@ -5428,7 +5369,7 @@ async fn release_native_thread_writer(
         let mut seen = std::collections::HashSet::new();
         let loaded = loop {
             let page = rpc
-                .request(
+                .request::<LoadedThreads>(
                     "thread/loaded/list",
                     requests::Page {
                         limit: 100,
@@ -5439,14 +5380,12 @@ async fn release_native_thread_writer(
                 .await?;
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
-            struct LoadedThreads<'a> {
-                #[serde(borrow)]
-                data: Vec<&'a str>,
-                next_cursor: Option<&'a str>,
+            struct LoadedThreads {
+                data: Vec<String>,
+                next_cursor: Option<String>,
             }
-            let page = LoadedThreads::deserialize(&page)
-                .map_err(|_| uncertain(ProviderFailureKind::Protocol))?;
-            if page.data.contains(&target.as_str()) {
+            let page = page.map_err(|_| uncertain(ProviderFailureKind::Protocol))?;
+            if page.data.iter().any(|id| id == target.as_str()) {
                 break true;
             }
             let Some(next) = page.next_cursor else {
@@ -5515,7 +5454,7 @@ async fn observe_compaction(
         .rpc
         .lock()
         .await
-        .request(
+        .acknowledge(
             "thread/compact/start",
             requests::Thread {
                 thread_id: thread_id.as_str(),
@@ -5637,7 +5576,7 @@ async fn fence_unobserved_acceptance(
             .rpc
             .lock()
             .await
-            .request(
+            .acknowledge(
                 "turn/interrupt",
                 requests::Interrupt {
                     thread_id: thread_id.as_str(),
@@ -5680,7 +5619,7 @@ struct NativeTurnObservation {
     native_address: NativeTurnAddress,
     submissions: Arc<Mutex<Vec<forge_provider_api::CoveredInput>>>,
     cancel: mpsc::UnboundedReceiver<()>,
-    initial_messages: Vec<Value>,
+    initial_messages: Vec<NativeMessage>,
     retained_cleanup: Arc<Mutex<Vec<ProviderError>>>,
 }
 
@@ -5745,9 +5684,9 @@ async fn observe_execution(
             }
         };
         session.mcp_context.lock().await.normalize(&mut message);
-        let NativeNotice { method, id, params } =
-            NativeNotice::deserialize(&message).unwrap_or_default();
-        let params = params.unwrap_or_default();
+        let method = (!message.method.is_empty()).then_some(message.method.as_str());
+        let id = message.id.clone();
+        let params = NoticeParameters::deserialize(&message.params).unwrap_or_default();
         if method.is_some_and(|method| method.eq_ignore_ascii_case("error")) {
             let result = async {
                 let events = session
@@ -5779,7 +5718,18 @@ async fn observe_execution(
             }
             continue;
         }
-        descendants.observe(&message, &native_address.thread_id);
+        if let Ok(address) = super::decode::NativeAddress::deserialize(&message.params) {
+            // Malformed collaboration items cannot establish ownership.
+            let lifecycle =
+                super::decode::agent_lifecycle_list(&message, &message.method, &address)
+                    .unwrap_or_default();
+            descendants.observe(
+                &message.method,
+                &address,
+                lifecycle,
+                &native_address.thread_id,
+            );
+        }
         session.approval_context.observe(&message);
         if method.is_some()
             && let Some(callback_id) = id
@@ -5836,8 +5786,8 @@ async fn observe_execution(
             && params.turn_id().map(NativeTurnId::new).transpose()? == active_parent_turn
         {
             Some(
-                CompletionNotice::deserialize(&message)
-                    .map(CompletionNotice::into_completion)
+                CompletionParameters::deserialize(&message.params)
+                    .map(CompletionParameters::into_completion)
                     .unwrap_or_default(),
             )
         } else {
@@ -6061,7 +6011,7 @@ async fn lose_observation(
                 .rpc
                 .lock()
                 .await
-                .request(
+                .acknowledge(
                     "turn/interrupt",
                     requests::Interrupt {
                         thread_id: &thread_id,
@@ -6168,13 +6118,10 @@ async fn start_background_reader(
                 }
             };
             retained.mcp_context.lock().await.normalize(&mut message);
-            if let Ok(NativeNotice {
-                method: Some(_),
-                id: Some(id),
-                ..
-            }) = NativeNotice::deserialize(&message)
+            if !message.method.is_empty()
+                && let Some(id) = &message.id
             {
-                retained.rpc.lock().await.reject_request(&id).await?;
+                retained.rpc.lock().await.reject_request(id).await?;
                 continue;
             }
             let normalized = {
@@ -6279,7 +6226,7 @@ async fn stop_background_commands(session: &CodexBinding) -> Result<(), Provider
                 .rpc
                 .lock()
                 .await
-                .request(
+                .request::<TerminalTermination>(
                     "thread/backgroundTerminals/terminate",
                     requests::Terminate {
                         thread_id,
@@ -6288,7 +6235,7 @@ async fn stop_background_commands(session: &CodexBinding) -> Result<(), Provider
                     ProviderOperation::ThreadClose,
                 )
                 .await?;
-            if TerminalTermination::deserialize(&result).is_err() {
+            if result.is_err() {
                 return Err(failure(
                     ProviderOperation::ThreadClose,
                     ProviderFailureKind::Protocol,
@@ -6332,7 +6279,7 @@ async fn terminal_inventory(
             .rpc
             .lock()
             .await
-            .request(
+            .request::<TerminalPage>(
                 "thread/backgroundTerminals/list",
                 requests::Terminals {
                     thread_id,
@@ -6342,7 +6289,7 @@ async fn terminal_inventory(
                 ProviderOperation::ThreadClose,
             )
             .await?;
-        let mut page = TerminalPage::deserialize(&page).map_err(|_| {
+        let mut page = page.map_err(|_| {
             failure(
                 ProviderOperation::ThreadClose,
                 ProviderFailureKind::Protocol,
@@ -6387,17 +6334,16 @@ async fn callback_subject(
 async fn handle_native_request(
     session: &CodexBinding,
     request: &Arc<PromptRequest>,
-    message: Value,
+    message: NativeMessage,
 ) -> Result<(), ProviderError> {
-    #[derive(Deserialize)]
-    struct NativeCallback<'a> {
-        id: Value,
-        method: &'a str,
-        #[serde(default)]
-        params: Value,
-    }
-    let NativeCallback { id, method, params } = NativeCallback::deserialize(&message)
-        .map_err(|_| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+    let id = message
+        .id
+        .clone()
+        .ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+    let method = message.method.as_str();
+    let Ok(address) = super::decode::NativeAddress::deserialize(&message.params) else {
+        return session.rpc.lock().await.reject_request(&id).await;
+    };
     if session.is_fenced() || session.isolated {
         return session.rpc.lock().await.reject_request(&id).await;
     }
@@ -6405,16 +6351,18 @@ async fn handle_native_request(
         .normalization
         .lock()
         .await
-        .validate_callback(&params, &request.scope)
+        .validate_callback(&address, &request.scope)
         .is_err()
     {
         return session.rpc.lock().await.reject_request(&id).await;
     }
     let response = match method {
         "item/tool/call" => {
-            let mut call = super::decode::dynamic_tool_call(params).map_err(|_| {
-                failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
-            })?;
+            let request_call = super::decode::DynamicToolCall::deserialize(message.params)
+                .map_err(|_| {
+                    failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
+                })?;
+            let mut call = super::decode::dynamic_tool_call(request_call);
             let name = call.name.as_str();
             if !request.tools.iter().any(|tool| tool.name == name) {
                 // Codex registers its catalog once per thread, so the model can see tools this
@@ -6484,7 +6432,7 @@ async fn handle_native_request(
         | "item/fileChange/requestApproval"
         | "item/permissions/requestApproval"
         | "mcpServer/elicitation/request" => {
-            let params = NoticeParameters::deserialize(&params).map_err(|_| {
+            let params = NoticeParameters::deserialize(&message.params).map_err(|_| {
                 failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol)
             })?;
             let subject = callback_subject(session, request, params.item_id).await;
@@ -6685,7 +6633,7 @@ async fn publish_event(
 /// Preserve positively observed start identity and model metadata independently of receipt persistence.
 struct NativeAdmission {
     turn_id: String,
-    initial_messages: Vec<Value>,
+    initial_messages: Vec<NativeMessage>,
     model: Option<forge_provider_api::ResolvedModel>,
     started_at_ms: i64,
 }
@@ -6698,7 +6646,7 @@ async fn await_admission(
 ) -> Result<NativeAdmission, ProviderError> {
     let rpc = session.rpc.lock().await.shared();
     let request_id = pending.id;
-    let response = rpc.wait_response(pending, ProviderOperation::TurnStart);
+    let response = rpc.wait_response::<TurnReply>(pending, ProviderOperation::TurnStart);
     tokio::pin!(response);
     let thread_id = session.history_id();
     let mut initial_messages = Vec::new();
@@ -6706,19 +6654,21 @@ async fn await_admission(
         tokio::select! {
             result = &mut response => {
                 let result = result?;
-                let result = TurnReply::deserialize(&result).map_err(|_|failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
-                let turn_id = result.turn_id.or_else(||result.turn.as_ref()?.id).filter(|id| !id.is_empty()).ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?.to_owned();
-                let model = resolve_native_model(result.turn.and_then(|turn|turn.model).or(result.model).flatten(),ProviderOperation::TurnStart)?;
+                let result = result.map_err(|_|failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+                let (nested_id, nested_model) = result.turn.map(|turn| (turn.id, turn.model)).unwrap_or_default();
+                let turn_id = result.turn_id.or(nested_id).filter(|id| !id.is_empty()).ok_or_else(|| failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol))?;
+                let model = resolve_native_model(nested_model.or(result.model).flatten().as_deref(),ProviderOperation::TurnStart)?;
                 return Ok(NativeAdmission { turn_id, initial_messages, model, started_at_ms: now_ms() });
             }
             message = rpc.receive() => {
                 let message = message?;
-                let NativeNotice{method,id,params}=NativeNotice::deserialize(&message).unwrap_or_default();
+                let method = Some(message.method.as_str());
+                let id = message.id.as_ref();
                 if method == Some("account/chatgptAuthTokens/refresh") && id.is_some() {
                     handle_native_request(session, request, message).await?;
                     continue;
                 }
-                let params = params.unwrap_or_default();
+                let params = NoticeParameters::deserialize(&message.params).unwrap_or_default();
                 let turn_id = if method == Some("turn/started")
                     && params.thread_id == Some(thread_id.as_str()) {
                     params.turn_id().filter(|id| !id.is_empty()).map(str::to_owned)
@@ -7053,20 +7003,20 @@ mod tests {
             &request.submission_id,
             &forge_provider_api::DeliveryAttemptId::new("different").unwrap(),
         );
-        let message = |id| LoggedItem {
-            r#type: Some("userMessage"),
-            client_id: Some(id),
+        let message = |id: &str| LoggedItem {
+            r#type: Some("userMessage".into()),
+            client_id: Some(id.to_owned()),
         };
         let mut turn = LoggedTurn {
-            id: Some("cancelled"),
-            status: Some("interrupted"),
+            id: Some("cancelled".into()),
+            status: Some("interrupted".into()),
             items: Some(vec![message(&client_id)]),
         };
-        let allowed = |turn: &LoggedTurn<'_>| retractable_turn(turn, &request);
+        let allowed = |turn: &LoggedTurn| retractable_turn(turn, &request);
         assert!(allowed(&turn));
-        turn.id = Some("successor");
+        turn.id = Some("successor".into());
         assert!(!allowed(&turn));
-        turn.id = Some("cancelled");
+        turn.id = Some("cancelled".into());
         turn.items.as_mut().unwrap().push(message(&client_id));
         assert!(!allowed(&turn));
         turn.items = Some(vec![message(&other_id)]);
@@ -7074,7 +7024,7 @@ mod tests {
         // An interrupt before Codex recorded the prompt leaves the turn empty.
         turn.items.as_mut().unwrap().clear();
         assert!(allowed(&turn));
-        turn.status = Some("completed");
+        turn.status = Some("completed".into());
         assert!(!allowed(&turn));
     }
 }

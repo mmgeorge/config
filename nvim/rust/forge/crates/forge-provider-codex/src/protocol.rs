@@ -16,11 +16,29 @@ struct ActiveCall {
     tool: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct McpNotice<'a> {
-    method: &'a str,
-    #[serde(borrow)]
-    params: McpParameters<'a>,
+/// An unsolicited frame. Parameters remain native until dispatch selects their schema.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub(crate) struct NativeMessage {
+    #[serde(default)]
+    pub method: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub id: Option<CallbackId>,
+    #[serde(default)]
+    pub params: Value,
+    #[serde(flatten)]
+    extensions: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(untagged)]
+pub(crate) enum CallbackId {
+    Text(String),
+    Number(serde_json::Number),
+    Null,
 }
 
 #[derive(Deserialize)]
@@ -39,22 +57,6 @@ struct McpItem<'a> {
     id: Option<&'a str>,
     server: Option<&'a str>,
     tool: Option<&'a str>,
-}
-
-// Only materialize the complete notification when it needs a canonical name or metadata.
-// Keep unknown fields on the frame, parameters and item for the downstream native decoders.
-#[derive(Deserialize, Serialize)]
-struct McpFrame<P> {
-    method: String,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    id: Option<Value>,
-    params: CorrelatedParameters<P>,
-    #[serde(flatten)]
-    extensions: BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -172,8 +174,9 @@ impl McpContext {
     }
 
     /// Normalize MCP names and attach the uniquely matching approval target.
-    pub fn normalize(&mut self, message: &mut Value) {
-        let Ok(McpNotice { method, params }) = McpNotice::deserialize(&*message) else {
+    pub fn normalize(&mut self, message: &mut NativeMessage) {
+        let method = message.method.as_str();
+        let Ok(params) = McpParameters::deserialize(&message.params) else {
             return;
         };
         if let Some(item) = params.item.filter(|item| item.r#type == "mcpToolCall") {
@@ -194,10 +197,11 @@ impl McpContext {
                 }
             }
             if let Some(name) = alias
-                && let Ok(mut frame) = McpFrame::<CallParameters>::deserialize(&*message)
+                && let Ok(mut frame) =
+                    CorrelatedParameters::<CallParameters>::deserialize(&message.params)
             {
-                frame.params.body.item.server.clone_from(name);
-                *message =
+                frame.body.item.server.clone_from(name);
+                message.params =
                     serde_json::to_value(frame).expect("MCP call contains only native JSON fields");
             }
             return;
@@ -215,10 +219,11 @@ impl McpContext {
                 && call.server.as_deref() == server
         });
         let unique = matching.next().filter(|_| matching.next().is_none());
-        let Ok(mut frame) = McpFrame::<Elicitation>::deserialize(&*message) else {
+        let Ok(mut frame) = CorrelatedParameters::<Elicitation>::deserialize(&message.params)
+        else {
             return;
         };
-        let params = &mut frame.params.body;
+        let params = &mut frame.body;
         if let Some(name) = alias {
             params.server_name = Some(Some(name.clone()));
         }
@@ -240,9 +245,14 @@ impl McpContext {
         {
             params.meta = Some(resolved);
         }
-        *message =
+        message.params =
             serde_json::to_value(frame).expect("MCP elicitation contains only native JSON fields");
     }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture(frame: impl Serialize) -> NativeMessage {
+    serde_json::from_slice(&serde_json::to_vec(&frame).unwrap()).unwrap()
 }
 
 #[cfg(test)]
@@ -280,16 +290,15 @@ mod tests {
         codex_approval_kind: &'static str,
     }
 
-    fn approval_frame() -> Value {
-        serde_json::to_value(Frame::Approval {
+    fn approval_frame() -> Frame {
+        Frame::Approval {
             thread_id: "thread",
             turn_id: "turn",
             server_name: "private-alias",
             meta: Metadata {
                 codex_approval_kind: "mcp_tool_call",
             },
-        })
-        .unwrap()
+        }
     }
 
     /// Publish canonical resource names and correlate only one matching active call.
@@ -300,7 +309,7 @@ mod tests {
             "private-alias".into(),
             "workspace tools".into(),
         )]));
-        let mut started = serde_json::to_value(Frame::Started {
+        let mut started = fixture(Frame::Started {
             thread_id: "thread",
             turn_id: "turn",
             item: Call {
@@ -308,24 +317,18 @@ mod tests {
                 server: "private-alias",
                 tool: "query",
             },
-        })
-        .unwrap();
+        });
         context.normalize(&mut started);
         assert_eq!(
-            McpNotice::deserialize(&started)
+            McpParameters::deserialize(&started.params)
                 .unwrap()
-                .params
                 .item
                 .unwrap()
                 .server,
             Some("workspace tools")
         );
-        let mut approval = approval_frame();
+        let mut approval = fixture(approval_frame());
         context.normalize(&mut approval);
-        #[derive(Deserialize)]
-        struct Approval {
-            params: ApprovalParameters,
-        }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct ApprovalParameters {
@@ -337,16 +340,15 @@ mod tests {
         struct ResolvedTarget {
             tool_name: Option<String>,
         }
-        let resolved = Approval::deserialize(&approval).unwrap().params;
+        let resolved = ApprovalParameters::deserialize(&approval.params).unwrap();
         assert_eq!(resolved.server_name, "workspace tools");
         assert_eq!(resolved.meta.tool_name.as_deref(), Some("query"));
         context.clear_calls();
-        approval = approval_frame();
+        approval = fixture(approval_frame());
         context.normalize(&mut approval);
         assert!(
-            Approval::deserialize(&approval)
+            ApprovalParameters::deserialize(&approval.params)
                 .unwrap()
-                .params
                 .meta
                 .tool_name
                 .is_none()

@@ -42,13 +42,26 @@ impl WorkspaceDesign for DeclarationDesign {
         let mut design = Self::default();
         match std::fs::read_to_string(workspace.join(".forge.json")) {
             Ok(config) => {
-                let config: serde_json::Value =
+                #[derive(serde::Deserialize)]
+                struct WorkspaceOptions {
+                    #[serde(default, deserialize_with = "width")]
+                    declaration_line_width: Option<usize>,
+                }
+                fn width<'de, D: serde::Deserializer<'de>>(
+                    input: D,
+                ) -> Result<Option<usize>, D::Error> {
+                    <usize as serde::Deserialize>::deserialize(input)
+                        .map(Some)
+                        .map_err(|_| {
+                            serde::de::Error::custom(
+                                ".forge.json declaration_line_width must be an integer",
+                            )
+                        })
+                }
+                let options: WorkspaceOptions =
                     serde_json::from_str(&config).context("decode .forge.json")?;
-                if let Some(width) = config.get("declaration_line_width") {
-                    design.line_width = width
-                        .as_u64()
-                        .and_then(|width| usize::try_from(width).ok())
-                        .context(".forge.json declaration_line_width must be an integer")?;
+                if let Some(width) = options.declaration_line_width {
+                    design.line_width = width;
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

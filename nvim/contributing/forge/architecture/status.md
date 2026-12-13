@@ -6,6 +6,8 @@ Staging the wrong hunk, or discarding an edit the user made a moment ago, loses 
 
 ## Status documents
 
+Status reads issue numbers and the branch prefix from `.forge.json`. An issue edit replaces only the `issues` property in the captured syntax tree, preserving other tools' settings and the source of legacy check definitions. The Git writer compares the saved file with the captured bytes before replacing it.
+
 `forge-git-status` owns section selection, diff demand, refresh and mutation
 admission. The host opens standalone source and saved diff documents through
 `forge-source-view`. Each service tracks its own document admissions, revisions

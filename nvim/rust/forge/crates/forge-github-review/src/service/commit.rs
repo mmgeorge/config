@@ -599,8 +599,9 @@ fn file_block(commit: &str, path: &str, status: &str) -> Result<BufferBlock> {
 fn diff_blocks(commit: &str, path: &str, patch: &str) -> Result<Vec<BufferBlock>> {
     let normalized = patch.replace("\r\n", "\n").replace('\r', "\n");
     let prefix = format!("commit:{commit}:diff:{path}");
-    let encoded_path = serde_json::to_string(path)?;
-    let source = format!("--- {encoded_path}\n+++ {encoded_path}\n{normalized}\n");
+    // GitHub supplies only hunks. The parser needs file headers, but the presenter
+    // takes the actual path from the commit record and consumes only the hunks.
+    let source = format!("--- a/file\n+++ b/file\n{normalized}\n");
     let parsed = normalized
         .starts_with("@@")
         .then(|| forge_diff::patch::UnifiedPatch::parse(&source));

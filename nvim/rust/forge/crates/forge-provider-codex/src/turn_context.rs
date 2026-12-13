@@ -88,7 +88,7 @@ impl TurnContextDelivery {
             })
             .collect::<Vec<_>>();
         let reply = rpc
-            .method_request(
+            .method_request::<serde::de::IgnoredAny>(
                 INJECT_METHOD,
                 InjectItems {
                     thread_id: thread.as_str(),

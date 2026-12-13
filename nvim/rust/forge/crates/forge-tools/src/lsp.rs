@@ -44,23 +44,27 @@ pub(crate) fn definitions() -> Vec<ControlToolDefinition> {
 }
 /// Identify a source-navigation tool.
 pub fn is_tool(name: &str) -> bool {
-    if is_mutation(name) {
-        return true;
-    }
-    [
-        OVERVIEW,
-        SYMBOLS,
-        SOURCE_SYMBOLS,
-        WORKSPACE_LIST,
-        DEFINITION,
-        CONTEXT,
-        REFERENCES,
-        CALLS,
-        PATHS,
-        DIAGNOSTICS,
-        STATUS,
-    ]
-    .contains(&name)
+    is_mutation(name) || query_operation(name).is_some()
+}
+
+/// Bind query operations to the same names used for registration and admission.
+pub(crate) fn query_operation(name: &str) -> Option<request::Operation> {
+    use request::Operation;
+
+    Some(match name {
+        OVERVIEW => Operation::Overview,
+        SYMBOLS => Operation::Symbols,
+        SOURCE_SYMBOLS => Operation::SourceSymbols,
+        WORKSPACE_LIST => Operation::WorkspaceList,
+        DEFINITION => Operation::Definition,
+        CONTEXT => Operation::Context,
+        REFERENCES => Operation::References,
+        CALLS => Operation::Calls,
+        PATHS => Operation::Paths,
+        DIAGNOSTICS => Operation::Diagnostics,
+        STATUS => Operation::Status,
+        _ => return None,
+    })
 }
 
 /// Describe calls queries and their accepted inputs.
@@ -74,7 +78,7 @@ fn calls() -> ControlToolDefinition {
         description: "Find one level of incoming callers or outgoing callees. Returns a symbol tree with aligned \
                 definition locations. The root is the selected symbol. Incoming children call the root. The root \
                 calls outgoing children.",
-        input_schema: strict_object_input_schema(properties, &required),
+        input_schema: strict_object_input_schema(properties, &required).into_schema(),
     }
 }
 
@@ -102,7 +106,7 @@ fn context() -> ControlToolDefinition {
         name: CONTEXT,
         description: "Read the containing declaration, source docs, and full body within token_budget. Optional \
                 semantic relationships are signature summaries. Live unsaved source is included.",
-        input_schema: strict_object_input_schema(properties, &required),
+        input_schema: strict_object_input_schema(properties, &required).into_schema(),
     }
 }
 
@@ -121,7 +125,7 @@ fn definition() -> ControlToolDefinition {
         name: DEFINITION,
         description: "Find a symbol's definition, its type declaration, or its implementations. Use a symbol name or \
                 source position. Name lookup selects a declaration, while a position resolves that occurrence.",
-        input_schema: strict_object_input_schema(properties, &required),
+        input_schema: strict_object_input_schema(properties, &required).into_schema(),
     }
 }
 
@@ -141,7 +145,7 @@ fn diagnostics() -> ControlToolDefinition {
         description: "Use after edits for fast diagnostic checks. Refresh the named file, or changed files in the \
                 selected workspace, then return all matching push and pull diagnostics from its language server. \
                 Reports errors, warnings, information, and hints; request failures are explicit.",
-        input_schema: strict_object_input_schema(properties, &required),
+        input_schema: strict_object_input_schema(properties, &required).into_schema(),
     }
 }
 
@@ -154,7 +158,7 @@ fn overview() -> ControlToolDefinition {
         name: OVERVIEW,
         description: "Map public declarations, members, and methods under a directory. Tree-sitter supplies source \
                 structure. Reuse returned positions with context and semantic tools.",
-        input_schema: strict_object_input_schema(properties, &required),
+        input_schema: strict_object_input_schema(properties, &required).into_schema(),
     }
 }
 
@@ -182,7 +186,7 @@ fn paths() -> ControlToolDefinition {
         name: PATHS,
         description: "Find bounded static call paths from one symbol to another. Returns complete aligned symbol trees. \
                 Cycles are excluded. Partial searches are explicit. This does not prove runtime reachability.",
-        input_schema: strict_object_input_schema(properties, &required),
+        input_schema: strict_object_input_schema(properties, &required).into_schema(),
     }
 }
 
@@ -195,7 +199,7 @@ fn references() -> ControlToolDefinition {
         name: REFERENCES,
         description: "Find semantic uses, grouped by file and enclosing signature, with one source line before and \
                 after each occurrence. Matching rows use >.",
-        input_schema: strict_object_input_schema(properties, &required),
+        input_schema: strict_object_input_schema(properties, &required).into_schema(),
     }
 }
 
@@ -210,7 +214,8 @@ fn rename() -> Vec<ControlToolDefinition> {
         ControlToolDefinition {
             name: SYMBOL,
             description: "Rename a symbol using its language server. Accepts the same exact target selectors as lsp_definition. Applies all returned text and file operations to disk. Requires existing write permission for every affected path; fails without prompting on denied access or unsaved affected buffers.",
-            input_schema: strict_object_input_schema(fields, &["workspace", "new_name"]),
+            input_schema: strict_object_input_schema(fields, &["workspace", "new_name"])
+                .into_schema(),
         },
         ControlToolDefinition {
             name: FILE,
@@ -222,7 +227,8 @@ fn rename() -> Vec<ControlToolDefinition> {
                     ("new_path", nonempty()),
                 ],
                 &["workspace", "old_path", "new_path"],
-            ),
+            )
+            .into_schema(),
         },
     ]
 }
@@ -242,7 +248,7 @@ fn source_symbols() -> ControlToolDefinition {
     ControlToolDefinition {
         name: SOURCE_SYMBOLS,
         description: "Search parsed source declarations without starting an LSP.",
-        input_schema: strict_object_input_schema(properties, &required),
+        input_schema: strict_object_input_schema(properties, &required).into_schema(),
     }
 }
 
@@ -254,7 +260,7 @@ fn status() -> ControlToolDefinition {
         name: STATUS,
         description: "Inspect project language servers, roots, readiness, and supported capabilities. Normal queries \
                 already wait for initialization.",
-        input_schema: strict_object_input_schema(properties, &required),
+        input_schema: strict_object_input_schema(properties, &required).into_schema(),
     }
 }
 
@@ -271,7 +277,7 @@ fn symbols() -> ControlToolDefinition {
         name: SYMBOLS,
         description: "Search one manifest-selected language server for symbols. Returns signatures, hierarchy, and reusable \
                 identifier positions, without bodies.",
-        input_schema: strict_object_input_schema(properties, &required),
+        input_schema: strict_object_input_schema(properties, &required).into_schema(),
     }
 }
 
@@ -282,6 +288,6 @@ fn workspace_list() -> ControlToolDefinition {
     ControlToolDefinition {
         name: WORKSPACE_LIST,
         description: "List authorized project directories and language keys (rust, typescript, lua) for workspace selection without starting language servers.",
-        input_schema: strict_object_input_schema(properties, &required),
+        input_schema: strict_object_input_schema(properties, &required).into_schema(),
     }
 }

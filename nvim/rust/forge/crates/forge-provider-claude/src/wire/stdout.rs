@@ -3,13 +3,13 @@
 //! Decoding has two stages. The first reads only the `type` (and, for `system` and `result`, the
 //! `subtype`) tag. The second decodes the kinds this adapter interprets into typed structs and
 //! fails on malformed payloads, keeps kinds the CLI schema names but the adapter ignores as
-//! `Recognized` with their raw payload, and reports only kinds the schema does not name as
+//! `Recognized`, and reports only kinds the schema does not name as
 //! `Unknown`. A CLI upgrade that adds frames therefore never breaks decoding.
 
 use super::content::{AssistantMessage, Usage, UserMessage};
 use super::control::{ControlResponse, InboundControlRequest};
 use serde::Deserialize;
-use serde_json::Value;
+use serde::de::IgnoredAny;
 
 /// One decoded stdout frame.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,12 +30,10 @@ pub(crate) enum StdoutFrame {
     /// A frame kind the CLI schema names but this adapter does not interpret.
     Recognized {
         kind: String,
-        payload: Value,
     },
     /// A frame kind the CLI schema does not name.
     Unknown {
         kind: String,
-        payload: Value,
     },
 }
 
@@ -88,57 +86,50 @@ pub(crate) enum FrameDecodeError {
 impl StdoutFrame {
     /// Decode one complete stdout line.
     pub(crate) fn decode(line: &str) -> Result<Self, FrameDecodeError> {
-        let value: Value = serde_json::from_str(line).map_err(|_| FrameDecodeError::NotJson)?;
-        Self::from_value(value)
-    }
-
-    /// Decode one parsed stdout frame.
-    pub(crate) fn from_value(value: Value) -> Result<Self, FrameDecodeError> {
-        let super::TypeTag { kind } =
-            super::TypeTag::deserialize(&value).map_err(|_| FrameDecodeError::MissingType)?;
+        let super::TypeTag { kind } = serde_json::from_str(line).map_err(|error| {
+            if error.is_data() {
+                FrameDecodeError::MissingType
+            } else {
+                FrameDecodeError::NotJson
+            }
+        })?;
         let invalid = |_| FrameDecodeError::InvalidPayload { kind: kind.clone() };
         Ok(match kind.as_str() {
-            "assistant" => Self::Assistant(serde_json::from_value(value).map_err(invalid)?),
-            "user" => Self::User(serde_json::from_value(value).map_err(invalid)?),
-            "result" => Self::Result(serde_json::from_value(value).map_err(invalid)?),
-            "system" => Self::System(SystemFrame::from_value(value).map_err(invalid)?),
-            "stream_event" => Self::StreamEvent(serde_json::from_value(value).map_err(invalid)?),
+            "assistant" => Self::Assistant(serde_json::from_str(line).map_err(invalid)?),
+            "user" => Self::User(serde_json::from_str(line).map_err(invalid)?),
+            "result" => Self::Result(serde_json::from_str(line).map_err(invalid)?),
+            "system" => Self::System(SystemFrame::decode(line).map_err(invalid)?),
+            "stream_event" => Self::StreamEvent(serde_json::from_str(line).map_err(invalid)?),
             "rate_limit_event" => {
                 #[derive(Deserialize)]
                 struct Frame {
                     #[serde(default, deserialize_with = "super::optional_field")]
                     rate_limit_info: Option<RateLimit>,
                 }
-                let frame: Frame = serde_json::from_value(value).map_err(invalid)?;
+                let frame: Frame = serde_json::from_str(line).map_err(invalid)?;
                 Self::RateLimit(Box::new(frame.rate_limit_info.unwrap_or_default()))
             }
             "control_request" => {
-                Self::ControlRequest(InboundControlRequest::from_value(value).map_err(invalid)?)
+                Self::ControlRequest(InboundControlRequest::decode(line).map_err(invalid)?)
             }
             "control_response" => {
-                Self::ControlResponse(ControlResponse::from_value(value).map_err(invalid)?)
+                Self::ControlResponse(ControlResponse::decode(line).map_err(invalid)?)
             }
             "control_cancel_request" => {
                 #[derive(Deserialize)]
                 struct Cancellation {
                     request_id: String,
                 }
-                let Cancellation { request_id } = serde_json::from_value(value).map_err(invalid)?;
+                let Cancellation { request_id } = serde_json::from_str(line).map_err(invalid)?;
                 Self::ControlCancelRequest { request_id }
             }
             "command_lifecycle" => {
-                Self::CommandLifecycle(serde_json::from_value(value).map_err(invalid)?)
+                Self::CommandLifecycle(serde_json::from_str(line).map_err(invalid)?)
             }
             known if RECOGNIZED_KINDS.contains(&known) || known.starts_with("ui_") => {
-                Self::Recognized {
-                    kind,
-                    payload: value,
-                }
+                Self::Recognized { kind }
             }
-            _ => Self::Unknown {
-                kind,
-                payload: value,
-            },
+            _ => Self::Unknown { kind },
         })
     }
 }
@@ -211,7 +202,28 @@ pub(crate) struct UserFrame {
     #[serde(default, rename = "isSynthetic")]
     pub is_synthetic: bool,
     #[serde(default)]
-    pub tool_use_result: Option<Value>,
+    pub tool_use_result: Option<ToolUseResult>,
+}
+
+/// Native tools other than Write and Edit can return arbitrary result metadata.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub(crate) enum ToolUseResult {
+    Write {
+        file_path: String,
+        #[serde(default, deserialize_with = "super::optional_field")]
+        original_file: Option<String>,
+        content: String,
+    },
+    Edit {
+        file_path: String,
+        original_file: String,
+        old_string: String,
+        new_string: String,
+        #[serde(default, deserialize_with = "super::optional_field")]
+        replace_all: Option<bool>,
+    },
+    Other(IgnoredAny),
 }
 
 /// The end of one CLI turn, which begins when a queued user input starts.
@@ -363,8 +375,8 @@ impl<'de> Deserialize<'de> for StreamEvent {
                 usage: Option<Usage>,
             },
             MessageStop,
-            #[serde(other)]
-            Other,
+            #[serde(untagged)]
+            Other(super::TypeTag),
         }
         #[derive(Deserialize)]
         struct Message {
@@ -394,43 +406,47 @@ impl<'de> Deserialize<'de> for StreamEvent {
         ) -> Result<Option<Usage>, D::Error> {
             Usage::deserialize(deserializer).map(Some)
         }
-        let value = Value::deserialize(deserializer)?;
-        let super::TypeTag { kind } =
-            super::TypeTag::deserialize(&value).map_err(serde::de::Error::custom)?;
-        Ok(
-            match Event::deserialize(value).map_err(serde::de::Error::custom)? {
-                Event::MessageStart { message } => Self::MessageStart {
-                    message_id: message.id,
-                    usage: message.usage,
-                },
-                Event::ContentBlockStart {
-                    index,
-                    content_block,
-                } => Self::ContentBlockStart {
-                    index,
-                    block_kind: content_block.map(|block| block.kind).unwrap_or_default(),
-                },
-                Event::ContentBlockDelta { index, delta } => Self::ContentBlockDelta {
-                    index,
-                    delta: match delta {
-                        Some(Delta::TextDelta { text }) => {
-                            StreamDelta::Text(text.unwrap_or_default())
-                        }
-                        Some(Delta::ThinkingDelta { thinking }) => {
-                            StreamDelta::Thinking(thinking.unwrap_or_default())
-                        }
-                        None => StreamDelta::Other,
-                    },
-                },
-                Event::ContentBlockStop { index } => Self::ContentBlockStop { index },
-                Event::MessageDelta { delta, usage } => Self::MessageDelta {
-                    stop_reason: delta.and_then(|delta| delta.stop_reason),
-                    usage,
-                },
-                Event::MessageStop => Self::MessageStop,
-                Event::Other => Self::Other { kind },
+        Ok(match Event::deserialize(deserializer)? {
+            Event::MessageStart { message } => Self::MessageStart {
+                message_id: message.id,
+                usage: message.usage,
             },
-        )
+            Event::ContentBlockStart {
+                index,
+                content_block,
+            } => Self::ContentBlockStart {
+                index,
+                block_kind: content_block.map(|block| block.kind).unwrap_or_default(),
+            },
+            Event::ContentBlockDelta { index, delta } => Self::ContentBlockDelta {
+                index,
+                delta: match delta {
+                    Some(Delta::TextDelta { text }) => StreamDelta::Text(text.unwrap_or_default()),
+                    Some(Delta::ThinkingDelta { thinking }) => {
+                        StreamDelta::Thinking(thinking.unwrap_or_default())
+                    }
+                    None => StreamDelta::Other,
+                },
+            },
+            Event::ContentBlockStop { index } => Self::ContentBlockStop { index },
+            Event::MessageDelta { delta, usage } => Self::MessageDelta {
+                stop_reason: delta.and_then(|delta| delta.stop_reason),
+                usage,
+            },
+            Event::MessageStop => Self::MessageStop,
+            // An untagged extension must never swallow a malformed known event.
+            Event::Other(super::TypeTag { kind }) => match kind.as_str() {
+                "message_start"
+                | "content_block_start"
+                | "content_block_delta"
+                | "content_block_stop"
+                | "message_delta"
+                | "message_stop" => {
+                    return Err(serde::de::Error::custom("malformed Claude stream event"));
+                }
+                _ => Self::Other { kind },
+            },
+        })
     }
 }
 
@@ -476,12 +492,10 @@ pub(crate) enum SystemFrame {
     /// A subtype the CLI schema names that carries nothing Harness normalizes.
     Recognized {
         subtype: String,
-        payload: Value,
     },
     /// A subtype the CLI schema does not name.
     Unknown {
         subtype: String,
-        payload: Value,
     },
 }
 
@@ -535,34 +549,28 @@ const RECOGNIZED_SYSTEM_SUBTYPES: &[&str] = &[
 ];
 
 impl SystemFrame {
-    fn from_value(value: Value) -> Result<Self, serde_json::Error> {
-        let super::Subtype { subtype } = super::Subtype::deserialize(&value).unwrap_or_default();
+    fn decode(line: &str) -> Result<Self, serde_json::Error> {
+        let super::Subtype { subtype } = serde_json::from_str(line).unwrap_or_default();
         Ok(match subtype.as_str() {
-            "init" => Self::Init(serde_json::from_value(value)?),
-            "status" => Self::Status(serde_json::from_value(value)?),
-            "compact_boundary" => Self::CompactBoundary(serde_json::from_value(value)?),
+            "init" => Self::Init(serde_json::from_str(line)?),
+            "status" => Self::Status(serde_json::from_str(line)?),
+            "compact_boundary" => Self::CompactBoundary(serde_json::from_str(line)?),
             "thinking_tokens" => Self::ThinkingTokens,
-            "task_started" => Self::TaskStarted(serde_json::from_value(value)?),
-            "task_notification" => Self::TaskNotification(serde_json::from_value(value)?),
+            "task_started" => Self::TaskStarted(serde_json::from_str(line)?),
+            "task_notification" => Self::TaskNotification(serde_json::from_str(line)?),
             "session_state_changed" => {
                 #[derive(Deserialize, Default)]
                 struct Change {
                     state: String,
                 }
-                let Change { state } = serde_json::from_value(value).unwrap_or_default();
+                let Change { state } = serde_json::from_str(line).unwrap_or_default();
                 Self::SessionStateChanged { state }
             }
-            "api_retry" => Self::ApiRetry(serde_json::from_value(value)?),
-            "informational" => Self::Informational(serde_json::from_value(value)?),
-            "notification" => Self::Notification(serde_json::from_value(value)?),
-            known if RECOGNIZED_SYSTEM_SUBTYPES.contains(&known) => Self::Recognized {
-                subtype,
-                payload: value,
-            },
-            _ => Self::Unknown {
-                subtype,
-                payload: value,
-            },
+            "api_retry" => Self::ApiRetry(serde_json::from_str(line)?),
+            "informational" => Self::Informational(serde_json::from_str(line)?),
+            "notification" => Self::Notification(serde_json::from_str(line)?),
+            known if RECOGNIZED_SYSTEM_SUBTYPES.contains(&known) => Self::Recognized { subtype },
+            _ => Self::Unknown { subtype },
         })
     }
 }

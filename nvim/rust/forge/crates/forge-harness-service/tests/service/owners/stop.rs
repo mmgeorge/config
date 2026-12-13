@@ -100,18 +100,17 @@ async fn next_interrupt_notice(client: &mut super::Client) -> Result<super::Prov
         status: SessionStatus,
     }
     loop {
-        let frame = client.frame().await?;
-        if let Ok(update) = super::Publication::<StatusUpdate>::deserialize(&frame) {
-            assert!(!matches!(
-                update.payload.status,
-                SessionStatus::Stopping { .. }
-            ));
+        let forge_protocol::message::Message::Event(frame) = client.frame().await? else {
+            continue;
+        };
+        if let Ok(update) = frame.decode_payload::<StatusUpdate>() {
+            assert!(!matches!(update.status, SessionStatus::Stopping { .. }));
         }
-        if let Ok(notice) = super::Publication::<super::ProviderNotice>::deserialize(&frame)
-            && notice.event == "provider_event"
-            && notice.payload.kind == "error"
+        if let Ok(notice) = frame.decode_payload::<super::ProviderNotice>()
+            && frame.event == "provider_event"
+            && notice.kind == "error"
         {
-            return Ok(notice.payload);
+            return Ok(notice);
         }
     }
 }
@@ -416,13 +415,24 @@ async fn reconnect_and_stop_replay_preserve_new_drafts_until_explicit_resume() -
         .queue(session, "after", "Queued before scope changed")
         .await?;
     assert!(queued.suspended);
-    let expected = serde_json::to_value(&queued)?;
+    let assert_retained = |snapshot: &forge_harness::protocol::input::InputSnapshot| {
+        assert!(snapshot.suspended);
+        assert_eq!(snapshot.control_revision, queued.control_revision);
+        assert_eq!(snapshot.revision, queued.revision);
+        assert_eq!(snapshot.messages.len(), queued.messages.len());
+        for (actual, original) in snapshot.messages.iter().zip(&queued.messages) {
+            assert_eq!(actual.id, original.id);
+            assert_eq!(actual.revision, original.revision);
+            assert_eq!(actual.text, original.text);
+            assert_eq!(actual.delivery(), original.delivery());
+        }
+    };
     client
         .rpc(Some(session), super::permission::toggle_write())
         .await?;
     let mut reconnected = client.observer();
     let current = reconnected.state(session).await?;
-    assert_eq!(serde_json::to_value(&current.input)?, expected);
+    assert_retained(&current.input);
     assert_eq!(
         current.live_publication.epoch,
         initial.live_publication.epoch
@@ -430,7 +440,7 @@ async fn reconnect_and_stop_replay_preserve_new_drafts_until_explicit_resume() -
     assert!(current.live_publication.sequence > initial.live_publication.sequence);
     let replay = reconnected.stop(session, "stop").await?;
     assert_eq!(replay.sequence, stopped.sequence);
-    assert_eq!(serde_json::to_value(&replay.input)?, expected);
+    assert_retained(&replay.input);
     use forge_harness::protocol::input::{ApplyInput, InputAction};
     let mut operation = ApplyInput::new("resume", InputAction::Resume);
     operation.operation.control_revision = queued.control_revision;

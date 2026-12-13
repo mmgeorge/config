@@ -218,7 +218,7 @@ pub(crate) fn task_outcome_apply<'exchange>(
         );
         effects.terminal_commit = Some(crate::storage::TerminalCommit {
             id: phase.request_id.clone(),
-            result: record.response(),
+            result: crate::storage::TerminalResult::Execution(record.status_response()),
         });
         effects.implementation_report =
             phase
@@ -488,8 +488,8 @@ fn goal_request_receipt(
     let summary = super::controller::goal_view(task)?;
     Ok(crate::storage::TerminalCommit {
         id: request.request_id.clone(),
-        result: serde_json::to_value((
-            &summary,
+        result: crate::storage::TerminalResult::Goal(Box::new((
+            summary.clone(),
             decision,
             crate::goal::GoalRecord {
                 id: task.id.as_str().into(),
@@ -500,7 +500,7 @@ fn goal_request_receipt(
                 created_at_ms: task.created_at_ms,
                 updated_at_ms: now_ms,
             },
-        ))?,
+        ))),
     })
 }
 

@@ -268,14 +268,14 @@ async fn install(
             Vec::new()
         });
         if failure.is_some() {
-            events.push(SessionEvent {
-                session_id: child.observer.session_id().to_owned(),
-                event: "session_fork_failed".into(),
-                payload: serde_json::to_value(FailedFork {
+            events.push(SessionEvent::new(
+                child.observer.session_id().to_owned(),
+                forge_protocol::contract::SessionEventName::SessionForkFailed,
+                FailedFork {
                     snapshot: broker.snapshot()?,
                     timing: Vec::new(),
-                })?,
-            });
+                },
+            )?);
         }
         (request, events)
     };

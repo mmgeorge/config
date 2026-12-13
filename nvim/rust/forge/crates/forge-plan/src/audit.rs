@@ -12,7 +12,7 @@ pub struct PlanAuditPathDifference {
 }
 
 /// Reports the final execution state and evidence of one planned task.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct PlanAuditTask {
     pub task_id: String,
     pub label: String,
@@ -25,7 +25,7 @@ pub struct PlanAuditTask {
 }
 
 /// Owns the final comparison between accepted intent and execution evidence.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct PlanAudit {
     pub id: String,
     pub plan_id: String,

@@ -250,11 +250,15 @@ fn remote_failure(source: &(dyn std::error::Error + 'static)) -> Option<AcpRemot
 
 /// Handles native callbacks while the connection continues reading responses.
 #[async_trait]
-pub trait AcpHandler: Send + Sync {
+pub(super) trait AcpHandler: Send + Sync {
     /// Deliver one provider notification to its host.
-    async fn notification(&self, method: &str, parameter: Value) -> Result<(), AcpConnectionError>;
+    async fn notification(&self, method: &str, parameter: &Value)
+    -> Result<(), AcpConnectionError>;
     /// Resolve one provider request through the host's policy and tools.
-    async fn request(&self, method: &str, parameter: Value) -> Result<Value, AcpConnectionError>;
+    async fn request(
+        &self,
+        request: super::wire::ClientRequest,
+    ) -> Result<agent_client_protocol::schema::v1::RequestPermissionResponse, AcpConnectionError>;
 }
 
 /// Carry one ACP session over caller-owned I/O. Dropping the streams ends the connection.
@@ -625,7 +629,7 @@ where
             .on_receive_notification(
                 async move |notification: UntypedMessage, _context| {
                     notification_handler
-                        .notification(notification.method(), notification.params().clone())
+                        .notification(notification.method(), notification.params())
                         .await
                         .map_err(|error| {
                             agent_client_protocol::util::internal_error(format!("{error:#}"))
@@ -637,8 +641,10 @@ where
                 async move |request: UntypedMessage, responder, context| {
                     let handler = Arc::clone(&handler);
                     context.spawn(async move {
-                        let work = handler.request(request.method(), request.params().clone());
-                        let response = if request.method() == "session/request_permission" {
+                        let callback = super::wire::ClientRequest::decode(request.method(), request.params());
+                        let permission = !matches!(callback, super::wire::ClientRequest::Unsupported);
+                        let work = handler.request(callback);
+                        let response = if permission {
                             let cancellation = responder.cancellation();
                             tokio::select! {
                                 biased;
@@ -652,7 +658,7 @@ where
                             agent_client_protocol::util::internal_error(format!("{error:#}"))
                         });
                         match response {
-                            Ok(value) => responder.respond(value),
+                            Ok(reply) => responder.respond(serde_json::to_value(reply).expect("ACP permission outcomes contain only strings")),
                             Err(error) => responder.respond_with_error(error),
                         }
                     })
@@ -821,22 +827,34 @@ impl AcpConnection {
             .get_or_insert(cause);
     }
 
-    /// Send a native request under the enclosing retained operation deadline.
-    pub async fn request(
+    /// Require only acknowledgment when the native reply has no information to retain.
+    pub(super) async fn request(
         &self,
         method: &str,
         parameter: impl serde::Serialize,
-    ) -> Result<Value, AcpConnectionError> {
+    ) -> Result<(), AcpConnectionError> {
         let message = request_message(method, parameter)?;
-        self.send_request(method, message).await
+        self.send_request(method, message).await.map(|_| ())
+    }
+
+    /// Keep a malformed success body distinct from a rejected or disconnected request.
+    pub(super) async fn request_decoded<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        parameter: impl serde::Serialize,
+    ) -> Result<serde_json::Result<T>, AcpConnectionError> {
+        let message = request_message(method, parameter)?;
+        self.send_request(method, message)
+            .await
+            .map(serde_json::from_value)
     }
 
     /// Preserve the safe launch diagnosis when the native process closes the protocol at startup.
     pub(super) async fn request_initialization(
         &self,
         parameter: impl serde::Serialize,
-    ) -> Result<Value, AcpConnectionError> {
-        match self.request("initialize", parameter).await {
+    ) -> Result<serde_json::Result<super::wire::Handshake>, AcpConnectionError> {
+        match self.request_decoded("initialize", parameter).await {
             Err(AcpConnectionError::Remote {
                 failure,
                 ref source,
@@ -859,8 +877,52 @@ impl AcpConnection {
         }
     }
 
-    /// Publish a setter only while preparation is admitted and retain every published reply.
+    /// Model and mode setters only acknowledge the change.
     pub(super) async fn request_configuration(
+        &self,
+        method: &str,
+        parameter: impl serde::Serialize,
+        cancellation: Option<&PromptCancellation>,
+    ) -> Result<Option<()>, AcpConnectionError> {
+        Ok(self
+            .send_configuration(method, parameter, cancellation)
+            .await?
+            .map(|_| ()))
+    }
+
+    /// Require both the SDK and the adapter to recognize the complete option snapshot.
+    pub(super) async fn request_config_option(
+        &self,
+        parameter: agent_client_protocol::schema::v1::SetSessionConfigOptionRequest,
+        cancellation: Option<&PromptCancellation>,
+    ) -> anyhow::Result<Option<super::wire::Catalog>> {
+        use serde::Deserialize;
+        let Some(response) = self
+            .send_configuration("session/set_config_option", parameter, cancellation)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let parsed =
+            agent_client_protocol::schema::v1::SetSessionConfigOptionResponse::deserialize(
+                &response,
+            )?;
+        let catalog: super::wire::Catalog = serde_json::from_value(response)?;
+        let options = &catalog.config_options;
+        let mut ids = std::collections::HashSet::new();
+        anyhow::ensure!(
+            !options.is_empty()
+                && options.len() == parsed.config_options.len()
+                && options
+                    .iter()
+                    .all(|option| !option.id.is_empty() && ids.insert(&option.id)),
+            "ACP setter returned invalid configuration options",
+        );
+        Ok(Some(catalog))
+    }
+
+    /// Publish a setter only while preparation is admitted and retain every published reply.
+    async fn send_configuration(
         &self,
         method: &str,
         parameter: impl serde::Serialize,

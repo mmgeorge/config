@@ -1,6 +1,5 @@
 use forge_protocol::contract::validate;
 use serde::Serialize;
-use serde_json::to_value;
 
 #[test]
 fn unknown_events_and_negative_document_revisions_are_rejected() {
@@ -14,17 +13,15 @@ fn unknown_events_and_negative_document_revisions_are_rejected() {
         revision: i64,
     }
 
-    let unknown = to_value(ProviderEvent {
+    let unknown = ProviderEvent {
         kind: "unregistered",
-    })
-    .unwrap();
+    };
     assert!(validate("session", "unregistered", &unknown).is_err());
     assert!(validate("session", "provider_event", &unknown).is_err());
-    let change = to_value(DocumentChange {
+    let change = DocumentChange {
         session_id: "session",
         revision: -1,
-    })
-    .unwrap();
+    };
     assert!(validate("session", "document_changed", &change).is_err());
 }
 
@@ -56,7 +53,7 @@ fn prompt_tokens_require_numbers_even_without_a_document() {
                 state: "accepted",
             },
         };
-        validate("provider", "prompt_submission", &to_value(valid).unwrap()).unwrap();
-        assert!(validate("provider", "prompt_submission", &to_value(invalid).unwrap()).is_err());
+        validate("provider", "prompt_submission", valid).unwrap();
+        assert!(validate("provider", "prompt_submission", invalid).is_err());
     }
 }

@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     broker::{
-        DispatchResult, HarnessBroker, TurnTransaction,
+        ForegroundResult, HarnessBroker, TurnTransaction,
         publication::{SessionUpdate, SessionUpdateStream},
     },
     command::ExecutionPermit,
@@ -1140,10 +1140,10 @@ impl InputDeliveryRun {
                     && !(matches!(record.delivery, SendAttemptState::Prepared)
                         && matches!(activity, InputDispatchActivity::Idle))
                 {
-                    events.push(SessionEvent {
-                        session_id: services.observer.session_id().into(),
-                        event: "provider_event".into(),
-                        payload: serde_json::to_value(
+                    events.push(
+                        SessionEvent::new(
+                            services.observer.session_id().into(),
+                            forge_protocol::contract::SessionEventName::ProviderEvent,
                             crate::exchange::notification::ProviderDiagnostic {
                                 code: Some("input_steering_failed"),
                                 text: &error.to_string(),
@@ -1151,7 +1151,7 @@ impl InputDeliveryRun {
                             },
                         )
                         .expect("provider diagnostic is serializable"),
-                    });
+                    );
                 }
                 let input = receipts
                     .apply(
@@ -1166,10 +1166,10 @@ impl InputDeliveryRun {
                 if matches!(record.delivery, SendAttemptState::Accepted { .. })
                     && self.message.purpose.task_receipt().is_some()
                 {
-                    events.push(SessionEvent {
-                        session_id: services.observer.session_id().into(),
-                        event: "session_changed".into(),
-                        payload: serde_json::to_value(
+                    events.push(
+                        SessionEvent::new(
+                            services.observer.session_id().into(),
+                            forge_protocol::contract::SessionEventName::SessionChanged,
                             crate::exchange::notification::Notification::Session {
                                 snapshot: &services
                                     .observer
@@ -1178,7 +1178,7 @@ impl InputDeliveryRun {
                             },
                         )
                         .expect("session notification is serializable"),
-                    });
+                    );
                 }
                 Ok(InputDeliveryProgress::Finished {
                     events,
@@ -1605,7 +1605,7 @@ pub(super) struct RetainedInput {
 /// Retain response-only publications after an internal replacement's dispatch is confirmed.
 pub(super) struct InputDeliveryCompletion {
     pub(super) work: uuid::Uuid,
-    pub(super) response: oneshot::Receiver<anyhow::Result<DispatchResult>>,
+    pub(super) response: oneshot::Receiver<anyhow::Result<ForegroundResult>>,
 }
 
 impl InputDeliveryCompletion {
@@ -1636,7 +1636,7 @@ pub(super) struct InputForegroundStart {
     pub(super) transaction: TurnTransaction,
     pub(super) updates: SessionUpdateStream,
     pub(super) execution: ExecutionPermit,
-    pub(super) completion: oneshot::Sender<anyhow::Result<DispatchResult>>,
+    pub(super) completion: oneshot::Sender<anyhow::Result<ForegroundResult>>,
     pub(super) committed: Vec<SessionUpdate>,
     pub(super) input: Option<InputUpdate>,
 }
@@ -1693,7 +1693,7 @@ pub(super) enum InputDeliveryEvent {
     Receipt(
         Result<Result<Arc<Submission>, crate::provider::ProviderError>, tokio::task::JoinError>,
     ),
-    Foreground(Result<anyhow::Result<DispatchResult>, oneshot::error::RecvError>),
+    Foreground(Result<anyhow::Result<ForegroundResult>, oneshot::error::RecvError>),
     /// Observe steering completion independently of its selected queue's earlier handoff.
     Steered(Result<Result<(), crate::provider::ProviderError>, tokio::task::JoinError>),
     /// Release serial admission once the captured queue owns this steering input.
@@ -1759,7 +1759,7 @@ enum DeliveryStage {
     },
     Foreground {
         work: uuid::Uuid,
-        response: oneshot::Receiver<anyhow::Result<DispatchResult>>,
+        response: oneshot::Receiver<anyhow::Result<ForegroundResult>>,
         submission: Arc<Submission>,
         confirmed: bool,
     },
@@ -1777,7 +1777,7 @@ enum DeliveryStage {
     },
     Replacement {
         work: uuid::Uuid,
-        response: oneshot::Receiver<anyhow::Result<DispatchResult>>,
+        response: oneshot::Receiver<anyhow::Result<ForegroundResult>>,
         confirmed: bool,
     },
     Local,

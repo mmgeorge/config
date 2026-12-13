@@ -24,7 +24,7 @@ pub enum PlanDeviationDisposition {
 }
 
 /// Represents one execution-time divergence from accepted intent.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct PlanDeviation {
     pub id: String,
     pub plan_id: String,

@@ -4,7 +4,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 mod legacy;
 pub use legacy::question_answer_input_schema;
-use serde_json::Value;
 
 pub const ASK: &str = "question_ask";
 pub const REPLY: &str = "question_reply";
@@ -99,7 +98,7 @@ fn ask() -> ControlToolDefinition {
 }
 
 /// Build the waiting and asynchronous question input schema.
-pub fn plan_question_input_schema() -> Value {
+pub fn plan_question_input_schema() -> schemars::Schema {
     input_schema::<Ask>()
 }
 
@@ -137,6 +136,6 @@ fn withdraw() -> ControlToolDefinition {
 }
 
 /// Build the pending-question withdrawal input schema.
-pub fn question_withdraw_input_schema() -> Value {
+pub fn question_withdraw_input_schema() -> schemars::Schema {
     input_schema::<Withdraw>()
 }

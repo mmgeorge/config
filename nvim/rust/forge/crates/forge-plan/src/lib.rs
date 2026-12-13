@@ -18,7 +18,6 @@ pub use verification::*;
 pub mod event;
 pub use event::*;
 pub mod audit;
-pub mod diagnostics;
 pub mod revision;
 pub mod symbols;
 
@@ -80,4 +79,18 @@ pub use validation::{
 /// Resolve a stable content digest for immutable plan acceptance.
 pub fn digest(content: &[u8]) -> String {
     hex::encode(Sha256::digest(content))
+}
+
+/// Hash the compact JSON representation used by persisted plan identities.
+pub fn digest_serialized<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<String> {
+    digest_serialized_bytes(value).map(hex::encode)
+}
+
+/// Stream the same bytes as the compact document codec into SHA-256 without buffering them.
+pub fn digest_serialized_bytes<T: serde::Serialize + ?Sized>(
+    value: &T,
+) -> serde_json::Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    codec::to_writer(&mut digest, value)?;
+    Ok(digest.finalize().into())
 }

@@ -2,7 +2,7 @@
 
 Different evidence proves different things: source-only syntax analysis, a mock LSP response, and a real project server test are not interchangeable, so report them separately. This reference lists what to run for each area of Forge, and what each test proves. It assumes you have read [Building and testing](building-and-testing.md) and [Editor tests](editor-tests.md).
 
-Run Rust filters as `cargo nextest run --cargo-profile dev --locked -p <package> <filter>` from `nvim/rust/forge`. To narrow the run to one target, add `--test <suite>` for an integration suite or `--lib` for library tests. Rebuild `forge` before running host fixtures. For a manual check, record the exact UI action and the result you observed.
+Run Rust filters as `cargo nextest run --cargo-profile dev --locked -p <package> <filter>` from `nvim/rust/forge`. To narrow the run to one target, add `--test <suite>` for an integration suite or `--lib` for library tests. Rebuild `forge` before the [provider smoke suite](editor-tests.md#run-a-provider-smoke-test). For a manual check, record the exact UI action and the result you observed.
 
 On Windows, run `resolution::tests::` in `forge-shell` to check the names submitted for PowerShell discovery and the handling of missing names. For the native check, run `cargo run --profile dev --locked -p forge-shell --example powershell_resolution` from `nvim/rust/forge` outside Harness. It uses the installed interpreter to resolve the percent alias, a module-qualified command and Git, and checks that unquoted format placeholders fail. The automated tests use a fixed command catalog so interpreter startup time cannot change the result.
 
@@ -11,19 +11,18 @@ On Windows, run `resolution::tests::` in `forge-shell` to check the names submit
 | Area | Rust filters (`forge-harness` unless noted) | Editor fixtures |
 | --- | --- | --- |
 | Project checks | `checks::` | None |
-| Plan review | `plan::` | `document::document`, `checks::plan_check_selection`, `workspace_definition::plan_workspace_definition` |
-| Provider lifecycle | Exact selectors and package ownership below | `harness::prompt_lifecycle` |
-| Input and queues | `runtime::queue::`, `input::`, `workflows::delivery::` in `forge-harness-service` | `harness::editor_prompt_captures_visual_text_and_active_session_before_input`, `harness::editor_prompts_create_an_active_timeline_and_show_its_live_status` |
-| Foreground execution | `owners::stop::`, `cancellation::`, `tasks::` in `forge-harness-service` | `harness::prompt_lifecycle` |
-| Status diff questions | None | `status::diff_question_uses_active_timeline_and_follows_change` |
-| Status line staging | `--test selection partial_line` in `forge-diff` | `status::visual_stage_and_unstage_select_lines_within_a_hunk` |
-| Status stashes | `stash::tests::` in `forge-git` | `status::stash_visual_selection_updates_the_selected_existing_entry`, `status::stash_unfold_and_pop_preserve_the_saved_index_split`, `status::stash_first_transfer_saves_a_new_native_entry`, `status::stash_restore_moves_only_the_selected_lines_back`, `status::stash_drop_confirms_and_removes_the_stash_under_the_cursor`, `status::stash_drop_confirms_and_removes_only_highlighted_stashes` |
-| Transcript folds | None | `harness::live_tool_groups_stay_folded_until_opened`, `harness::completion_reveals_exchange_after_progress_folds` |
-| Agent LSP tools | In `forge-tools`, run `every_semantic_tool_accepts_lua_selection` and `rename_tools_accept_lua_project_selection`. In `forge-harness`, run `tools::lsp::render::tests::workspace_listing_uses_paths_and_language_keys` | `workspace::lua_workspace_uses_configured_root_without_starting_server`, `root::marker_priority_matches_editor_configuration`, `semantic::mismatched_language_fails_before_document_requests`, `lsp::lua_project_selection_reaches_only_the_configured_server` |
-| Background generation | `compaction` and `commit_message::` in `forge` | `harness::background`, `commit_settings` |
-| Configuration controls | None | `picker`, `settings`, `commit_settings` |
-| Provider registry | Run the registry and adapter selection tests with `cargo nextest run --cargo-profile dev --locked -p forge-providers --test catalog` | `client::provider_registry_config_reload` |
-| Host session routing | In `forge-harness-service`, run `--test service` for routing, initialization, settings, queue admission, cancellation, history, tasks and plan review. Run `cancellation::conversation_undo_rewinds_native_history_and_keeps_provider_session` for the undo receipt, native rewind and subsequent prompt. The `harness_broker_stdio` suite in `forge` checks lease conflict responses. | `harness::prompt_lifecycle` |
+| Plan review | `plan::` | `--suite plan_review` covers review navigation, comments, and decisions |
+| Provider lifecycle | Exact selectors and package ownership below | `provider_smoke` |
+| Input and queues | `runtime::queue::`, `input::`, `workflows::delivery::` in `forge-harness-service` | `harness::composer_submit_and_stop_keep_keypress_order`, `harness::stop_restores_drafts_and_attachments_before_newer_typing` |
+| Foreground execution | `owners::stop::`, `cancellation::`, `tasks::` in `forge-harness-service` | `harness::work_after_stop_reuses_the_status_split_without_moving_focus` |
+| Status diff discussions | None | `status::diff_discussion_keeps_a_failed_draft_and_closes_after_success`, `status::saved_diff_discussion_loads_messages_only_on_expansion` |
+| Status line staging | `--test selection partial_line` in `forge-diff` | `plan_review` case `visual S and U prefer selected body rows over their file heading` covers selection in Plan Review |
+| Status stashes | `stash::tests::` in `forge-git` | None |
+| Agent LSP tools | In `forge-tools`, run `every_semantic_tool_accepts_lua_selection` and `rename_tools_accept_lua_project_selection`. In `forge-harness`, run `tools::lsp::render::tests::workspace_listing_uses_paths_and_language_keys` | `--suite lsp` covers project selection, diagnostic refresh, and buffer attachment after rename |
+| Background generation | `compaction` and `commit_message::` in `forge` | `status::manual_commit_draft_survives_a_shared_about_response` |
+| Configuration controls | None | `picker`, `harness::winbar_reflects_access_and_approval_policy` |
+| Provider registry | Run the registry and adapter selection tests with `cargo nextest run --cargo-profile dev --locked -p forge-providers --test catalog` | `provider_smoke` |
+| Host session routing | In `forge-harness-service`, run `--test service` for routing, initialization, settings, queue admission, cancellation, history, tasks and plan review. Run `cancellation::conversation_undo_rewinds_native_history_and_keeps_provider_session` for the undo receipt, native rewind and subsequent prompt. The `harness_broker_stdio` suite in `forge` checks lease conflict responses. | None |
 | Harness tab labels | None | `harness::session_name_stays_in_tab_and_sandbox_status_in_winbar` |
 
 ## Input and foreground execution
@@ -92,8 +91,8 @@ cargo nextest run --cargo-profile dev --locked -p forge-provider-runtime --test 
 
 Run `cargo nextest run --cargo-profile dev --locked --workspace harness_fixtures_keep_the_host_catalog_and_use_scripted_owners` after changing an adapter declaration or the catalog order. The test compares the host and fixture declarations and verifies scripted construction. The adjacent `selection_and_creation_share_declared_support` test exercises the native factories.
 
-Native mappings live in `forge-provider-codex`, `forge-provider-claude`, `forge-provider-copilot` and `forge-provider-antigravity`. Use `rg -n "fn <regression>" crates -g '**/forge-provider-*/src/**/*.rs'` to find a native fixture, then select that test in its package. Harness owns callback and executor tests. Real-host fixtures require a rebuilt executable and a fresh host with the current disposable-state version.
+Native mappings live in `forge-provider-codex`, `forge-provider-claude`, `forge-provider-copilot` and `forge-provider-antigravity`. Use `rg -n "fn <regression>" crates -g '**/forge-provider-*/src/**/*.rs'` to find a native fixture, then select that test in its package. Harness owns callback and executor tests. Each editor smoke case uses a current executable and a fresh temporary data directory.
 
 ## Configuration controls
 
-Run the picker and settings fixtures through the Lua runner after changing field layout, focus, or configuration actions, then inspect `/config` in a fresh host at wide and narrow terminal sizes.
+Run the picker and Harness configuration cases through the Lua runner after changing field layout, focus, or configuration actions. Then inspect `/config` in a fresh host at wide and narrow terminal sizes.

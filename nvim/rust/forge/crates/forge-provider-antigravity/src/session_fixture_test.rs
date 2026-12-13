@@ -1,11 +1,11 @@
 use super::{AcpHandler, AcpKind, session::AcpSessionState};
-use crate::wire::{Block, Body, Location, Tool};
+use crate::wire::{Block, Body, Location, Reported, Tool};
+use agent_client_protocol::schema::v1::RequestPermissionResponse;
 use async_trait::async_trait;
 use forge_provider_api::events;
 use forge_provider_api::permissions::{PermissionRequest, PermissionResponse, ProviderPermissions};
 use forge_provider_api::{InvocationScope, ProviderError};
 use serde::Serialize;
-use serde_json::Value;
 
 #[derive(Serialize)]
 #[serde(
@@ -135,18 +135,22 @@ const DENY: Choice = Choice {
 };
 const OPTIONS: &[Choice] = &[ALLOW, DENY];
 
-fn permission_frame(session_id: &str, tool_call: Tool, options: &[Choice]) -> Value {
-    serde_json::to_value(Permission {
+fn permission_frame(
+    session_id: &str,
+    tool_call: Tool,
+    options: &[Choice],
+) -> crate::wire::ClientRequest {
+    let params = serde_json::to_value(Permission {
         session_id,
         tool_call,
         options,
     })
-    .unwrap()
+    .unwrap();
+    crate::wire::ClientRequest::decode("session/request_permission", &params)
 }
 
-fn selected(response: Value) -> Option<String> {
-    use agent_client_protocol::schema::v1::{RequestPermissionOutcome, RequestPermissionResponse};
-    let reply: RequestPermissionResponse = serde_json::from_value(response).unwrap();
+fn selected(reply: RequestPermissionResponse) -> Option<String> {
+    use agent_client_protocol::schema::v1::RequestPermissionOutcome;
     match reply.outcome {
         RequestPermissionOutcome::Selected(choice) => Some(choice.option_id.to_string()),
         RequestPermissionOutcome::Cancelled => None,
@@ -341,10 +345,10 @@ async fn tool_metadata_refinement_preserves_location_and_native_arguments() {
         &state,
         FixtureEvent::ToolCallUpdate({
             let mut call = named("call", "read_file");
-            call.locations = serde_json::to_value([Location {
-                path: "D:/config/README.md",
-            }])
-            .unwrap();
+            call.locations = Some(Reported::Valid(vec![Reported::Valid(Location {
+                path: "D:/config/README.md".into(),
+                ..Default::default()
+            })]));
             call
         }),
     )
@@ -369,20 +373,22 @@ async fn tool_content_replacement_clears_output_and_file_changes() {
         FixtureEvent::ToolCall({
             let mut call = tool("call", "edit", "Edit");
             call.status = Some("in_progress".into());
-            call.content = serde_json::to_value([
-                Block::Diff {
-                    path: "D:/config/new.txt",
-                    new_text: Some("new\n"),
+            call.content = Some(Reported::Valid(vec![
+                Reported::Valid(Block::Diff {
+                    path: "D:/config/new.txt".into(),
+                    new_text: Some(Some("new\n".into())),
                     old_text: None,
-                },
-                Block::Content {
-                    content: Some(Body {
-                        kind: "text",
-                        text: Some("working"),
-                    }),
-                },
-            ])
-            .unwrap();
+                    extensions: Default::default(),
+                }),
+                Reported::Valid(Block::Content {
+                    content: Some(Some(Body {
+                        kind: "text".into(),
+                        text: Some(Some("working".into())),
+                        ..Default::default()
+                    })),
+                    extensions: Default::default(),
+                }),
+            ]));
             call
         }),
     )
@@ -395,7 +401,7 @@ async fn tool_content_replacement_clears_output_and_file_changes() {
         &state,
         FixtureEvent::ToolCallUpdate({
             let mut call = status("call", "completed");
-            call.content = serde_json::to_value(Vec::<Block>::new()).unwrap();
+            call.content = Some(Reported::Valid(Vec::new()));
             call
         }),
     )
@@ -445,12 +451,12 @@ async fn native_message_and_tool_updates_publish_normalized_addresses_and_outcom
         &state,
         FixtureEvent::ToolCall({
             let mut call = tool("edit-1", "edit", "Edit file");
-            call.content = serde_json::to_value([Block::Diff {
-                path: "src/main.rs",
-                old_text: Some("old\n"),
-                new_text: Some("new\n"),
-            }])
-            .unwrap();
+            call.content = Some(Reported::Valid(vec![Reported::Valid(Block::Diff {
+                path: "src/main.rs".into(),
+                old_text: Some(Some("old\n".into())),
+                new_text: Some(Some("new\n".into())),
+                extensions: Default::default(),
+            })]));
             call
         }),
     )
@@ -839,10 +845,7 @@ async fn native_permission_callback_receives_a_normalized_target_and_once_choice
     )
     .await;
     let response = state
-        .request(
-            "session/request_permission",
-            permission_frame("root", tool("edit-1", "", ""), OPTIONS),
-        )
+        .request(permission_frame("root", tool("edit-1", "", ""), OPTIONS))
         .await
         .unwrap();
     assert_eq!(selected(response).as_deref(), Some("allow"));
@@ -871,10 +874,7 @@ async fn antigravity_denial_keeps_the_host_reason() {
     )
     .await;
     let response = state
-        .request(
-            "session/request_permission",
-            permission_frame("root", tool("command", "", ""), OPTIONS),
-        )
+        .request(permission_frame("root", tool("command", "", ""), OPTIONS))
         .await
         .unwrap();
     assert_eq!(selected(response).as_deref(), Some("deny"));
@@ -900,10 +900,11 @@ async fn native_mcp_permission_resolves_the_launched_server() {
         .unwrap();
 
     let response = state
-        .request(
-            "session/request_permission",
-            permission_frame("root", mcp_call("project_tools", "read_item"), OPTIONS),
-        )
+        .request(permission_frame(
+            "root",
+            mcp_call("project_tools", "read_item"),
+            OPTIONS,
+        ))
         .await
         .unwrap();
     assert_eq!(selected(response).as_deref(), Some("allow"));
@@ -935,10 +936,7 @@ async fn native_host_mcp_uses_http_permission_boundary() {
         mcp_call(super::permission::HOST_TOOL_SERVER, "harness_config"),
     ] {
         let response = state
-            .request(
-                "session/request_permission",
-                permission_frame("root", tool_call, OPTIONS),
-            )
+            .request(permission_frame("root", tool_call, OPTIONS))
             .await
             .unwrap();
         assert_eq!(selected(response).as_deref(), Some("allow"));
@@ -976,10 +974,7 @@ async fn native_permission_rejects_unusable_once_options_before_policy() {
         ],
     ] {
         let response = state
-            .request(
-                "session/request_permission",
-                permission_frame("root", read_tool(), &options),
-            )
+            .request(permission_frame("root", read_tool(), &options))
             .await
             .unwrap();
         assert_eq!(selected(response), None);
@@ -992,21 +987,18 @@ async fn native_permission_rejects_unusable_once_options_before_policy() {
 async fn native_permission_preserves_encoded_command_and_reported_shell() {
     let (state, permission, _stream) = activate(AcpKind::Antigravity).await;
     let response = state
-        .request(
-            "session/request_permission",
-            permission_frame(
-                "root",
-                input(
-                    tool("fixture-command", "execute", "Run"),
-                    serde_json::to_string(&ShellCommand {
-                        cmd: "Get-Date",
-                        shell: "pwsh",
-                    })
-                    .unwrap(),
-                ),
-                OPTIONS,
+        .request(permission_frame(
+            "root",
+            input(
+                tool("fixture-command", "execute", "Run"),
+                serde_json::to_string(&ShellCommand {
+                    cmd: "Get-Date",
+                    shell: "pwsh",
+                })
+                .unwrap(),
             ),
-        )
+            OPTIONS,
+        ))
         .await
         .unwrap();
     assert_eq!(selected(response).as_deref(), Some("allow"));
@@ -1083,7 +1075,7 @@ async fn send_child_update(state: &AcpSessionState, session: &str, update: impl 
     state
         .notification(
             "session/update",
-            serde_json::to_value(Notification {
+            &serde_json::to_value(Notification {
                 session_id: session,
                 update,
             })
@@ -1094,12 +1086,12 @@ async fn send_child_update(state: &AcpSessionState, session: &str, update: impl 
 }
 
 /// Request a read with valid ACP options so session ownership determines whether it reaches policy.
-async fn child_fixture_permission(state: &AcpSessionState, session: &str) -> serde_json::Value {
+async fn child_fixture_permission(
+    state: &AcpSessionState,
+    session: &str,
+) -> RequestPermissionResponse {
     state
-        .request(
-            "session/request_permission",
-            permission_frame(session, read_tool(), OPTIONS),
-        )
+        .request(permission_frame(session, read_tool(), OPTIONS))
         .await
         .unwrap()
 }

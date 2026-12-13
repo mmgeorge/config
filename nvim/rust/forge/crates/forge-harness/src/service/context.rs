@@ -115,7 +115,7 @@ pub(super) async fn respond(
     request: Request,
     message_sink: &MessageSender,
 ) -> anyhow::Result<()> {
-    let response = match serde_json::from_value(request.params)? {
+    let response = match request.decode_params()? {
         ContextRequest::Snapshot => Response::success(request.id, inspect(controller).await?)?,
         ContextRequest::McpServer { target, name } => Response::success(
             request.id,

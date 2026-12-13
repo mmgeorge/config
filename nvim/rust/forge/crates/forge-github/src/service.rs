@@ -64,7 +64,10 @@ pub enum IssueOperation {
     /// Reads issue details in request order.
     Details { number: Vec<u64> },
     /// Commits a remote issue detail.
-    UpsertDetail { number: u64, detail: DetailRecord },
+    UpsertDetail {
+        number: u64,
+        detail: Box<DetailRecord>,
+    },
     /// Atomically publishes completion metadata to a local file.
     PublishSnapshot {
         state: SnapshotState,
@@ -222,11 +225,11 @@ impl GithubService {
         .context("GitHub recovery acknowledgement ended without collection")?
     }
 
-    pub async fn recovery_settle_draft(
+    pub async fn recovery_settle_draft<Review: crate::draft::ReviewPartition>(
         &self,
         resource: crate::recovery::RecoveryResource,
         operation_id: String,
-        draft: crate::draft::DraftFields,
+        draft: crate::draft::DraftFields<Review>,
     ) -> Result<()> {
         crate::draft::validate_patch(&resource, &draft)?;
         self.recovery_settle_draft_update(
@@ -240,12 +243,12 @@ impl GithubService {
     /// Writes one owner's fields of a terminal journaled operation's draft, then acknowledges the
     /// journal. The draft write commits first, so a failed acknowledgement is retried later by
     /// `recovery_acknowledge_settled` without repeating the owner's change.
-    pub async fn recovery_settle_draft_update(
+    pub async fn recovery_settle_draft_update<Review: crate::draft::ReviewPartition>(
         &self,
         resource: crate::recovery::RecoveryResource,
         operation_id: String,
         apply: impl FnOnce(
-            &mut crate::draft::DraftFields,
+            &mut crate::draft::DraftFields<Review>,
             &crate::recovery::RecoveryRecord,
         ) -> Result<()>
         + Send
@@ -277,11 +280,11 @@ impl GithubService {
     /// Retries the acknowledgement of a journal whose draft settlement already committed. It
     /// acknowledges only while the stored draft no longer names the operation as its batched
     /// submission, so a newer draft is never cleared.
-    pub async fn recovery_acknowledge_settled(
+    pub async fn recovery_acknowledge_settled<Review: crate::draft::ReviewPartition>(
         &self,
         resource: crate::recovery::RecoveryResource,
         operation_id: String,
-        settled: impl FnOnce(&crate::draft::DraftFields) -> Result<bool> + Send + 'static,
+        settled: impl FnOnce(&crate::draft::DraftFields<Review>) -> Result<bool> + Send + 'static,
     ) -> Result<()> {
         let store = self.recovery_store()?;
         resource.validate()?;
@@ -547,9 +550,9 @@ impl GithubService {
             let record = DetailRecord {
                 repo: detail.repo.clone(), number: detail.number,
                 fetched_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().try_into()?,
-                item: serde_json::to_value(&detail)?,
+                item: detail.clone(),
             };
-            match service.execute(store, IssueOperation::UpsertDetail { number: request.number, detail: record }).await? {
+            match service.execute(store, IssueOperation::UpsertDetail { number: request.number, detail: Box::new(record) }).await? {
                 IssueResult::UpsertDetail(record) => Ok((detail, record)),
                 _ => bail!("GitHub detail persistence returned an invalid result"),
             }
@@ -630,7 +633,7 @@ impl GithubService {
                     Ok(IssueResult::Details(store.read_details(&number)?))
                 }
                 IssueOperation::UpsertDetail { number, detail } => Ok(IssueResult::UpsertDetail(
-                    store.upsert_detail(number, detail)?,
+                    store.upsert_detail(number, *detail)?,
                 )),
                 IssueOperation::PublishSnapshot { state, output } => Ok(IssueResult::Published {
                     issue_count: store.publish_snapshot(state, &output)?,

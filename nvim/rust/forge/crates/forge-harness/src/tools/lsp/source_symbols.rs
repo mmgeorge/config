@@ -12,11 +12,13 @@ pub(super) async fn execute(
         .lsp
         .as_ref()
         .context("LSP tools require an enabled active editor interaction")?;
-    let arguments =
-        super::request::Arguments::parse(NAME, invocation.arguments).context("invalid_argument")?;
+    let arguments = invocation
+        .request
+        .decode_lsp()
+        .context("invalid_argument")?;
     let message = scope.query(arguments).await?;
     Ok(crate::tools::ControlToolResult {
-        invocation: None,
+        effect: None,
         message,
     })
 }

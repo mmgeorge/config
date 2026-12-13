@@ -989,10 +989,7 @@ mod tests {
         }
         let expanded = BufferText::from_rows(&expected)?;
         assert_eq!(expanded, text);
-        assert_eq!(
-            serde_json::to_string(&expanded).unwrap(),
-            serde_json::to_string(&text).unwrap()
-        );
+        assert_eq!(expanded.wire_rows(), text.wire_rows());
         assert!(std::ptr::eq(first.row(0).unwrap(), text.row(0).unwrap()));
         assert_eq!(first.wire_rows(), ["start", "λ", ""]);
         assert!(

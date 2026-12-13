@@ -10,11 +10,6 @@ async fn current_effort(client: &mut Client, session: &str) -> Result<String> {
 }
 
 #[derive(Deserialize)]
-struct ProviderFrame {
-    payload: ProviderUpdate,
-}
-
-#[derive(Deserialize)]
 struct ProviderUpdate {
     kind: String,
     text: Option<String>,
@@ -27,10 +22,10 @@ struct TerminalUpdate {
     terminal: Vec<forge_provider_api::terminal::BackgroundTerminal>,
 }
 
-impl ProviderFrame {
+impl ProviderUpdate {
     fn has_terminal(&self, id: &str) -> bool {
-        self.payload.kind == "terminals_changed"
-            && self.payload.data.as_ref().is_some_and(|data| {
+        self.kind == "terminals_changed"
+            && self.data.as_ref().is_some_and(|data| {
                 data.terminal
                     .iter()
                     .any(|terminal| terminal.id.as_str() == id)
@@ -232,9 +227,9 @@ async fn stopping_an_unsent_goal_resume_does_not_consume_future_attempts() -> Re
     );
     stop?;
     let reply = reply?;
-    if let Some(receipt) = reply.result() {
+    if let Some(receipt) = reply.decode_result::<forge_harness::protocol::TaskReceipt>()? {
         assert!(matches!(
-            forge_harness::protocol::TaskReceipt::deserialize(receipt)?.state,
+            receipt.state,
             CommandCompletionState::Failed { .. }
         ));
     }
@@ -319,9 +314,7 @@ async fn idle_stop_keeps_terminal_updates_and_native_warnings_attached() -> Resu
         })
         .await?;
     test.client
-        .wait_for_frame(|event| {
-            ProviderFrame::deserialize(event).is_ok_and(|frame| frame.has_terminal("held-terminal"))
-        })
+        .wait_for_event::<ProviderUpdate>(|_, update| update.has_terminal("held-terminal"))
         .await?;
     test.client.cancel_turn(&test.session).await?;
     let tag = "Still attached after Stop";
@@ -337,13 +330,16 @@ async fn idle_stop_keeps_terminal_updates_and_native_warnings_attached() -> Resu
         ))
         .await?;
     loop {
-        let Ok(event) = ProviderFrame::deserialize(&test.client.frame().await?) else {
+        let forge_protocol::message::Message::Event(frame) = test.client.frame().await? else {
             continue;
         };
-        if event.payload.kind == "terminals_changed" {
+        let Ok(event) = frame.decode_payload::<ProviderUpdate>() else {
+            continue;
+        };
+        if event.kind == "terminals_changed" {
             assert!(event.has_terminal("held-terminal"));
         }
-        if event.payload.text.as_deref() == Some(tag) {
+        if event.text.as_deref() == Some(tag) {
             break;
         }
     }
@@ -375,10 +371,11 @@ async fn losing_observation_after_acceptance_fails_the_turn_without_resending() 
     // Complete submission before failing the provider's observation stream.
     release.notify_one();
     test.client
-        .wait_for_frame(|event| {
-            event
-                .to_string()
-                .contains("native lifecycle observation is unavailable")
+        .wait_for_event::<ProviderUpdate>(|_, update| {
+            update
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("native lifecycle observation is unavailable"))
         })
         .await?;
     assert_eq!(

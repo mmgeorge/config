@@ -16,7 +16,7 @@ async fn composer_recall_seeks_one_draft_across_sessions() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let service = service();
     let opened = service.open_session(1, initialize(&fixture)?).await?;
-    let startup = opened.result().context("session result missing")?;
+
     #[derive(Deserialize)]
     struct ComposerStartup {
         prompt_recall: bool,
@@ -26,9 +26,13 @@ async fn composer_recall_seeks_one_draft_across_sessions() -> Result<()> {
     fn history_present<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
         serde::de::IgnoredAny::deserialize(input).map(|_| true)
     }
-    let initial = SessionSnapshot::deserialize(startup)?;
+    let initial = opened
+        .decode_result::<SessionSnapshot>()?
+        .context("session result missing")?;
     let session = initial.session.id.as_str();
-    let composer = ComposerStartup::deserialize(startup)?;
+    let composer = opened
+        .decode_result::<ComposerStartup>()?
+        .context("session result missing")?;
     assert!(composer.prompt_recall);
     assert!(!composer.prompt_history);
 
@@ -101,7 +105,9 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
     let mut initialize = initialize(&fixture)?;
     let host = service();
     let opened = host.open_session(1, initialize.clone()).await?;
-    let initial = SessionSnapshot::deserialize(opened.result().context("session missing")?)?;
+    let initial = opened
+        .decode_result::<SessionSnapshot>()?
+        .context("session missing")?;
     let session = initial.session.id.as_str();
     let mut client = Client::new(&host);
     let source = fixture.path().join("prompt.png");
@@ -131,12 +137,19 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
     assert!(receipt.error.is_none(), "{receipt:?}");
     let replay = client.rpc(owner, submit(original.clone())?).await?;
     assert_eq!(replay.operation_id.as_deref(), Some("submit-transformed"));
-    assert_eq!(
-        serde_json::to_value(&replay.upsert)?,
-        serde_json::to_value(&receipt.upsert)?
-    );
-    assert_eq!(receipt.upsert[0].text, "café 東京");
-    assert!(receipt.upsert[0].authored_draft().is_none());
+    let [replayed] = replay.upsert.as_slice() else {
+        anyhow::bail!("expected one replayed submission")
+    };
+    let [submitted] = receipt.upsert.as_slice() else {
+        anyhow::bail!("expected one original submission")
+    };
+    assert_eq!(replayed.id, submitted.id);
+    assert_eq!(replayed.revision, submitted.revision);
+    assert_eq!(replayed.text, submitted.text);
+    assert_eq!(replayed.attachments, submitted.attachments);
+    assert!(replayed.authored_draft().is_none());
+    assert_eq!(submitted.text, "café 東京");
+    assert!(submitted.authored_draft().is_none());
     let conflict = submit(PromptDraft {
         text: "changed".into(),
         ..original.clone()
@@ -153,7 +166,9 @@ async fn transformed_composer_admission_retains_one_original_draft() -> Result<(
     initialize.session_id = Some(session.to_owned());
     let reopened = service();
     let startup = reopened.open_session(2, initialize).await?;
-    let resumed = SessionSnapshot::deserialize(startup.result().context("reopen failed")?)?;
+    let resumed = startup
+        .decode_result::<SessionSnapshot>()?
+        .context("reopen failed")?;
     assert_eq!(resumed.session.id, session);
     let mut client = Client::new(&reopened);
     let queue = client.rpc(owner, GetInput {}).await?;

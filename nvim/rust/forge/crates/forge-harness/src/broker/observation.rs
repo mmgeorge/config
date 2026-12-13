@@ -1,6 +1,97 @@
 use super::*;
+use forge_protocol::message::Request;
 
 pub(crate) mod saved;
+
+/// Select the saved read before acquiring a history snapshot.
+pub(crate) fn saved_request(
+    method: RuntimeMethod,
+    request: &Request,
+) -> Result<saved::SavedRequest> {
+    use saved::{SavedRequest, SessionRead};
+    let session = match method {
+        RuntimeMethod::SessionPromptHistoryRecall => {
+            return Ok(SavedRequest::Prompt(request.decode_params()?));
+        }
+        RuntimeMethod::ThreadList => {
+            return Ok(SavedRequest::Threads(request.decode_params()?));
+        }
+        RuntimeMethod::StatusChangeList => {
+            return Ok(SavedRequest::StatusChanges(request.decode_params()?));
+        }
+        RuntimeMethod::SessionExchangeList => {
+            anyhow::ensure!(
+                request.params.is_object(),
+                "expected an empty parameter object"
+            );
+            request
+                .decode_params::<crate::protocol::history::ListExchanges>()
+                .context("expected an empty parameter object")?;
+            SessionRead::Exchanges
+        }
+        RuntimeMethod::SessionForkTurnList => {
+            anyhow::ensure!(
+                request.params.is_object(),
+                "expected an empty parameter object"
+            );
+            request
+                .decode_params::<crate::protocol::session::ListForkTurns>()
+                .context("expected an empty parameter object")?;
+            SessionRead::ForkTurns
+        }
+        RuntimeMethod::SessionExchangeAnswerGet => {
+            #[derive(Deserialize)]
+            struct ExchangeAnswerRequest {
+                input_id: String,
+            }
+            let ExchangeAnswerRequest { input_id } = request.decode_params()?;
+            SessionRead::Answer { input_id }
+        }
+        RuntimeMethod::ThreadExchangeList => SessionRead::ThreadExchanges(request.decode_params()?),
+        RuntimeMethod::SessionPlanGet => {
+            #[derive(Deserialize)]
+            struct PlanRequest {
+                plan_id: String,
+            }
+            #[derive(Deserialize)]
+            struct RevisionSelection {
+                revision: Option<u32>,
+            }
+            let PlanRequest { plan_id } = request.decode_params::<PlanRequest>()?;
+            if crate::plan::implementation_report::report_exchange(&plan_id).is_some() {
+                SessionRead::ExecutionReport { plan_id }
+            } else {
+                SessionRead::Plan {
+                    plan_id,
+                    revision: request.decode_params::<RevisionSelection>()?.revision,
+                }
+            }
+        }
+        RuntimeMethod::SessionPlanList => SessionRead::Plans,
+        RuntimeMethod::SessionPlanDeclarationGet => {
+            SessionRead::Declaration(request.decode_params()?)
+        }
+        RuntimeMethod::SessionUsageTokensGet => SessionRead::Tokens,
+        _ => anyhow::bail!("request is not a saved read"),
+    };
+    Ok(SavedRequest::Session(session))
+}
+
+/// Return each observation in its domain type until transport publication.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum ObservationReply {
+    Saved(Box<saved::SavedReply>),
+    State(Box<BrokerSnapshot>),
+    Task(Option<Box<crate::task::Task>>),
+    Sessions(Vec<crate::storage::ListedSession>),
+    Renamed(Box<HarnessSession>),
+    Deleted(crate::protocol::session::DeletedSession),
+    Preview(crate::protocol::rollback::RestorePreview),
+    Recovery(Option<crate::protocol::rollback::RestoreProgress>),
+    Recorded(crate::protocol::session::RecordedPrompt),
+    Permission(crate::protocol::settings::PermissionDocument),
+}
 
 pub(crate) struct InputReadiness {
     pub session: crate::storage::admission::AdmissionSession,
@@ -366,7 +457,7 @@ impl BrokerObserver {
     }
 
     /// Persists conversation-scoped check editing without starting or interrupting a turn.
-    pub(crate) fn set_check_editing(&self, enabled: bool) -> Result<Value> {
+    pub(crate) fn set_check_editing(&self, enabled: bool) -> Result<()> {
         let session = crate::storage::HistoryReader::current(&self.data_root)?
             .load_session(&self.session_id)?
             .context("observed session is missing")?;
@@ -383,13 +474,7 @@ impl BrokerObserver {
             },
         )?;
         self.check_editing.store(enabled, Ordering::Release);
-        #[derive(Serialize)]
-        struct CheckEditing {
-            check_editing: bool,
-        }
-        Ok(serde_json::to_value(CheckEditing {
-            check_editing: enabled,
-        })?)
+        Ok(())
     }
 
     /// Reverse the persisted tui-test setting using the session owner's current selection.
@@ -1125,27 +1210,51 @@ impl BrokerObserver {
             .inline_thread_status(width)
     }
 
+    pub(crate) fn latest_rollback_exchange(&self) -> Result<String> {
+        let reply = saved::read(
+            self.providers,
+            &self.data_root,
+            None,
+            Some(&self.session_id),
+            saved::SavedRequest::Session(saved::SessionRead::Exchanges),
+            None,
+        )?;
+        let saved::SavedReply::Exchanges(mut exchanges) = reply else {
+            anyhow::bail!("exchange history is unavailable")
+        };
+        Ok(exchanges
+            .pop()
+            .context("exchange history is empty")?
+            .exchange
+            .id)
+    }
+
     /// Handles session queries and independent metadata writes without a provider turn lock.
-    pub(crate) fn query(&self, method: RuntimeMethod, params: Value) -> Result<Option<Value>> {
+    pub(crate) fn query(
+        &self,
+        method: RuntimeMethod,
+        request: &Request,
+    ) -> Result<Option<ObservationReply>> {
         if saved::handles(method) {
             let active = if method == RuntimeMethod::ThreadExchangeList {
                 self.live_thread_exchange()?
             } else {
                 None
             };
-            return saved::read(
+            let reply = saved::read(
                 self.providers,
                 &self.data_root,
                 None,
                 Some(&self.session_id),
-                method,
-                params,
+                saved_request(method, request)?,
                 active.as_ref().map(|(id, state)| (id.as_str(), *state)),
-            )
-            .map(Some);
+            )?;
+            return Ok(Some(ObservationReply::Saved(Box::new(reply))));
         }
         let result = match method {
-            RuntimeMethod::SessionStateGet => serde_json::to_value(self.client_snapshot()?)?,
+            RuntimeMethod::SessionStateGet => {
+                ObservationReply::State(Box::new(self.client_snapshot()?))
+            }
             RuntimeMethod::SessionTaskGet => {
                 let store = crate::storage::HistoryReader::current(&self.data_root)?;
                 let task = store.read_snapshot(|| {
@@ -1154,22 +1263,21 @@ impl BrokerObserver {
                         .context("observed session is missing")?;
                     Ok(session.active_task)
                 })?;
-                serde_json::to_value(task)?
+                ObservationReply::Task(task.map(Box::new))
             }
-            RuntimeMethod::SessionList => serde_json::to_value(
+            RuntimeMethod::SessionList => ObservationReply::Sessions(
                 self.list_session(
-                    serde_json::from_value::<Option<crate::protocol::session::ListSessions>>(
-                        params,
-                    )?
-                    .unwrap_or_default(),
+                    request
+                        .decode_params::<Option<crate::protocol::session::ListSessions>>()?
+                        .unwrap_or_default(),
                 )?,
-            )?,
+            ),
             RuntimeMethod::SessionRename => {
-                serde_json::to_value(self.rename_session(serde_json::from_value(params)?)?)?
+                ObservationReply::Renamed(Box::new(self.rename_session(request.decode_params()?)?))
             }
-            RuntimeMethod::SessionDelete => serde_json::to_value(self.delete_session(
-                serde_json::from_value(params).context("session_id is required")?,
-            )?)?,
+            RuntimeMethod::SessionDelete => ObservationReply::Deleted(
+                self.delete_session(request.decode_params().context("session_id is required")?)?,
+            ),
             RuntimeMethod::SessionExchangeRollbackPreview => {
                 let store = crate::storage::HistoryReader::current(&self.data_root)?;
                 #[derive(Deserialize)]
@@ -1181,16 +1289,16 @@ impl BrokerObserver {
                 let PreviewPage {
                     preview_id: id,
                     offset,
-                } = serde_json::from_value(params)?;
+                } = request.decode_params()?;
                 let preview =
                     crate::checkpoint::RestorePreview::load(&store.objects, &self.session_id, &id)?;
                 let offset = offset as usize;
-                serde_json::to_value(crate::protocol::rollback::RestorePreview::page(
+                ObservationReply::Preview(crate::protocol::rollback::RestorePreview::page(
                     &preview.id,
                     preview.path.len(),
                     &preview.warning,
                     offset,
-                ))?
+                ))
             }
             // Only the status read is a query; `continue` and `undo` run as owner commands.
             RuntimeMethod::SessionExchangeRecovery => {
@@ -1198,34 +1306,35 @@ impl BrokerObserver {
                 struct Recovery {
                     action: Option<String>,
                 }
-                match Recovery::deserialize(&params)
+                match request
+                    .decode_params::<Recovery>()
                     .unwrap_or_default()
                     .action
                     .as_deref()
                 {
                     None | Some("status") => {
-                        serde_json::to_value(crate::checkpoint::RestoreJournal::status(
+                        ObservationReply::Recovery(crate::checkpoint::RestoreJournal::status(
                             &crate::storage::HistoryReader::current(&self.data_root)?.objects,
                             &self.session_id,
-                        )?)?
+                        )?)
                     }
                     Some("continue" | "undo") => return Ok(None),
                     Some(_) => anyhow::bail!("unknown restore recovery action"),
                 }
             }
             RuntimeMethod::SessionPromptHistoryRecord => {
-                serde_json::to_value(self.record_prompt_history(serde_json::from_value(params)?)?)?
+                ObservationReply::Recorded(self.record_prompt_history(request.decode_params()?)?)
             }
             RuntimeMethod::PermissionsDocumentOpen => {
-                serde_json::to_value(self.open_permission_document()?)?
+                ObservationReply::Permission(self.open_permission_document()?)
             }
             RuntimeMethod::PermissionsDocumentSave => {
                 #[derive(Deserialize)]
                 struct PermissionSource {
                     source: String,
                 }
-                let PermissionSource { source } = serde_json::from_value(params)?;
-                serde_json::to_value(self.save_permission_document(&source)?)?
+                let PermissionSource { source } = request.decode_params()?;
+                ObservationReply::Permission(self.save_permission_document(&source)?)
             }
             _ => return Ok(None),
         };

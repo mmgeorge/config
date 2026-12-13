@@ -203,17 +203,17 @@ impl PullRequestResult {
                 None,
             ),
         };
+        let state = match result {
+            Some(crate::remote::ReviewReceipt::PullRequest(state)) => Some(state),
+            _ => None,
+        };
         let confirmed = outcome == PullRequestOutcome::Confirmed;
         Self {
             ok: confirmed,
             outcome,
             message,
-            state: result
-                .and_then(|record| record.get("state"))
-                .and_then(|state| PullRequestLifecycle::deserialize(state).ok()),
-            is_draft: result
-                .and_then(|record| record.get("isDraft"))
-                .and_then(serde_json::Value::as_bool),
+            state: state.map(|receipt| receipt.state),
+            is_draft: state.map(|receipt| receipt.is_draft),
             matches_submission: confirmed.then_some(true),
             text: None,
         }

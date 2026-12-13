@@ -1,7 +1,7 @@
 use super::{ExchangeOutcome, ExchangeState, HistoryDisposition};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(from = "QuestionRecord")]
 /// Retains pending questions independently of an active clarification execution.
 pub enum ExchangeQuestion {

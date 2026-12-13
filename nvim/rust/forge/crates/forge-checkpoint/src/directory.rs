@@ -92,12 +92,7 @@ pub fn capture_directory(
         }
     }
     file.sort_by(|left, right| left.path.cmp(&right.path));
-    let id = crate::digest(&serde_json::to_vec(&(
-        &session_id,
-        &workspace,
-        &file,
-        &excluded,
-    ))?);
+    let id = crate::digest_serialized(&(&session_id, &workspace, &file, &excluded))?;
     Ok(CheckpointRecord {
         id,
         session_id,

@@ -17,7 +17,7 @@ pub enum PlanLifecycleKind {
 }
 
 /// Represents one immutable plan lifecycle event in the session timeline.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct PlanLifecycleRecord {
     #[serde(default)]
     pub title: String,
@@ -64,7 +64,7 @@ impl ExchangeAnchor {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 /// Supplies planning content at an exchange-owned timeline position.
 pub enum PlanEventContent {
@@ -83,7 +83,7 @@ pub enum PlanEventContent {
     },
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 /// Retains a stable event identity while the owning exchange streams new content.
 pub struct ExchangePlanEvent {
     /// Stable audit identity reused for folds and live replacement.

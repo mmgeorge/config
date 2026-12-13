@@ -105,8 +105,7 @@ impl BrokerObserver {
             .plan_file
             .read_working_document(&self.session_id, &plan.id)
             .map_err(|error| TaskCommandFailure::preparation(&error))?;
-        let current_digest = crate::codec::to_vec(&document)
-            .map(|bytes| crate::plan::digest(&bytes))
+        let current_digest = forge_plan::digest_serialized(&document)
             .map_err(|error| TaskCommandFailure::preparation(&error.into()))?;
         if document.version != plan.document_version || current_digest != digest {
             return Err(TaskCommandFailure::PlanChanged);
@@ -118,7 +117,7 @@ impl BrokerObserver {
                     name,
                 } => {
                     let trace = crate::plan::edit_trace::PlanEditTrace::new(
-                        crate::plan::diagnostics(Arc::clone(&self.trace)),
+                        Arc::clone(&self.trace),
                         &self.session_id,
                         "session.active.plan.entity.rename",
                         crate::plan::edit_trace::EditSelection {
@@ -155,7 +154,7 @@ impl BrokerObserver {
                         entity,
                         name.clone(),
                     )?;
-                    let checksum = crate::plan::digest(&crate::codec::to_vec(&result.document)?);
+                    let checksum = forge_plan::digest_serialized(&result.document)?;
                     Ok((
                         result.document,
                         checksum,
@@ -558,7 +557,7 @@ impl BrokerObserver {
             &plan.id,
             plan.model_revision,
         )?;
-        Ok(crate::plan::digest(&serde_json::to_vec(&submitted)?))
+        Ok(forge_plan::digest_serialized(&submitted)?)
     }
 
     fn prepare_review_revision(
@@ -1371,13 +1370,13 @@ impl HarnessBroker {
             return Ok(Vec::new());
         };
         Ok(vec![self.event(
-            "question",
-            serde_json::to_value(ActiveElicitation {
+            forge_protocol::contract::SessionEventName::Question,
+            ActiveElicitation {
                 owner: ElicitationOwner::PlanReview,
                 plan_id: Some(plan.id.clone()),
                 exchange_id: None,
                 elicitation: elicitation.clone(),
-            })?,
+            },
         )?])
     }
 
@@ -1522,9 +1521,9 @@ impl HarnessBroker {
                 lifecycle,
                 terminal_commit: Some(crate::storage::TerminalCommit {
                     id: approval.receipt_id.clone(),
-                    result: serde_json::to_value(crate::storage::PlanAcceptance {
-                        approved: true,
-                    })?,
+                    result: crate::storage::TerminalResult::PlanAcceptance(
+                        crate::storage::PlanAcceptance { approved: true },
+                    ),
                 }),
                 ..Default::default()
             },
@@ -1607,8 +1606,8 @@ impl HarnessBroker {
                 .paths()
                 .is_empty(),
         };
-        if crate::plan::digest(&serde_json::to_vec(&document)?) != approval.digest
-            || crate::plan::digest(&serde_json::to_vec(&working)?) != approval.digest
+        if forge_plan::digest_serialized(&document)? != approval.digest
+            || forge_plan::digest_serialized(&working)? != approval.digest
             || stale_sources
         {
             self.trace
@@ -1937,7 +1936,10 @@ mod tests {
         else {
             anyhow::bail!("matched completion requires no explanations");
         };
-        assert_eq!(pending.acknowledgement()["result"], "requested");
+        assert!(matches!(
+            pending.acknowledgement(),
+            crate::broker::ExecutionControlReply::Requested { .. }
+        ));
         let current = broker.current_execution()?.unwrap();
         assert_eq!(current.state, PlanExecutionState::Active);
         assert_eq!(current.generation, execution.generation);
@@ -1999,10 +2001,14 @@ mod tests {
             &reservation,
             &mut fixture.exchange,
         )?;
-        assert_eq!(committed["status"], "complete");
+        assert!(
+            matches!(committed,crate::broker::ExecutionControlReply::Committed { status,.. } if status.status == crate::plan::PlanExecutionState::Complete)
+        );
         let replay =
             broker.settle_execution_phase(*pending, &reservation, &mut fixture.exchange)?;
-        assert_eq!(replay["status"], "complete");
+        assert!(
+            matches!(replay,crate::broker::ExecutionControlReply::Replay(status) if status.status == crate::plan::PlanExecutionState::Complete)
+        );
         drop(reservation);
         let _writer = crate::checks::CheckReservation::acquire(
             &(fixture._workspace.path()).join("harness-state"),

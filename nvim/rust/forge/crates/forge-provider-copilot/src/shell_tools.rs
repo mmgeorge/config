@@ -347,10 +347,14 @@ impl ToolHandler for ShellHandler {
                 ),
             ));
         };
-        let result = self
-            .shell
-            .execute(&invocation.tool_call_id, tool, invocation.arguments)
-            .await;
+        let result = match tool.arguments(invocation.arguments) {
+            Ok(arguments) => {
+                self.shell
+                    .execute(&invocation.tool_call_id, tool, arguments)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         Ok(match result {
             Ok(output) => output.into_sdk(),
             Err(error) => {

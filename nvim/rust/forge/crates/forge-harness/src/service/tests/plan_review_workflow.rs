@@ -8,9 +8,9 @@ use super::bootstrap::{initialize, service};
 use super::output::Output;
 use crate::storage::SqliteStore;
 use anyhow::{Context, Result};
-use forge_protocol::message::Request;
+use forge_protocol::message::{Message, Request, Response};
 use forge_tools::plan::{Complete, Explanation};
-use serde_json::Value;
+use serde::Deserialize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ struct ReviewFixture {
     controller: Arc<SessionController>,
     session_id: String,
     sink: forge_protocol::outbound::MessageSender,
-    frame_list: Arc<Mutex<Vec<Value>>>,
+    frame_list: Arc<Mutex<Vec<Message>>>,
     reader: tokio::task::JoinHandle<Result<()>>,
 }
 
@@ -39,7 +39,7 @@ impl ReviewFixture {
     }
 
     /// Prepare the mock's reply for the declaration added to the accepted callable.
-    fn helper_explanation(&self, plan_id: &str, revision: u32) -> Result<Value> {
+    fn helper_explanation(&self, plan_id: &str, revision: u32) -> Result<Complete> {
         let files = crate::plan::PlanFileStore::new(&self.controller.data_root, self.root.path())?;
         let plan = files.read_submitted_document(&self.session_id, plan_id, 1)?;
         let path = "src/change.rs";
@@ -56,20 +56,19 @@ impl ReviewFixture {
             "pub fn requested_change() {}\nfn private_helper() {}\n",
         )
         .unwrap();
-        let id = crate::plan::digest(&serde_json::to_vec(&(revision, path, accepted, actual))?);
-        Ok(serde_json::to_value(Complete {
+        let id = forge_plan::digest_serialized(&(revision, path, accepted, actual))?;
+        Ok(Complete {
             explanations: vec![Explanation {
                 ids: vec![id[..16].into()],
                 reason: "Factor out the private helper.".into(),
             }],
-        })?)
+        })
     }
 
     /// Reopen the frozen comparison through the same document and viewed actions as PlanReview.
     async fn review_report(&self, exchange_id: &str) -> Result<()> {
         use crate::buffer::session::PresentationRequest;
         use forge_buffer::identity::{DocumentId, ViewId};
-        use forge_buffer::patch::BufferSnapshot;
         let plan_id = format!("execution-report-{exchange_id}");
         #[derive(serde::Serialize)]
         struct GetPlan {
@@ -84,9 +83,14 @@ impl ReviewFixture {
         )
         .await?;
         let response = self.response(81).await?;
-        let digest = response["result"]["review_digest"]
-            .as_str()
-            .with_context(|| format!("missing report digest {response}"))?;
+        #[derive(Deserialize)]
+        struct Report {
+            review_digest: String,
+        }
+        let report = response
+            .decode_result::<Report>()?
+            .context("missing report digest")?;
+        let digest = report.review_digest.as_str();
         let file = format!("plan:design:file:{}", crate::plan::digest(b"src/change.rs"));
         for (name, action) in [("report", "viewed"), ("report-reopened", "unviewed")] {
             let opened = self
@@ -107,7 +111,11 @@ impl ReviewFixture {
                     &self.sink,
                 )
                 .await?;
-            let snapshot: BufferSnapshot = serde_json::from_value(opened["snapshot"].clone())?;
+            let opened = opened
+                .into_review()?
+                .into_opened()
+                .context("missing review")?;
+            let snapshot = opened.snapshot;
             let rows = snapshot
                 .block
                 .iter()
@@ -121,9 +129,12 @@ impl ReviewFixture {
             assert!(!rows.contains("later_edit"));
             assert!(!rows.contains("requested_change"), "{rows}");
             assert!(
-                opened["source_edit"]
-                    .to_string()
-                    .contains("Factor out the private helper.")
+                opened
+                    .source_edit
+                    .upsert
+                    .iter()
+                    .filter_map(|row| row.walkthrough_note.as_ref())
+                    .any(|note| note.body.contains("Factor out the private helper."))
             );
             assert!(
                 snapshot
@@ -165,10 +176,7 @@ impl ReviewFixture {
                     .document(Some(self.session_id.clone()), feedback, &self.sink)
                     .await?;
             } else {
-                assert_eq!(
-                    opened["annotation"][0]["source"]["body"],
-                    "Explain the cache."
-                );
+                assert_eq!(opened.annotation[0].source.body, "Explain the cache.");
             }
             let heading = &snapshot.block[index];
             let target = &heading.metadata.target[0];
@@ -194,7 +202,13 @@ impl ReviewFixture {
                     &self.sink,
                 )
                 .await?;
-            assert_eq!(jumped["jump"]["block"], "plan:walkthrough:1");
+            let crate::service::DocumentReply::Walkthrough(walk) = jumped else {
+                anyhow::bail!("missing walkthrough response")
+            };
+            assert_eq!(
+                walk.jump().context("missing walkthrough jump")?.block.0,
+                "plan:walkthrough:1"
+            );
             let input = document_input(2, action);
             self.service
                 .document(
@@ -217,9 +231,10 @@ impl ReviewFixture {
             .lock()
             .unwrap()
             .iter()
-            .find(|frame| frame["payload"]["code"] == "plan_completion_refused")
+            .filter_map(provider_error)
+            .find(|error| error.code.as_deref() == Some("plan_completion_refused"))
         {
-            anyhow::bail!("implementation completion was refused: {error}");
+            anyhow::bail!("implementation completion was refused: {error:?}");
         }
         Ok(self.controller.task_controller.current()?.is_none())
     }
@@ -257,11 +272,7 @@ impl ReviewFixture {
         self.service
             .dispatch(
                 Some(self.session_id.clone()),
-                Request {
-                    id,
-                    method: method.into(),
-                    params: serde_json::to_value(params)?,
-                },
+                Request::new(id, method, params)?,
                 &self.sink,
             )
             .await
@@ -285,15 +296,18 @@ impl ReviewFixture {
     }
 
     /// Wait for the response frame that answers `id`.
-    async fn response(&self, id: u64) -> Result<Value> {
+    async fn response(&self, id: u64) -> Result<Response> {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if let Some(frame) = self
-                    .frame_list
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find(|frame| frame["id"] == id)
+                if let Some(frame) =
+                    self.frame_list
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find_map(|frame| match frame {
+                            Message::Response(response) if response.id == id => Some(response),
+                            _ => None,
+                        })
                 {
                     break frame.clone();
                 }
@@ -439,16 +453,14 @@ impl ReviewFixture {
         .await?;
         let response = self.response(id).await?;
         assert!(
-            response.get("error").is_none(),
-            "{response}, provider errors: {:?}",
+            response.error().is_none(),
+            "{response:?}, provider errors: {:?}",
             self.frame_list
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(
-                    |frame| frame.pointer("/payload/kind").and_then(Value::as_str) == Some("error")
-                )
-                .filter_map(|frame| frame.pointer("/payload/text").and_then(Value::as_str))
+                .filter_map(provider_error)
+                .map(|error| error.text)
                 .collect::<Vec<_>>()
         );
         Ok(())
@@ -470,15 +482,23 @@ impl ReviewFixture {
 
 impl ReviewFixture {
     /// Read the typed input of every turn the session submitted, in submission order.
-    fn submitted_turns(&self) -> Result<Vec<Value>> {
-        self.controller
+    fn submitted_turns(&self) -> Result<Vec<forge_provider_api::forge::TurnInput>> {
+        Ok(self
+            .controller
             .provider_handle()
             .mock_response_control()
             .context("mock control")?
             .submitted_inputs(&self.session_id)
             .into_iter()
-            .map(|input| Ok(serde_json::to_value(&input.turn)?))
-            .collect()
+            .map(|input| input.turn)
+            .collect())
+    }
+}
+
+fn provider_error(frame: &Message) -> Option<super::output::Diagnostic> {
+    match frame {
+        Message::Event(event) => super::output::diagnostic(event),
+        _ => None,
     }
 }
 
@@ -502,7 +522,7 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
     };
 
     let fixture = ReviewFixture::open(true).await?;
-    let config_path = fixture.root.path().join(".forge.json");
+    let config_path = fixture.root.path().join(".forge/checks.json");
     use forge_checks::explicit::{Command, Definition, Mapping, Mappings, SelectorType};
     use forge_protocol::checks::{Invocation, Operation, Selector};
     #[derive(serde::Serialize)]
@@ -547,17 +567,14 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
         )
         .await?;
     let edit = fixture.response(10).await?;
-    assert!(edit.get("error").is_none(), "{edit}");
+    assert!(edit.error().is_none(), "{edit:?}");
     let control = fixture
         .controller
         .provider_handle()
         .mock_response_control()
         .context("mock controls missing")?;
     let explained = fixture.helper_explanation(&plan.id, 2)?;
-    let complete = |arguments| TestPromptStep::ToolCall {
-        name: "plan_complete".into(),
-        arguments,
-    };
+    let complete = |arguments| TestPromptStep::tool("plan_complete", arguments);
     control
         .dispatch(
             &fixture.session_id,
@@ -565,19 +582,19 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
                 script: TestPromptScript {
                     acceptance: Default::default(),
                     steps: vec![
-                        complete(serde_json::to_value(Complete {
+                        complete(Complete {
                             explanations: Vec::new(),
-                        })?),
+                        })?,
                         TestPromptStep::Barrier {
                             id: TestHoldId::new("write-report")?,
                         },
-                        complete(serde_json::to_value(Complete {
+                        complete(Complete {
                             explanations: Vec::new(),
-                        })?),
+                        })?,
                         TestPromptStep::Barrier {
                             id: TestHoldId::new("after-mismatch")?,
                         },
-                        complete(explained),
+                        complete(explained)?,
                         TestPromptStep::Barrier {
                             id: TestHoldId::new("before-settlement")?,
                         },
@@ -721,8 +738,8 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
         .await??;
         let turns = fixture.submitted_turns()?;
         assert_eq!(turns.len(), 3, "{turns:#?}");
-        let reason = turns[2]["plan_completion_refusal"]
-            .as_str()
+        let reason = turns[2]
+            .plan_completion_refusal()
             .context("successor did not carry the completion refusal")?;
         assert!(reason.contains("Workspace changed"), "{reason}");
         let execution = fixture.store()?.list_plan_execution(&fixture.session_id)?;
@@ -769,9 +786,17 @@ async fn implementation_completion_case(change_source: bool) -> Result<()> {
     );
     let turns = fixture.submitted_turns()?;
     assert_eq!(turns.len(), 2, "{turns:#?}");
-    assert_eq!(turns[1]["kind"]["review"]["decision"], "accepted");
+    let forge_provider_api::forge::TurnKind::PlanReview {
+        review: forge_provider_api::forge::PlanReview::Accepted { edits, .. },
+    } = turns[1].kind()
+    else {
+        anyhow::bail!("expected an accepted plan review: {turns:#?}")
+    };
     assert!(
-        turns[1].to_string().contains("must-stay-unrun"),
+        edits.iter().any(|edit| matches!(edit,
+            forge_provider_api::forge::PlanEdit::SetCheckInvocations { invocations }
+                if invocations.iter().any(|invocation| invocation.check == check)
+        )),
         "{turns:#?}"
     );
     fixture.assert_execution_started_once()?;
@@ -785,7 +810,6 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
     use crate::plan::review_document::ReadOnlyPlanReview;
     use crate::plan::review_files::ReviewFiles;
     use forge_buffer::identity::{DocumentId, ViewId};
-    use forge_buffer::patch::BufferPatch;
 
     let fixture = ReviewFixture::open(true).await?;
     let files =
@@ -871,7 +895,8 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
                 &fixture.sink,
             )
             .await?;
-        let mixed: BufferPatch = serde_json::from_value(mixed["patch"].clone())?;
+        let mixed = mixed.into_review()?;
+        let mixed = mixed.patch().context("missing mixed file patch")?;
         let mixed = mixed
             .text_edit
             .iter()
@@ -898,7 +923,8 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
                     &fixture.sink,
                 )
                 .await?;
-            let patch: BufferPatch = serde_json::from_value(result["patch"].clone())?;
+            let result = result.into_review()?;
+            let patch = result.patch().context("missing file patch")?;
             assert!(
                 patch
                     .text_edit
@@ -922,7 +948,8 @@ async fn unfolded_rust_tests_follow_declaration_visibility() -> Result<()> {
                 &fixture.sink,
             )
             .await?;
-        let patch: BufferPatch = serde_json::from_value(result["patch"].clone())?;
+        let result = result.into_review()?;
+        let patch = result.patch().context("missing file patch")?;
         let body = patch
             .text_edit
             .iter()

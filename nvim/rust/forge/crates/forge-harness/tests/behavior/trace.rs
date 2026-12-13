@@ -4,7 +4,19 @@ use forge_provider_api::{
     terminal::TerminalInventoryError,
 };
 use forge_trace::LogLevel;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize)]
+struct InspectedEvent {
+    payload: CollectionFailure,
+}
+
+#[derive(Deserialize)]
+struct CollectionFailure {
+    kind: ProviderFailureKind,
+    disposition: FailureDisposition,
+    terminal_inventory_error: TerminalInventoryError,
+}
 
 #[derive(Serialize)]
 struct CollectionDiagnostic {
@@ -73,16 +85,20 @@ fn terminal_collection_diagnostics_survive_trace_policy() {
     );
     trace.flush().unwrap();
     let contents = std::fs::read_to_string(trace.session_status("session").path).unwrap();
-    let record: serde_json::Value = serde_json::from_str(contents.trim()).unwrap();
-    let inspected = forge_trace::inspection_record(&record);
-    assert_eq!(inspected["payload"]["kind"], "protocol");
+    let inspected: forge_trace::InspectionRecord =
+        forge_protocol::codec::from_str(&contents).unwrap();
+    let InspectedEvent { payload } = forge_protocol::codec::from_str(&contents).unwrap();
+    assert_eq!(payload.kind, ProviderFailureKind::Protocol);
     assert_eq!(
-        inspected["payload"]["terminal_inventory_error"],
-        "missing_identity"
+        payload.terminal_inventory_error,
+        TerminalInventoryError::MissingIdentity
     );
-    assert_eq!(inspected["payload"]["disposition"], "invalidated");
+    assert_eq!(payload.disposition, FailureDisposition::Invalidated);
     assert!(!contents.contains("private"));
-    assert_eq!(record["payload"], inspected["payload"]);
+    assert_eq!(
+        contents.trim(),
+        forge_protocol::codec::to_string(&inspected).unwrap()
+    );
 }
 
 /// Check that logging isolates sessions, strips credentials and honors a saved opt-out.

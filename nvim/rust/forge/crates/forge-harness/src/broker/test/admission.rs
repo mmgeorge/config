@@ -107,7 +107,7 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
         let waiting = broker.owner_current_exchange()?.with_context(|| {
             format!(
                 "exchange {} lost its required question wait (answer_before_completion={answer_before_completion}, discussion={})",
-                original.id, discussion["exchange"],
+                original.id, discussion.exchange_id().unwrap_or("none"),
             )
         })?;
         assert_eq!(waiting.id, original.id);
@@ -137,13 +137,11 @@ async fn detached_required_answer_continues_original_exchange_before_or_after_co
             reply: packet.reply.clone(),
         };
         let result = broker
-            .dispatch(Request {
-                id: 2,
-                method: "session.active.prompt.submit".into(),
-                params: serde_json::to_value(crate::broker::PromptParameters {
-                    text: &packet.text,
-                })?,
-            })
+            .dispatch(Request::new(
+                2,
+                "session.active.prompt.submit",
+                crate::broker::PromptParameters { text: &packet.text },
+            )?)
             .await;
         assert!(
             result.response.error().is_none(),

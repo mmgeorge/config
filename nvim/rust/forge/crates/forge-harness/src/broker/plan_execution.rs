@@ -8,28 +8,67 @@ use crate::plan::implementation_report::ReportStore;
 use crate::plan::{PlanExecutionRecord, PlanExecutionState, PlanState};
 use crate::timeline::stream::TimelinePatch;
 use anyhow::{Context, Result};
+use forge_plan::verification::ExecutionStatus;
 use serde::Serialize;
-use serde_json::Value;
 
 #[derive(Serialize)]
-struct ControlReceipt<'a, Status> {
-    #[serde(flatten)]
-    status: Status,
-    #[serde(flatten)]
-    outcome: ControlOutcome<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    approved_for_close: Option<bool>,
+#[serde(untagged)]
+pub enum ExecutionControlReply {
+    Requested {
+        result: &'static str,
+        revision: u32,
+    },
+    Explain {
+        status: &'static str,
+        reason: String,
+        deviations: Vec<Deviation>,
+    },
+    Committed {
+        #[serde(flatten)]
+        status: ExecutionStatus,
+        #[serde(flatten)]
+        outcome: ControlOutcome,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        approved_for_close: Option<bool>,
+    },
+    Replay(ExecutionStatus),
+}
+
+impl ExecutionControlReply {
+    pub fn submission(&self) -> Option<(u32, bool)> {
+        match self {
+            Self::Committed {
+                outcome:
+                    ControlOutcome::Reviewed {
+                        submitted_revision, ..
+                    },
+                approved_for_close,
+                ..
+            } => Some((*submitted_revision, approved_for_close.unwrap_or(false))),
+            _ => None,
+        }
+    }
+    pub fn explanations_required(&self) -> bool {
+        matches!(self, Self::Explain { .. })
+    }
+    pub fn revision(&self) -> Option<u32> {
+        match self {
+            Self::Requested { revision, .. } => Some(*revision),
+            Self::Committed { status, .. } | Self::Replay(status) => Some(status.revision),
+            Self::Explain { .. } => None,
+        }
+    }
 }
 
 #[derive(Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
-enum ControlOutcome<'a> {
+pub enum ControlOutcome {
     Completed,
     Reviewed {
         submitted_revision: u32,
         plan_state: PlanState,
         manual_changes: Vec<String>,
-        approval_comments: &'a [String],
+        approval_comments: Vec<String>,
         document: Box<crate::plan::PlanDocument>,
     },
 }
@@ -61,18 +100,11 @@ struct CommittedPhase<'a> {
 }
 
 #[derive(Serialize)]
-struct Deviation<'a> {
-    id: &'a str,
-    path: &'a str,
-    changes: &'a [String],
-    internal: &'a [String],
-}
-
-#[derive(Serialize)]
-struct ExplanationRequest<'a> {
-    status: &'static str,
-    reason: String,
-    deviations: Vec<Deviation<'a>>,
+pub struct Deviation {
+    id: String,
+    path: String,
+    changes: Vec<String>,
+    internal: Vec<String>,
 }
 
 use std::{
@@ -166,7 +198,7 @@ pub(crate) enum ExecutionControlStage {
 
 /// Retain the durable result and its compatible append for independent publication.
 pub(crate) struct CommittedExecutionControl {
-    pub(super) value: Value,
+    pub(super) value: ExecutionControlReply,
     pub(super) review_state: Option<PlanState>,
     pub(super) projection: Option<ExecutionReviewProjection>,
 }
@@ -205,17 +237,11 @@ impl PendingExecutionPhase {
     }
 
     /// Acknowledge intent without exposing the proposed successor phase.
-    pub(super) fn acknowledgement(&self) -> Value {
-        #[derive(Serialize)]
-        struct PhaseReceipt {
-            result: &'static str,
-            revision: u32,
-        }
-        serde_json::to_value(PhaseReceipt {
+    pub(super) fn acknowledgement(&self) -> ExecutionControlReply {
+        ExecutionControlReply::Requested {
             result: "requested",
             revision: self.proposal.execution.revision,
-        })
-        .expect("phase receipt contains a label and revision")
+        }
     }
 }
 
@@ -315,7 +341,7 @@ pub(crate) struct ExecutionControlReportJob {
 
 /// Keep an explanation request editable until every current deviation is covered.
 pub(super) enum ReportDecision {
-    Explain(Value),
+    Explain(ExecutionControlReply),
     Ready(Box<PendingExecutionPhase>),
 }
 
@@ -608,7 +634,7 @@ fn control_fence_digest(execution: &PlanExecutionRecord) -> Result<String> {
     fenced.progress = SemanticProgress::default();
     fenced.observed_source.clear();
     fenced.observed_document_version = 0;
-    Ok(crate::plan::digest(&serde_json::to_vec(&fenced)?))
+    Ok(forge_plan::digest_serialized(&fenced)?)
 }
 
 impl HarnessBroker {
@@ -828,7 +854,7 @@ impl HarnessBroker {
         anyhow::ensure!(
             execution.generation == generation && execution.state == PlanExecutionState::Active,
             "execution state changed: {}",
-            execution.response()
+            serde_json::to_string(&execution.status_response())?
         );
         anyhow::ensure!(
             self.active_goal()?.state == GoalState::Active,
@@ -857,7 +883,7 @@ impl HarnessBroker {
             anyhow::ensure!(
                 plan.accepted_revision == Some(execution.revision)
                     && plan.accepted_digest.as_deref()
-                        == Some(crate::plan::digest(&serde_json::to_vec(&document)?).as_str()),
+                        == Some(forge_plan::digest_serialized(&document)?.as_str()),
                 "accepted plan revision changed outside the revision workflow"
             );
             let design = document
@@ -882,7 +908,7 @@ impl HarnessBroker {
             operation: Box::new(operation),
             exchange: ExecutionControlExchange::capture(interaction, scope),
             execution_digest: control_fence_digest(&execution)?,
-            plan_digest: crate::plan::digest(&serde_json::to_vec(plan.as_ref())?),
+            plan_digest: forge_plan::digest_serialized(plan.as_ref())?,
             evidence,
         })
     }
@@ -897,7 +923,7 @@ impl HarnessBroker {
         operation: crate::plan::execution::ExecutionOperation,
         current_interaction: &mut Exchange,
         scope: &crate::provider::InvocationScope,
-    ) -> Result<Value> {
+    ) -> Result<ExecutionControlReply> {
         let evidence = self
             .prepare_execution_control(
                 execution_id,
@@ -987,7 +1013,7 @@ impl HarnessBroker {
             self.execution_control_authority(execution_id, task_permit)?;
         anyhow::ensure!(
             control_fence_digest(&execution)? == execution_digest
-                && crate::plan::digest(&serde_json::to_vec(current_plan.as_ref())?) == plan_digest,
+                && forge_plan::digest_serialized(current_plan.as_ref())? == plan_digest,
             "execution or accepted plan changed during control validation"
         );
         use crate::plan::execution::ExecutionOperation;
@@ -1000,7 +1026,7 @@ impl HarnessBroker {
                 && execution.state == crate::plan::PlanExecutionState::Active
                 && goal.state == GoalState::Active,
             "execution state changed: {}",
-            execution.response()
+            serde_json::to_string(&execution.status_response())?
         );
         anyhow::ensure!(
             !self.turn_cancellation.is_requested(),
@@ -1203,18 +1229,18 @@ impl HarnessBroker {
                 .iter()
                 .zip(&report.report.file)
                 .map(|(change, file)| Deviation {
-                    id: &change.id,
-                    path: &change.path,
-                    changes: &file.contract,
-                    internal: &file.internal,
+                    id: change.id.to_string(),
+                    path: change.path.to_string(),
+                    changes: file.contract.clone(),
+                    internal: file.internal.clone(),
                 })
                 .collect::<Vec<_>>();
-            let detail = serde_json::to_value(ExplanationRequest {
+            let detail = ExecutionControlReply::Explain {
                 status: "explanations_required",
                 reason: reason.to_string(),
                 deviations: differences,
-            })?;
-            execution.findings = vec![detail.to_string()];
+            };
+            execution.findings = vec![serde_json::to_string(&detail)?];
             execution.progress = progress.clone();
             self.task_controller.apply(
                 &mut self.store,
@@ -1258,7 +1284,7 @@ impl HarnessBroker {
             || CompletionRefused("The implementation changed before exchange close.".into());
         if plan.accepted_revision != Some(current.revision)
             || control_fence_digest(&current)? != proposal.execution_digest
-            || crate::plan::digest(&serde_json::to_vec(plan.as_ref())?) != proposal.plan_digest
+            || forge_plan::digest_serialized(plan.as_ref())? != proposal.plan_digest
             || self.agent_coordinator.active_count() != 0
             || self.turn_cancellation.is_requested()
             || !interaction.turn.iter().any(|turn| {
@@ -1272,7 +1298,7 @@ impl HarnessBroker {
             self.plan_file
                 .read_submitted_document(&self.session.id, &plan.id, current.revision)?;
         if plan.accepted_digest.as_deref()
-            != Some(crate::plan::digest(&serde_json::to_vec(&document)?).as_str())
+            != Some(forge_plan::digest_serialized(&document)?.as_str())
         {
             return Err(invalid().into());
         }
@@ -1308,17 +1334,19 @@ impl HarnessBroker {
         mut pending: PendingExecutionPhase,
         reservation: &crate::checks::CheckReservation,
         interaction: &mut Exchange,
-    ) -> Result<Value> {
+    ) -> Result<ExecutionControlReply> {
         if let Err(error) = pending
             .proposal
             .permit
             .validate(self.task_controller.current()?.as_ref())
         {
-            if let Some(crate::storage::TerminalDisposition::Committed { result }) = self
+            if let Some(crate::storage::TerminalDisposition::Committed {
+                result: crate::storage::TerminalResult::Execution(result),
+            }) = self
                 .store
                 .terminal_disposition(&self.session.id, pending.request_id())?
             {
-                return Ok(result);
+                return Ok(ExecutionControlReply::Replay(result));
             }
             return Err(error);
         }
@@ -1403,7 +1431,7 @@ impl HarnessBroker {
         anyhow::ensure!(
             exchange.still_current(current_interaction)
                 && control_fence_digest(&current)? == execution_digest
-                && crate::plan::digest(&serde_json::to_vec(current_plan.as_ref())?) == plan_digest,
+                && forge_plan::digest_serialized(current_plan.as_ref())? == plan_digest,
             "execution control changed before commit"
         );
         // A scan that committed after this control was proposed owns the newer progress unless
@@ -1436,7 +1464,7 @@ impl HarnessBroker {
             anyhow::ensure!(
                 current_plan.accepted_revision == Some(current.revision)
                     && current_plan.accepted_digest.as_deref()
-                        == Some(crate::plan::digest(&serde_json::to_vec(&document)?).as_str()),
+                        == Some(forge_plan::digest_serialized(&document)?.as_str()),
                 "accepted plan revision changed during control validation"
             );
             verify_sources(
@@ -1562,11 +1590,11 @@ impl HarnessBroker {
             ControlOutcome::Reviewed { plan_state, .. } => Some(*plan_state),
             ControlOutcome::Completed => None,
         };
-        let value = serde_json::to_value(ControlReceipt {
+        let value = ExecutionControlReply::Committed {
             status: execution.status_response(),
             outcome,
             approved_for_close,
-        })?;
+        };
         Ok(CommittedExecutionControl {
             value,
             review_state,
@@ -1668,10 +1696,7 @@ impl HarnessBroker {
         })
     }
 
-    fn revision_review_response<'a>(
-        &self,
-        execution: &'a PlanExecutionRecord,
-    ) -> Result<ControlOutcome<'a>> {
+    fn revision_review_response(&self, execution: &PlanExecutionRecord) -> Result<ControlOutcome> {
         let runtime = self.observer.admission.runtime()?;
         let plan = runtime
             .active_plan
@@ -1686,7 +1711,7 @@ impl HarnessBroker {
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
-            approval_comments: &execution.approval_comments,
+            approval_comments: execution.approval_comments.clone(),
             document: Box::new(
                 self.plan_file
                     .read_working_document(&self.session.id, &plan.id)?,

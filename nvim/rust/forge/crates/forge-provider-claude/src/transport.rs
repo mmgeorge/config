@@ -6,15 +6,16 @@
 //! requests carry adapter-chosen ids and resolve when the matching `control_response` arrives or
 //! the transport closes.
 
+use super::wire::control::ControlReply;
 use super::wire::control::{
-    ControlResponse, InboundControlRequest, OutboundControl, request_frame, response_frame,
+    ControlError, ControlResponse, InboundControlRequest, OutboundControl, request_frame,
+    response_frame,
 };
 use super::wire::stdout::{FrameDecodeError, StdoutFrame};
 use async_trait::async_trait;
 use forge_provider_api::ProviderError;
 use forge_provider_runtime::error::LockUnpoisoned;
 use serde::Serialize;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -42,7 +43,7 @@ pub(crate) trait FrameHandler: Send + Sync {
         &self,
         request: InboundControlRequest,
         cancelled: CancellationToken,
-    ) -> Result<Value, String>;
+    ) -> Result<ControlReply, String>;
     /// Observe the end of stdout, with the decode failure that ended it, if any.
     async fn closed(&self, failure: Option<TransportFailure>);
 }
@@ -72,10 +73,13 @@ impl From<FrameDecodeError> for TransportFailure {
     }
 }
 
+/// Decode a matched success with the schema registered by the initiating operation.
+type ControlWaiter = Box<dyn FnOnce(Result<&str, ControlError>) + Send>;
+
 /// Shared transport state owned by the reader task, request callers, and inbound handlers.
 struct TransportShared {
     writer: Mutex<Option<Box<dyn AsyncWrite + Send + Unpin>>>,
-    pending: std::sync::Mutex<HashMap<String, oneshot::Sender<ControlResponse>>>,
+    pending: std::sync::Mutex<HashMap<String, ControlWaiter>>,
     inbound: std::sync::Mutex<HashMap<String, CancellationToken>>,
     closed: CancellationToken,
     /// Set when the owner replaces this process on purpose, so its exit is not a failure.
@@ -149,10 +153,10 @@ impl ClaudeTransport {
     }
 
     /// Send one control request and wait for its response.
-    pub(crate) async fn request(
+    pub(crate) async fn request<T: serde::de::DeserializeOwned + Send + 'static>(
         &self,
         request: OutboundControl,
-    ) -> Result<Value, TransportFailure> {
+    ) -> Result<serde_json::Result<T>, TransportFailure> {
         let subtype = request.subtype();
         forge_provider_runtime::request_trace::observe(
             "claude",
@@ -163,17 +167,23 @@ impl ClaudeTransport {
     }
 
     /// Resolve a control request only from its matched response or a transport failure.
-    async fn control_request(&self, request: OutboundControl) -> Result<Value, TransportFailure> {
+    async fn control_request<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        request: OutboundControl,
+    ) -> Result<serde_json::Result<T>, TransportFailure> {
         let subtype = request.subtype();
         let request_id = format!(
             "forge-{}",
             self.shared.next_request.fetch_add(1, Ordering::Relaxed)
         );
         let (sender, receiver) = oneshot::channel();
+        let waiter: ControlWaiter = Box::new(move |outcome| {
+            let _ = sender.send(outcome.map(ControlResponse::body::<T>));
+        });
         self.shared
             .pending
             .lock_unpoisoned()
-            .insert(request_id.clone(), sender);
+            .insert(request_id.clone(), waiter);
         if let Err(error) = self
             .shared
             .write(&request_frame(&request_id, &request))
@@ -186,13 +196,11 @@ impl ClaudeTransport {
             response = receiver => response.map_err(|_| TransportFailure::Closed)?,
             _ = self.shared.closed.cancelled() => return Err(TransportFailure::Closed),
         };
-        response
-            .outcome
-            .map_err(|error| TransportFailure::Rejected {
-                subtype,
-                message: error.message,
-                code: error.code,
-            })
+        response.map_err(|error| TransportFailure::Rejected {
+            subtype,
+            message: error.message,
+            code: error.code,
+        })
     }
 
     /// Report whether stdout has ended.
@@ -247,7 +255,7 @@ async fn read_frames(
                     .lock_unpoisoned()
                     .remove(&response.request_id);
                 if let Some(waiter) = waiter {
-                    let _ = waiter.send(response);
+                    waiter(response.outcome.map(|()| line.as_str()));
                 }
             }
             StdoutFrame::ControlRequest(request) => {

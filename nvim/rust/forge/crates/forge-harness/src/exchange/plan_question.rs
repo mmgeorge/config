@@ -29,8 +29,8 @@ pub(super) fn commit(
                     .map_err(QuestionEventError::PlanAnswer)
             })?;
     {
-        let payload = result
-            .notification_payload()
+        let event = result
+            .notification(permit.session())
             .map_err(|error| QuestionEventError::State(error.into()))?;
         services
             .publications
@@ -38,11 +38,7 @@ pub(super) fn commit(
                 super::publication::PublicationOrigin::PlanQuestionAnswer(
                     request.operation_id().to_owned(),
                 ),
-                forge_protocol::message::SessionEvent {
-                    session_id: permit.session().to_owned(),
-                    event: "question_updated".into(),
-                    payload,
-                },
+                event,
                 None,
             )
             .map_err(|error| QuestionEventError::State(error.into()))?;

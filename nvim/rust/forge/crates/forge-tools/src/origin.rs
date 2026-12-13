@@ -16,7 +16,8 @@ pub(crate) fn definitions() -> Vec<ControlToolDefinition> {
                 ("delivery", choices(&["queue", "steer"], None)),
             ],
             &["message"],
-        ),
+        )
+        .into_schema(),
     }]
 }
 

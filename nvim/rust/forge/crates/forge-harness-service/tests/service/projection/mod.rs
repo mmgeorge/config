@@ -13,7 +13,6 @@ use forge_harness::plan::{PlanAnnotationInput, PlanRecord, ReviewAnnotation};
 use forge_harness::protocol::plan::RequestPlanChanges;
 use forge_provider_api::{TestMessageContent, Todo, TodoStatus, testing::TestPromptStep};
 use forge_test::provider::step::barrier;
-use serde::Deserialize;
 pub(super) use transcript::{Transcript, text};
 
 #[tokio::test]
@@ -136,30 +135,48 @@ async fn concurrent_reviews_reject_stale_comments_and_preserve_the_submitted_rev
             .document(Some(session.clone()), request, &client.sink)
     };
     let open = |name, revision| review(&plan, name, revision);
-    let first: OpenReview = serde_json::from_value(call(open("original", None)).await?)?;
+    let first = call(open("original", None))
+        .await?
+        .into_review()?
+        .into_opened()
+        .context("missing opened review")?;
     call(open("stale", None)).await?;
     let save = |name: &str, body: &str| PresentationRequest::PlanSaveAnnotations {
         document: DocumentId(name.into()),
-        saved_source_digest: first.saved_source_digest.clone(),
+        saved_source_digest: first.saved_source_digest().to_owned(),
         annotation: vec![comment("note", None, body)],
     };
     call(save("original", "Keep the first comment")).await?;
-    let rejected = call(save("stale", "Replace it")).await.unwrap_err();
+    let rejected = call(save("stale", "Replace it"))
+        .await
+        .err()
+        .expect("stale review was accepted");
     assert!(
         format!("{rejected:#}").contains("changed in another review"),
         "{rejected:#}"
     );
-    let reopened: OpenReview = serde_json::from_value(call(open("reopened", None)).await?)?;
+    let reopened = call(open("reopened", None))
+        .await?
+        .into_review()?
+        .into_opened()
+        .context("missing opened review")?;
     assert_eq!(reopened.annotation[0].source.body, "Keep the first comment");
 
     let path = std::path::Path::new(&plan.working_path).with_file_name("working.md");
     std::fs::write(&path, "This draft diverged from the submitted revision.")?;
-    let stale = call(open("changed", None)).await.unwrap_err();
+    let stale = call(open("changed", None))
+        .await
+        .err()
+        .expect("stale review was accepted");
     assert!(
         format!("{stale:#}").contains("physical plan review changed"),
         "{stale:#}"
     );
-    let saved: OpenReview = serde_json::from_value(call(open("submitted", Some(1))).await?)?;
+    let saved = call(open("submitted", Some(1)))
+        .await?
+        .into_review()?
+        .into_opened()
+        .context("missing opened review")?;
     assert_eq!(saved.snapshot.block, first.snapshot.block);
     test.shutdown().await
 }
@@ -221,7 +238,10 @@ async fn review_feedback_includes_only_each_comments_ancestors() -> Result<()> {
             &client.sink,
         )
         .await?;
-    let opened: OpenReview = serde_json::from_value(opened)?;
+    let opened = opened
+        .into_review()?
+        .into_opened()
+        .context("missing opened review")?;
     let block = opened
         .snapshot
         .block
@@ -244,7 +264,7 @@ async fn review_feedback_includes_only_each_comments_ancestors() -> Result<()> {
                     position,
                     target: block.target_at(position).cloned(),
                 },
-                draft_source_digest: opened.saved_source_digest,
+                draft_source_digest: opened.saved_source_digest().to_owned(),
                 draft_annotation: vec![
                     comment("root", None, "Clarify this rounding rule."),
                     comment("follow", Some("root"), "Explain negative halves."),
@@ -270,13 +290,6 @@ async fn review_feedback_includes_only_each_comments_ancestors() -> Result<()> {
     assert!(!nested.contains("Check overflow."), "{prompt}");
     assert_eq!(prompt.matches("Include a worked example.").count(), 1);
     test.shutdown().await
-}
-
-#[derive(Deserialize)]
-struct OpenReview {
-    saved_source_digest: String,
-    snapshot: BufferSnapshot,
-    annotation: Vec<ReviewAnnotation>,
 }
 
 fn comment(id: &str, parent: Option<&str>, body: &str) -> ReviewAnnotation {

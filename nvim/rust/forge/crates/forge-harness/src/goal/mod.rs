@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::session::continuation::ContinuationBudget;
 
 /// Tracks continuation limits and progress evidence for one goal.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct GoalRecord {
     pub id: String,
     pub session_id: String,

@@ -53,20 +53,21 @@ struct Server {
 }
 
 /// Encode the runtime's independent display and error text.
-fn shell_output(text_result_for_llm: &str, result_type: &str, error: Option<&str>) -> Value {
-    #[derive(serde::Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Output<'a> {
-        text_result_for_llm: &'a str,
-        result_type: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        error: Option<&'a str>,
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShellOutput {
+    text_result_for_llm: String,
+    result_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn shell_output(text_result_for_llm: &str, result_type: &str, error: Option<&str>) -> ShellOutput {
+    ShellOutput {
+        text_result_for_llm: text_result_for_llm.into(),
+        result_type: result_type.into(),
+        error: error.map(str::to_owned),
     }
-    test_peer::encode(Output {
-        text_result_for_llm,
-        result_type,
-        error,
-    })
 }
 
 #[derive(serde::Deserialize)]
@@ -207,14 +208,17 @@ impl Fixture {
             let mut tasks = native_tasks.lock().unwrap();
             let method = request.method.as_str();
             let result = match method {
-                "mcp.discover" => test_peer::encode(Servers {
-                    servers: [Server {
-                        name: "inherited-fixture",
-                        enabled: true,
-                        source: "user",
-                        kind: "stdio",
-                    }],
-                }),
+                "mcp.discover" => test_peer::response(
+                    request,
+                    Servers {
+                        servers: [Server {
+                            name: "inherited-fixture",
+                            enabled: true,
+                            source: "user",
+                            kind: "stdio",
+                        }],
+                    },
+                ),
                 "session.create" => {
                     assert_eq!(
                         request.params::<Create>().disabled_mcp_servers,
@@ -225,13 +229,13 @@ impl Fixture {
                         pending_create = Some(request.clone());
                         return Vec::new();
                     }
-                    crate::test_peer::opened(request, None)
+                    test_peer::response(request, crate::test_peer::opened(request, None))
                 }
                 "fixture.releaseCreate" => {
                     let pending = pending_create.take().unwrap();
                     return vec![
                         test_peer::response(&pending, test_peer::opened(&pending, None)),
-                        test_peer::response(request, serde_json::Value::Object(Default::default())),
+                        test_peer::response(request, test_peer::Empty {}),
                     ];
                 }
                 "session.options.update" => {
@@ -241,10 +245,10 @@ impl Fixture {
                             .included_builtin_skills
                             .is_empty()
                     );
-                    crate::test_peer::success()
+                    test_peer::response(request, crate::test_peer::success())
                 }
-                "session.delete" => crate::test_peer::success(),
-                "session.detach" => crate::test_peer::success(),
+                "session.delete" => test_peer::response(request, crate::test_peer::success()),
+                "session.detach" => test_peer::response(request, crate::test_peer::success()),
                 "session.queue.setDrainPaused" => {
                     assert!(
                         request
@@ -259,7 +263,7 @@ impl Fixture {
                             None,
                         )];
                     }
-                    serde_json::Value::Object(Default::default())
+                    test_peer::response(request, test_peer::Empty {})
                 }
                 "session.tools.execute" => {
                     let execution = request.params::<Execution>();
@@ -272,7 +276,7 @@ impl Fixture {
                             return vec![test_peer::notification(
                                 request.session_id(),
                                 "permission-event",
-                                Value::Null,
+                                None,
                                 "permission.requested",
                                 {
                                     #[derive(serde::Serialize)]
@@ -288,20 +292,20 @@ impl Fixture {
                                         request_id: &'a str,
                                         permission_request: Request<'a>,
                                     }
-                                    crate::test_peer::encode(Permission {
+                                    Permission {
                                         request_id: "permission-id",
                                         permission_request: Request {
                                             kind: "shell",
                                             tool_call_id: "outer-call",
                                             full_command_text: "fixture command",
                                         },
-                                    })
+                                    }
                                 },
                             )];
                         }
                         tasks.push(Task::running(request, Some("fixture")));
                     }
-                    shell_output("fixture output", "success", None)
+                    test_peer::response(request, shell_output("fixture output", "success", None))
                 }
                 "session.permissions.handlePendingPermissionRequest" => {
                     let pending = pending.take().unwrap();
@@ -313,11 +317,11 @@ impl Fixture {
                         native_rejection(decision.feedback.as_deref())
                     };
                     return vec![
-                        test_peer::response(request, serde_json::Value::Object(Default::default())),
+                        test_peer::response(request, test_peer::Empty {}),
                         test_peer::response(&pending, outcome),
                     ];
                 }
-                "session.tasks.list" => test_peer::encode(Tasks { tasks: &tasks }),
+                "session.tasks.list" => test_peer::response(request, Tasks { tasks: &tasks }),
                 // No process has this id, so the captured command tree is empty and the fixture
                 // observes only the request order.
                 "session.tasks.getProgress" => {
@@ -334,13 +338,16 @@ impl Fixture {
                     struct Progress<'a> {
                         progress: Shell<'a>,
                     }
-                    crate::test_peer::encode(Progress {
-                        progress: Shell {
-                            kind: "shell",
-                            pid: u32::MAX - 1,
-                            recent_output: "",
+                    test_peer::response(
+                        request,
+                        Progress {
+                            progress: Shell {
+                                kind: "shell",
+                                pid: u32::MAX - 1,
+                                recent_output: "",
+                            },
                         },
-                    })
+                    )
                 }
                 "session.tasks.cancel" => {
                     let id = request.params::<Cancel>().id;
@@ -351,12 +358,12 @@ impl Fixture {
                         struct Cancellation {
                             cancelled: bool,
                         }
-                        crate::test_peer::encode(Cancellation { cancelled: true })
+                        test_peer::response(request, Cancellation { cancelled: true })
                     }
                 }
                 other => panic!("unexpected shell fixture RPC: {other}"),
             };
-            vec![test_peer::response(request, result)]
+            vec![result]
         });
         let client = CopilotClient::new(native, None);
         let callbacks = Arc::new(Callbacks {
@@ -416,20 +423,26 @@ impl Fixture {
         let shell = self.shell.clone();
         tokio::spawn(async move {
             shell
-                .execute("outer-call", command_tool(), {
-                    #[derive(serde::Serialize)]
+                .execute(
+                    "outer-call",
+                    command_tool(),
+                    command_tool()
+                        .arguments({
+                            #[derive(serde::Serialize)]
 
-                    struct Command<'a> {
-                        command: &'a str,
-                        description: &'a str,
-                        initial_wait: u64,
-                    }
-                    crate::test_peer::encode(Command {
-                        command: "fixture command",
-                        description: "fixture",
-                        initial_wait: 30,
-                    })
-                })
+                            struct Command<'a> {
+                                command: &'a str,
+                                description: &'a str,
+                                initial_wait: u64,
+                            }
+                            crate::test_peer::encode(Command {
+                                command: "fixture command",
+                                description: "fixture",
+                                initial_wait: 30,
+                            })
+                        })
+                        .unwrap(),
+                )
                 .await
         })
     }
@@ -444,20 +457,26 @@ impl Fixture {
 
 async fn launch_background(shell: &Arc<ShellSession>) -> NativeToolResult {
     shell
-        .execute("outer-call", command_tool(), {
-            #[derive(serde::Serialize)]
-            #[serde(rename_all = "camelCase")]
-            struct Command<'a> {
-                command: &'a str,
-                description: &'a str,
-                mode: &'a str,
-            }
-            crate::test_peer::encode(Command {
-                command: "fixture command",
-                description: "fixture",
-                mode: "async",
-            })
-        })
+        .execute(
+            "outer-call",
+            command_tool(),
+            command_tool()
+                .arguments({
+                    #[derive(serde::Serialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct Command<'a> {
+                        command: &'a str,
+                        description: &'a str,
+                        mode: &'a str,
+                    }
+                    crate::test_peer::encode(Command {
+                        command: "fixture command",
+                        description: "fixture",
+                        mode: "async",
+                    })
+                })
+                .unwrap(),
+        )
         .await
         .unwrap()
 }
@@ -467,7 +486,7 @@ async fn launch_background(shell: &Arc<ShellSession>) -> NativeToolResult {
 /// Its recorded `tool.execution_complete` events report a rejection that carries feedback as
 /// code `denied` with "The user rejected this tool call. User feedback: <feedback>", and one
 /// without feedback as code `rejected` with "The user rejected this tool call.".
-fn native_rejection(feedback: Option<&str>) -> Value {
+fn native_rejection(feedback: Option<&str>) -> ShellOutput {
     match feedback {
         Some(feedback) => {
             let text = format!("The user rejected this tool call. User feedback: {feedback}");

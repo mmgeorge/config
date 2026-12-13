@@ -121,7 +121,7 @@ impl UsageMutation {
 }
 
 /// Retain one original accounting identity together with its complete turn ownership.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub(super) struct UsageSample {
     pub(super) address: TurnAddress,
     pub(super) report: TurnUsageReport,
@@ -166,7 +166,7 @@ pub(super) struct TurnUsageTotal {
 }
 
 /// Preserve the optional native total supplied by the original canonical turn result.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub(super) struct TurnDuration {
     pub(super) address: TurnAddress,
     pub(super) reported_duration_ms: Option<u64>,

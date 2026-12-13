@@ -37,7 +37,7 @@ use super::services::OwnerServices;
 use super::task_command::TaskCommandProgress;
 use super::transition::{RetainedTransition, TransitionFailure, TurnStatus};
 use crate::broker::{
-    DispatchResult, ForegroundAction, ForegroundJob, ForegroundSignal, HarnessBroker,
+    ForegroundAction, ForegroundJob, ForegroundResult, ForegroundSignal, HarnessBroker,
     TurnTransaction,
 };
 use crate::input::{InputOfferError, InputReadiness};
@@ -552,20 +552,16 @@ impl ExchangeDriver {
                 {
                     for warning in prepared.warnings {
                         if let Err(error) = retain_publication(
-                            forge_protocol::message::SessionEvent {
-                                session_id: session.into(),
-                                event: "provider_event".into(),
-                                payload: serde_json::to_value(
-                                    crate::exchange::notification::ProviderDiagnostic {
-                                        code: None,
-                                        text: &warning,
-                                        data: Some(
-                                            crate::exchange::notification::Severity::Warning,
-                                        ),
-                                    },
-                                )
-                                .expect("provider diagnostic is serializable"),
-                            },
+                            forge_protocol::message::SessionEvent::new(
+                                session.into(),
+                                forge_protocol::contract::SessionEventName::ProviderEvent,
+                                crate::exchange::notification::ProviderDiagnostic {
+                                    code: None,
+                                    text: &warning,
+                                    data: Some(crate::exchange::notification::Severity::Warning),
+                                },
+                            )
+                            .expect("provider diagnostic is serializable"),
                             messages,
                             services,
                             trace,
@@ -984,7 +980,7 @@ enum DriverWake {
     Shutdown(super::shutdown::ShutdownEvent),
     AutomaticCheck(Option<Result<crate::broker::OwnedCheckResult>>),
     AutomaticUpdate(std::io::Result<Option<crate::broker::publication::SessionUpdate>>),
-    AutomaticRepair(Result<DispatchResult>),
+    AutomaticRepair(Result<ForegroundResult>),
     CheckEvent(Option<crate::checks::owner::CheckOwnerEvent>),
     CheckCollected(
         Option<Result<crate::checks::owner::CheckOwnerCompletion, tokio::task::JoinError>>,
@@ -1235,20 +1231,22 @@ async fn publish_session_snapshot(env: &DriverEnv) -> Result<()> {
             )?;
         (snapshot, patch)
     };
-    let mut events = vec![forge_protocol::message::SessionEvent {
-        session_id: session.clone(),
-        event: "session_changed".into(),
-        payload: serde_json::to_value(crate::exchange::notification::Notification::Session {
-            snapshot: &snapshot,
-        })
+    let mut events = vec![
+        forge_protocol::message::SessionEvent::new(
+            session.clone(),
+            forge_protocol::contract::SessionEventName::SessionChanged,
+            crate::exchange::notification::Notification::Session {
+                snapshot: &snapshot,
+            },
+        )
         .expect("session notification is serializable"),
-    }];
+    ];
     if !patch.is_empty() {
-        events.push(forge_protocol::message::SessionEvent {
-            session_id: session.clone(),
-            event: "document_changed".into(),
-            payload: patch.notification(),
-        });
+        events.push(forge_protocol::message::SessionEvent::new(
+            session.clone(),
+            forge_protocol::contract::SessionEventName::DocumentChanged,
+            patch.notification(),
+        )?);
     }
     services.publications.publish_batch(events)?;
     Ok(())
@@ -1288,13 +1286,12 @@ fn publish_input_observation(
     step: u64,
 ) {
     let published = (|| -> Result<()> {
-        let payload = serde_json::to_value(update)?;
         retain_publication(
-            forge_protocol::message::SessionEvent {
-                session_id: session.into(),
-                event: "input_changed".into(),
-                payload,
-            },
+            forge_protocol::message::SessionEvent::new(
+                session.into(),
+                forge_protocol::contract::SessionEventName::InputChanged,
+                update,
+            )?,
             messages,
             services,
             trace,
@@ -1371,15 +1368,15 @@ fn publish_activity(
     let Some(activity) = previous.changed(phase, foreground_id, reason) else {
         return Ok(());
     };
-    let event = forge_protocol::message::SessionEvent {
-        session_id: session.into(),
-        event: "activity_changed".into(),
-        payload: serde_json::to_value(crate::exchange::notification::Notification::Activity {
+    let event = forge_protocol::message::SessionEvent::new(
+        session.into(),
+        forge_protocol::contract::SessionEventName::ActivityChanged,
+        crate::exchange::notification::Notification::Activity {
             runtime_epoch: services.observer.runtime_epoch(),
             activity: &activity,
-        })
-        .expect("session notification is serializable"),
-    };
+        },
+    )
+    .expect("session notification is serializable");
     let publication = retain_publication(event.clone(), messages, services, trace, session, step);
     // Unavailable is a runtime fact even when the journal itself cannot accept writes.
     if phase != super::ActivityPhase::Unavailable && publication.is_err() {
@@ -1455,11 +1452,11 @@ fn publish_control<'a>(
     } = context;
     let published = (|| -> Result<()> {
         for input in input {
-            events.push(forge_protocol::message::SessionEvent {
-                session_id: session.into(),
-                event: "input_changed".into(),
-                payload: serde_json::to_value(input)?,
-            });
+            events.push(forge_protocol::message::SessionEvent::new(
+                session.into(),
+                forge_protocol::contract::SessionEventName::InputChanged,
+                input,
+            )?);
         }
         services.publications.publish_batch(events)?;
         Ok(())
@@ -1792,15 +1789,11 @@ async fn collect_failed_foreground(
                                         "exchange.stop.interrupt.slow",
                                         ExchangeTrace::InterruptSlow { stage: reached(), elapsed_ms: started.elapsed().as_secs_f64() * 1000.0 },
                                     );
-                                    let warning = forge_protocol::message::SessionEvent {
-                                        session_id: session.clone(),
-                                        event: "provider_event".into(),
-                                        payload: serde_json::to_value(crate::exchange::notification::ProviderDiagnostic { code:Some("stop_interrupt_slow"), text:&format!(
+                                    let warning = forge_protocol::message::SessionEvent::new(session.clone(), forge_protocol::contract::SessionEventName::ProviderEvent, crate::exchange::notification::ProviderDiagnostic { code:Some("stop_interrupt_slow"), text:&format!(
                                                 "The provider has not answered the interrupt after {} seconds. Forge keeps waiting for up to {} seconds.",
                                                 STOP_INTERRUPT_WARNING.as_secs(),
                                                 STOP_INTERRUPT_DEADLINE.as_secs(),
-                                            ), data:None }).expect("provider diagnostic is serializable"),
-                                    };
+                                            ), data:None }).expect("provider diagnostic is serializable");
                                     if let Err(error) = publications.publish(warning, None) {
                                         tracing::error!(session_id = %session, %error, "could not publish the slow interrupt warning");
                                     }
@@ -2028,7 +2021,7 @@ fn forward_failed_update(
 /// Keep terminal result observation independent of who owns native work and committed output.
 enum ForegroundCompletion {
     /// Notify a compatibility caller; its result publications retain their existing transport path.
-    Caller(oneshot::Sender<Result<DispatchResult>>),
+    Caller(oneshot::Sender<Result<ForegroundResult>>),
     /// Retain terminal events for owner-admitted work without requiring an external forwarder.
     Retained {
         publications: Arc<super::publication::SessionPublications>,
@@ -2711,7 +2704,7 @@ fn collection_signals_move(
 fn notify(
     completion: ForegroundCompletion,
     id: uuid::Uuid,
-    outcome: Result<DispatchResult>,
+    outcome: Result<ForegroundResult>,
     trace: &TraceStore,
     session_id: &str,
     step: u64,

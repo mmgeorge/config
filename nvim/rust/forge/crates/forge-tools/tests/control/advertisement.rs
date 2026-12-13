@@ -72,15 +72,15 @@ fn plan_submission_advertises_only_agent_authored_fields() {
         .iter()
         .find(|tool| tool.name == "plan_submit")
         .unwrap();
-    for field in [
-        "authoring_snapshot",
-        "resolution_remaining",
-        "expected_version",
-    ] {
-        assert!(
-            submit.input_schema["properties"].get(field).is_none(),
-            "{field}"
-        );
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Submission {
+        plan_id: super::Property,
+        reason: super::Property,
     }
+    let schema: super::Schema<Submission> =
+        serde::Deserialize::deserialize(submit.input_schema.as_value()).unwrap();
+    assert_eq!(schema.properties.plan_id.r#type, "string");
+    assert_eq!(schema.properties.reason.r#type, "string");
     assert!(!submit.description.contains("expected_version"));
 }

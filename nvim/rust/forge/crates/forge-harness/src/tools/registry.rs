@@ -71,7 +71,7 @@ impl ControlToolRegistry {
     }
 
     /// Convert the catalog to the MCP tool-list shape.
-    pub fn mcp_tool_list(&self) -> Vec<serde_json::Value> {
+    pub fn mcp_tool_list(&self) -> Vec<ControlToolDefinition> {
         Catalog.mcp_tool_list()
     }
 }

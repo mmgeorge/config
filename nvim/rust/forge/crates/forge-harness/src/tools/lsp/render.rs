@@ -116,7 +116,7 @@ impl Reply {
 }
 
 pub(super) fn render(reply: Reply, arguments: &Arguments, workspace: &Path) -> Result<String> {
-    let maximum = (arguments.token_budget.unwrap_or(2000) as usize * 4).max(128);
+    let maximum = (arguments.input.token_budget.unwrap_or(2000) as usize * 4).max(128);
     if arguments.operation == Operation::Paths {
         return render_paths(reply, workspace, maximum);
     }
@@ -289,7 +289,7 @@ pub(super) fn render(reply: Reply, arguments: &Arguments, workspace: &Path) -> R
             } else {
                 next_offset = Some(
                     row.offset
-                        .unwrap_or(arguments.offset.unwrap_or(0) + index as u32),
+                        .unwrap_or(arguments.input.offset.unwrap_or(0) + index as u32),
                 );
             }
             break;
@@ -301,7 +301,7 @@ pub(super) fn render(reply: Reply, arguments: &Arguments, workspace: &Path) -> R
             } else {
                 next_offset = Some(
                     row.offset
-                        .unwrap_or(arguments.offset.unwrap_or(0) + index as u32),
+                        .unwrap_or(arguments.input.offset.unwrap_or(0) + index as u32),
                 );
             }
             break;
@@ -334,13 +334,13 @@ pub(super) fn render(reply: Reply, arguments: &Arguments, workspace: &Path) -> R
             "No results returned.\n"
         } else {
             match arguments.operation {
-                Operation::Definition => match arguments.kind.as_deref() {
+                Operation::Definition => match arguments.input.kind.as_deref() {
                     Some("type") => "No type definitions found.\n",
                     Some("implementation") => "No implementations found.\n",
                     _ => "No definitions found.\n",
                 },
                 Operation::References => {
-                    if arguments.scope.as_deref().unwrap_or("workspace") == "workspace" {
+                    if arguments.input.scope.as_deref().unwrap_or("workspace") == "workspace" {
                         "No references found in workspace.\n"
                     } else {
                         "No references found.\n"

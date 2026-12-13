@@ -161,16 +161,16 @@ impl ExchangeDriver {
         ));
         self.failure_reason.get_or_insert_with(|| reason.clone());
         self.execution_fail(services);
-        let event = forge_protocol::message::SessionEvent {
-            session_id: session_id.clone(),
-            event: "provider_event".into(),
-            payload: serde_json::to_value(crate::exchange::notification::ProviderDiagnostic {
+        let event = forge_protocol::message::SessionEvent::new(
+            session_id.clone(),
+            forge_protocol::contract::SessionEventName::ProviderEvent,
+            crate::exchange::notification::ProviderDiagnostic {
                 code: Some("provider_restart_failed"),
                 text: &reason,
                 data: None,
-            })
-            .expect("provider diagnostic is serializable"),
-        };
+            },
+        )
+        .expect("provider diagnostic is serializable");
         if let Err(publish_error) = services.publications.publish(event, None) {
             trace.record(
                 session_id,

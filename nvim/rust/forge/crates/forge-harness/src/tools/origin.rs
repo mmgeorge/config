@@ -95,14 +95,9 @@ pub(in crate::tools) async fn execute(
             delivery: input.delivery,
         })
         .await?;
-    Ok(ControlToolResult {
-        invocation: None,
-        message: serde_json::to_value(DeliveryReceipt {
-            delivered: true,
-            origin_session_id: &scope.origin.session_id,
-            input_id,
-        })
-        .expect("serialize origin delivery receipt")
-        .to_string(),
+    ControlToolResult::structured(DeliveryReceipt {
+        delivered: true,
+        origin_session_id: &scope.origin.session_id,
+        input_id,
     })
 }

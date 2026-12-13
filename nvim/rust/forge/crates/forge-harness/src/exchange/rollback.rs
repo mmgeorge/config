@@ -196,19 +196,19 @@ fn compacted_after_time(
 
 /// Present a finished exchange and the boundary of its final turn.
 #[derive(Serialize)]
-pub(crate) struct ForkTurnReview<'exchange> {
+pub(crate) struct ForkTurnReview {
     /// Stable ID for the sidebar preview.
-    pub(crate) id: &'exchange str,
+    pub(crate) id: String,
     /// Ordinal of the owning exchange in source history.
     pub(crate) ordinal: u64,
     /// Identity to send when confirming the fork.
-    pub(crate) turn_id: &'exchange str,
+    pub(crate) turn_id: String,
     /// Position within the exchange's admitted turns.
     pub(crate) turn_ordinal: usize,
     /// Typed exchange opening for task and delegation notices.
-    pub(crate) opening: &'exchange crate::exchange::ExchangeOpening,
+    pub(crate) opening: crate::exchange::ExchangeOpening,
     /// Exchange opening text for the row.
-    pub(crate) prompt: &'exchange str,
+    pub(crate) prompt: String,
     /// Measured duration of the selected exchange.
     pub(crate) elapsed_ms: Option<u64>,
     /// Provider refusal when the saved turn has no usable checkpoint.
@@ -327,7 +327,7 @@ fn task_command(exchange: &Exchange, plan_list: &[crate::plan::PlanRecord]) -> O
 }
 
 /// Select a checkpoint and the history observed by the caller.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct RollbackSelection {
     pub(crate) exchange_id: String,
     pub(crate) latest_exchange_id: String,
@@ -371,7 +371,7 @@ impl RollbackSelection {
     }
 }
 /// Bind application to an exact retained preview.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "scope", rename_all = "snake_case")]
 pub(crate) enum PreparedRollbackToken {
     Workspace {
@@ -407,7 +407,7 @@ impl PreparedRollbackToken {
     }
 }
 /// Bind recovery to its journal and preview.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct RestoreRevision {
     pub(crate) preview_id: String,
     pub(crate) digest: String,
@@ -429,7 +429,7 @@ impl RestoreRevision {
     }
 }
 /// Separate preparation from authorized restoration.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "action", content = "selection", rename_all = "snake_case")]
 pub(crate) enum RollbackCommand {
     Prepare(RollbackSelection),
@@ -536,9 +536,7 @@ pub(crate) fn require_workspace_checkpoints(exchanges: &[Exchange]) -> Result<()
 }
 /// Fingerprint every retained authority field.
 fn digest(value: &impl Serialize) -> Result<String, RollbackFailure> {
-    serde_json::to_vec(value)
-        .map(|bytes| crate::plan::digest(&bytes))
-        .map_err(|_| RollbackFailure::AuthorityUnavailable)
+    forge_plan::digest_serialized(value).map_err(|_| RollbackFailure::AuthorityUnavailable)
 }
 
 #[cfg(test)]

@@ -7,17 +7,9 @@ use super::SqliteStore;
 use super::admission::{RuntimeSnapshot, SessionAdmission};
 
 /// Record an approved plan before its execution task has been resolved.
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, Eq, PartialEq)]
 pub(crate) struct PlanAcceptance {
     pub(crate) approved: bool,
-}
-
-#[derive(serde::Serialize)]
-struct PlanExecutionReceipt<'task> {
-    #[serde(flatten)]
-    acceptance: PlanAcceptance,
-    execution_task_id: &'task crate::task::TaskId,
-    execution_started: bool,
 }
 
 /// Keep the proposed task and its effects tied to the snapshot the mutation validated.
@@ -312,9 +304,7 @@ impl SqliteStore {
                         .iter()
                         .any(|record| record.id == plan.artifact.id);
                     effects.plan.retain(|record| record.id != plan.artifact.id);
-                    if selected
-                        || saved_value_changed(runtime.active_plan.as_deref(), &plan.artifact)?
-                    {
+                    if selected || runtime.active_plan.as_deref() != Some(&plan.artifact) {
                         effects.plan.push(plan.artifact.clone());
                     }
                 }
@@ -330,7 +320,7 @@ impl SqliteStore {
                         WorkflowSnapshot::Implement { execution } => Some(&execution.record),
                         _ => None,
                     });
-                    if selected || saved_value_changed(predecessor, &execution.record)? {
+                    if selected || predecessor != Some(&execution.record) {
                         effects.execution.push(execution.record.clone());
                     }
                 }
@@ -624,11 +614,15 @@ impl SqliteStore {
                             previous.id == task.id
                                 && previous.kind() == crate::task::TaskKind::Implement
                         });
-                    receipt.result = serde_json::to_value(PlanExecutionReceipt {
-                        acceptance: serde_json::from_value(receipt.result)?,
-                        execution_task_id: &task.id,
+                    let super::TerminalResult::PlanAcceptance(acceptance) = receipt.result else {
+                        anyhow::bail!("expected a plan acceptance receipt");
+                    };
+                    receipt.result = super::TerminalResult::ApprovedExecution {
+                        approved: acceptance.approved,
+                        execution_task_id: task.id.clone(),
                         execution_started: executing,
-                    })?;
+                        revision: None,
+                    };
                 }
                 super::terminal::commit_indexed(&transaction, session_id, receipt)?
             } else {
@@ -756,16 +750,6 @@ impl SqliteStore {
     }
 }
 
-fn saved_value_changed<Record: serde::Serialize>(
-    previous: Option<&Record>,
-    current: &Record,
-) -> Result<bool> {
-    match previous {
-        Some(previous) => Ok(!crate::codec::json_eq(previous, current)?),
-        None => Ok(true),
-    }
-}
-
 /// Revoke the previous owner's workflow permit and retain its paused task.
 pub(super) fn pause_recovered_task(active: &Task) -> Result<Task> {
     let mut draft = active.draft();
@@ -804,12 +788,6 @@ mod tests {
     use super::*;
 
     use crate::session::{SessionStore, continuation::ContinuationBudget};
-
-    #[derive(serde::Serialize)]
-    #[serde(tag = "state", rename_all = "snake_case")]
-    enum GoalReceipt {
-        Complete,
-    }
 
     #[test]
     fn indexed_goal_commit_recovers_the_same_task_and_revokes_old_authority() -> Result<()> {
@@ -867,7 +845,27 @@ mod tests {
                 TaskEffects {
                     terminal_commit: Some(super::super::TerminalCommit {
                         id: "goal-completion".into(),
-                        result: serde_json::to_value(GoalReceipt::Complete)?,
+                        result: {
+                            let WorkflowSnapshot::Goal { mut goal } = recovered.workflow.clone()
+                            else {
+                                unreachable!()
+                            };
+                            goal.state = crate::goal::GoalState::Complete;
+                            let record = crate::goal::GoalRecord {
+                                id: recovered.id.as_str().into(),
+                                session_id: session.id.clone(),
+                                objective: goal.objective.clone(),
+                                state: goal.state,
+                                continuation: goal.continuation.clone(),
+                                created_at_ms: recovered.created_at_ms,
+                                updated_at_ms: 3,
+                            };
+                            super::super::TerminalResult::Goal(Box::new((
+                                goal,
+                                crate::goal::ContinuationDecision::Complete,
+                                record,
+                            )))
+                        },
                     }),
                     ..Default::default()
                 },

@@ -29,16 +29,24 @@ impl<T: Default> OptionalField<T> {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Request {
+    // The standalone endpoint echoes even malformed identifiers on successful replies.
     id: Value,
     method: OptionalField<String>,
     params: OptionalField<CallParams>,
 }
 
-#[derive(Deserialize, Default)]
+/// This endpoint echoes unvalidated arguments even for unknown tools. It never
+/// dispatches a tool or selects an input schema.
+#[derive(Deserialize, Default, Serialize)]
 #[serde(default)]
 struct CallParams {
-    name: OptionalField<String>,
+    #[serde(rename(serialize = "tool"), deserialize_with = "tool_name")]
+    name: String,
     arguments: Value,
+}
+
+fn tool_name<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    OptionalField::<String>::deserialize(input).map(OptionalField::into_value)
 }
 
 /// Preserve the method-specific payload until the complete response is encoded.
@@ -47,15 +55,8 @@ struct CallParams {
 enum Payload<'a> {
     Initialization(Initialization),
     Tools(Tools<'a>),
-    Call(CallResult<CallEcho<'a>>),
+    Call(CallResult<CallParams>),
     Empty(Empty),
-}
-
-/// Borrow the standalone endpoint's echoed arguments without cloning their JSON tree.
-#[derive(Serialize)]
-struct CallEcho<'a> {
-    tool: &'a str,
-    arguments: &'a Value,
 }
 
 /// Run the Harness control-tool MCP server over JSONL stdio.
@@ -78,23 +79,18 @@ async fn serve(
     while let Some(line) = input.next_frame().await? {
         let request: Request =
             crate::codec::from_slice(&line).context("decode Harness control MCP request")?;
-        let params = request.params.into_value();
-        let tool = params.name.into_value();
         let result = match request.method.into_value().as_str() {
             "initialize" => Payload::Initialization(Initialization::new(env!("CARGO_PKG_VERSION"))),
             "tools/list" => Payload::Tools(Tools {
                 tools: &definitions,
             }),
-            "tools/call" => Payload::Call(CallResult::structured(CallEcho {
-                tool: &tool,
-                arguments: &params.arguments,
-            })?),
+            "tools/call" => Payload::Call(CallResult::structured(request.params.into_value())?),
             "notifications/initialized" => continue,
             _ => Payload::Empty(Empty {}),
         };
         // Publish only complete frames; a serialization failure must not leave a partial response.
         encoded.clear();
-        crate::codec::to_writer(&mut encoded, &Response::success(&request.id, result))?;
+        crate::codec::to_writer(&mut encoded, &Response::success(request.id, result))?;
         encoded.push(b'\n');
         output.write_all(&encoded).await?;
         output.flush().await?;

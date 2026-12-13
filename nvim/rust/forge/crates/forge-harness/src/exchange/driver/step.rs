@@ -906,10 +906,10 @@ impl ExchangeDriver {
                 failures.push(format!("automatic checks: {error:#}"));
             }
             if !failures.is_empty() {
-                cleanup_events.push(forge_protocol::message::SessionEvent {
-                    session_id: session_id.clone(),
-                    event: "provider_event".into(),
-                    payload: serde_json::to_value(
+                cleanup_events.push(
+                    forge_protocol::message::SessionEvent::new(
+                        session_id.clone(),
+                        forge_protocol::contract::SessionEventName::ProviderEvent,
                         crate::exchange::notification::ProviderDiagnostic {
                             code: Some("stop_check_cleanup_failed"),
                             text: &format!(
@@ -920,7 +920,7 @@ impl ExchangeDriver {
                         },
                     )
                     .expect("provider diagnostic is serializable"),
-                });
+                );
             }
         }
         let (outcome, mut events, input) = match result {

@@ -9,11 +9,12 @@ use forge_buffer::{
     width::WidthProfile,
 };
 use forge_github::{
-    draft::DraftFields,
+    draft::{IssueDraft, IssueDraftField, IssueDraftSave},
     model::{GithubRepositoryId, IssueDetail},
     review_mutation::ReviewMutation,
 };
-use serde::{Deserialize, Serialize};
+use forge_github_review::review::DraftFields;
+use serde::Serialize;
 
 use forge_buffer::edit::{
     EditBudget, EditLimits, EditStore, RegionEdit, SaveOutcome, SaveSubmission,
@@ -66,50 +67,6 @@ pub struct IssueFieldState {
     pub conflict: bool,
 }
 
-#[derive(Serialize, Deserialize)]
-struct IssueDocumentPatch {
-    issue_document: Option<IssueDraft>,
-}
-
-impl IssueDraft {
-    /// Attach the issue identity to the draft before publication.
-    fn payload(self, repository: &GithubRepositoryId, number: u64) -> Result<DraftFields> {
-        let mut fields = DraftFields::new(repository.repository_name(), number);
-        fields.apply(IssueDocumentPatch {
-            issue_document: Some(self),
-        })?;
-        Ok(fields)
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct IssueDraft {
-    version: u32,
-    #[serde(default)]
-    fresh_required: bool,
-    node_id: String,
-    operation_id: Option<String>,
-    field: std::collections::BTreeMap<String, IssueDraftField>,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct IssueDraftField {
-    text: String,
-    baseline: String,
-    revision: u64,
-    sequence: u64,
-    remote: Option<String>,
-    uncertain: bool,
-    pending: Option<IssueDraftSave>,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct IssueDraftSave {
-    revision: u64,
-    sequence: u64,
-    text: String,
-}
 pub struct PreparedIssueEdit<'document> {
     field: forge_buffer::edit::PreparedRegionEdit<'document>,
     buffer: Box<PreparedLocalEdit<'document>>,
@@ -220,7 +177,11 @@ impl IssueDocument {
         })
     }
     pub fn draft_payload(&self) -> Result<DraftFields> {
-        self.draft_state()?.payload(&self.repository, self.number)
+        Ok(DraftFields::for_issue(
+            &self.repository,
+            self.number,
+            self.draft_state()?,
+        ))
     }
     pub fn fresh_required(&self) -> bool {
         self.fresh_required
@@ -232,7 +193,7 @@ impl IssueDocument {
     ) -> Result<DraftFields> {
         let mut draft = self.settled_draft(outcome)?;
         draft.fresh_required = fresh_required;
-        draft.payload(&self.repository, self.number)
+        Ok(DraftFields::for_issue(&self.repository, self.number, draft))
     }
     pub fn resolve_pending(&mut self, outcome: SaveOutcome, fresh_required: bool) -> Result<()> {
         let mut pending_is_uncertain = true;
@@ -257,8 +218,11 @@ impl IssueDocument {
             .unwrap_or(0)
     }
     pub fn settlement_payload(&self, outcome: SaveOutcome) -> Result<DraftFields> {
-        self.settled_draft(outcome)?
-            .payload(&self.repository, self.number)
+        Ok(DraftFields::for_issue(
+            &self.repository,
+            self.number,
+            self.settled_draft(outcome)?,
+        ))
     }
 
     /// Advance only the captured fields before persisting a save or recovery outcome.
@@ -283,7 +247,7 @@ impl IssueDocument {
         Ok(draft)
     }
     pub fn restore_draft(&mut self, payload: &DraftFields) -> Result<()> {
-        let Some(draft) = payload.project::<IssueDocumentPatch>()?.issue_document else {
+        let Some(draft) = payload.issue_document.clone() else {
             return Ok(());
         };
         ensure!(
@@ -501,7 +465,7 @@ impl IssueDocument {
         updated.sequence = snapshot.sequence.0;
         updated.remote = snapshot.remote.map(str::to_owned);
         updated.uncertain = snapshot.uncertain;
-        let payload = draft.payload(&self.repository, self.number)?;
+        let payload = DraftFields::for_issue(&self.repository, self.number, draft);
         Ok(PreparedIssueEdit {
             field,
             buffer: prepared,

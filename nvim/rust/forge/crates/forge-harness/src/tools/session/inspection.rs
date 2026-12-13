@@ -15,12 +15,12 @@ use crate::permissions::{
 use crate::session::HarnessSession;
 use crate::settings::SettingsStore;
 use crate::storage::inspection::SessionReader;
+use crate::tools::ControlToolResult;
 use crate::turn::{MessageDelivery, MessageKind, MessageState};
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Serialize;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -327,20 +327,19 @@ impl HarnessInspectionScope {
     pub(crate) async fn invoke(
         self: &Arc<Self>,
         name: &str,
-        arguments: Arc<Value>,
-    ) -> Result<String> {
+        invocation: &crate::tools::ControlToolInvocation,
+    ) -> Result<ControlToolResult> {
         self.check(name)?;
+        let input = invocation.request.decode()?;
         let scope = self.clone();
         let task_name = name.to_owned();
-        let response =
-            tokio::task::spawn_blocking(move || scope.read(&task_name, &arguments)).await??;
+        let response = tokio::task::spawn_blocking(move || scope.read(&task_name, input)).await??;
         self.check(name)?;
         Ok(response)
     }
 
-    fn read(&self, name: &str, arguments: &Value) -> Result<String> {
+    fn read(&self, name: &str, mut input: Inspection) -> Result<ControlToolResult> {
         self.check(name)?;
-        let input = Inspection::deserialize(arguments)?;
         ensure!(
             name == "harness_session_log" || input.limit.is_none(),
             "limit is only supported for session logs"
@@ -365,14 +364,9 @@ impl HarnessInspectionScope {
                 "search_in accepts messages and tool_inputs"
             );
         }
-        let query = arguments
-            .as_object()
-            .context("arguments must be an object")?
-            .iter()
-            .filter(|(field, _)| *field != "cursor")
-            .collect::<BTreeMap<_, _>>();
-        let identity = format!("{name}:{}", serde_json::to_string(&query)?);
-        if let Some(cursor) = &input.cursor {
+        // The cursor addresses a page and is not part of the query that created it.
+        let cursor = input.cursor.take();
+        if let Some(cursor) = cursor {
             let (id, offset) = cursor
                 .rsplit_once(':')
                 .context("invalid inspection cursor")?;
@@ -384,7 +378,10 @@ impl HarnessInspectionScope {
             let page = pages
                 .get_mut(id)
                 .context("cursor expired or belongs to another interaction")?;
-            ensure!(page.identity == identity, "cursor belongs to another query");
+            ensure!(
+                page.tool == name && page.query == input,
+                "cursor belongs to another query"
+            );
             for workspace in &page.workspace {
                 ensure!(
                     self.allowed(workspace)?,
@@ -398,7 +395,7 @@ impl HarnessInspectionScope {
             }
             return result;
         }
-        let mut page = InspectionPage::new(identity)?;
+        let mut page = InspectionPage::new(name, input.clone())?;
         let reader = SessionReader::open(&self.data_root)?;
         if matches!(name, "harness_session_list" | "harness_session_search") {
             if let Some(id) = &input.session_id {
@@ -661,7 +658,12 @@ impl HarnessInspectionScope {
         Ok(result)
     }
 
-    fn page_response(&self, id: &str, page: &mut InspectionPage, offset: u64) -> Result<String> {
+    fn page_response(
+        &self,
+        id: &str,
+        page: &mut InspectionPage,
+        offset: u64,
+    ) -> Result<ControlToolResult> {
         let response = page.read(id, offset, || self.check_active())?;
         self.check_active()?;
         Ok(response)

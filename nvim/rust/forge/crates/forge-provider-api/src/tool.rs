@@ -112,6 +112,16 @@ pub enum ToolSemantics {
 pub struct InspectableArguments(Arc<serde_json::Value>);
 
 impl InspectableArguments {
+    /// Retain a typed argument snapshot for inspection.
+    pub fn capture(arguments: impl Serialize) -> serde_json::Result<Self> {
+        serde_json::to_value(arguments).map(Self::new)
+    }
+
+    /// Share the host call's immutable argument snapshot with its timeline item.
+    pub fn from_call(call: &crate::control::ToolCall) -> Self {
+        Self(Arc::clone(&call.arguments))
+    }
+
     /// Capture an explicit empty argument object for a tool that takes no parameters.
     pub fn empty() -> Self {
         Self::new(serde_json::Value::Object(Default::default()))

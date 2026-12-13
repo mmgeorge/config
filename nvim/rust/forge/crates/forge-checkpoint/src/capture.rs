@@ -143,10 +143,7 @@ impl GitCheckpoint {
     ) -> Result<RestoreJournal> {
         // Capture journal progress before waiting for repository serialization.
         // A queued restore must never inherit a different recovery operation.
-        let expected_progress = RestoreJournal::progress(&objects, &preview.session_id)?
-            .map(|progress| serde_json::to_vec(&progress))
-            .transpose()?;
-        let expected_preview = serde_json::to_vec(&preview)?;
+        let expected_progress = RestoreJournal::progress(&objects, &preview.session_id)?;
         let repository = repositories
             .open(self.workspace.clone())
             .await?
@@ -166,9 +163,7 @@ impl GitCheckpoint {
         };
         let result = tokio::task::spawn_blocking(move || {
             let result = (|| {
-                let current_progress = RestoreJournal::progress(&objects, &preview.session_id)?
-                    .map(|progress| serde_json::to_vec(&progress))
-                    .transpose()?;
+                let current_progress = RestoreJournal::progress(&objects, &preview.session_id)?;
                 anyhow::ensure!(
                     current_progress == expected_progress,
                     "restore journal changed while waiting for repository ownership"
@@ -176,7 +171,7 @@ impl GitCheckpoint {
                 let retained_preview =
                     RestorePreview::load(&objects, &preview.session_id, &preview.id)?;
                 anyhow::ensure!(
-                    serde_json::to_vec(&retained_preview)? == expected_preview,
+                    retained_preview == preview,
                     "restore preview changed while waiting for repository ownership"
                 );
                 let mut journal = if resume {
@@ -540,7 +535,7 @@ impl GitCheckpoint {
                 (base.checkout != Default::default()).then_some((path, base.checkout))
             })
             .collect::<BTreeMap<_, _>>();
-        let manifest = serde_json::to_vec(&(
+        let id = crate::digest_serialized(&(
             session_id,
             &inventory.tree,
             &file,
@@ -550,7 +545,7 @@ impl GitCheckpoint {
             &excluded,
         ))?;
         let record = CheckpointRecord {
-            id: crate::digest(&manifest),
+            id,
             session_id: session_id.into(),
             workspace: self.workspace.to_string_lossy().into_owned(),
             head,

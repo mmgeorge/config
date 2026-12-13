@@ -50,8 +50,8 @@ pub(crate) struct ForegroundAdmission {
     check_owner: Option<crate::provider::ExchangeId>,
     /// Typed Harness input of a queued Harness message; `text` is then only its label.
     turn: Option<forge_provider_api::forge::TurnInput>,
-    pub(crate) command_result: Option<Result<(Value, Vec<SessionEvent>)>>,
-    pub(crate) command_response: Option<DispatchResult>,
+    pub(crate) command_result: Option<Result<(CommandReply, Vec<SessionEvent>)>>,
+    pub(crate) command_response: Option<ForegroundResult>,
     pub(crate) command_delivery: Option<PendingProviderDelivery>,
     pub(crate) admission_published: bool,
     task_preparation: Option<(crate::task::TaskPermit, crate::task::ExecutionEntry)>,
@@ -366,13 +366,13 @@ impl HarnessBroker {
         let scoped = sink.clone();
         let result = self.with_publication_sink(&scoped, |broker| {
             broker.begin_foreground_dispatch_inner(
-                Request {
-                    id: 0,
-                    method: "session.active.prompt.submit".into(),
-                    params: serde_json::to_value(PromptParameters {
+                Request::new(
+                    0,
+                    "session.active.prompt.submit",
+                    PromptParameters {
                         text: &message.text,
-                    })?,
-                },
+                    },
+                )?,
                 sink,
                 turn,
             )
@@ -404,10 +404,10 @@ impl HarnessBroker {
             #[serde(rename = "_prompt_admission", skip_serializing_if = "Option::is_none")]
             admission: Option<LocalPromptAdmission>,
         }
-        let request = Request {
-            id: 0,
-            method: "session.active.prompt.submit".into(),
-            params: serde_json::to_value(LocalPrompt {
+        let request = Request::new(
+            0,
+            "session.active.prompt.submit",
+            LocalPrompt {
                 text: &text,
                 admission: self.prompt_admission.as_ref().map(|(document, token)| {
                     LocalPromptAdmission {
@@ -415,8 +415,8 @@ impl HarnessBroker {
                         token: *token,
                     }
                 }),
-            })?,
-        };
+            },
+        )?;
         let mut dispatch = self.begin_foreground_dispatch(request, sink)?;
         let TurnTransaction::Admitting(admission) = &mut dispatch else {
             unreachable!()
@@ -451,11 +451,11 @@ impl HarnessBroker {
         let previous_purpose = std::mem::take(&mut self.input_purpose);
         let previous_submission = self.input_submission.take();
         let result = (|| {
-            let request = Request {
-                id: 0,
-                method: "session.active.prompt.submit".into(),
-                params: serde_json::to_value(PromptParameters { text: &text })?,
-            };
+            let request = Request::new(
+                0,
+                "session.active.prompt.submit",
+                PromptParameters { text: &text },
+            )?;
             let mut dispatch = self.begin_foreground_dispatch(request, sink)?;
             let resume = self.prepare_selected_continuation(selected, text, steering)?;
             let TurnTransaction::Admitting(admission) = &mut dispatch else {
@@ -748,7 +748,7 @@ impl HarnessBroker {
                     && self.plan_is_configuring_checks()?
                     && !self.questions.snapshot()?.required_pending()
                 {
-                    let snapshot = serde_json::to_value(self.snapshot()?)?;
+                    let snapshot = CommandReply::snapshot(self.snapshot()?);
                     if self.advance_configured_plan_now(None)? {
                         admission.command_result = Some(Ok((snapshot, Vec::new())));
                         admission.phase = AdmissionPhase::Prepared;
@@ -1019,7 +1019,7 @@ impl HarnessBroker {
             )]
             admission: Option<LocalPromptAdmission>,
         }
-        let ForegroundPrompt { text, admission } = ForegroundPrompt::deserialize(&request.params)?;
+        let ForegroundPrompt { text, admission } = request.decode_params::<ForegroundPrompt>()?;
         let submission = self.begin_prompt_submission(admission)?;
         let purpose = std::mem::take(&mut self.input_purpose);
         Ok(TurnTransaction::Admitting(Box::new(ForegroundAdmission {
@@ -1149,11 +1149,8 @@ impl HarnessBroker {
             .as_ref()
             .and_then(|task| task.entry.as_ref())
             .map(|entry| entry.id.clone());
-        self.trace.record(
-            &self.session.id,
-            "model.requested",
-            serde_json::to_value(&request)?,
-        );
+        self.trace
+            .record(&self.session.id, "model.requested", &request);
         Ok(ForegroundProviderContext {
             request,
             repository_lease,
@@ -2092,11 +2089,11 @@ impl HarnessBroker {
                 let previous_purpose = std::mem::take(&mut self.input_purpose);
                 let previous_submission = self.input_submission.take();
                 let staged = (|| {
-                    let request = Request {
-                        id: 0,
-                        method: "session.active.prompt.submit".into(),
-                        params: serde_json::to_value(PromptParameters { text: &feedback })?,
-                    };
+                    let request = Request::new(
+                        0,
+                        "session.active.prompt.submit",
+                        PromptParameters { text: &feedback },
+                    )?;
                     let mut owned = self.begin_foreground_dispatch(request, sink.clone())?;
                     let mut admission = ExchangeAdmission::chat(display.clone());
                     admission.opening = crate::exchange::ExchangeOpening::task_continuation(

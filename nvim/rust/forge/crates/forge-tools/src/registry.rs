@@ -1,8 +1,8 @@
+use crate::agents::ProfileSchema;
 use crate::{
     ControlToolDefinition, agents::is_tool as is_agent_tool, checks::is_tool as is_check_tool, lsp,
     session,
 };
-use serde_json::Value;
 
 /// Describe which tools the turn can advertise. The executor verifies authority again at dispatch.
 #[derive(Default)]
@@ -19,7 +19,7 @@ pub struct Eligibility {
     pub lsp: bool,
     pub lsp_mutations: bool,
     pub agents: bool,
-    pub profile_schema: Option<Value>,
+    pub profile_schema: Option<ProfileSchema>,
 }
 
 /// Keep discussion discovery and dispatch restricted to the same operations.
@@ -80,7 +80,7 @@ impl Catalog {
 
     fn definitions(
         submission: super::plan::Submission,
-        profile: Option<Value>,
+        profile: Option<ProfileSchema>,
     ) -> Vec<ControlToolDefinition> {
         [
             super::agents::definitions(profile),
@@ -157,11 +157,10 @@ impl Catalog {
     }
 
     /// Convert the canonical definitions into the MCP tool-list shape.
-    pub fn mcp_tool_list(&self) -> Vec<Value> {
+    pub fn mcp_tool_list(&self) -> Vec<ControlToolDefinition> {
         Self::definitions(super::plan::Submission::Provider, None)
             .into_iter()
             .map(super::toolsets::with_requirement)
-            .map(|definition| definition.mcp_value())
             .collect()
     }
 }

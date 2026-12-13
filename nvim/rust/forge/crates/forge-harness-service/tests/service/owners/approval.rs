@@ -174,21 +174,14 @@ fn finished_turn(
 async fn wait_for_approval(client: &mut Client) -> Result<()> {
     use serde::Deserialize;
     #[derive(Deserialize)]
-    struct ApprovalEvent {
-        event: String,
-        payload: Option<ApprovalUpdate>,
-    }
-    #[derive(Deserialize)]
     struct ApprovalUpdate {
         kind: Option<String>,
     }
     client
-        .wait_for_frame(|frame| {
-            ApprovalEvent::deserialize(frame).is_ok_and(|frame| {
-                frame.event == "approval_requested"
-                    || frame.payload.and_then(|payload| payload.kind).as_deref()
-                        == Some("approval_requested")
-            })
+        .wait_for_event::<Option<ApprovalUpdate>>(|event, update| {
+            event == "approval_requested"
+                || update.as_ref().and_then(|payload| payload.kind.as_deref())
+                    == Some("approval_requested")
         })
         .await?;
     Ok(())
@@ -456,12 +449,13 @@ async fn timeout_notices_before_idle(client: &mut Client) -> Result<usize> {
     }
     let mut notices = 0;
     loop {
-        let frame = client.frame().await?;
-        if let Ok(notice) = super::Publication::<super::ProviderNotice>::deserialize(&frame)
-            && notice.event == "provider_event"
-            && notice.payload.kind == "error"
+        let forge_protocol::message::Message::Event(frame) = client.frame().await? else {
+            continue;
+        };
+        if let Ok(notice) = frame.decode_payload::<super::ProviderNotice>()
+            && frame.event == "provider_event"
+            && notice.kind == "error"
             && notice
-                .payload
                 .text
                 .as_deref()
                 .is_some_and(|text| text.contains("exceeded its"))
@@ -469,9 +463,9 @@ async fn timeout_notices_before_idle(client: &mut Client) -> Result<usize> {
             notices += 1;
         }
         if notices > 0
-            && let Ok(update) = super::Publication::<ActivityUpdate>::deserialize(&frame)
-            && update.event == "activity_changed"
-            && update.payload.activity.phase == "idle"
+            && let Ok(update) = frame.decode_payload::<ActivityUpdate>()
+            && frame.event == "activity_changed"
+            && update.activity.phase == "idle"
         {
             break;
         }

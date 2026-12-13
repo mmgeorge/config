@@ -225,9 +225,20 @@ fn reconciliation_preserves_patch_order_across_moves_removals_and_replacements()
             _ => panic!("reconciliation emitted a streaming operation"),
         }
     }
-    assert_eq!(
-        serde_json::to_vec(&replica).unwrap(),
-        serde_json::to_vec(&next).unwrap()
-    );
+    let renames = |entries: &[TimelineEntry]| {
+        entries
+            .iter()
+            .map(|entry| {
+                let TimelineEntry::SessionEvent { id, event, .. } = entry else {
+                    panic!("reconciliation changed the event kind")
+                };
+                let SessionEventKind::Renamed { name } = &event.detail else {
+                    panic!("reconciliation replaced a rename with another action")
+                };
+                (id.clone(), name.clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(renames(&replica), renames(&next));
     assert!(stream.reconcile(next).unwrap().is_empty());
 }

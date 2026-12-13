@@ -34,10 +34,7 @@ async fn check_edit_writes_to_a_linked_forge_directory() -> Result<()> {
     let original = r#"{"checks":[{"name":"shared","builtin":"rust-nextest"}]}"#;
     std::fs::write(&config, original)?;
     let runner = make_runner(workspace.path(), data.path());
-    let revision = runner.catalog(None)?["revision"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let revision = runner.catalog(None)?.revision;
     let request = super::ConfigureChecks {
         expected_revision: revision,
         config: Vec::new(),

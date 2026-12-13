@@ -24,7 +24,7 @@ fn changed_paths() -> ControlToolDefinition {
         name: CHANGED_PATHS,
         description: "List changed repository paths with exact path_hex identities for the active interaction. At most \
                 256 paths per fresh page.",
-        input_schema: repository_input_schema(false, false),
+        input_schema: repository_input_schema(false, false).into_schema(),
     }
 }
 
@@ -35,7 +35,7 @@ fn diff() -> ControlToolDefinition {
         description: "Inspect staged or unstaged changes in the active interaction repository. At most 8 files per \
                 fresh page. Each file retains its complete source and hunks regardless of size. Read-only exact \
                 hunks include source hashes.",
-        input_schema: repository_input_schema(true, false),
+        input_schema: repository_input_schema(true, false).into_schema(),
     }
 }
 
@@ -45,7 +45,7 @@ fn file_diff() -> ControlToolDefinition {
         name: FILE_DIFF,
         description: "Inspect a changed file selected by exact path_hex from repository status. Inherits active \
                 interaction workspace and read policy. Returns bounded read-only staged or unstaged hunks.",
-        input_schema: repository_input_schema(true, true),
+        input_schema: repository_input_schema(true, true).into_schema(),
     }
 }
 
@@ -55,7 +55,7 @@ fn status() -> ControlToolDefinition {
         name: STATUS,
         description: "Read bounded Git status for the authenticated active interaction workspace. No Status view is \
                 required. Each page is a fresh observation, not a mutation precondition.",
-        input_schema: repository_input_schema(false, false),
+        input_schema: repository_input_schema(false, false).into_schema(),
     }
 }
 

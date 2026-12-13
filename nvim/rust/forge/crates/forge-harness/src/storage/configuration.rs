@@ -10,7 +10,7 @@ pub(crate) mod event_settings {
 }
 
 /// Retain the exact settings mutation paired with a committed session configuration.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub(crate) struct ConfigurationIntent {
     pub(crate) id: String,
     pub(crate) session: String,
@@ -19,7 +19,7 @@ pub(crate) struct ConfigurationIntent {
     pub(crate) revision: u64,
     pub(crate) scope: crate::settings::SettingScope,
     pub(crate) portable: Option<crate::settings::PortableSettings>,
-    pub(crate) provider_setting: Option<serde_json::Value>,
+    pub(crate) provider_setting: Option<crate::settings::ProviderPreferences>,
 }
 
 impl SqliteStore {

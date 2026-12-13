@@ -92,15 +92,24 @@ async fn child_approval_preserves_native_turn_and_deduplicates_delayed_cancellat
     assert!(!approvals[0].0.is_finished());
     assert_eq!(broker.permission_coordinator.pending_list()?.len(), 1);
     let execution_owner = broker.managed_execution_owner(first.owner());
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event.payload["kind"] == "approval_cancelled"
-                && event.payload["data"]["execution_owner"]["agent_id"]
-                    == execution_owner.agent_id().as_str())
-            .count(),
-        1
-    );
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+    enum ApprovalNotice {
+        ApprovalCancelled {
+            execution_owner: ChildOwner,
+        },
+        #[serde(other)]
+        Other,
+    }
+    #[derive(serde::Deserialize)]
+    struct ChildOwner {
+        agent_id: String,
+    }
+    let cancellations=events.iter().filter(|event| matches!(
+        event.decode_payload::<ApprovalNotice>(),
+        Ok(ApprovalNotice::ApprovalCancelled{execution_owner:ref owner}) if owner.agent_id == execution_owner.agent_id().as_str()
+    )).count();
+    assert_eq!(cancellations, 1);
     let exact = stream
         .recv()
         .await?
@@ -121,10 +130,13 @@ async fn child_approval_preserves_native_turn_and_deduplicates_delayed_cancellat
         .store
         .load_exchange(&first.task.id)?
         .context("stopped child missing")?;
-    assert_eq!(
-        serde_json::to_value(retained.approval_resolution)?,
-        serde_json::to_value([terminal])?
-    );
+    use crate::provider::PermissionApprovalEvent::Cancelled;
+    let ([Cancelled(saved)], Cancelled(original)) =
+        (retained.approval_resolution.as_slice(), terminal)
+    else {
+        anyhow::bail!("expected exactly the committed child approval cancellation")
+    };
+    assert_eq!(saved, original);
     events.clear();
     broker
         .observe_child_fixture(first.owner().clone(), &first.task.id, exact, &mut events)
@@ -247,7 +259,9 @@ async fn rejected_child_steering_preserves_the_message_in_the_inbox() -> Result<
             &mut event,
         )
         .await?;
-    assert_eq!(message["delivery"], "queued");
+    assert!(
+        matches!(message, crate::agent::AgentReply::Message(message) if message.delivery == crate::agent::MessageDelivery::Queued)
+    );
     assert_eq!(
         broker.agent_coordinator.resolve(&first.agent.id)?.inbox[0]
             .message
@@ -343,7 +357,7 @@ async fn late_child_failure_keeps_the_first_result_and_preserves_the_followup() 
         broker.store.load_exchange(&next.task.id)?.unwrap().turn[0].messages()[0].text(),
         "New task thought"
     );
-    let saved_next = serde_json::to_value(broker.store.load_exchange(&next.task.id)?)?;
+    let saved_next = broker.store.load_exchange(&next.task.id)?.unwrap();
     let update = completed_message(
         &child_address(&broker, &owner, &first.task.id),
         "late-old-task",
@@ -364,7 +378,7 @@ async fn late_child_failure_keeps_the_first_result_and_preserves_the_followup() 
         )
         .await?;
     assert_eq!(
-        serde_json::to_value(broker.store.load_exchange(&next.task.id)?)?,
+        broker.store.load_exchange(&next.task.id)?.unwrap(),
         saved_next
     );
     assert_eq!(
@@ -526,13 +540,13 @@ async fn child_report_stays_pending_during_restart_finalization() -> Result<()> 
     let transaction = broker.construct_foreground_transaction(&mut Some(staged), engine)?;
     let (sink, _stream) = publication::channel();
     let TurnTransaction::Admitting(admission) = broker.begin_foreground_dispatch(
-        forge_protocol::message::Request {
-            id: 9,
-            method: "session.active.prompt.submit".into(),
-            params: serde_json::to_value(crate::broker::PromptParameters {
+        forge_protocol::message::Request::new(
+            9,
+            "session.active.prompt.submit",
+            crate::broker::PromptParameters {
                 text: "Inspect the sources",
-            })?,
-        },
+            },
+        )?,
         sink,
     )?
     else {

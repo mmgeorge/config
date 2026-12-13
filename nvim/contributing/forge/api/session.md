@@ -323,7 +323,7 @@ For an existing caller `caller` and a distinct idle target `saved`, the complete
 {"id":42,"result":{"deleted":"saved","provider_session_preserved":true}}
 ```
 
-The [picker regression](../../../lua/forge/tests/unit/views/harness/session_picker.test.lua) checks both identities, the [tab regression](../../../lua/forge/tests/integration/views/harness/harness.test.lua) checks that deletion closes another tab's view of the target, and the [built-host regression](../../../lua/forge/tests/integration/views/harness/harness.test.lua) deletes an idle cached session while another session is running and rejects deletion of the caller itself.
+The Harness integration case `session_picker_tabs` checks that deletion closes another tab's view of the target. [Harness editor tests](../../../lua/forge/tests/integration/views/harness/harness.test.lua)
 
 ## `session.active.document`
 

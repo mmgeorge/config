@@ -20,7 +20,7 @@ pub struct CheckpointFile {
     pub mode: u32,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 /// Retains a Git baseline and complete overrides without changing Git history or staging.
 pub struct CheckpointRecord {
     /// Immutable record identity, independent of capture time and staging.
@@ -49,7 +49,7 @@ pub struct CheckpointRecord {
 }
 
 /// Resolves native objects independently of live refs, index entries, and Git pruning.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RetainedSources {
     /// Leased object repository for the tree and all referenced blobs.
     pub repository: PathBuf,

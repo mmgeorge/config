@@ -9,10 +9,10 @@ license.workspace = true
 anyhow = { workspace = true }
 forge-buffer = { workspace = true }
 forge-github = { workspace = true }
+forge-github-review = { workspace = true }
 forge-markdown = { workspace = true }
 forge-syntax = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
-serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 

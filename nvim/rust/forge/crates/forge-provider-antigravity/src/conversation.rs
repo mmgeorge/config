@@ -12,7 +12,6 @@ use forge_provider_api::{
     ExecutionMode, ModelSelection, ProviderCapability, ProviderError, ProviderFailure,
     ProviderFailureKind, ProviderModel, ProviderOperation,
 };
-use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -117,15 +116,14 @@ impl AcpConversation {
                     }),
                 }),
             };
-            let response = if let Some(id) = &options.session_id {
+            let response: wire::Opened = if let Some(id) = &options.session_id {
                 transport
-                    .request("session/resume", parameter)
+                    .request_decoded("session/resume", parameter)
                     .await
                     .map_err(|error| resume_failure(error, id))?
             } else {
-                transport.request("session/new", parameter).await?
-            };
-            let response: wire::Opened = serde_json::from_value(response)?;
+                transport.request_decoded("session/new", parameter).await?
+            }?;
             let instructions = if append {
                 // Native adapters can retain their original system prompt on resume until compaction.
                 // Supply current instructions as input too so resume cannot defer the host contract.
@@ -296,7 +294,6 @@ impl AcpConversation {
                 acp::CloseSessionRequest::new(acp::SessionId::new(self.id.as_str())),
             )
             .await
-            .map(|_| ())
             .map_err(|error| {
                 crate::native_error::acp(error, forge_provider_api::ProviderOperation::ThreadClose)
             })
@@ -422,10 +419,8 @@ impl AcpConversation {
         selection: &str,
         cancellation: Option<&PromptCancellation>,
     ) -> Result<Option<Catalog>> {
-        let response = self
-            .transport
-            .request_configuration(
-                "session/set_config_option",
+        self.transport
+            .request_config_option(
                 acp::SetSessionConfigOptionRequest::new(
                     acp::SessionId::new(self.id.as_str()),
                     option.id.clone(),
@@ -433,8 +428,7 @@ impl AcpConversation {
                 ),
                 cancellation,
             )
-            .await?;
-        response.map(validate_config_options).transpose()
+            .await
     }
 
     /// Send a title only to an agent that negotiated the ACP title setter.
@@ -612,11 +606,10 @@ pub(super) async fn initialize(
     requirement: &RuntimeRequirement,
     operation: ProviderOperation,
 ) -> Result<Handshake, ProviderError> {
-    let response = transport
+    let initialized = transport
         .request_initialization(wire::Initialize::default())
         .await
-        .map_err(|source| crate::native_error::acp(source, operation))?;
-    let initialized = serde_json::from_value(response)
+        .map_err(|source| crate::native_error::acp(source, operation))?
         .map_err(|_| ProviderError::failure(operation, ProviderFailureKind::Protocol))?;
     validate_initialization(requirement, operation, &initialized)?;
     Ok(initialized)
@@ -714,24 +707,6 @@ fn find_option<'catalog>(
 /// Get the current model's native effort control when the CLI publishes one.
 fn effort_option(catalog: &Catalog) -> Option<&ConfigOption> {
     find_option(catalog, "thought_level").or_else(|| find_option(catalog, "effort"))
-}
-
-/// Require a complete, unambiguous setter response before accepting its current selection.
-fn validate_config_options(response: Value) -> Result<Catalog> {
-    use serde::Deserialize;
-    let parsed = acp::SetSessionConfigOptionResponse::deserialize(&response)?;
-    let catalog: Catalog = serde_json::from_value(response)?;
-    let options = &catalog.config_options;
-    let mut ids = std::collections::HashSet::new();
-    ensure!(
-        !options.is_empty()
-            && options.len() == parsed.config_options.len()
-            && options
-                .iter()
-                .all(|option| !option.id.is_empty() && ids.insert(&option.id)),
-        "ACP setter returned invalid configuration options",
-    );
-    Ok(catalog)
 }
 
 /// Read the select value for the exact configuration control that was written.

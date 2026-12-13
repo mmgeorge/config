@@ -27,9 +27,9 @@ Rust, TypeScript (`.ts`, `.mts`, `.cts`), TSX, and Lua provide declaration plans
 6. **Verify LSP selection.** Check `DeclarationOverview::filetype` against the client's `filetypes` and workspace root. Extend the mapping in `nvim/lua/forge/views/plan_review/workspace_definition.lua` rather than adding another per-language adapter.
 7. **Add tests.** Cover a local declaration, a relative dependency, and a member-reference case in the Rust declaration tests, and add a case to `nvim/lua/forge/tests/integration/views/plan_review/plan_review.test.lua` when editor navigation changes.
 8. **Verify commit excerpts.** Exercise `ParsedSource::outline` against real source in `crates/forge-syntax`. Verify the resulting context in `src/runtime/commit_message/excerpt.rs`. See [Commit-message excerpts](#commit-message-excerpts).
-9. **Verify the complete path.** Run the targeted Rust tests, then the adapter tests and the real host fixture. Confirm the editor selects the actual definition token and can return to the plan. Update the relevant architecture chapter.
+9. **Verify the complete path.** Run the targeted Rust and editor tests. With a running project language server, confirm manually that the editor selects the definition token and can return to the plan. Update the relevant architecture chapter.
 
-The agent LSP tools use the declaration query to get identifier coordinates, ranges, nesting, and visibility. Leave unknown visibility explicit and verify with [the host fixture](verification-by-area.md#agent-lsp-tools).
+The agent LSP tools use the declaration query to get identifier coordinates, ranges, nesting, and visibility. Leave unknown visibility explicit and run the Agent LSP tools checks listed in [Verification by area](verification-by-area.md#summary).
 
 When projection emits a declaration form the bundled source grammar rejects, adapt the plan parse in `crates/forge-syntax/src/syntax/plan_surrogate.rs`. Do not rewrite repository source or save parser placeholders in the plan. If validation instead changes tokens on re-projection, check that extraction visits retained syntax before discarding bodies or initializers. For example, a TypeScript field's retained decorator arguments can contain methods even when extraction discards the field initializer. Add a regression that extracts the source, formats and reparses the plan, and compares declaration contracts. If the repair changes text lengths, verify that navigation still uses the original plan's token positions.
 
@@ -56,7 +56,7 @@ Commit generation uses `SyntaxLanguage::for_path` and the shared syntax engine, 
 - Added and removed callables keep only their signatures, including inline bodies.
 - Plain diff fallback works when no grammar is available or a declaration cannot be parsed.
 
-For signature-aware excerpts, check source order, callback ownership and import filtering in the [outline implementation](../../rust/forge/crates/forge-syntax/src/syntax/outline.rs) and [commit excerpt selection](../../rust/forge/src/runtime/commit_message/excerpt.rs). Check diff excerpts for languages without signature support. `nvim/lua/forge/tests/integration/buffer/language_syntax.test.lua` verifies rendered highlight colors in the rebuilt host.
+For signature-aware excerpts, check source order, callback ownership and import filtering in the [outline implementation](../../rust/forge/crates/forge-syntax/src/syntax/outline.rs) and [commit excerpt selection](../../rust/forge/src/runtime/commit_message/excerpt.rs). Check diff excerpts for languages without signature support. When changing syntax highlighting, inspect the rendered colors in Neovim.
 
 ## Troubleshooting
 

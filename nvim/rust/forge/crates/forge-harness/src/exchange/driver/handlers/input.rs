@@ -224,10 +224,10 @@ impl ExchangeDriver {
                 // The cause itself goes to the local log.
                 tracing::error!(session_id, input_id = input.id.as_str(), code = error.code(), error = ?error, "input delivery failed");
                 publish_input_events(
-                    vec![forge_protocol::message::SessionEvent {
-                        session_id: session_id.clone(),
-                        event: "provider_event".into(),
-                        payload: serde_json::to_value(
+                    vec![
+                        forge_protocol::message::SessionEvent::new(
+                            session_id.clone(),
+                            forge_protocol::contract::SessionEventName::ProviderEvent,
                             crate::exchange::notification::ProviderDiagnostic {
                                 code: Some(error.code()),
                                 text: &format!("Input delivery failed: {}", error.diagnostic()),
@@ -235,7 +235,7 @@ impl ExchangeDriver {
                             },
                         )
                         .expect("provider diagnostic is serializable"),
-                    }],
+                    ],
                     output.as_ref(),
                     services,
                     trace,

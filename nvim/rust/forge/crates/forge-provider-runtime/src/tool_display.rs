@@ -61,6 +61,29 @@ enum Location<'a> {
     Unsupported(IgnoredAny),
 }
 
+/// Keep reported locations separate from the primary path so each can be absent independently.
+#[derive(Default)]
+pub struct ReadArguments<'a> {
+    pub path: Option<&'a str>,
+    pub locations: Vec<&'a str>,
+}
+
+impl<'a> ReadArguments<'a> {
+    pub fn decode(input: impl serde::Deserializer<'a> + Copy) -> Self {
+        let path = ReadPath::deserialize(input).ok().map(ReadPath::path);
+        let locations = Locations::deserialize(input)
+            .ok()
+            .into_iter()
+            .flat_map(|Locations::Reported { locations }| locations)
+            .filter_map(|location| match location {
+                Location::File { path } => Some(path),
+                Location::Unsupported(_) => None,
+            })
+            .collect();
+        Self { path, locations }
+    }
+}
+
 /// Recognize a native read tool by its normalized lowercase name.
 ///
 /// Returns the read's semantics and, when it names any path, its display title: `Read` followed
@@ -69,7 +92,7 @@ enum Location<'a> {
 /// reads here instead.
 pub fn read_tool(
     name: &str,
-    arguments: &Value,
+    arguments: ReadArguments<'_>,
     directory: Option<String>,
     workspace: &str,
 ) -> Option<(Option<String>, ToolSemantics)> {
@@ -89,24 +112,16 @@ pub fn is_read_tool(name: &str) -> bool {
 
 /// Build a read descriptor from native file locations and recognized argument paths.
 pub fn read_paths<'location>(
-    arguments: &'location Value,
+    arguments: ReadArguments<'location>,
     native_locations: impl IntoIterator<Item = &'location str>,
     directory: Option<String>,
     workspace: &str,
 ) -> (Option<String>, ToolSemantics) {
-    let argument_path = ReadPath::deserialize(arguments).ok().map(ReadPath::path);
-    let argument_locations = Locations::deserialize(arguments)
-        .ok()
-        .into_iter()
-        .flat_map(|Locations::Reported { locations }| locations)
-        .filter_map(|location| match location {
-            Location::File { path } => Some(path),
-            Location::Unsupported(_) => None,
-        });
     let mut seen = std::collections::HashSet::new();
-    let paths = argument_path
+    let paths = arguments
+        .path
         .into_iter()
-        .chain(argument_locations)
+        .chain(arguments.locations)
         .chain(native_locations)
         .filter(|path| !path.is_empty() && seen.insert(*path))
         .map(str::to_owned)

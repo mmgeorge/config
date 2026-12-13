@@ -491,6 +491,12 @@ pub enum Notice {
 }
 
 impl TurnInput {
+    pub fn plan_completion_refusal(&self) -> Option<&str> {
+        self.plan_completion_refusal
+            .as_deref()
+            .map(|refusal| refusal.0.as_str())
+    }
+
     /// Build input for one turn kind.
     pub fn new(kind: TurnKind) -> Self {
         debug_assert!(
@@ -1067,7 +1073,9 @@ impl AgentResult {
 impl AgentTask {
     /// Keep inbox order across the assignment boundary even when send times tie.
     fn write(&self, writer: &mut Writer) {
-        let boundary = self.messages.iter()
+        let boundary = self
+            .messages
+            .iter()
             .position(|message| message.task_id.as_deref() == Some(self.task_id.as_str()))
             .unwrap_or(self.messages.len());
         let (earlier, later) = self.messages.split_at(boundary);

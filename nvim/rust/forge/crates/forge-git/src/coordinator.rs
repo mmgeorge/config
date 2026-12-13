@@ -35,6 +35,16 @@ pub struct MutationTracePage {
     events: Vec<MutationTrace>,
 }
 
+impl MutationTracePage {
+    /// Number of commands executed by a completed operation retained on this page.
+    pub fn completed_command_count(&self, operation: OperationId) -> Option<usize> {
+        self.events
+            .iter()
+            .find(|event| event.operation_id == operation.value() && event.phase == "completed")
+            .map(|event| event.command_count)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OperationState {
     Queued,

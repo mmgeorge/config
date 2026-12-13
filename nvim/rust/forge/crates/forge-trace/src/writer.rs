@@ -708,7 +708,7 @@ impl Files {
             .map_err(|source| io_error("clear trace", &self.path, source))?;
         self.file = (self.level != LogLevel::None).then_some(file);
         if self.level == LogLevel::Trace {
-            self.write_record(timestamp_ms(), "global", "trace.cleared", &Value::Null)?;
+            self.write_record(timestamp_ms(), "global", "trace.cleared", &())?;
         }
         Ok(())
     }

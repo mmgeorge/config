@@ -138,11 +138,13 @@ fn history_clear_preserves_workspace_and_provider_settings() -> Result<()> {
     settings.save_provider(
         0,
         "mock",
-        &serde_json::to_value(forge_harness::protocol::settings::ProviderDefaults {
-            model: Some("provider-default".into()),
-            effort: Some("medium".into()),
-            ..Default::default()
-        })?,
+        &forge_harness::settings::ProviderPreferences::from(
+            &forge_harness::protocol::settings::ProviderDefaults {
+                model: Some("provider-default".into()),
+                effort: Some("medium".into()),
+                ..Default::default()
+            },
+        ),
     )?;
     let revision = settings.get("workspace", "session", "mock")?.revision;
     settings.update(
@@ -156,21 +158,18 @@ fn history_clear_preserves_workspace_and_provider_settings() -> Result<()> {
         },
     )?;
     let captured = settings.get("workspace", "session", "mock")?;
-    let captured_settings =
-        serde_json::to_value((&captured.desired, &captured.provider, captured.revision))?;
     drop(settings);
     drop(store);
     assert!(forge_harness::storage::state::clear(root.path())?.current_cleared);
     let fresh = SqliteStore::open(root.path())?;
     let reopened = forge_harness::settings::SettingsStore::open(root.path())?;
     let after = reopened.get("workspace", "session", "mock")?;
+    assert_eq!(after.desired, captured.desired);
+    assert_eq!(after.provider, captured.provider);
+    assert_eq!(after.revision, captured.revision);
     assert_eq!(
-        serde_json::to_value((&after.desired, &after.provider, after.revision))?,
-        captured_settings
-    );
-    assert_eq!(
-        serde_json::to_value(fresh.load_preference("workspace", "mock")?.unwrap())?,
-        serde_json::to_value(preference)?
+        fresh.load_preference("workspace", "mock")?,
+        Some(preference)
     );
     Ok(())
 }

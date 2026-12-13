@@ -34,7 +34,8 @@ pub(super) async fn apply(
     request: Request,
     sink: &MessageSender,
 ) -> Result<()> {
-    let (command, composer) = normalize(controller.observer.session_id(), request.params)?;
+    let (command, composer) =
+        normalize(controller.observer.session_id(), request.decode_params()?)?;
     let input_id = match &command.command {
         Command::Input(InputCommand::Submit(input)) => input.id.as_str().to_owned(),
         _ => unreachable!("prompt normalization creates user input submission"),
@@ -117,13 +118,11 @@ pub(super) async fn apply(
                 }
                 transition
                     .map(|transition| -> Result<_> {
-                        Ok(SessionEvent {
-                            session_id: controller.observer.session_id().into(),
-                            event: "provider_event".into(),
-                            payload: serde_json::to_value(SubmissionEvent::PromptSubmission(
-                                transition,
-                            ))?,
-                        })
+                        Ok(SessionEvent::new(
+                            controller.observer.session_id().into(),
+                            forge_protocol::contract::SessionEventName::ProviderEvent,
+                            SubmissionEvent::PromptSubmission(transition),
+                        )?)
                     })
                     .transpose()?
             } else {
@@ -188,21 +187,8 @@ pub(super) async fn apply(
 /// Decode model choices and immutable identity before handing input to the owner.
 fn normalize(
     session_id: &str,
-    mut params: Value,
+    prompt: SubmitPrompt,
 ) -> Result<(CommandRequest, Option<ComposerSubmission>)> {
-    let object = params
-        .as_object_mut()
-        .context("prompt submission requires an object")?;
-    if let Some(identity) = object.remove("_command") {
-        let id = identity
-            .get("id")
-            .cloned()
-            .context("command identity is required")?;
-        if let Some(existing) = object.get("operation_id") {
-            ensure!(existing == &id, "conflicting command identities");
-        }
-        object.insert("operation_id".into(), id);
-    }
     let SubmitPrompt {
         text,
         attachments,
@@ -217,7 +203,18 @@ fn normalize(
         context_window,
         submission,
         target,
-    } = serde_json::from_value(params)?;
+        command,
+    } = prompt;
+    let operation_id = if let Some(identity) = command {
+        let id = CommandId::new(identity.id)?;
+        ensure!(
+            operation_id.as_ref().is_none_or(|existing| existing == &id),
+            "conflicting command identities"
+        );
+        Some(id)
+    } else {
+        operation_id
+    };
     ensure!(
         !text.trim().is_empty() || !attachments.is_empty(),
         "prompt requires text or an attachment"

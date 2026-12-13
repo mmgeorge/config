@@ -3,7 +3,6 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
 
 use super::document::*;
 
@@ -43,7 +42,7 @@ impl<T> PatchField<T> {
 }
 
 /// Stores ordered complete-resource values for one atomic plan edit.
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlanResourceSet {
     pub entity_changes: Option<Vec<ProgramEntityChange>>,
@@ -68,7 +67,7 @@ pub struct PlanSemanticRename {
 }
 
 /// Stores semantic-key renames applied before complete-resource sets and deletes.
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlanResourceRename {
     pub entity_changes: Option<Vec<PlanSemanticRename>>,
@@ -85,7 +84,7 @@ impl PlanResourceRename {
 }
 
 /// Stores current semantic keys retracted by one atomic plan edit.
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlanResourceDelete {
     pub entity_changes: Option<Vec<String>>,
@@ -107,7 +106,7 @@ pub struct PlanMutationError {
     pub path: String,
     pub code: String,
     pub message: String,
-    pub expected_shape: Value,
+    pub expected_shape: MutationExpectation,
     pub hint: String,
 }
 
@@ -136,7 +135,7 @@ impl PlanFieldPatch {
 }
 
 /// Owns every scalar and complete-resource change supported by one plan edit.
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlanMutation {
     pub plan: Option<PlanFieldPatch>,
@@ -417,7 +416,7 @@ fn apply_resource_patch<T>(
                     "{resource} rename source and destination are both `{}`",
                     rename.from
                 ),
-                MutationExpectation::To("<different semantic key>"),
+                MutationExpectation::To("<different semantic key>".to_string()),
                 "Choose a different destination key or omit this rename.",
             ));
         }
@@ -432,7 +431,7 @@ fn apply_resource_patch<T>(
                     "{resource} key `{}` appears more than once in `rename.{collection}`",
                     rename.from
                 ),
-                MutationExpectation::UniqueFrom(&rename.from),
+                MutationExpectation::UniqueFrom(rename.from.to_string()),
                 "Keep exactly one rename entry for each current semantic key.",
             ));
         }
@@ -441,7 +440,7 @@ fn apply_resource_patch<T>(
                 format!("rename.{collection}[{index}].from"),
                 "missing_target",
                 format!("{resource} `{}` does not exist", rename.from),
-                MutationExpectation::From("<current semantic key>"),
+                MutationExpectation::From("<current semantic key>".to_string()),
                 "Read the active plan and rename from its current semantic key.",
             ));
         }
@@ -453,7 +452,7 @@ fn apply_resource_patch<T>(
                     "{resource} key `{}` appears more than once as a rename destination",
                     rename.to
                 ),
-                MutationExpectation::UniqueTo(&rename.to),
+                MutationExpectation::UniqueTo(rename.to.to_string()),
                 "Choose one unique destination for each rename.",
             ));
         }
@@ -494,7 +493,7 @@ fn apply_resource_patch<T>(
                 format!("{resource} key `{key}` appears more than once in `set.{collection}`"),
                 MutationExpectation::UniqueField(std::collections::BTreeMap::from([(
                     format!("unique_{semantic_key_field}"),
-                    key,
+                    key.to_string(),
                 )])),
                 format!(
                     "Keep exactly one complete resource for each {semantic_key_field} in `set.{collection}`."
@@ -510,7 +509,7 @@ fn apply_resource_patch<T>(
                 format!("delete.{collection}[{index}]"),
                 "duplicate_target",
                 format!("{resource} key `{key}` appears more than once in `delete.{collection}`"),
-                MutationExpectation::UniqueKey(key),
+                MutationExpectation::UniqueKey(key.to_string()),
                 "Keep exactly one delete entry for each current semantic key.",
             ));
         }
@@ -537,7 +536,7 @@ fn apply_resource_patch<T>(
                 format!("delete.{collection}[{index}]"),
                 "missing_target",
                 format!("{resource} `{key}` does not exist"),
-                MutationExpectation::Key("<current semantic key>"),
+                MutationExpectation::Key("<current semantic key>".to_string()),
                 "Read the active plan and delete by its current semantic key.",
             ));
         }
@@ -596,7 +595,7 @@ fn ensure_unique_final_key(
             format!(
                 "{resource} key `{final_key}` would appear more than once after applying this `{collection}` patch"
             ),
-            MutationExpectation::UniqueDestinationKey(final_key),
+            MutationExpectation::UniqueDestinationKey(final_key.to_string()),
             format!(
                 "Choose a unique destination key. The conflicting value comes from `{conflicting_path}`."
             ),
@@ -605,34 +604,33 @@ fn ensure_unique_final_key(
     Ok(())
 }
 
-#[derive(serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-enum MutationExpectation<'a> {
-    To(&'a str),
-    UniqueFrom(&'a str),
-    From(&'a str),
-    UniqueTo(&'a str),
-    UniqueKey(&'a str),
-    ChooseOneOf([&'a str; 2]),
-    Key(&'a str),
-    UniqueDestinationKey(&'a str),
+pub enum MutationExpectation {
+    To(String),
+    UniqueFrom(String),
+    From(String),
+    UniqueTo(String),
+    UniqueKey(String),
+    ChooseOneOf([&'static str; 2]),
+    Key(String),
+    UniqueDestinationKey(String),
     #[serde(untagged)]
-    UniqueField(std::collections::BTreeMap<String, &'a str>),
+    UniqueField(std::collections::BTreeMap<String, String>),
 }
 
 fn plan_mutation_error(
     path: String,
     code: &str,
     message: String,
-    expected_shape: MutationExpectation<'_>,
+    expected_shape: MutationExpectation,
     hint: impl Into<String>,
 ) -> anyhow::Error {
     PlanMutationError {
         path,
         code: code.to_owned(),
         message,
-        expected_shape: serde_json::to_value(expected_shape)
-            .expect("mutation expectations contain only strings"),
+        expected_shape,
         hint: hint.into(),
     }
     .into()

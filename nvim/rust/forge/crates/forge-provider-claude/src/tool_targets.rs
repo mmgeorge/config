@@ -1,8 +1,8 @@
 //! Map Claude Code tool calls to Harness permission targets and item semantics.
 
+use super::wire::content::ToolInput;
 use forge_provider_api::permissions::PermissionTarget;
 use forge_provider_api::tool::ToolSemantics;
-use serde_json::Value;
 
 /// Name of the in-process MCP server through which Harness exposes its control tools.
 pub(crate) const HOST_TOOL_SERVER: &str = "forge-harness-control";
@@ -29,72 +29,16 @@ pub(crate) fn mcp_tool(tool_name: &str) -> Option<(&str, &str)> {
     tool_name.strip_prefix("mcp__")?.split_once("__")
 }
 
-/// Read the built-in tool fields without copying the arbitrary MCP payload.
-#[derive(Default, serde::Deserialize, serde::Serialize)]
-#[serde(default)]
-struct ToolInput<'a> {
-    #[serde(
-        borrow,
-        deserialize_with = "super::wire::optional_text",
-        skip_serializing_if = "Option::is_none"
-    )]
-    command: Option<&'a str>,
-    #[serde(
-        borrow,
-        deserialize_with = "super::wire::optional_text",
-        skip_serializing_if = "Option::is_none"
-    )]
-    file_path: Option<&'a str>,
-    #[serde(
-        borrow,
-        deserialize_with = "super::wire::optional_text",
-        skip_serializing_if = "Option::is_none"
-    )]
-    notebook_path: Option<&'a str>,
-    #[serde(
-        borrow,
-        deserialize_with = "super::wire::optional_text",
-        skip_serializing_if = "Option::is_none"
-    )]
-    query: Option<&'a str>,
-    #[serde(
-        borrow,
-        deserialize_with = "super::wire::optional_text",
-        skip_serializing_if = "Option::is_none"
-    )]
-    url: Option<&'a str>,
-    #[serde(
-        borrow,
-        deserialize_with = "super::wire::optional_text",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pattern: Option<&'a str>,
-    #[serde(
-        borrow,
-        deserialize_with = "super::wire::optional_text",
-        skip_serializing_if = "Option::is_none"
-    )]
-    path: Option<&'a str>,
-}
-
-impl<'a> ToolInput<'a> {
-    fn read(input: &'a Value) -> Self {
-        if input.is_object() {
-            <Self as serde::Deserialize>::deserialize(input).unwrap_or_default()
-        } else {
-            Self::default()
-        }
-    }
-}
-
 fn nonempty(value: Option<&str>) -> Option<&str> {
     value.filter(|value| !value.trim().is_empty())
 }
 
 /// Derive typed semantics and a display title from a tool's input.
-pub(crate) fn semantics(tool_name: &str, input: &Value) -> (String, ToolSemantics) {
-    let fields = ToolInput::read(input);
-    match tool_name {
+pub(crate) fn builtin_semantics(
+    tool_name: &str,
+    fields: &ToolInput<'_>,
+) -> Option<(String, ToolSemantics)> {
+    Some(match tool_name {
         "Bash" | "PowerShell" => {
             let text = nonempty(fields.command).unwrap_or_default().to_owned();
             (
@@ -123,7 +67,7 @@ pub(crate) fn semantics(tool_name: &str, input: &Value) -> (String, ToolSemantic
             )
         }
         "Glob" | "Grep" => {
-            let directory = searched_directory(tool_name, &fields);
+            let directory = searched_directory(tool_name, fields);
             let pattern = nonempty(fields.pattern).unwrap_or_default();
             (
                 format!("{tool_name} {pattern}"),
@@ -160,12 +104,8 @@ pub(crate) fn semantics(tool_name: &str, input: &Value) -> (String, ToolSemantic
             let path = nonempty(fields.file_path.or(fields.notebook_path)).unwrap_or_default();
             (format!("{tool_name} {path}"), ToolSemantics::Other)
         }
-        _ => (
-            forge_provider_runtime::tool_display::call_title(display_name(tool_name), input)
-                .unwrap_or_else(|| tool_name.to_owned()),
-            ToolSemantics::Other,
-        ),
-    }
+        _ => return None,
+    })
 }
 
 /// Present Harness control tools under their canonical names instead of their MCP names.
@@ -179,7 +119,7 @@ pub(crate) fn display_name(tool_name: &str) -> &str {
 /// Resolve one permission request into the targets Harness authorizes.
 pub(crate) fn permission_targets(
     tool_name: &str,
-    input: &Value,
+    fields: &ToolInput<'_>,
     blocked_path: Option<&str>,
 ) -> Vec<PermissionTarget> {
     let mut targets = Vec::new();
@@ -193,7 +133,6 @@ pub(crate) fn permission_targets(
         });
         return targets;
     }
-    let fields = ToolInput::read(input);
     match tool_name {
         "Bash" | "PowerShell" => targets.push(PermissionTarget::Command {
             command: nonempty(fields.command).unwrap_or_default().into(),
@@ -209,7 +148,7 @@ pub(crate) fn permission_targets(
             if let Some(path) = nonempty(fields.path) {
                 targets.push(PermissionTarget::Read { path: path.into() });
             }
-            if let Some(directory) = searched_directory(tool_name, &fields)
+            if let Some(directory) = searched_directory(tool_name, fields)
                 && !targets.contains(&PermissionTarget::Read {
                     path: directory.clone(),
                 })
@@ -317,9 +256,6 @@ fn searched_directory(tool_name: &str, fields: &ToolInput<'_>) -> Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn input(fields: ToolInput<'_>) -> Value {
-        serde_json::to_value(fields).unwrap()
-    }
 
     fn read(path: &str) -> PermissionTarget {
         PermissionTarget::Read { path: path.into() }
@@ -329,35 +265,38 @@ mod tests {
     #[test]
     fn web_tools_are_titled_by_their_query_or_url() {
         assert_eq!(
-            semantics(
+            builtin_semantics(
                 "WebSearch",
-                &input(ToolInput {
+                &ToolInput {
                     query: Some("hash maps"),
                     ..ToolInput::default()
-                })
+                }
             )
+            .expect("known native tool")
             .0,
             "Search the web for hash maps"
         );
         assert_eq!(
-            semantics(
+            builtin_semantics(
                 "WebFetch",
-                &input(ToolInput {
+                &ToolInput {
                     url: Some("https://example.com"),
                     ..ToolInput::default()
-                })
+                }
             )
+            .expect("known native tool")
             .0,
             "Fetch https://example.com"
         );
         assert_eq!(
-            semantics(
+            builtin_semantics(
                 "ToolSearch",
-                &input(ToolInput {
+                &ToolInput {
                     query: Some("select:mcp__forge-harness-control__plan_read,Read"),
                     ..ToolInput::default()
-                })
+                }
             )
+            .expect("known native tool")
             .0,
             "Load tools plan_read, Read"
         );
@@ -368,10 +307,10 @@ mod tests {
         assert_eq!(
             permission_targets(
                 "Glob",
-                &input(ToolInput {
+                &ToolInput {
                     pattern: Some("nvim/crates/tests/**/*.rs"),
                     ..ToolInput::default()
-                }),
+                },
                 None
             ),
             [read("./nvim/crates/tests")]
@@ -379,21 +318,21 @@ mod tests {
         assert_eq!(
             permission_targets(
                 "Glob",
-                &input(ToolInput {
+                &ToolInput {
                     pattern: Some("**/*.rs"),
                     ..ToolInput::default()
-                }),
+                },
                 None
             ),
             [read(".")]
         );
         let escaping = permission_targets(
             "Glob",
-            &input(ToolInput {
+            &ToolInput {
                 path: Some("src"),
                 pattern: Some("../../**"),
                 ..ToolInput::default()
-            }),
+            },
             None,
         );
         assert!(escaping.contains(&read("src")));
@@ -401,10 +340,10 @@ mod tests {
         assert_eq!(
             permission_targets(
                 "Glob",
-                &input(ToolInput {
+                &ToolInput {
                     pattern: Some("/etc/*.conf"),
                     ..ToolInput::default()
-                }),
+                },
                 None
             ),
             [read("/etc")]
@@ -412,10 +351,10 @@ mod tests {
         assert_eq!(
             permission_targets(
                 "Grep",
-                &input(ToolInput {
+                &ToolInput {
                     pattern: Some("fn main"),
                     ..ToolInput::default()
-                }),
+                },
                 None
             ),
             [read(".")]
@@ -423,11 +362,11 @@ mod tests {
         assert_eq!(
             permission_targets(
                 "Grep",
-                &input(ToolInput {
+                &ToolInput {
                     path: Some("src"),
                     pattern: Some("fn main"),
                     ..ToolInput::default()
-                }),
+                },
                 None
             ),
             [read("src")]
@@ -439,7 +378,7 @@ mod tests {
         assert_eq!(
             permission_targets(
                 "mcp__forge-harness-control__plan_edit",
-                &super::super::wire::empty_object(),
+                &ToolInput::default(),
                 None
             ),
             [PermissionTarget::HostTool {
@@ -449,12 +388,12 @@ mod tests {
         assert_eq!(
             permission_targets(
                 "ToolSearch",
-                &input(ToolInput {
+                &ToolInput {
                     query: Some(
                         "select:mcp__forge-harness-control__a,mcp__forge-harness-control__b"
                     ),
                     ..ToolInput::default()
-                }),
+                },
                 None
             ),
             [
@@ -465,10 +404,10 @@ mod tests {
         assert_eq!(
             permission_targets(
                 "ToolSearch",
-                &input(ToolInput {
+                &ToolInput {
                     query: Some("select:Read"),
                     ..ToolInput::default()
-                }),
+                },
                 None
             ),
             [PermissionTarget::Tool {
@@ -476,11 +415,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            permission_targets(
-                "mcp__github__search",
-                &super::super::wire::empty_object(),
-                None
-            ),
+            permission_targets("mcp__github__search", &ToolInput::default(), None),
             [PermissionTarget::Mcp {
                 target: "github/search".into()
             }]
@@ -492,10 +427,10 @@ mod tests {
         assert_eq!(
             permission_targets(
                 "Edit",
-                &input(ToolInput {
+                &ToolInput {
                     file_path: Some("a.rs"),
                     ..ToolInput::default()
-                }),
+                },
                 None
             ),
             [PermissionTarget::Write {
@@ -503,11 +438,7 @@ mod tests {
             }]
         );
         assert_eq!(
-            permission_targets(
-                "Read",
-                &super::super::wire::empty_object(),
-                Some("secret.txt")
-            ),
+            permission_targets("Read", &ToolInput::default(), Some("secret.txt")),
             [
                 PermissionTarget::UnknownFile {
                     operation: forge_provider_api::access::DirectoryOperation::Read
@@ -516,7 +447,7 @@ mod tests {
             ]
         );
         assert!(matches!(
-            permission_targets("Bash", &input(ToolInput { command: Some("ls"), ..ToolInput::default() }), None).as_slice(),
+            permission_targets("Bash", &ToolInput { command: Some("ls"), ..ToolInput::default() }, None).as_slice(),
             [PermissionTarget::Command { command, .. }] if command == "ls"
         ));
     }

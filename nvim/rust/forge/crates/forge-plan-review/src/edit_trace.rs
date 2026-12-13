@@ -1,12 +1,11 @@
 use anyhow::Result;
-use forge_plan::diagnostics::PlanTrace;
 use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Clone)]
 /// Correlates review-edit latency without recording plan or comment contents.
 pub struct PlanEditTrace {
-    store: Arc<dyn PlanTrace>,
+    store: Arc<forge_trace::TraceStore>,
     session: Arc<str>,
     identity: Arc<EditIdentity>,
     enabled: bool,
@@ -32,7 +31,7 @@ pub struct EditSelection {
 impl PlanEditTrace {
     /// Shares an operation identity across the UI, service, and persistence stages.
     pub fn new(
-        store: Arc<dyn PlanTrace>,
+        store: Arc<forge_trace::TraceStore>,
         session: &str,
         method: &str,
         selection: EditSelection,
@@ -129,11 +128,9 @@ impl PlanEditStage {
             details,
             duration_ms,
         };
-        if let Ok(payload) = serde_json::to_value(event) {
-            self.trace
-                .store
-                .record_ref(&self.trace.session, "plan.edit", &payload);
-        }
+        self.trace
+            .store
+            .record(&self.trace.session, "plan.edit", event);
     }
 }
 

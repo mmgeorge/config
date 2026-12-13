@@ -112,7 +112,7 @@ impl PlanQuestionJob {
         let document = self
             .store
             .read_working_document(&self.session_id, &self.plan.id)?;
-        let digest = crate::plan::digest(&serde_json::to_vec(&document)?);
+        let digest = forge_plan::digest_serialized(&document)?;
         let guard = match self.cell.begin_plan_result_effect(
             self.id,
             &self.plan.id,
@@ -187,7 +187,7 @@ impl PlanSubmissionJob {
             original.version == request.expected_version,
             "plan version changed before submission validation"
         );
-        let digest = crate::plan::digest(&serde_json::to_vec(&original)?);
+        let digest = forge_plan::digest_serialized(&original)?;
         let mut guard =
             match cell.begin_plan_result_effect(id, &plan.id, original.version, &digest)? {
                 ResultEffectAdmission::Applied(output) => {
@@ -457,7 +457,7 @@ impl PlanMutationJob {
         }
         let before = plan.clone();
         let original = store.read_working_document(&session_id, &plan.id)?;
-        let digest = crate::plan::digest(&serde_json::to_vec(&original)?);
+        let digest = forge_plan::digest_serialized(&original)?;
         let mut guard = match cell.begin_plan_effect(id, &plan.id, original.version, &digest)? {
             HostEffectAdmission::Applied(snapshot) => {
                 return Ok(PlanMutationResult::Applied(snapshot));
@@ -567,10 +567,7 @@ impl HarnessBroker {
             } => {
                 let before = *before;
                 let document = *document;
-                anyhow::ensure!(
-                    serde_json::to_vec(current)? == serde_json::to_vec(&before)?,
-                    "plan metadata changed before question"
-                );
+                anyhow::ensure!(*current == before, "plan metadata changed before question");
                 let task = self
                     .task_controller
                     .current()?
@@ -610,7 +607,7 @@ impl HarnessBroker {
                         created_at_ms: self.clock.now_ms(),
                     };
                     events.push(self.event(
-                        "plan_question",
+                        forge_protocol::contract::SessionEventName::PlanQuestion,
                         PlanQuestionEvent {
                             plan: &plan,
                             lifecycle: &record,
@@ -631,7 +628,7 @@ impl HarnessBroker {
                     plan_document: Some((
                         plan.id.clone(),
                         document.version,
-                        crate::plan::digest(&serde_json::to_vec(&document)?),
+                        forge_plan::digest_serialized(&document)?,
                     )),
                     plan_record: Some(plan.clone()),
                 };
@@ -722,7 +719,7 @@ impl HarnessBroker {
                 let document = *document;
                 let mut plan = *plan;
                 anyhow::ensure!(
-                    serde_json::to_vec(current)? == serde_json::to_vec(&before)?,
+                    *current == before,
                     "plan metadata changed during submission"
                 );
                 let task = self
@@ -868,9 +865,9 @@ impl HarnessBroker {
                 nodes.append_to(|node| interaction.append_content_node(node));
                 let event = self.event(
                     if lifecycle_kind == PlanLifecycleKind::Created {
-                        "plan_created"
+                        forge_protocol::contract::SessionEventName::PlanCreated
                     } else {
-                        "plan_revision_created"
+                        forge_protocol::contract::SessionEventName::PlanRevisionCreated
                     },
                     {
                         #[derive(Serialize)]
@@ -903,7 +900,7 @@ impl HarnessBroker {
                     plan_document: Some((
                         plan.id.clone(),
                         document.version,
-                        crate::plan::digest(&serde_json::to_vec(&document)?),
+                        forge_plan::digest_serialized(&document)?,
                     )),
                     plan_record: Some(plan.clone()),
                 })?;
@@ -943,7 +940,7 @@ impl HarnessBroker {
                 let document = *document;
                 let plan = *plan;
                 anyhow::ensure!(
-                    serde_json::to_vec(current)? == serde_json::to_vec(&before)?,
+                    *current == before,
                     "plan metadata changed during the owned mutation"
                 );
                 let task = self
@@ -966,7 +963,7 @@ impl HarnessBroker {
                 guard.commit(
                     plan.id.clone(),
                     document.version,
-                    crate::plan::digest(&serde_json::to_vec(&document)?),
+                    forge_plan::digest_serialized(&document)?,
                     Some(plan.clone()),
                 )?;
                 *current = plan;

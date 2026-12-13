@@ -98,11 +98,11 @@ impl AutomaticChecks {
         let identities = failures
             .iter()
             .map(|command| -> Result<String> {
-                Ok(crate::plan::digest(&serde_json::to_vec(&(
+                Ok(forge_plan::digest_serialized(&(
                     &command.command,
                     &command.context.as_ref().map(|context| &context.selection),
                     &command.error,
-                ))?))
+                ))?)
             })
             .collect::<Result<Vec<_>>>()?;
         if identities.len() == self.delivered.len()

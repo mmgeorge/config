@@ -19,17 +19,17 @@ pub(super) fn apply_configuration(
         .map_err(ConfigurationCommitError::Snapshot)?;
     services
         .publications
-        .publish_batch(vec![forge_protocol::message::SessionEvent {
-            session_id: services.observer.session_id().into(),
-            event: "session_configured".into(),
-            payload: serde_json::to_value(
+        .publish_batch(vec![
+            forge_protocol::message::SessionEvent::new(
+                services.observer.session_id().into(),
+                forge_protocol::contract::SessionEventName::SessionConfigured,
                 crate::exchange::notification::Notification::Configuration {
                     snapshot: &snapshot,
                     operation_id: command.record.request.id.as_str(),
                 },
             )
             .expect("session notification is serializable"),
-        }])
+        ])
         .map_err(ConfigurationCommitError::Publication)?;
     Ok(outcome)
 }

@@ -15,12 +15,25 @@ pub(crate) struct InboundControlRequest {
 }
 
 /// The inbound request kinds this adapter answers; any other subtype receives an error.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(tag = "subtype", rename_all = "snake_case")]
 pub(crate) enum InboundControl {
     CanUseTool(Box<CanUseTool>),
-    HookCallback { callback_id: String, input: Value },
-    McpMessage { server_name: String, message: Value },
-    Other { subtype: String },
+    HookCallback {
+        #[serde(default, deserialize_with = "super::optional_field")]
+        callback_id: Option<String>,
+        #[serde(default, deserialize_with = "super::optional_field")]
+        input: Option<HookEvent>,
+    },
+    McpMessage {
+        server_name: String,
+        #[serde(default, deserialize_with = "super::optional_field")]
+        message: Option<crate::host_tools::Request>,
+    },
+    #[serde(skip)]
+    Other {
+        subtype: String,
+    },
 }
 
 /// A permission request for one tool invocation.
@@ -55,50 +68,20 @@ pub(crate) struct McpServerOrigin {
 }
 
 impl InboundControlRequest {
-    pub(crate) fn from_value(value: Value) -> Result<Self, serde_json::Error> {
+    pub(crate) fn decode(line: &str) -> Result<Self, serde_json::Error> {
         #[derive(Deserialize)]
-        struct Frame {
+        struct Frame<T> {
             request_id: String,
-            request: Value,
-        }
-        #[derive(Deserialize)]
-        struct Callback {
-            #[serde(default, deserialize_with = "super::optional_field")]
-            callback_id: Option<String>,
-            #[serde(default)]
-            input: Value,
-        }
-        #[derive(Deserialize)]
-        struct McpMessage {
-            server_name: String,
-            #[serde(default)]
-            message: Value,
+            request: T,
         }
         let Frame {
             request_id,
             request,
-        } = serde_json::from_value(value)?;
-        let subtype = super::Subtype::deserialize(&request)
-            .unwrap_or_default()
-            .subtype;
+        } = serde_json::from_str::<Frame<super::OptionalField<super::Subtype>>>(line)?;
+        let subtype = request.known().unwrap_or_default().subtype;
         let request = match subtype.as_str() {
-            "can_use_tool" => InboundControl::CanUseTool(serde_json::from_value(request)?),
-            "hook_callback" => {
-                let Callback { callback_id, input } = serde_json::from_value(request)?;
-                InboundControl::HookCallback {
-                    callback_id: callback_id.unwrap_or_default(),
-                    input,
-                }
-            }
-            "mcp_message" => {
-                let McpMessage {
-                    server_name,
-                    message,
-                } = serde_json::from_value(request)?;
-                InboundControl::McpMessage {
-                    server_name,
-                    message,
-                }
+            "can_use_tool" | "hook_callback" | "mcp_message" => {
+                serde_json::from_str::<Frame<InboundControl>>(line)?.request
             }
             _ => InboundControl::Other { subtype },
         };
@@ -109,11 +92,11 @@ impl InboundControlRequest {
     }
 }
 
-/// A response to a control request, in either direction.
+/// Identify the waiting caller before decoding its operation-specific response body.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ControlResponse {
     pub request_id: String,
-    pub outcome: Result<Value, ControlError>,
+    pub outcome: Result<(), ControlError>,
 }
 
 /// An error a control request ended with.
@@ -124,7 +107,35 @@ pub(crate) struct ControlError {
 }
 
 impl ControlResponse {
-    pub(crate) fn from_value(value: Value) -> Result<Self, serde_json::Error> {
+    /// A missing success body means an empty object. Let the operation interpret explicit null.
+    pub(crate) fn body<T: serde::de::DeserializeOwned>(line: &str) -> serde_json::Result<T> {
+        #[derive(Deserialize)]
+        struct Frame<T> {
+            response: Success<T>,
+        }
+        #[derive(Deserialize)]
+        #[serde(bound(deserialize = "T: Deserialize<'de>"))]
+        struct Success<T> {
+            #[serde(default, deserialize_with = "present")]
+            response: Option<T>,
+        }
+        fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+            deserializer: D,
+        ) -> Result<Option<T>, D::Error> {
+            T::deserialize(deserializer).map(Some)
+        }
+
+        let frame: Frame<T> = serde_json::from_str(line)?;
+        match frame.response.response {
+            Some(body) => Ok(body),
+            None => T::deserialize(serde::de::value::MapDeserializer::new(std::iter::empty::<(
+                String,
+                String,
+            )>())),
+        }
+    }
+
+    pub(crate) fn decode(line: &str) -> Result<Self, serde_json::Error> {
         #[derive(Deserialize)]
         struct Frame {
             response: Response,
@@ -134,8 +145,6 @@ impl ControlResponse {
         enum Response {
             Success {
                 request_id: String,
-                #[serde(default = "super::empty_object")]
-                response: Value,
             },
             Error {
                 request_id: String,
@@ -145,14 +154,11 @@ impl ControlResponse {
                 error_code: Option<String>,
             },
         }
-        let Frame { response } = serde_json::from_value(value)?;
+        let Frame { response } = serde_json::from_str(line)?;
         Ok(match response {
-            Response::Success {
+            Response::Success { request_id } => Self {
                 request_id,
-                response,
-            } => Self {
-                request_id,
-                outcome: Ok(response),
+                outcome: Ok(()),
             },
             Response::Error {
                 request_id,
@@ -198,7 +204,7 @@ pub(crate) enum OutboundControl {
     },
     McpMessage {
         server_name: String,
-        message: Value,
+        message: crate::host_tools::ListChanged,
     },
     McpStatus {},
     GetContextUsage {},
@@ -383,17 +389,26 @@ pub(crate) fn request_frame<'a>(
     }
 }
 
+/// Keep request-specific replies typed until the transport writes the shared envelope.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum ControlReply {
+    Permission(PermissionDecision),
+    Hook(HookReply),
+    Mcp(crate::host_tools::Envelope),
+}
+
 /// Move the client's answer into a control frame ready for serialization.
 pub(crate) fn response_frame(
     request_id: &str,
-    outcome: Result<Value, String>,
+    outcome: Result<ControlReply, String>,
 ) -> impl Serialize + '_ {
     #[derive(Serialize)]
     #[serde(tag = "subtype", rename_all = "snake_case")]
     enum Response<'a> {
         Success {
             request_id: &'a str,
-            response: Value,
+            response: ControlReply,
         },
         Error {
             request_id: &'a str,
@@ -440,7 +455,7 @@ pub(crate) enum PermissionDecision {
 }
 
 /// Decode the identity of a loaded instruction file.
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(tag = "hook_event_name")]
 pub(crate) enum HookEvent {
     InstructionsLoaded {

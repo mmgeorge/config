@@ -1,10 +1,10 @@
 use super::ControlToolDefinition;
 use super::control_session::{ControlEndpoint, ControlReply};
-use crate::tools::mcp::{CallResult, Empty, Initialization, Response};
+use crate::tools::mcp::{CallResult, Empty, Initialization, RequestId, Response};
 use anyhow::{Context, Result, ensure};
 use forge_provider_api::control::{ToolCall, ToolCallId, ToolOutcome};
-use serde::Serialize;
-use serde_json::Value;
+use forge_tools::ToolRequest;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,9 +18,80 @@ const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(10);
 type SessionRegistry = Mutex<HashMap<uuid::Uuid, Arc<McpSession>>>;
 
 enum HttpCommand {
-    Post(Value),
+    Post(HttpPayload),
     Delete,
     Unsupported,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum HttpPayload {
+    Batch(Vec<Member>),
+    Single(Member),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Member {
+    Request {
+        #[serde(flatten)]
+        request: Request,
+    },
+    Invalid(serde::de::IgnoredAny),
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Request {
+    #[serde(deserialize_with = "supplied")]
+    id: Option<RequestId>,
+    #[serde(deserialize_with = "optional_field")]
+    method: Option<String>,
+    params: CallParams,
+}
+
+/// An absent ID denotes a notification. Preserve explicit null for validation.
+fn supplied<'de, D, T>(field: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(field).map(Some)
+}
+
+fn optional_field<'de, D, T>(field: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(T::deserialize(field).ok())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+enum CallParams {
+    Named {
+        #[serde(flatten)]
+        call: ToolRequest,
+    },
+    // ToolRequest accepts every supplied instance, including an explicit null.
+    // Only a missing arguments field receives MCP's default empty object.
+    WithoutArguments {
+        #[serde(flatten)]
+        tool: ToolName,
+    },
+    #[serde(skip)]
+    #[default]
+    Missing,
+    Invalid(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct ToolName {
+    name: String,
+    // Duplicate or malformed fields must not fall back to the argument-free call.
+    #[serde(default, deserialize_with = "supplied")]
+    arguments: Option<serde::de::IgnoredAny>,
 }
 
 /// Keep MCP envelopes typed around the open payload supplied by a control tool.
@@ -66,8 +137,7 @@ struct McpSession {
 }
 
 struct McpCall {
-    name: String,
-    arguments: Arc<Value>,
+    request: ToolCall,
     reply: OnceCell<ControlReply>,
 }
 
@@ -81,14 +151,13 @@ impl McpSession {
             .entry(call.id.clone())
             .or_insert_with(|| {
                 Arc::new(McpCall {
-                    name: call.name.clone(),
-                    arguments: call.arguments.clone(),
+                    request: call.clone(),
                     reply: OnceCell::new(),
                 })
             })
             .clone();
         ensure!(
-            record.name == call.name && record.arguments == call.arguments,
+            record.request.same_input(&call),
             "MCP request identity was reused with different tool input"
         );
         Ok(record
@@ -293,7 +362,7 @@ async fn read_request(
                 )
                 .await?;
             }
-            HttpCommand::Post(serde_json::from_slice(&body)?)
+            HttpCommand::Post(crate::codec::from_slice(&body)?)
         }
         "DELETE" => HttpCommand::Delete,
         _ => HttpCommand::Unsupported,
@@ -401,16 +470,15 @@ async fn respond(
     } else {
         None
     };
-    let payload = match command {
+    let mut payload = match command {
         HttpCommand::Post(payload) => payload,
         HttpCommand::Delete => return Ok(HttpResponse::empty("400 Bad Request")),
         HttpCommand::Unsupported => return Ok(HttpResponse::empty("405 Method Not Allowed")),
     };
-    if payload["method"] == "initialize" {
-        let Some(id) = payload
-            .get("id")
-            .filter(|id| id.is_number() || id.is_string())
-        else {
+    if let HttpPayload::Single(Member::Request { request }) = &mut payload
+        && request.method.as_deref() == Some("initialize")
+    {
+        let Some(id) = request.id.take().filter(RequestId::valid) else {
             return Ok(HttpResponse::empty("400 Bad Request"));
         };
         if session.is_some() {
@@ -428,32 +496,35 @@ async fn respond(
     let Some((identity, session)) = session else {
         return Ok(HttpResponse::empty("400 Bad Request"));
     };
-    let body = if let Value::Array(batch) = payload {
-        if batch.is_empty() {
-            crate::codec::to_vec(&Response::failure(
-                &Value::Null,
-                -32600,
-                "Empty MCP request batch".into(),
-            ))?
-        } else {
-            let mut responses = Vec::new();
-            for message in batch {
-                ensure!(!stopping.is_cancelled(), "control endpoint retired");
-                if let Some(response) = dispatch(message, handler, identity, &session).await? {
-                    responses.push(response);
+    let body = match payload {
+        HttpPayload::Batch(batch) => {
+            if batch.is_empty() {
+                crate::codec::to_vec(&Response::<Payload>::failure(
+                    RequestId::Null,
+                    -32600,
+                    "Empty MCP request batch".into(),
+                ))?
+            } else {
+                let mut responses = Vec::new();
+                for message in batch {
+                    ensure!(!stopping.is_cancelled(), "control endpoint retired");
+                    if let Some(response) = dispatch(message, handler, identity, &session).await? {
+                        responses.push(response);
+                    }
                 }
+                if responses.is_empty() {
+                    return Ok(HttpResponse::empty("202 Accepted"));
+                }
+                crate::codec::to_vec(&responses)?
             }
-            if responses.is_empty() {
-                return Ok(HttpResponse::empty("202 Accepted"));
-            }
-            crate::codec::to_vec(&responses)?
         }
-    } else {
-        ensure!(!stopping.is_cancelled(), "control endpoint retired");
-        let Some(response) = dispatch(payload, handler, identity, &session).await? else {
-            return Ok(HttpResponse::empty("202 Accepted"));
-        };
-        crate::codec::to_vec(&response)?
+        HttpPayload::Single(message) => {
+            ensure!(!stopping.is_cancelled(), "control endpoint retired");
+            let Some(response) = dispatch(message, handler, identity, &session).await? else {
+                return Ok(HttpResponse::empty("202 Accepted"));
+            };
+            crate::codec::to_vec(&response)?
+        }
     };
     Ok(HttpResponse {
         status: "200 OK",
@@ -464,79 +535,66 @@ async fn respond(
 
 /// Dispatch one message from an established MCP session and encode its JSON-RPC response.
 async fn dispatch(
-    request: Value,
+    message: Member,
     handler: &dyn ControlEndpoint,
     identity: uuid::Uuid,
     session: &McpSession,
-) -> Result<Option<Value>> {
-    let Value::Object(mut request) = request else {
-        return Ok(Some(serde_json::to_value(Response::failure(
-            &Value::Null,
+) -> Result<Option<Response<Payload>>> {
+    let Member::Request { request } = message else {
+        return Ok(Some(Response::failure(
+            RequestId::Null,
             -32600,
             "Invalid MCP request".into(),
-        ))?));
+        )));
     };
-    let Some(id) = request.remove("id") else {
+    let Some(id) = request.id else {
         return Ok(None);
     };
-    if !id.is_string() && !id.is_number() {
-        return Ok(Some(serde_json::to_value(Response::failure(
-            &Value::Null,
+    if !id.valid() {
+        return Ok(Some(Response::failure(
+            RequestId::Null,
             -32600,
             "Invalid MCP request identity".into(),
-        ))?));
+        )));
     }
-    let result = match request
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-    {
+    let result = match request.method.as_deref().unwrap_or_default() {
         "ping" => Payload::Empty(Empty {}),
         "tools/list" => Payload::Tools(ToolList {
             tools: handler.definitions().await,
         }),
-        "tools/call" => Payload::Call(
-            tool_result(request.remove("params"), &id, handler, identity, session).await?,
-        ),
+        "tools/call" => {
+            Payload::Call(tool_result(request.params, &id, handler, identity, session).await?)
+        }
         _ => {
-            return Ok(Some(serde_json::to_value(Response::failure(
-                &id,
+            return Ok(Some(Response::failure(
+                id,
                 -32601,
                 "Unsupported MCP control method".into(),
-            ))?));
+            )));
         }
     };
-    Ok(Some(serde_json::to_value(Response::success(&id, result))?))
+    Ok(Some(Response::success(id, result)))
 }
 
 /// Keep the existing success payload and expose host tool failure as MCP `isError`.
 async fn tool_result(
-    params: Option<Value>,
-    id: &Value,
+    params: CallParams,
+    id: &RequestId,
     handler: &dyn ControlEndpoint,
     identity: uuid::Uuid,
     session: &McpSession,
 ) -> Result<CallResult> {
-    let Some(Value::Object(mut params)) = params else {
-        return Ok(CallResult::failure("Control tool name missing".into()));
+    let id = ToolCallId::new(format!("mcp:{identity}:{}", crate::codec::to_string(id)?))?;
+    let call = match params {
+        CallParams::Named { call } => call.into_call(id),
+        CallParams::WithoutArguments { tool } if tool.arguments.is_none() => {
+            ToolCall::new(id, tool.name, Empty {})?
+        }
+        CallParams::WithoutArguments { .. } | CallParams::Missing | CallParams::Invalid(_) => {
+            return Ok(CallResult::failure("Control tool name missing".into()));
+        }
     };
-    let Some(Value::String(name)) = params.remove("name") else {
-        return Ok(CallResult::failure("Control tool name missing".into()));
-    };
-    let reply = session
-        .call(
-            handler,
-            ToolCall {
-                item_id: None,
-                id: ToolCallId::new(format!("mcp:{identity}:{id}"))?,
-                name,
-                arguments: params
-                    .remove("arguments")
-                    .unwrap_or_else(|| Value::Object(Default::default()))
-                    .into(),
-            },
-        )
-        .await;
+    let reply = session.call(handler, call).await;
     match reply {
         Ok(reply) if reply.outcome == ToolOutcome::Succeeded => {
             Ok(CallResult::text(crate::codec::to_string(&reply)?))
@@ -688,7 +746,7 @@ mod tests {
             jsonrpc: "2.0",
             method: "notifications/initialized",
         };
-        let body = serde_json::to_string(&(&call, &call, changed, initialized))?;
+        let body = crate::codec::to_string(&(&call, &call, changed, initialized))?;
         let (first, rest) = body.split_at(1);
         let wire = format!(
             "POST /fixture HTTP/1.1\r\nMcp-Session-Id: {identity}\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{first}\r\n{:x}\r\n{rest}\r\n0\r\nMcp-Session-Id: trailer\r\n\r\n",
@@ -702,22 +760,36 @@ mod tests {
             &stop,
         )
         .await?;
-        let replies: Vec<Value> = serde_json::from_slice(&result.body)?;
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct Reply {
+            id: u32,
+            jsonrpc: String,
+            result: CallOutcome,
+        }
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[serde(rename_all = "camelCase")]
+        struct CallOutcome {
+            is_error: bool,
+            content: Vec<TextContent>,
+        }
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct TextContent {
+            text: String,
+            r#type: String,
+        }
+        let replies: Vec<Reply> = crate::codec::from_slice(&result.body)?;
         assert_eq!(replies.len(), 3);
         assert_eq!(replies[0], replies[1]);
-        assert_eq!(replies[0]["result"]["isError"], true);
-        assert_eq!(
-            replies[0]["result"]["content"][0]["text"],
-            "refused by tool"
-        );
-        assert_eq!(replies[2]["result"]["isError"], true);
+        assert!(replies[0].result.is_error);
+        assert_eq!(replies[0].result.content[0].text, "refused by tool");
+        assert!(replies[2].result.is_error);
         assert_eq!(handler.0.load(Ordering::Relaxed), 1);
 
         let deleted = respond(request(HttpCommand::Delete), &handler, &sessions, &stop).await?;
         assert_eq!(deleted.status, "200 OK");
         assert!(sessions.lock().unwrap().is_empty());
         let old = respond(
-            request(HttpCommand::Post(serde_json::to_value(call)?)),
+            read_request(&mut BufReader::new(wire.as_bytes()), "/fixture").await?,
             &handler,
             &sessions,
             &stop,

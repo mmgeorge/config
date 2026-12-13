@@ -7,18 +7,73 @@ struct PreviewCount {
     count: usize,
 }
 
-#[derive(serde::Serialize)]
-struct SavedDocument {
-    saved: bool,
-}
-
-#[derive(serde::Serialize)]
-struct ToolExport {
-    path: PathBuf,
-}
-
-use crate::buffer::session::PresentationRequest;
+use crate::buffer::session::{
+    PresentationOpen, PresentationReply, PresentationRequest, PresentationSync,
+    diff_view::DiffUpdate,
+};
 use crate::provider::{TextGeneration, terminal_status::BackgroundTerminalStatus};
+use forge_buffer::patch::{BufferPatch, BufferSnapshot};
+use forge_plan_review::review_document::WalkthroughDelivery;
+
+/// The owner releases presentation locks before the transport encodes the selected delivery.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub enum DocumentReply {
+    Empty {},
+    Saved {
+        saved: bool,
+    },
+    Export {
+        path: PathBuf,
+    },
+    Generated {
+        text: String,
+    },
+    Terminals(BackgroundTerminalStatus),
+    Unavailable {
+        supported: bool,
+        reason: &'static str,
+        terminal: [(); 0],
+    },
+    Diff(DiffUpdate),
+    Review(ReviewDelivery),
+    Walkthrough(Box<WalkthroughDelivery>),
+    Presentation(PresentationReply),
+}
+
+impl DocumentReply {
+    /// Take the requested transcript or status document.
+    pub fn into_snapshot(self) -> Result<BufferSnapshot> {
+        let Self::Presentation(PresentationReply::Snapshot { snapshot, .. }) = self else {
+            anyhow::bail!("expected a document snapshot")
+        };
+        Ok(*snapshot)
+    }
+
+    /// Take the initial transcript and its status document.
+    pub fn into_open(self) -> Result<PresentationOpen> {
+        let Self::Presentation(PresentationReply::Open(open)) = self else {
+            anyhow::bail!("expected an opened presentation")
+        };
+        Ok(*open)
+    }
+
+    /// Take the incremental transcript delivery.
+    pub fn into_sync(self) -> Result<PresentationSync<BufferPatch>> {
+        let Self::Presentation(PresentationReply::Sync(sync)) = self else {
+            anyhow::bail!("expected a synchronized presentation")
+        };
+        Ok(*sync)
+    }
+
+    /// Take a plan review delivery, including open and patch responses.
+    pub fn into_review(self) -> Result<ReviewDelivery> {
+        let Self::Review(review) = self else {
+            anyhow::bail!("expected a plan review response")
+        };
+        Ok(review)
+    }
+}
 
 /// One document operation against the admitted owner, including its presentation state.
 pub struct SessionDocument<'runtime> {
@@ -99,7 +154,7 @@ impl SessionDocument<'_> {
     }
 
     /// Apply a diff operation before considering any other document action.
-    pub async fn update_diff(&self, request: &PresentationRequest) -> Result<Option<Value>> {
+    pub async fn update_diff(&self, request: &PresentationRequest) -> Result<Option<DiffUpdate>> {
         crate::buffer::session::diff_view::update(
             self.controller.presentation.clone(),
             request,
@@ -163,7 +218,7 @@ impl SessionDocument<'_> {
     }
 
     /// Update the owner-held transcript or plan review document.
-    pub async fn render(self, request: PresentationRequest) -> Result<Value> {
+    pub async fn render(self, request: PresentationRequest) -> Result<DocumentReply> {
         let controller = self.controller;
         let session_id = self.session_id;
         let registry = self.registry;
@@ -190,7 +245,7 @@ impl SessionDocument<'_> {
                         .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                         .apply_syntax(document, &job, highlighted)?;
                 }
-                return Ok(serde_json::to_value(Empty {})?);
+                return Ok(DocumentReply::Empty {});
             }
             crate::buffer::session::PresentationRequest::PlanOpen {
                 expanded_files,
@@ -210,7 +265,7 @@ impl SessionDocument<'_> {
                         .observer
                         .capture_plan_revision(plan_id, *revision)?;
                     ensure!(
-                        crate::plan::digest(&serde_json::to_vec(&source.document)?) == *digest,
+                        forge_plan::digest_serialized(&source.document)? == *digest,
                         "plan revision changed before opening"
                     );
                     source
@@ -221,7 +276,7 @@ impl SessionDocument<'_> {
                     let trace = registry.runtime.trace();
                     if trace.is_enabled() {
                         let trace = crate::plan::review_source::ReviewTrace {
-                            store: crate::plan::diagnostics(trace),
+                            store: trace,
                             session_id: session_id.clone(),
                         };
                         source.trace = Some(trace);
@@ -278,17 +333,21 @@ impl SessionDocument<'_> {
                     width.clone(),
                     focused_annotation.clone(),
                 )?;
-                return controller.plan_review.insert(document, admission);
+                return Ok(DocumentReply::Review(
+                    controller.plan_review.insert(document, admission)?,
+                ));
             }
             crate::buffer::session::PresentationRequest::PlanBody {
                 document,
                 saved_source_digest,
                 file,
             } => {
-                return controller
-                    .plan_review
-                    .load_body(document, saved_source_digest, file, &self.runtime.syntax)
-                    .await;
+                return Ok(DocumentReply::Review(
+                    controller
+                        .plan_review
+                        .load_body(document, saved_source_digest, file, &self.runtime.syntax)
+                        .await?,
+                ));
             }
             crate::buffer::session::PresentationRequest::PlanAction {
                 input,
@@ -298,16 +357,16 @@ impl SessionDocument<'_> {
                     input.action.as_str(),
                     "walkthrough_next" | "walkthrough_previous"
                 ) {
-                    return Ok(serde_json::to_value(
+                    return Ok(DocumentReply::Walkthrough(Box::new(
                         controller
                             .plan_review
                             .walkthrough(input, &self.runtime.syntax)
                             .await?,
-                    )?);
+                    )));
                 }
                 let preview_trace = (input.action == "rename_entity").then(|| {
                     crate::plan::edit_trace::PlanEditTrace::new(
-                        crate::plan::diagnostics(registry.runtime.trace()),
+                        registry.runtime.trace(),
                         &session_id,
                         "plan.rename.preview",
                         crate::plan::edit_trace::EditSelection {
@@ -341,20 +400,16 @@ impl SessionDocument<'_> {
                     .plan_review
                     .action(input.clone(), selected_blocks.as_deref())?;
                 if let Some(stage) = preview {
-                    stage.complete(serde_json::to_value(PreviewCount {
-                        count: result
-                            .get("rename")
-                            .and_then(|rename| rename.get("preview"))
-                            .and_then(Value::as_array)
-                            .map_or(0, Vec::len),
-                    })?);
+                    stage.complete(PreviewCount {
+                        count: result.preview_count(),
+                    });
                 }
                 if let Some(stage) = stage {
-                    stage.complete(serde_json::to_value(Empty {})?);
+                    stage.complete(Empty {});
                 }
-                let result = serde_json::to_value(result)?;
+                let result = DocumentReply::Review(result);
                 if let Some(stage) = total {
-                    stage.complete(serde_json::to_value(Empty {})?);
+                    stage.complete(Empty {});
                 }
                 return Ok(result);
             }
@@ -363,7 +418,9 @@ impl SessionDocument<'_> {
                 source,
                 target,
             } => {
-                return controller.plan_review.definition(input, source, target);
+                return Ok(DocumentReply::Review(
+                    controller.plan_review.definition(input, source, target)?,
+                ));
             }
             crate::buffer::session::PresentationRequest::PlanSaveAnnotations {
                 document,
@@ -375,20 +432,22 @@ impl SessionDocument<'_> {
                     saved_source_digest,
                     annotation.clone(),
                 )?;
-                return Ok(serde_json::to_value(SavedDocument { saved: true })?);
+                return Ok(DocumentReply::Saved { saved: true });
             }
             crate::buffer::session::PresentationRequest::PlanView {
                 document,
                 view,
                 width,
             } => {
-                return controller
-                    .plan_review
-                    .view(document, view.clone(), width.clone());
+                return Ok(DocumentReply::Review(controller.plan_review.view(
+                    document,
+                    view.clone(),
+                    width.clone(),
+                )?));
             }
             crate::buffer::session::PresentationRequest::PlanClose { document } => {
                 controller.plan_review.close(document).await?;
-                return Ok(serde_json::to_value(Empty {})?);
+                return Ok(DocumentReply::Empty {});
             }
             _ => {}
         }
@@ -398,9 +457,8 @@ impl SessionDocument<'_> {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                 .export_tool(&document, controller.trace.clone(), &session_id)?;
-            return Ok(serde_json::to_value(ToolExport { path })?);
+            return Ok(DocumentReply::Export { path });
         }
-        use crate::buffer::session::PresentationRequest;
         let indexed = if matches!(&request, PresentationRequest::Open { .. }) {
             Some(crate::storage::HistoryReader::current(
                 &controller.data_root,
@@ -442,7 +500,9 @@ impl SessionDocument<'_> {
                 self.runtime.schedule_syntax(&controller, &mut presentation);
                 opened.syntax_pending = false;
             }
-            return Ok(serde_json::to_value(opened)?);
+            return Ok(DocumentReply::Presentation(PresentationReply::Open(
+                Box::new(opened),
+            )));
         }
         let synchronize = matches!(&request, PresentationRequest::Sync { .. });
         let mut result = presentation.dispatch(request)?;
@@ -450,11 +510,13 @@ impl SessionDocument<'_> {
             controller
                 .publications
                 .flush_document(&mut presentation, true)?;
-            if result["syntax_pending"] == true {
+            if let PresentationReply::Sync(sync) = &mut result
+                && sync.syntax_pending
+            {
                 self.runtime.schedule_syntax(&controller, &mut presentation);
-                result["syntax_pending"] = Value::Bool(false);
+                sync.syntax_pending = false;
             }
         }
-        Ok(result)
+        Ok(DocumentReply::Presentation(result))
     }
 }

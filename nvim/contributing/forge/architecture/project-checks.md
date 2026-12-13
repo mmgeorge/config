@@ -142,6 +142,10 @@ editor's revision before atomically replacing `.forge/checks.json` in the
 workspace. The reader consults the root `.forge.json` only if the dedicated
 file is missing and projects only its `checks` field. The first save of legacy
 checks creates the dedicated file without modifying repository settings.
+A successful definition edit writes only supported check fields, dropping
+obsolete `ignore` markers and unknown top-level properties. The revision
+covers the original dedicated file, including fields the writer will drop,
+so an intervening edit still invalidates a stale request.
 Managed helpers remain under `.forge/checks/`. An admitted run keeps its
 existing definition. Agent check tools reload the saved definitions on their
 next request and omit ignored entries.

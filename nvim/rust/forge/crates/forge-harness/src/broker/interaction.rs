@@ -398,7 +398,7 @@ impl HarnessBroker {
                             self.store
                                 .save_interaction_question(interaction, self.clock.now_ms())?;
                             events.push(self.event(
-                                "question",
+                                forge_protocol::contract::SessionEventName::Question,
                                 QuestionEvent {
                                     owner: "interaction",
                                     plan_id: Some(self.current_plan_id()?),
@@ -797,17 +797,16 @@ impl HarnessBroker {
         mode: PromptMode,
         admission: Option<ExchangeAdmission>,
         input: ProviderInput,
-    ) -> Result<(Value, Vec<SessionEvent>)> {
+    ) -> Result<(CommandReply, Vec<SessionEvent>)> {
         let (sink, updates) = publication::channel();
         let dispatch = self.begin_local_interaction_dispatch(text, mode, admission, input, sink)?;
         let result = self.drive_local_foreground(dispatch, updates).await?;
-        let value = result.response.result().cloned().ok_or_else(|| {
-            anyhow::anyhow!(
-                "local foreground dispatch failed: {:?}",
-                result.response.error()
-            )
-        })?;
-        Ok((value, result.event))
+        match result.response {
+            PreparedResponse::Success(_, reply) => Ok((reply, result.event)),
+            PreparedResponse::Failure(response) => {
+                anyhow::bail!("local foreground dispatch failed: {:?}", response.error())
+            }
+        }
     }
 
     /// Persist an authenticated host file effect without recreating native tool activity.
@@ -888,11 +887,8 @@ impl HarnessBroker {
             output.control_error = None;
             mode = PromptMode::Chat;
         }
-        self.trace.record(
-            &self.session.id,
-            "model.completed",
-            serde_json::to_value(&output)?,
-        );
+        self.trace
+            .record(&self.session.id, "model.completed", &output);
         if let Some(context_usage) = output
             .metrics
             .context_usage

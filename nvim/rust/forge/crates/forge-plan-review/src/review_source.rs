@@ -230,7 +230,7 @@ impl std::ops::DerefMut for PlanReviewSource {
 }
 
 pub struct ReviewTrace {
-    pub store: std::sync::Arc<dyn forge_plan::diagnostics::PlanTrace>,
+    pub store: std::sync::Arc<forge_trace::TraceStore>,
     pub session_id: String,
 }
 
@@ -241,14 +241,13 @@ impl ReviewTrace {
             elapsed_ms: f64,
             count: usize,
         }
-        self.store.record_ref(
+        self.store.record(
             &self.session_id,
             event,
-            &serde_json::to_value(ReviewTiming {
+            ReviewTiming {
                 elapsed_ms: elapsed.as_secs_f64() * 1000.0,
                 count,
-            })
-            .expect("serialize review timing"),
+            },
         );
     }
 }

@@ -127,10 +127,16 @@ fn metadata_only_completion_matches_the_full_turn_without_copying_prose() -> Res
         message.state() == MessageState::Completed && message.text().is_empty()
     }));
     assert_eq!(metadata[1].role(), Some(AgentMessageRole::Response));
-    assert_eq!(
-        forge_protocol::codec::to_value(&turn)?,
-        forge_protocol::codec::to_value(&projected)?
-    );
+    assert_eq!(projected.completed(), turn.completed());
+    assert_eq!(projected.state(), turn.state());
+    assert_eq!(projected.duration_ms(), turn.duration_ms());
+    assert_eq!(projected.messages().len(), turn.messages().len());
+    for (actual, expected) in projected.messages().iter().zip(turn.messages()) {
+        assert_eq!(actual.content, expected.content);
+        assert_eq!(actual.state(), expected.state());
+        assert_eq!(actual.text(), expected.text());
+        assert_eq!(actual.pending_check_results, expected.pending_check_results);
+    }
     Ok(())
 }
 
@@ -236,7 +242,7 @@ fn completed_turn_rejects_late_content_and_freezes_completion() -> Result<()> {
     let before = exchange.clone();
     let late = forge_exchange::turn::test_support::item_event(&original, "late", tool_start());
     assert!(!exchange.observe_event(&late, 100)?);
-    assert!(exchange.projected_json_eq(&before)?);
+    assert_eq!(exchange, before);
     Ok(())
 }
 
@@ -328,7 +334,9 @@ fn message_replays_are_idempotent_and_invalid_updates_preserve_the_record() -> R
         turn.record_item_message(&id, &message_end("contradictory"), Vec::new(), 0)
             .is_err()
     );
-    assert!(forge_protocol::codec::json_eq(&turn, &before)?);
+    assert_eq!(turn.messages().len(), before.messages().len());
+    assert_eq!(turn.messages()[0].state(), before.messages()[0].state());
+    assert_eq!(turn.messages()[0].text(), before.messages()[0].text());
     assert_eq!(
         turn.messages()[0].classification(),
         MessageClassification::Known(AgentMessageRole::Commentary)

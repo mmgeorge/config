@@ -75,7 +75,7 @@ pub struct Declaration {
 
 /// Deliver a query result, a mutation result or a native failure.
 #[derive(Clone, Serialize, Deserialize)]
-pub struct Respond<T = serde_json::Value> {
+pub struct Respond<T> {
     pub id: String,
     #[serde(default)]
     pub result: T,

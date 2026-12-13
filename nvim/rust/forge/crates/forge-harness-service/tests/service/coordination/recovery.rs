@@ -19,14 +19,8 @@ fn interrupted_assignments_report_once_on_the_first_new_exchange() -> Result<()>
         let mut arrivals = test.providers.hold_children();
         test.provider()
             .turn([
-                tool(
-                    "agent_spawn",
-                    serde_json::to_value(worker("Inspect client"))?,
-                ),
-                tool(
-                    "agent_spawn",
-                    serde_json::to_value(worker("Inspect server"))?,
-                ),
+                tool("agent_spawn", worker("Inspect client")),
+                tool("agent_spawn", worker("Inspect server")),
                 barrier("abandon"),
             ])
             .await?;

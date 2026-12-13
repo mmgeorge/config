@@ -249,15 +249,12 @@ async fn failed_interrupt_before_dispatch_returns_the_prompt_and_accepts_new_wor
         stopped.restored_drafts[0].text, "First prompt",
         "{stopped:?}"
     );
-    let failure = client
-        .wait_for_frame(|frame| {
-            use serde::Deserialize;
-            super::Publication::<super::ProviderNotice>::deserialize(frame)
-                .is_ok_and(|notice| notice.payload.code.as_deref() == Some("stop_interrupt_failed"))
+    let notice = client
+        .wait_for_event::<super::ProviderNotice>(|_, notice| {
+            notice.code.as_deref() == Some("stop_interrupt_failed")
         })
         .await?;
-    let notice: super::Publication<super::ProviderNotice> = serde_json::from_value(failure)?;
-    let text = notice.payload.text.context("missing failure")?;
+    let text = notice.text.context("missing failure")?;
     assert!(text.contains("restarts the provider"), "{text}");
     let after = test.chat("New prompt after Stop").await?;
     assert_eq!(after.state(), ExchangeState::Complete);
@@ -332,12 +329,11 @@ async fn failed_restart_rejects_queued_and_later_configuration_without_retry() -
                 Some(error) => error.message.clone(),
                 None => {
                     use forge_harness::protocol::configuration::ConfigurationReceipt;
-                    use serde::Deserialize;
-                    ConfigurationReceipt::deserialize(
-                        response.result().context("missing configuration receipt")?,
-                    )?
-                    .error
-                    .context("configuration unexpectedly succeeded")?
+                    response
+                        .decode_result::<ConfigurationReceipt>()?
+                        .context("missing configuration receipt")?
+                        .error
+                        .context("configuration unexpectedly succeeded")?
                 }
             },
             Err(error) => format!("{error:#}"),
@@ -443,7 +439,8 @@ async fn resuming_a_failed_owner_invalidates_the_old_document() -> Result<()> {
             &test.client.sink,
         )
         .await
-        .expect_err("replacement served the closed document");
+        .err()
+        .expect("replacement served the closed document");
     assert!(
         format!("{error:#}").contains("session presentation is not open"),
         "{error:#}"

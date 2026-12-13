@@ -119,11 +119,11 @@ impl QuestionInputs {
             services.input.changed.notify_one();
             services.publications.publish_once(
                 super::publication::PublicationOrigin::Questions(revision),
-                SessionEvent {
-                    session_id: services.observer.session_id().into(),
-                    event: "questions_changed".into(),
-                    payload: serde_json::to_value(snapshot)?,
-                },
+                SessionEvent::new(
+                    services.observer.session_id().into(),
+                    forge_protocol::contract::SessionEventName::QuestionsChanged,
+                    snapshot,
+                )?,
                 messages,
             )?;
             self.published_revision = Some(revision);

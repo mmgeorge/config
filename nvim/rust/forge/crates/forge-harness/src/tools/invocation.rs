@@ -1,8 +1,8 @@
 use crate::provider::ProviderCompletion;
 use crate::tools::error::{ToolContext, ToolResult as Result};
+use forge_provider_api::control::ToolCall;
+use forge_tools::ToolRequest;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::sync::Arc;
 
 /// Represents one provider callback into a Harness control tool.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -12,11 +12,38 @@ pub struct ControlToolInvocation {
     pub(crate) call_id: Option<forge_provider_api::control::ToolCallId>,
     #[serde(skip)]
     pub(crate) item_id: Option<forge_provider_api::ItemId>,
-    pub name: String,
-    /// Share the admitted payload with the original callback receipt.
-    pub arguments: Arc<Value>,
+    #[serde(flatten)]
+    pub request: ToolRequest,
     #[serde(skip)]
     pub(crate) task_permit: Option<crate::task::TaskPermit>,
+}
+
+impl From<ToolCall> for ControlToolInvocation {
+    fn from(call: ToolCall) -> Self {
+        Self {
+            call_id: Some(call.id.clone()),
+            item_id: call.item_id.clone(),
+            request: call.into(),
+            task_permit: None,
+        }
+    }
+}
+
+/// Both deadline selection and admission must recognize the same blocking invocation.
+/// Planning always waits so a continuation cannot run before the user answers.
+pub(crate) fn waits_for_answer<'de>(
+    name: &str,
+    arguments: impl serde::Deserializer<'de>,
+    mode: crate::provider::PromptMode,
+) -> bool {
+    #[derive(Deserialize)]
+    struct WaitPolicy {
+        #[serde(default)]
+        wait: bool,
+    }
+    name == "question_ask"
+        && (mode == crate::provider::PromptMode::Plan
+            || WaitPolicy::deserialize(arguments).is_ok_and(|policy| policy.wait))
 }
 
 /// Refuse a task-scoped tool whose task the user replaced while its turn was running.
@@ -63,7 +90,7 @@ impl ControlToolInvocation {
         turn_permit: Option<&crate::task::TaskPermit>,
     ) -> anyhow::Result<()> {
         if !matches!(
-            self.name.as_str(),
+            self.request.name(),
             "goal_complete" | "goal_blocked" | "goal_status"
         ) {
             return Ok(());
@@ -75,7 +102,8 @@ impl ControlToolInvocation {
         let captured =
             anyhow::Context::context(turn_permit, "goal control has no admitted turn permit")?;
         TaskReplaced::check(controller, captured)?;
-        let current = controller.admit_dispatched_goal(captured, self.name == "goal_complete")?;
+        let current =
+            controller.admit_dispatched_goal(captured, self.request.name() == "goal_complete")?;
         if self
             .task_permit
             .as_ref()
@@ -98,9 +126,9 @@ impl ControlToolInvocation {
         let Some(controller) = controller else {
             return Ok(());
         };
-        let scoped = self.name.starts_with("plan_")
+        let scoped = self.request.name().starts_with("plan_")
             || matches!(
-                self.name.as_str(),
+                self.request.name(),
                 "question_ask" | "question_reply" | "question_revise" | "question_withdraw"
             );
         let kind = match mode {
@@ -116,7 +144,7 @@ impl ControlToolInvocation {
             anyhow::Context::context(turn_permit, "task control has no admitted turn permit")?;
         TaskReplaced::check(controller, captured)?;
         if kind == crate::task::TaskKind::Implement
-            && self.name == "plan_complete"
+            && self.request.name() == "plan_complete"
             && controller.current()?.is_some_and(|task| {
                 &task.id == captured.task_id()
                     && matches!(&task.workflow, crate::task::WorkflowSnapshot::Implement { execution }
@@ -128,7 +156,7 @@ impl ControlToolInvocation {
         // Reads change nothing, so an execution discussion reads its plan while the execution
         // is paused or blocked; only the task identity and revision must still match.
         let current = if kind == crate::task::TaskKind::Implement
-            && matches!(self.name.as_str(), "plan_read" | "plan_status")
+            && matches!(self.request.name(), "plan_read" | "plan_status")
         {
             captured.validate(controller.current()?.as_ref())?;
             captured.clone()
@@ -156,7 +184,7 @@ pub fn apply_invocation(
     output: &mut ProviderCompletion,
 ) -> Result<()> {
     validate_arguments(invocation)?;
-    match invocation.name.as_str() {
+    match invocation.request.name() {
         name if super::agents::is_tool(name) => super::agents::record(invocation, output)?,
         name if super::repository::is_tool(name) => super::repository::record(invocation, output)?,
         name if super::plan::is_tool(name) => super::plan::record(invocation, output)?,
@@ -174,13 +202,15 @@ pub fn apply_invocation(
 
 /// Validate the advertised schema without applying legacy completion semantics.
 pub(crate) fn validate_arguments(invocation: &ControlToolInvocation) -> Result<()> {
-    forge_tools::validate_arguments(&invocation.name, &invocation.arguments).map_err(Into::into)
+    invocation.request.validate().map_err(Into::into)
 }
 
 pub(in crate::tools) fn decode_arguments<T>(invocation: &ControlToolInvocation) -> Result<T>
 where
     T: for<'de> Deserialize<'de>,
 {
-    forge_tools::decode_arguments(&invocation.arguments)
-        .with_context(|| format!("decode {} arguments", invocation.name))
+    invocation
+        .request
+        .decode()
+        .with_context(|| format!("decode {} arguments", invocation.request.name()))
 }

@@ -11,7 +11,7 @@ use forge_provider_api::{ItemId, ProviderFailure, SanitizedMessage, ThreadId, Tu
 use serde::{Deserialize, Serialize};
 
 /// Publish committed host state under the transport's original invocation scope.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub enum HostEvent {
     /// Present a host-owned permission lifecycle transition.
     PermissionApproval {
@@ -73,13 +73,13 @@ pub struct ApprovalRequestPresentation {
 }
 
 /// Replace optional retry state with explicit transitions.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub enum RetryEvent {
     Scheduled(crate::provider::retry::ProviderRetry),
     Cleared,
 }
 /// Track the parent wait independently of child turn outcomes.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub enum ChildWaitEvent {
     Started { agent_count: usize },
     Updated { agent_count: usize },

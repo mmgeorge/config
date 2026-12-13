@@ -6,12 +6,25 @@ use forge_checks::{
 };
 use std::collections::BTreeMap;
 
-fn check_file(checks: Vec<Definition>) -> anyhow::Result<Vec<u8>> {
+fn check_file<T: serde::Serialize>(checks: Vec<T>) -> anyhow::Result<Vec<u8>> {
     #[derive(serde::Serialize)]
-    struct Project {
-        checks: Vec<Definition>,
+    struct Project<T> {
+        checks: Vec<T>,
     }
     Ok(serde_json::to_vec(&Project { checks })?)
+}
+
+/// Exercise the saved configuration reader, including validation of each named entry.
+pub(super) fn read_definition(check: impl serde::Serialize) -> anyhow::Result<Definition> {
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path();
+    std::fs::create_dir(root.join(".forge"))?;
+    std::fs::write(
+        root.join(forge_checks::config::CHECK_CONFIG_PATH),
+        check_file(vec![check])?,
+    )?;
+    let document = forge_checks::config::read_document(root)?;
+    Ok(definitions(&document)?.remove(0))
 }
 
 /// Prefer the dedicated file, including an explicit empty list, and surface parse errors.
@@ -26,7 +39,7 @@ fn check_document_prefers_dedicated_file_over_legacy_settings() -> anyhow::Resul
 
     std::fs::create_dir(root.join(".forge"))?;
     let path = root.join(forge_checks::config::CHECK_CONFIG_PATH);
-    std::fs::write(&path, check_file(vec![])?)?;
+    std::fs::write(&path, check_file::<Definition>(vec![])?)?;
     assert!(load()?.is_empty());
     std::fs::write(&path, "{")?;
     assert!(

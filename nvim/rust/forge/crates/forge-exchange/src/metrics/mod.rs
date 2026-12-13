@@ -77,6 +77,49 @@ pub struct ExchangeMetrics {
     usage_baseline: Vec<ThreadUsageBaseline>,
 }
 
+impl PartialEq for ExchangeMetrics {
+    /// Compare published fields independently of resident state.
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            observed_elapsed_ms,
+            request_count,
+            blocked_duration_ms,
+            blocked_started_ms,
+            timing_complete,
+            tool_duration_ms,
+            tool_started_ms,
+            reported_output_tokens,
+            reported_response_ms,
+            user_wait_resume: _,
+            saved_model_active_ms: _,
+            context: _,
+            tool,
+            blocker,
+            reports,
+            report_index: _,
+            turn_owner: _,
+            accounting: _,
+            accounting_fingerprint: _,
+            completed_timing,
+            usage_baseline,
+        } = self;
+        *observed_elapsed_ms == other.observed_elapsed_ms
+            && *request_count == other.request_count
+            && *blocked_duration_ms == other.blocked_duration_ms
+            && *blocked_started_ms == other.blocked_started_ms
+            && *timing_complete == other.timing_complete
+            && *tool_duration_ms == other.tool_duration_ms
+            && *tool_started_ms == other.tool_started_ms
+            && *reported_output_tokens == other.reported_output_tokens
+            && *reported_response_ms == other.reported_response_ms
+            && *tool == other.tool
+            && *blocker == other.blocker
+            && *reports == other.reports
+            && *completed_timing == other.completed_timing
+            && *usage_baseline == other.usage_baseline
+    }
+}
+
 #[derive(Clone)]
 pub struct ActivityBeforeSettlement {
     observed_elapsed_ms: u64,

@@ -16,11 +16,6 @@ use forge_thread_identity::ScopeOwner;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
-struct ChildFrame<T> {
-    payload: ChildUpdate<T>,
-}
-
-#[derive(Deserialize)]
 struct ChildUpdate<T> {
     kind: String,
     data: T,
@@ -198,23 +193,27 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
             if let Some(exchange) = test.store.load_exchange(task)?
                 && !exchange.turn.is_empty()
             {
-                break serde_json::to_value(exchange.turn)?;
+                break exchange.turn;
             }
             tokio::task::yield_now().await;
         };
         let mut answer = ask(turn);
         let requested = tokio::select! {
-            frame = test.client.wait_for_frame(|frame| ChildFrame::<serde::de::IgnoredAny>::deserialize(frame).is_ok_and(|frame| frame.payload.kind == "approval_requested")) => frame?,
+            frame = test.client.wait_for_event::<ChildUpdate<ChildApproval>>(|_, update| update.kind == "approval_requested") => frame?,
             result = &mut answer => anyhow::bail!("child permission returned before asking: {result:?}"),
         };
         let saved = test
             .store
             .load_exchange(task)?
             .context("child disappeared")?;
-        assert_eq!(serde_json::to_value(saved.turn)?, before);
-        let approval = ChildFrame::<ChildApproval>::deserialize(&requested)?
-            .payload
-            .data;
+        assert_eq!(saved.turn.len(), before.len());
+        for (after, prior) in saved.turn.iter().zip(&before) {
+            assert_eq!(after.id(), prior.id());
+            assert_eq!(after.state(), prior.state());
+            assert_eq!(after.items(), prior.items());
+            assert_eq!(after.provider(), prior.provider());
+        }
+        let approval = requested.data;
         let forge_harness::protocol::approval::ApprovalScope::Item {
             turn_id, item_id, ..
         } = &approval.request.scope
@@ -259,43 +258,28 @@ async fn child_approval_events_reach_the_wire_and_interrupt_preserves_sibling_ap
     assert!(matches!(answer.await?, PermissionResponse::Allow));
     let resolved = test
         .client
-        .wait_for_frame(|frame| {
-            ChildFrame::<serde::de::IgnoredAny>::deserialize(frame)
-                .is_ok_and(|frame| frame.payload.kind == "approval_resolved")
-        })
+        .wait_for_event::<ChildUpdate<forge_harness::provider::PermissionApprovalResolution>>(
+            |_, update| update.kind == "approval_resolved",
+        )
         .await?;
-    let resolved =
-        ChildFrame::<forge_harness::provider::PermissionApprovalResolution>::deserialize(
-            &resolved,
-        )?;
-    assert_eq!(resolved.payload.data.request_id, request.request_id);
+    assert_eq!(resolved.data.request_id, request.request_id);
     assert!(!awaiting(&parent, &sibling_id).await?);
     sibling.finish(TurnOutcome::uncertain_failure())?;
     test.client
-        .wait_for_frame(|frame| {
-            ChildFrame::<forge_harness::protocol::input::AgentState>::deserialize(frame).is_ok_and(
-                |frame| {
-                    frame.payload.kind == "agent_updated"
-                        && frame
-                            .payload
-                            .data
-                            .summary
-                            .get(&sibling_id)
-                            .is_some_and(|agent| {
-                                matches!(
-                                    agent.state,
-                                    forge_harness::broker::AgentSummaryState::Exchange(
-                                        ExchangeState::Failed
-                                    )
-                                )
-                            })
-                },
-            )
+        .wait_for_event::<ChildUpdate<forge_harness::protocol::input::AgentState>>(|_, update| {
+            update.kind == "agent_updated"
+                && update.data.summary.get(&sibling_id).is_some_and(|agent| {
+                    matches!(
+                        agent.state,
+                        forge_harness::broker::AgentSummaryState::Exchange(ExchangeState::Failed)
+                    )
+                })
         })
         .await?;
-    assert!(!test.client.buffered_frames().any(|frame| {
-        ChildFrame::<serde::de::IgnoredAny>::deserialize(frame)
-            .is_ok_and(|frame| frame.payload.kind == "approval_requested")
+    assert!(!test.client.buffered_events().any(|frame| {
+        frame
+            .decode_payload::<ChildUpdate<serde::de::IgnoredAny>>()
+            .is_ok_and(|update| update.kind == "approval_requested")
     }));
     let tasks = wait_for_children(&test.store, &test.session, 2).await?;
     assert!(

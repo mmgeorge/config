@@ -7,7 +7,7 @@ use crate::checks::owner::{AutomaticCheckRequest, CheckCompletionOutcome, CheckO
 pub(crate) enum OwnedCheckResult {
     Refresh(Result<Box<check_admission::AutomaticCheckRefreshResult>>),
     Run(Result<Box<check_admission::AutomaticCheckResult>>),
-    Published(Result<(Value, Vec<SessionEvent>)>),
+    Published(Result<(CommandReply, Vec<SessionEvent>)>),
 }
 
 /// Request the next owner-controlled transition or wait without occupying a caller-command slot.
@@ -66,16 +66,18 @@ impl OwnedCheckCompletion {
         if self.stopping {
             if let Some(error) = self.failure.take() {
                 return Ok(OwnedCheckProgress::Ready(CheckCompletionOutcome {
-                    value: Value::Null,
-                    events: vec![SessionEvent {
-                        session_id: session_id.to_owned(),
-                        event: "provider_event".into(),
-                        payload: serde_json::to_value(ProviderErrorEvent {
-                            kind: "error",
-                            text: format!("Automatic checks failed: {error:#}"),
-                        })
+                    value: CommandReply::Empty,
+                    events: vec![
+                        SessionEvent::new(
+                            session_id.to_owned(),
+                            forge_protocol::contract::SessionEventName::ProviderEvent,
+                            ProviderErrorEvent {
+                                kind: "error",
+                                text: format!("Automatic checks failed: {error:#}"),
+                            },
+                        )
                         .expect("provider error contains only text"),
-                    }],
+                    ],
                 }));
             }
             self.fail(TurnCancelled.into());
@@ -192,10 +194,11 @@ impl OwnedCheckCompletion {
     pub(crate) fn repaired(
         &mut self,
         broker: &mut HarnessBroker,
-        result: (Value, Vec<SessionEvent>),
+        result: (CommandReply, Vec<SessionEvent>),
     ) -> Result<()> {
-        let repair_id = result.0["exchange"]["id"]
-            .as_str()
+        let repair_id = result
+            .0
+            .exchange_id()
             .context("automatic repair response is missing its exchange")?;
         let exchange = broker
             .store

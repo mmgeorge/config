@@ -5,7 +5,7 @@ pub(crate) mod control;
 pub(crate) mod stdin;
 pub(crate) mod stdout;
 
-/// Read only the discriminant while retaining the entire unknown frame for diagnostics.
+/// Read the discriminant for routing and unsupported-frame diagnostics.
 #[derive(serde::Deserialize)]
 struct TypeTag {
     #[serde(rename = "type")]

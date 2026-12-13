@@ -150,7 +150,9 @@ pub enum TestPromptStep {
     /// Report independently observed native accounting for the current turn.
     Usage { report: crate::TurnUsageReport },
     /// Report context at native thread scope, without inventing an invocation.
-    ContextUsage { report: crate::context::ContextUsage },
+    ContextUsage {
+        report: crate::context::ContextUsage,
+    },
     /// Announce provider-initiated compaction within the scripted turn.
     CompactionStarted { id: String },
     /// Run one native subagent the provider delegates to on its own, as Copilot runs a built-in
@@ -167,6 +169,16 @@ pub enum TestPromptStep {
         #[serde(default)]
         finishes_after_cancel: bool,
     },
+}
+
+impl TestPromptStep {
+    /// Script a call using the argument structure advertised by the host tool.
+    pub fn tool(name: impl Into<String>, arguments: impl Serialize) -> serde_json::Result<Self> {
+        Ok(Self::ToolCall {
+            name: name.into(),
+            arguments: serde_json::to_value(arguments)?,
+        })
+    }
 }
 
 /// Control announcement and execution independently for a scripted native tool.

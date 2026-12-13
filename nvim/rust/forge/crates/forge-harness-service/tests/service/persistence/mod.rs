@@ -16,7 +16,7 @@ use forge_harness::{
     },
     settings::{PortableSettings, SettingScope},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -96,7 +96,7 @@ async fn resources_isolate_unavailable_servers_and_keep_launch_credentials_priva
             .await?;
         assert!(!serde_json::to_string(&response)?.contains("private-fixture"));
         let servers: Vec<McpDefinition> =
-            Deserialize::deserialize(response.result().context("missing MCP catalog")?)?;
+            response.decode_result()?.context("missing MCP catalog")?;
         let missing = servers
             .iter()
             .find(|row| row.name == "missing")
@@ -420,17 +420,16 @@ async fn session_token_spend_matches_editor_recording() -> Result<()> {
     original.shutdown().await?;
     forge_test::storage::seed_token_history(&root.path().join("data"), &session)?;
     let reader = service();
-    reader
-        .initialize_services(1, initialize(&root)?)
-        .await?
-        .result()
-        .context("could not reopen history")?;
+    anyhow::ensure!(
+        reader
+            .initialize_services(1, initialize(&root)?)
+            .await?
+            .is_success(),
+        "could not reopen history"
+    );
     let mut client = Client::new(&reader);
     let result = client.rpc(Some(&session), TokenUsage {}).await?;
-    forge_test_support::protocol::assert_matches_recording(
-        "session-token-spend.json",
-        &serde_json::to_value(result)?,
-    );
+    forge_test_support::protocol::assert_matches_recording("session-token-spend.json", &result);
     reader.sessions.shutdown(Duration::from_secs(2)).await
 }
 
@@ -439,10 +438,12 @@ async fn imports_are_atomic_scoped_and_disabled_until_selected() -> Result<()> {
     let root = tempfile::tempdir()?;
     let host = service();
     let mut client = Client::new(&host);
-    host.initialize_services(1, initialize(&root)?)
-        .await?
-        .result()
-        .context("services failed to start")?;
+    anyhow::ensure!(
+        host.initialize_services(1, initialize(&root)?)
+            .await?
+            .is_success(),
+        "services failed to start"
+    );
     let source = root.path().join("native.json");
     let native = |command: &str| {
         serde_json::to_string(&NativeConfig {
@@ -459,7 +460,9 @@ async fn imports_are_atomic_scoped_and_disabled_until_selected() -> Result<()> {
     let preview = PreviewImport::mcp(&source);
     let response = client.rpc_response(None, preview.clone()).await?;
     assert!(!serde_json::to_string(&response)?.contains("native-token-fixture"));
-    let report = ImportPreview::deserialize(response.result().context("missing preview")?)?;
+    let report = response
+        .decode_result::<ImportPreview>()?
+        .context("missing preview")?;
     let id = report
         .candidate
         .first()
@@ -486,8 +489,10 @@ async fn imports_are_atomic_scoped_and_disabled_until_selected() -> Result<()> {
     let serialized = serde_json::to_string(&response)?;
     assert!(!serialized.contains("native-token-fixture"));
     assert!(!serialized.contains("provider-authentication-fixture"));
-    let current =
-        SettingsReply::deserialize(response.result().context("missing settings")?)?.settings()?;
+    let current = response
+        .decode_result::<SettingsReply>()?
+        .context("missing settings")?
+        .settings()?;
     assert_eq!(current.catalog.mcp.len(), 1);
     assert!(!current.desired.mcp[&id]);
     let other = tempfile::tempdir()?;

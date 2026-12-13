@@ -261,7 +261,7 @@ async fn automatic_handoff_never_publishes_idle_between_turns() -> Result<()> {
         let mut working = false;
         let mut reached = false;
         while !(reached && working) {
-            let message: Message = serde_json::from_value(test.client.frame().await?)?;
+            let message = test.client.frame().await?;
             let status = match message {
                 Message::Response(reply) if reply.id == waiting => {
                     assert!(reply.error().is_none(), "{reply:?}");
@@ -273,7 +273,7 @@ async fn automatic_handoff_never_publishes_idle_between_turns() -> Result<()> {
                     struct DocumentUpdate {
                         status: Option<Status>,
                     }
-                    serde_json::from_value::<DocumentUpdate>(event.payload)?.status
+                    event.decode_payload::<DocumentUpdate>()?.status
                 }
                 Message::Event(event) if goal && event.event == "session_changed" => {
                     #[derive(Deserialize)]
@@ -284,9 +284,7 @@ async fn automatic_handoff_never_publishes_idle_between_turns() -> Result<()> {
                     struct Execution {
                         status: Option<Status>,
                     }
-                    serde_json::from_value::<ExecutionUpdate>(event.payload)?
-                        .snapshot
-                        .status
+                    event.decode_payload::<ExecutionUpdate>()?.snapshot.status
                 }
                 _ => continue,
             };

@@ -74,7 +74,9 @@ impl ControlEndpoint for BindingControl {
                 .definitions
                 .iter()
                 .find(|definition| definition.name == call.name)
-            && forge_tools::compact::requests_contract(definition, &call.arguments)
+            && call.arguments.is_object()
+            && let Ok(query) = forge_tools::decode_arguments(call.arguments.as_ref())
+            && forge_tools::compact::requests_contract(definition, query)
         {
             return Ok(ControlReply {
                 message: forge_tools::compact::contract(definition),
@@ -343,13 +345,7 @@ impl ControlEndpoint for ControlSession {
         let executor = active.executor.clone();
         let sink = active.sink.clone();
         let name = call.name.clone();
-        let invocation = ControlToolInvocation {
-            call_id: Some(call.id),
-            item_id: call.item_id,
-            task_permit: None,
-            name: call.name,
-            arguments: call.arguments,
-        };
+        let invocation = ControlToolInvocation::from(call);
         let outcome = executor.execute(invocation).await?;
         let result = match outcome.result {
             Ok(result) => result,
@@ -375,8 +371,8 @@ impl ControlEndpoint for ControlSession {
                 return Err(ToolError::Rejected(failure));
             }
         };
-        if let Some(invocation) = result.invocation {
-            super::apply_invocation(&invocation, &mut *active.output.lock().await)?;
+        if result.effect.is_some() {
+            result.apply(&mut *active.output.lock().await);
         }
         Ok(ControlReply {
             message: result.message,
@@ -415,11 +411,13 @@ mod binding_tests {
     #[tokio::test]
     async fn binding_routes_only_to_the_installed_invocation() {
         let endpoint = BindingControl::new(Vec::new(), false);
-        let call = || ToolCall {
-            item_id: None,
-            id: ToolCallId::new("fixture-call").unwrap(),
-            name: "fixture".into(),
-            arguments: serde_json::Value::Object(Default::default()).into(),
+        let call = || {
+            ToolCall::new(
+                ToolCallId::new("fixture-call").unwrap(),
+                "fixture",
+                crate::tools::mcp::Empty {},
+            )
+            .unwrap()
         };
         assert!(endpoint.call(call()).await.is_err());
 

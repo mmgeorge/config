@@ -149,14 +149,10 @@ impl TryFrom<CheckRunRequest> for RunRequest {
         } else {
             None
         };
-        let mut result = SelectedChecks {
+        let mut result = RunRequestWire {
             ids: names.clone(),
-            purpose: if request.apply {
-                super::CheckPurpose::Prepare
-            } else {
-                super::CheckPurpose::Verify
-            },
-            ..SelectedChecks::default()
+            apply: request.apply,
+            ..RunRequestWire::default()
         };
         if let Some(mut selection) = selection {
             selection.normalize()?;
@@ -168,11 +164,11 @@ impl TryFrom<CheckRunRequest> for RunRequest {
                 result.selections.insert(name, selection.clone());
             }
         }
-        Ok(Self::Selected(result))
+        Self::try_from(result)
     }
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(try_from = "RunRequestWire", into = "RunRequestWire")]
 #[schemars(with = "RunRequestWire")]
 pub enum RunRequest {
@@ -180,7 +176,7 @@ pub enum RunRequest {
     Selected(SelectedChecks),
 }
 
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SelectedChecks {
     #[serde(default)]
@@ -196,17 +192,18 @@ pub struct SelectedChecks {
 
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RunRequestWire {
+/// Specify a check run before validating the combination of explicit and implicit targets.
+pub struct RunRequestWire {
     #[serde(default)]
-    apply: bool,
+    pub apply: bool,
     #[serde(default)]
-    all: bool,
+    pub all: bool,
     #[serde(default)]
-    ids: Vec<String>,
+    pub ids: Vec<String>,
     #[serde(default)]
-    include: Vec<String>,
+    pub include: Vec<String>,
     #[serde(default)]
-    selections: BTreeMap<String, CheckSelection>,
+    pub selections: BTreeMap<String, CheckSelection>,
 }
 
 impl TryFrom<RunRequestWire> for RunRequest {

@@ -440,6 +440,14 @@ Codex keeps the phase from `item/started` for matching deltas and snapshots. ACP
 
 ## Tools
 
+The host advertises each tool with a `schemars::Schema`. Antigravity's compact listing removes annotations only from schema nodes. The Copilot adapter converts that schema to the SDK's parameter format at registration. Codex and Claude serialize the typed definition in their native tool lists. `forge_tools::ToolRequest` pairs the untrusted name with its original arguments for both HTTP and provider callbacks. It validates that input against the advertised schema before the handler decodes its operation. Harness attaches call identity and task authority independently. HTTP and native replay compare the complete tool input for a matching call ID. The mock shares the call's immutable argument snapshot with the timeline item.
+
+`ControlToolResult` carries an admitted goal request, a progress observation, a submitted plan, or no turn effect. The host invocation and the binding endpoint apply that typed effect to the turn completion. Plan submission attaches the validated version, sealed snapshot identity, and remaining deadline directly to the host's request. The provider's input stays unchanged.
+
+Codex and Copilot decode named permission fields through `PermissionInput`. Shell evidence, paths and access lists are independent. Malformed evidence cannot grant access, and positional arrays cannot supply named fields.
+
+Copilot retains process-local SHA-256 digests for replay comparisons. Event identity includes every SDK event field, including unknown members of its data object. Session errors and tool completions compare only the data object. Structural hashing preserves array order and ignores object key order. The adapter discards the digests with their owners.
+
 Forge estimates model waits from normalized tool lifecycle and same-turn model output events using the same rule for every provider.
 
 Claude Code and Copilot can also supply native wait intervals with the terminal result. Claude Code pairs an API message's `tool_use` stop with the last outstanding tool result. Copilot pairs consecutive model-call boundaries when complete tool calls account for the gap. Both record intervals on the host's monotonic clock and omit the measurement when a required boundary is missing. The provider event transport carries these process-local observations alongside the terminal receipt. The durable receipt and its identity exclude them.

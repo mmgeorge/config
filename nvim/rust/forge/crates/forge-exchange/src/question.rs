@@ -26,7 +26,7 @@ pub enum QuestionDelivery {
 }
 
 /// Describe a choice independently of its user-visible label.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct QuestionOption {
     pub id: String,
     pub label: String,
@@ -36,7 +36,7 @@ pub struct QuestionOption {
 }
 
 /// Preserve one immutable version of a question's wording and choices.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct QuestionContent {
     pub revision: u64,
     pub header: String,
@@ -45,7 +45,7 @@ pub struct QuestionContent {
 }
 
 /// Preserve an explicit user answer without treating a recommendation as consent.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QuestionAnswer {
     Selected {
@@ -58,7 +58,7 @@ pub enum QuestionAnswer {
 }
 
 /// Record why a question no longer needs an answer.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QuestionResolution {
     Pending,
@@ -76,7 +76,7 @@ pub enum QuestionResolution {
 }
 
 /// Preserve an attributed discussion item and its delivery identity.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct QuestionMessage {
     pub id: String,
     pub kind: QuestionMessageKind,
@@ -85,7 +85,7 @@ pub struct QuestionMessage {
 }
 
 /// Retain a question across exchanges while keeping its original task attribution.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct QuestionRecord {
     pub id: QuestionId,
     pub exchange_id: String,
@@ -109,7 +109,7 @@ impl QuestionRecord {
 }
 
 /// Publish the authoritative question list independently of transient execution state.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct QuestionSnapshot {
     pub revision: u64,
     pub questions: Vec<QuestionRecord>,

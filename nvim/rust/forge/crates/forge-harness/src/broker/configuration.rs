@@ -104,7 +104,7 @@ impl PolicyBaseline {
 /// Return a committed permission change's presentation and session snapshot to its caller.
 pub(crate) struct CommittedPermission {
     pub(crate) delivery: PendingProviderDelivery,
-    pub(crate) value: Value,
+    pub(crate) value: BrokerSnapshot,
 }
 
 /// Return owned presentation and any continuation prompt to the service driver.
@@ -379,7 +379,7 @@ fn configuration_effect(
 }
 
 pub(crate) struct ConfigurationCommit {
-    pub(crate) value: Value,
+    pub(crate) value: HarnessSession,
     pub(crate) events: Vec<SessionEvent>,
 }
 
@@ -659,19 +659,19 @@ impl HarnessBroker {
         self.trace.record(
             &selected.id,
             "session.inherited_model_settings_resolved",
-            serde_json::to_value(InheritedSettings {
+            InheritedSettings {
                 model: &selected.model,
                 effort: &selected.effort,
                 context_window: selected.context_window.as_deref(),
                 service_tier: selected.service_tier,
-            })?,
+            },
         );
         self.session = selected;
         self.observer
             .record_context_usage(&self.session.id, self.session.context_usage.as_ref())?;
         Ok(Some(self.event(
-            "session_configured",
-            serde_json::to_value(SessionConfigured::new(&self.session_view()?))?,
+            forge_protocol::contract::SessionEventName::SessionConfigured,
+            SessionConfigured::new(&self.session_view()?),
         )?))
     }
 
@@ -789,10 +789,10 @@ impl HarnessBroker {
             self.trace.record(
                 &self.session.id,
                 "mcp.start_skipped",
-                serde_json::to_value(SkippedLaunch {
+                SkippedLaunch {
                     resource_id: id,
                     reason: message,
-                })?,
+                },
             );
             deliveries.push(
                 self.prepare_provider_delivery(AppliedProviderEvent::Update(
@@ -1439,15 +1439,10 @@ impl HarnessBroker {
                 || candidate.params.plan_executor_model.is_some()
                 || candidate.params.plan_executor_effort.is_some());
         let provider_setting = if candidate.params.settings_revision.is_none() {
-            #[derive(Serialize)]
-            struct QuestionSettings<'a> {
-                ask_model: &'a crate::settings::AskModel,
-            }
             candidate
                 .question_model
-                .as_ref()
-                .map(|ask_model| serde_json::to_value(QuestionSettings { ask_model }))
-                .transpose()?
+                .clone()
+                .map(crate::settings::ProviderPreferences::question)
         } else {
             None
         };
@@ -1572,11 +1567,11 @@ impl HarnessBroker {
                             .store(enabled, Ordering::Relaxed);
                     }
                     let session = self.session_view()?;
-                    let payload = serde_json::to_value(SessionConfigured::new(&session))?;
-                    Ok((
-                        serde_json::to_value(session)?,
-                        vec![self.event("session_configured", payload)?],
-                    ))
+                    let event = self.event(
+                        forge_protocol::contract::SessionEventName::SessionConfigured,
+                        SessionConfigured::new(&session),
+                    )?;
+                    Ok((session, vec![event]))
                 },
             )
         });
@@ -2046,7 +2041,7 @@ impl HarnessBroker {
                 catalog: Box::new(self.provider_catalog_request()?),
             };
             let delivery = self.prepare_provider_delivery(AppliedProviderEvent::Update(update))?;
-            let value = serde_json::to_value(self.snapshot()?)?;
+            let value = self.snapshot()?;
             Ok(CommittedPermission { delivery, value })
         })
     }

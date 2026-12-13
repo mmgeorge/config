@@ -7,10 +7,7 @@ async fn delegate(test: &mut Test) -> Result<ChildPrompt> {
     let mut arrivals = test.providers.hold_children();
     test.provider()
         .turn([
-            tool(
-                "agent_spawn",
-                serde_json::to_value(worker("Inspect the sources"))?,
-            ),
+            tool("agent_spawn", worker("Inspect the sources")),
             response("Waiting for the child"),
         ])
         .await?;
@@ -84,11 +81,10 @@ async fn editor_exit_during_child_work_reopens_a_cancelled_parent() -> Result<()
     let replacement = service();
     let mut options = super::super::initialize(&state)?;
     options.session_id = Some(id.clone());
-    replacement
-        .open_session(1, options)
-        .await?
-        .result()
-        .context("could not reopen session")?;
+    anyhow::ensure!(
+        replacement.open_session(1, options).await?.is_success(),
+        "could not reopen session"
+    );
     let history = Client::new(&replacement)
         .rpc(
             Some(&id),

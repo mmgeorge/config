@@ -39,7 +39,7 @@ When the workspace has no Background conversation, the result is `{sessions: [],
 
 There is no progress callback for this request. Reads inspect local Git and SQLite state. Policy updates write local settings with a revision check, so a stale update cannot overwrite a newer value. A nested presentation change can mutate the in-memory document view but does not execute model work. Retrying reads is safe. After a policy-write response is lost, read the settings before attempting another write. Keep the captured workspace/session selector and document generation when adopting asynchronous results.
 
-An empty repository with no background conversation is covered by [the background host fixture](../../../../nvim/lua/forge/tests/integration/views/harness/harness.test.lua):
+This request reads an empty repository's Background catalog.
 
 ```json
 {"id":10,"method":"background.session.document","params":{"data_root":"/tmp/forge","workspace":"/tmp/repository"}}
@@ -49,7 +49,7 @@ An empty repository with no background conversation is covered by [the backgroun
 {"id":10,"result":{"sessions":[],"session":null}}
 ```
 
-The directories in the example stand for the fixture's isolated data root and initialized Git repository. Invalid repository paths, unavailable storage, unknown selected sessions, stale settings revisions, and invalid nested document operations return a request error without redirecting to the active Harness conversation.
+The directories in the example identify the data root and initialized Git repository. Invalid repository paths, unavailable storage, unknown selected sessions, stale settings revisions, and invalid nested document operations return a request error without redirecting to the active Harness conversation.
 
 ## `background.settings`
 

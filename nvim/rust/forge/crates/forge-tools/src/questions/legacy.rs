@@ -1,7 +1,6 @@
 use crate::schema::input_schema;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -33,6 +32,6 @@ enum ResponseKind {
 }
 
 /// Preserve the conversational answer schema used by existing clients.
-pub fn question_answer_input_schema() -> Value {
+pub fn question_answer_input_schema() -> schemars::Schema {
     input_schema::<Answer>()
 }

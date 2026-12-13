@@ -1,66 +1,25 @@
 use super::*;
 use forge_buffer::edit::{FieldRestoration, SaveRestoration};
-use serde::Deserialize;
 
-#[derive(Serialize, serde::Deserialize, PartialEq)]
+#[derive(Debug, Serialize, serde::Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PendingPrField {
     region: RegionId,
     capture: SaveRestoration,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BatchedDraft {
-    mode: ReviewMode,
-    summary: ReviewField,
-    #[serde(rename = "viewed_file")]
-    _legacy_markers: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "comparison")]
-    _legacy_comparison: Option<serde::de::IgnoredAny>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SavedReviewProgress {
-    progress: forge_diff_view::presentation::file_review::ReviewProgress,
-    comparison: Option<crate::service::ReviewComparisonIdentity>,
-}
-
-#[derive(Deserialize)]
-struct PublishedFields {
-    #[serde(default, deserialize_with = "saved_fields")]
-    pr_fields: Option<SavedFields>,
-}
-
-#[derive(Deserialize)]
-struct SavedFields {
-    field: Vec<ReviewField>,
-}
-
-/// An omitted field set means this owner has never saved. A null field set is corrupt.
-fn saved_fields<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> Result<Option<SavedFields>, D::Error> {
-    SavedFields::deserialize(input).map(Some)
-}
-
-#[derive(Deserialize)]
-struct PendingChanges<'a> {
-    #[serde(default)]
-    pr_pending: Vec<PendingPrField>,
-    pr_operation: Option<&'a str>,
-}
-
-#[derive(Deserialize)]
-struct BatchedReview {
-    batched: Option<BatchedDraft>,
-    batched_capture: Option<ReviewMutation>,
-}
-
-#[derive(Deserialize)]
-struct ViewedReview {
-    review_progress_v2: Option<SavedReviewProgress>,
+impl Clone for PendingPrField {
+    fn clone(&self) -> Self {
+        Self {
+            region: self.region.clone(),
+            capture: SaveRestoration {
+                revision: self.capture.revision,
+                sequence: self.capture.sequence,
+                text: self.capture.text.clone(),
+                uncertain: self.capture.uncertain,
+            },
+        }
+    }
 }
 
 impl ReviewDocument {
@@ -98,7 +57,11 @@ impl ReviewDocument {
     }
 
     pub(crate) fn restore_pr_fields(&mut self, draft: &DraftFields) -> Result<()> {
-        let Some(SavedFields { field: fields }) = draft.project::<PublishedFields>()?.pr_fields
+        let Some(fields) = draft
+            .review
+            .pr_fields
+            .as_ref()
+            .map(|snapshot| &snapshot.field)
         else {
             return Ok(());
         };
@@ -111,10 +74,12 @@ impl ReviewDocument {
             (2..=3).contains(&fields.len()),
             "stored PR field set is incomplete"
         );
-        let PendingChanges {
-            pr_pending: pending,
-            pr_operation: operation,
-        } = draft.project()?;
+        let pending = draft.review.pr_pending.clone().unwrap_or_default();
+        let operation = draft
+            .review
+            .pr_operation
+            .as_ref()
+            .and_then(Option::as_deref);
         ensure!(pending.len() <= 2, "stored PR pending field limit exceeded");
         ensure!(
             pending.is_empty()
@@ -132,7 +97,7 @@ impl ReviewDocument {
             );
         }
         let mut seen = std::collections::BTreeSet::new();
-        for field in fields {
+        for field in fields.iter().cloned() {
             ensure!(
                 matches!(field.region.0.as_str(), "title" | "body" | "reviewers")
                     && seen.insert(field.region.clone()),
@@ -183,10 +148,8 @@ impl ReviewDocument {
 
     pub(crate) fn restore_batched(&mut self, draft: &DraftFields) -> Result<()> {
         let operation = stored_submission_operation(draft)?;
-        let BatchedReview {
-            batched,
-            batched_capture: capture,
-        } = draft.project()?;
+        let batched = draft.review.batched.clone().flatten();
+        let capture = draft.review.batched_capture.clone().flatten();
         let Some(stored) = batched else {
             ensure!(
                 operation.is_none() && capture.is_none(),
@@ -203,9 +166,10 @@ impl ReviewDocument {
             "stored review summary is invalid"
         );
         let viewed = draft
-            .project::<ViewedReview>()
-            .context("decode saved PR review progress")?
+            .review
             .review_progress_v2
+            .clone()
+            .flatten()
             .unwrap_or_default();
         for path in viewed
             .progress

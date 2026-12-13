@@ -12,9 +12,11 @@ pub(super) async fn execute(
         .agent
         .as_ref()
         .context("agent tools require an authenticated active root turn")?;
-    let message = scope.invoke(NAME, invocation.arguments).await?;
+    let message = scope
+        .invoke(NAME, invocation.request.deserializer())
+        .await?;
     Ok(crate::tools::ControlToolResult {
-        invocation: None,
+        effect: None,
         message,
     })
 }

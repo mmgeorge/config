@@ -14,18 +14,18 @@ use serde::{Deserialize, Serialize};
 
 /// A selectable check in a plan review, bound to its captured configuration.
 #[derive(Serialize)]
-pub struct CheckOption<'a> {
-    pub id: &'a str,
-    name: &'a str,
+pub struct CheckOption {
+    pub id: String,
+    name: String,
     pub enabled: bool,
     available: bool,
     #[serde(flatten)]
-    selection: CheckSelection<'a>,
+    selection: CheckSelection,
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
-enum CheckSelection<'a> {
+enum CheckSelection {
     Invocation {
         stage: forge_checks::explicit::Operation,
         invocation: forge_protocol::checks::Invocation,
@@ -34,7 +34,7 @@ enum CheckSelection<'a> {
     Category {
         stage: forge_checks::CheckCategory,
         test_scope: Option<super::PlanTestScope>,
-        reason: Option<&'a str>,
+        reason: Option<String>,
     },
 }
 
@@ -133,12 +133,12 @@ enum InspectionSide {
 }
 
 #[derive(serde::Serialize)]
-struct FileInspection<'a> {
-    path: &'a str,
+pub struct FileInspection {
+    path: String,
     side: InspectionSide,
-    text: &'a str,
+    text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    source_digest: Option<&'a str>,
+    source_digest: Option<String>,
 }
 
 #[cfg(test)]
@@ -557,7 +557,7 @@ impl DeclarationDesign {
                     || path.ends_with("pnpm-workspace.yaml")
             })
             .collect();
-        Ok(super::digest(&super::codec::to_vec(&(
+        Ok(crate::digest_serialized(&(
             "named checks and declared prerequisites",
             &self.check_configuration,
             self.changed_paths(),
@@ -567,11 +567,11 @@ impl DeclarationDesign {
             &self.document.disabled_checks,
             &self.document.test_scopes,
             manifests,
-        ))?))
+        ))?)
     }
 
     /// Projects plan choices independently of repository defaults and trigger applicability.
-    pub fn check_options(&self) -> Result<Vec<CheckOption<'_>>> {
+    pub fn check_options(&self) -> Result<Vec<CheckOption>> {
         if let Some(snapshot) = &self.check_configuration
             && let Some(definitions) = &snapshot.explicit
         {
@@ -584,8 +584,8 @@ impl DeclarationDesign {
                     .find(|item| item.name() == invocation.check)
                     .context("reviewed check is missing its definition")?;
                 rows.push(CheckOption {
-                    id: definition.name(),
-                    name: definition.name(),
+                    id: definition.name().to_owned(),
+                    name: definition.name().to_owned(),
                     enabled,
                     available: true,
                     selection: CheckSelection::Invocation {
@@ -634,8 +634,8 @@ impl DeclarationDesign {
                                     .iter()
                                     .any(|preview| preview.id == check.id && preview.selected));
                         CheckOption {
-                            id: &check.id,
-                            name: &check.name,
+                            id: check.id.clone(),
+                            name: check.name.clone(),
                             enabled,
                             available: check.enabled,
                             selection: CheckSelection::Category {
@@ -651,7 +651,7 @@ impl DeclarationDesign {
                                 reason: preview
                                     .iter()
                                     .find(|preview| preview.id == check.id)
-                                    .map(|preview| preview.reason.as_str()),
+                                    .map(|preview| preview.reason.clone()),
                             },
                         }
                     })
@@ -709,15 +709,15 @@ impl DeclarationDesign {
         workspace: &impl DesignSources,
         path: &str,
         baseline: bool,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<FileInspection> {
         if !self.baseline.contains_key(path) && !self.proposed_source.contains_key(path) {
             let (file, _) = self.source(workspace, path)?;
-            return Ok(serde_json::to_value(FileInspection {
-                path,
+            return Ok(FileInspection {
+                path: path.into(),
                 side: InspectionSide::Workspace,
-                text: &file.editable_text,
-                source_digest: Some(&file.source_digest),
-            })?);
+                text: file.editable_text,
+                source_digest: Some(file.source_digest),
+            });
         }
         self.read(path, baseline)
     }
@@ -848,12 +848,12 @@ impl DeclarationDesign {
 
     /// Identify the plan inputs that parsed declarations are derived from.
     pub fn source_fingerprint(&self) -> Result<String> {
-        Ok(super::digest(&super::codec::to_vec(&(
+        Ok(crate::digest_serialized(&(
             &self.proposed_source,
             &self.moved,
             &self.baseline,
             &self.baseline_calls,
-        ))?))
+        ))?)
     }
 
     /// Create a design whose proposed source and parsed declarations are the given texts, for
@@ -1003,7 +1003,7 @@ impl DeclarationDesign {
     }
 
     /// Read one captured file's baseline or proposed text as `plan_read` shows it.
-    pub fn read(&self, path: &str, baseline: bool) -> Result<serde_json::Value> {
+    pub fn read(&self, path: &str, baseline: bool) -> Result<FileInspection> {
         validate_path(path)?;
         let text = if baseline {
             self.baseline.get(path).map(|file| &file.editable_text)
@@ -1011,16 +1011,16 @@ impl DeclarationDesign {
             self.proposed_source.get(path)
         }
         .with_context(|| format!("declaration file does not exist: {path}"))?;
-        Ok(serde_json::to_value(FileInspection {
-            path,
+        Ok(FileInspection {
+            path: path.into(),
             side: if baseline {
                 InspectionSide::Baseline
             } else {
                 InspectionSide::Proposed
             },
-            text,
+            text: text.clone(),
             source_digest: None,
-        })?)
+        })
     }
 
     /// Withdraw every proposal for one project file, including a move, so it reads from the

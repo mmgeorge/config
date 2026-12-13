@@ -1,12 +1,5 @@
 use forge_provider_api::tool::ToolSemantics;
-use forge_provider_runtime::tool_display::read_tool;
-#[derive(serde::Serialize)]
-#[serde(untagged)]
-enum ReadArguments<'path> {
-    View { path: &'path str },
-    File { file_path: &'path str },
-    Unspecified {},
-}
+use forge_provider_runtime::tool_display::{ReadArguments, read_tool};
 
 /// Keep the original path in tool semantics when shortening the display title.
 #[test]
@@ -21,7 +14,10 @@ fn read_title_relativizes_windows_paths_without_changing_the_read() {
     ] {
         let (title, semantics) = read_tool(
             "view",
-            &serde_json::to_value(ReadArguments::View { path }).unwrap(),
+            ReadArguments {
+                path: Some(path),
+                ..Default::default()
+            },
             None,
             workspace,
         )
@@ -42,27 +38,25 @@ fn read_title_relativizes_windows_paths_without_changing_the_read() {
 fn read_title_keeps_paths_outside_the_workspace() {
     let (title, _) = read_tool(
         "read_file",
-        &serde_json::to_value(ReadArguments::File {
-            file_path: "C:/elsewhere/notes.md",
-        })
-        .unwrap(),
+        ReadArguments {
+            path: Some("C:/elsewhere/notes.md"),
+            ..Default::default()
+        },
         None,
         "C:/work/project",
     )
     .expect("read_file is a read tool");
     assert_eq!(title.as_deref(), Some("Read C:/elsewhere/notes.md"));
-    let (title, _) = read_tool(
-        "view",
-        &serde_json::to_value(ReadArguments::Unspecified {}).unwrap(),
-        None,
-        "C:/work/project",
-    )
-    .expect("view is a read tool");
+    let (title, _) = read_tool("view", ReadArguments::default(), None, "C:/work/project")
+        .expect("view is a read tool");
     assert_eq!(title, None);
     assert!(
         read_tool(
             "grep",
-            &serde_json::to_value(ReadArguments::View { path: "src" }).unwrap(),
+            ReadArguments {
+                path: Some("src"),
+                ..Default::default()
+            },
             None,
             "C:/work/project"
         )

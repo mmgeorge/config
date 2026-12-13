@@ -1,5 +1,6 @@
 use super::decode::{CodexToolDescriptor, NativeToolKind};
 use forge_provider_api::tool::{InspectableArguments, ToolDescriptor, ToolSemantics};
+use forge_provider_runtime::tool_display::ReadArguments;
 use serde::Deserialize;
 use std::borrow::Cow;
 
@@ -111,7 +112,7 @@ pub(super) fn normalize_descriptor(
         }
     } else if let Some((read_title, semantics)) = forge_provider_runtime::tool_display::read_tool(
         &semantic_name,
-        &arguments,
+        ReadArguments::decode(arguments.as_ref()),
         directory,
         workspace,
     ) {

@@ -1111,7 +1111,7 @@ mod tests {
         let document = BufferDocument::new(DocumentId("status-layout:status".into()), vec![block])?;
         forge_test_support::protocol::assert_matches_recording(
             "status-layout.json",
-            &serde_json::to_value(document.snapshot())?,
+            &document.snapshot(),
         );
 
         run.commands[3].state = CheckState::Running;
@@ -1252,7 +1252,7 @@ mod tests {
         let document = BufferDocument::new(DocumentId("status-agents:status".into()), vec![block])?;
         forge_test_support::protocol::assert_matches_recording(
             "status-agents.json",
-            &serde_json::to_value(document.snapshot())?,
+            &document.snapshot(),
         );
         Ok(())
     }
@@ -1313,7 +1313,7 @@ mod tests {
             BufferDocument::new(DocumentId("status-stopping:status".into()), vec![stopping])?;
         forge_test_support::protocol::assert_matches_recording(
             "status-stopping.json",
-            &serde_json::to_value(document.snapshot())?,
+            &document.snapshot(),
         );
         Ok(())
     }

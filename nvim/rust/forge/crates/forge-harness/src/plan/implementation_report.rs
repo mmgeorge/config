@@ -49,14 +49,14 @@ impl ReportStore for ImplementationReport {
         let review = self.review.as_mut().context("missing execution report")?;
         for difference in &comparison.differences {
             let path = &difference.file.path;
-            let fingerprint = serde_json::to_vec(&(
+            let fingerprint = forge_plan::digest_serialized(&(
                 self.accepted_revision,
                 path,
                 &difference.accepted,
                 &difference.implemented,
             ))?;
             review.deviations.push(Deviation {
-                id: super::digest(&fingerprint)[..16].to_owned(),
+                id: fingerprint[..16].to_owned(),
                 path: path.clone(),
                 accepted: difference.accepted.clone(),
                 implemented: difference.implemented.clone(),

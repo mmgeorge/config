@@ -20,9 +20,11 @@ pub enum ConfigurationFormat {
 }
 
 impl ConfigurationFormat {
-    /// Decode JSONC values, ignoring one leading encoding marker without changing source text.
-    pub fn json_value(text: &str) -> Result<serde_json::Value, SyntaxError> {
-        Self::decode_json(text)
+    /// Compare arbitrary JSON configuration documents without exposing the parsed trees.
+    pub fn json_equivalent(left: &str, right: &str) -> Result<bool, SyntaxError> {
+        let left = Self::decode_json::<serde_json::Value>(left)?;
+        let right = Self::decode_json::<serde_json::Value>(right)?;
+        Ok(left == right)
     }
 
     /// Decode a JSONC configuration into the fields a particular tool understands.
@@ -91,7 +93,7 @@ impl ConfigurationFormat {
                 }
             }
             Self::Json => {
-                serde_json::from_str::<serde_json::Value>(json_source(text))
+                serde_json::from_str::<ValidJson>(json_source(text))
                     .map_err(|error| invalid(error.to_string()))?;
             }
             Self::Jsonc => {
@@ -111,7 +113,7 @@ impl ConfigurationFormat {
                 if text.trim().is_empty() {
                     return Err(invalid("expected a JSON value".into()));
                 }
-                jsonc_parser::parse_to_serde_value::<serde_json::Value>(text, &options)
+                jsonc_parser::parse_to_serde_value::<serde::de::IgnoredAny>(text, &options)
                     .map_err(|error| invalid(error.to_string()))?;
             }
             Self::Toml => {
@@ -148,4 +150,56 @@ impl ConfigurationFormat {
 fn json_source(text: &str) -> &str {
     // RFC 8259 section 8.1 permits parsers to ignore a BOM instead of rejecting the document.
     text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// Validate every scalar without retaining the document. IgnoredAny skips number
+/// conversion and Unicode surrogate validation, including inside nested containers.
+struct ValidJson;
+
+impl<'de> serde::Deserialize<'de> for ValidJson {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        input.deserialize_any(Self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for ValidJson {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut sequence: A) -> Result<Self, A::Error> {
+        while sequence.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut object: A) -> Result<Self, A::Error> {
+        while object.next_entry::<Self, Self>()?.is_some() {}
+        Ok(self)
+    }
 }

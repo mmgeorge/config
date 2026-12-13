@@ -18,10 +18,53 @@ pub(crate) struct DraftStore {
     path: PathBuf,
 }
 
-/// One shared draft file. Independent editor features own the remaining top-level
-/// fields, which must survive writes from clients that do not understand them.
+/// Owners merge their typed fields while the store holds the draft lock.
+pub trait ReviewPartition:
+    Default + Serialize + serde::de::DeserializeOwned + Send + 'static
+{
+    fn merge(&mut self, incoming: Self);
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueDraft {
+    pub version: u32,
+    #[serde(default)]
+    pub fresh_required: bool,
+    pub node_id: String,
+    pub operation_id: Option<String>,
+    pub field: std::collections::BTreeMap<String, IssueDraftField>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueDraftField {
+    pub text: String,
+    pub baseline: String,
+    pub revision: u64,
+    pub sequence: u64,
+    pub remote: Option<String>,
+    pub uncertain: bool,
+    pub pending: Option<IssueDraftSave>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueDraftSave {
+    pub revision: u64,
+    pub sequence: u64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct LegacyComment {
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<u64>,
+}
+
+/// Issues and pull requests share one file per repository and number. Every
+/// editor supplies the full review schema so its writes retain the other fields.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
-pub struct DraftFields {
+pub struct DraftFields<Review> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -32,19 +75,23 @@ pub struct DraftFields {
     creation_receipt: Option<RecoveryRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     retired_operation: Option<BTreeMap<String, RecoveryRecord>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue_document: Option<IssueDraft>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_comment_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_comments: Option<Vec<LegacyComment>>,
     #[serde(flatten)]
-    owner: serde_json::Map<String, serde_json::Value>,
+    pub review: Review,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 struct CreationDraft {
     sequence: u64,
-    // The creation editor owns the exact submitted mutation and any unsent text.
-    #[serde(flatten)]
-    content: serde_json::Map<String, serde_json::Value>,
+    mutation: crate::review_mutation::ReviewMutation,
 }
 
-impl DraftFields {
+impl<Review: ReviewPartition> DraftFields<Review> {
     /// Start a patch for an issue, pull request or repository.
     pub fn new(repo: String, number: u64) -> Self {
         Self {
@@ -54,33 +101,15 @@ impl DraftFields {
         }
     }
 
-    /// Decode a feature's projection without cloning the shared document.
-    pub fn project<'a, T: Deserialize<'a>>(&'a self) -> Result<T> {
-        let entries = self
-            .owner
-            .iter()
-            .map(|(name, value)| (name.as_str(), value));
-        Ok(T::deserialize(serde::de::value::MapDeserializer::<
-            _,
-            serde_json::Error,
-        >::new(entries))?)
-    }
-
-    /// Merge the fields emitted by a typed owner patch. Omitted fields survive
-    /// and an explicit null clears a previously saved value.
-    pub fn apply(&mut self, patch: impl Serialize) -> Result<()> {
-        let serde_json::Value::Object(fields) = serde_json::to_value(patch)? else {
-            anyhow::bail!("draft patch must be an object");
-        };
-        ensure!(
-            fields.keys().all(|key| !matches!(
-                key.as_str(),
-                "repo" | "number" | "creation" | "creation_receipt" | "retired_operation"
-            )),
-            "owner patch cannot change draft identity or recovery records"
-        );
-        self.owner.extend(fields);
-        Ok(())
+    /// Prepare an issue-only update without replacing any pull request fields.
+    pub fn for_issue(
+        repository: &crate::model::GithubRepositoryId,
+        number: u64,
+        issue: IssueDraft,
+    ) -> Self {
+        let mut fields = Self::new(repository.repository_name(), number);
+        fields.issue_document = Some(issue);
+        fields
     }
 
     /// Apply an owner patch without replacing other owners' data.
@@ -117,7 +146,16 @@ impl DraftFields {
         self.repo = patch.repo.or(self.repo.take());
         self.number = patch.number.or(self.number);
         self.creation_receipt = patch.creation_receipt.or(self.creation_receipt.take());
-        self.owner.extend(patch.owner);
+        if patch.issue_document.is_some() {
+            self.issue_document = patch.issue_document;
+        }
+        if patch.review_comment_text.is_some() {
+            self.review_comment_text = patch.review_comment_text;
+        }
+        if patch.review_comments.is_some() {
+            self.review_comments = patch.review_comments;
+        }
+        self.review.merge(patch.review);
         Ok(())
     }
 }
@@ -158,33 +196,34 @@ impl DraftStore {
         Ok(Self { repository, path })
     }
 
-    pub(crate) fn read(&self) -> Result<Option<DraftFields>> {
+    pub(crate) fn read<Review: ReviewPartition>(&self) -> Result<Option<DraftFields<Review>>> {
         let _repository = crate::lease::RepositoryLease::operation(&self.repository)?;
         self.read_owned()
     }
 
-    fn read_owned(&self) -> Result<Option<DraftFields>> {
+    fn read_owned<Review: ReviewPartition>(&self) -> Result<Option<DraftFields<Review>>> {
         if !self.path.try_exists()? {
             return Ok(None);
         }
         let mut bytes = Vec::new();
         File::open(&self.path)?.read_to_end(&mut bytes)?;
-        let value = serde_json::from_slice(&bytes)
-            .context("review draft is malformed and was preserved")?;
+        let value = serde_json::from_slice(&bytes).map_err(|error| {
+            anyhow::anyhow!("review draft is malformed and was preserved: {error}")
+        })?;
         Ok(Some(value))
     }
 
     /// Merge top-level keys into the stored draft.
     /// Callers that own only part of a key use `update` instead.
-    pub(crate) fn merge(&self, patch: DraftFields) -> Result<()> {
+    pub(crate) fn merge<Review: ReviewPartition>(&self, patch: DraftFields<Review>) -> Result<()> {
         self.update(|fields| fields.merge(patch))
     }
 
     /// Commit terminal receipts under the same file lock as their owner's changes.
-    pub(crate) fn settle(
+    pub(crate) fn settle<Review: ReviewPartition>(
         &self,
         record: &RecoveryRecord,
-        apply: impl FnOnce(&mut DraftFields, &RecoveryRecord) -> Result<()>,
+        apply: impl FnOnce(&mut DraftFields<Review>, &RecoveryRecord) -> Result<()>,
     ) -> Result<()> {
         self.update(|fields| {
             apply(fields, record)?;
@@ -208,7 +247,10 @@ impl DraftStore {
     /// The repository lease and the draft-file lock are held for the whole read-validate-write, so
     /// a concurrent writer in this or another process cannot interleave. When `apply` fails, nothing
     /// is written and the file keeps its last durable content.
-    pub(crate) fn update<T>(&self, apply: impl FnOnce(&mut DraftFields) -> Result<T>) -> Result<T> {
+    pub(crate) fn update<Review: ReviewPartition, T>(
+        &self,
+        apply: impl FnOnce(&mut DraftFields<Review>) -> Result<T>,
+    ) -> Result<T> {
         let _repository = crate::lease::RepositoryLease::operation(&self.repository)?;
         fs::create_dir_all(&self.repository)?;
         let ownership = OpenOptions::new()
@@ -228,9 +270,9 @@ impl DraftStore {
 }
 
 /// Merge a submitted draft while reserving the current operation's receipt for the journal.
-pub(crate) fn merge_settlement(
-    mut patch: DraftFields,
-) -> impl FnOnce(&mut DraftFields, &RecoveryRecord) -> Result<()> {
+pub(crate) fn merge_settlement<Review: ReviewPartition>(
+    mut patch: DraftFields<Review>,
+) -> impl FnOnce(&mut DraftFields<Review>, &RecoveryRecord) -> Result<()> {
     move |fields, record| {
         if matches!(record.state, RecoveryPhase::UserClosedUnknown { .. }) {
             patch.retired_operation = None;
@@ -239,7 +281,10 @@ pub(crate) fn merge_settlement(
     }
 }
 
-pub(crate) fn validate_patch(resource: &RecoveryResource, draft: &DraftFields) -> Result<()> {
+pub(crate) fn validate_patch<Review: ReviewPartition>(
+    resource: &RecoveryResource,
+    draft: &DraftFields<Review>,
+) -> Result<()> {
     ensure!(
         draft.repo.as_deref() == Some(resource.repository.repository_name().as_str())
             && draft.number == Some(resource.number),
@@ -249,17 +294,20 @@ pub(crate) fn validate_patch(resource: &RecoveryResource, draft: &DraftFields) -
 }
 
 impl GithubService {
-    pub async fn review_draft(&self, resource: RecoveryResource) -> Result<Option<DraftFields>> {
+    pub async fn review_draft<Review: ReviewPartition>(
+        &self,
+        resource: RecoveryResource,
+    ) -> Result<Option<DraftFields<Review>>> {
         let store = DraftStore::new(&self.recovery_store()?, &resource)?;
         self.submit(move || store.read())?
             .await
             .context("review draft read ended without collection")?
     }
 
-    pub async fn review_draft_write(
+    pub async fn review_draft_write<Review: ReviewPartition>(
         &self,
         resource: RecoveryResource,
-        draft: DraftFields,
+        draft: DraftFields<Review>,
     ) -> Result<()> {
         validate_patch(&resource, &draft)?;
         let store = DraftStore::new(&self.recovery_store()?, &resource)?;
@@ -270,10 +318,10 @@ impl GithubService {
 
     /// Run one owner-scoped read-validate-write of a review draft on the bounded storage pool.
     /// `apply` sees the stored fields under the draft-file lock and changes only the fields its caller owns.
-    pub async fn review_draft_update<T: Send + 'static>(
+    pub async fn review_draft_update<Review: ReviewPartition, T: Send + 'static>(
         &self,
         resource: RecoveryResource,
-        apply: impl FnOnce(&mut DraftFields) -> Result<T> + Send + 'static,
+        apply: impl FnOnce(&mut DraftFields<Review>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         resource.validate()?;
         let store = DraftStore::new(&self.recovery_store()?, &resource)?;
@@ -287,6 +335,19 @@ impl GithubService {
 mod tests {
     use super::*;
 
+    #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+    struct Review {
+        summary: Option<String>,
+    }
+
+    impl ReviewPartition for Review {
+        fn merge(&mut self, incoming: Self) {
+            if incoming.summary.is_some() {
+                self.summary = incoming.summary;
+            }
+        }
+    }
+
     fn store_in(directory: &std::path::Path) -> DraftStore {
         let repository = directory.to_path_buf();
         let path = repository.join("review.json");
@@ -295,46 +356,26 @@ mod tests {
 
     #[test]
     fn updates_preserve_unrelated_fields_and_roll_back_on_failure() {
-        #[derive(Serialize)]
-        struct Walkthrough {
-            revision: u64,
-        }
-        #[derive(Serialize)]
-        struct Progress {
-            walkthrough: Walkthrough,
-        }
-        #[derive(Serialize)]
-        struct Summary {
-            batched: &'static str,
-        }
         let directory = tempfile::tempdir().unwrap();
         let store = store_in(directory.path());
-        let mut expected = DraftFields::new("owner/repo".into(), 7);
-        expected
-            .apply(Progress {
-                walkthrough: Walkthrough { revision: 3 },
-            })
-            .unwrap();
-        expected.apply(Summary { batched: "summary" }).unwrap();
+        let mut expected: DraftFields<Review> = DraftFields::new("owner/repo".into(), 7);
+        expected.review_comments = Some(vec![LegacyComment {
+            body: "unrelated".into(),
+            remote_id: Some(3),
+        }]);
+        expected.review.summary = Some("summary".into());
         store.merge(expected.clone()).unwrap();
         store
-            .update(|fields| {
-                fields.apply(Summary {
-                    batched: "new summary",
-                })
+            .update(|fields: &mut DraftFields<Review>| {
+                fields.review.summary = Some("new summary".into());
+                Ok(())
             })
             .unwrap();
-        expected
-            .apply(Summary {
-                batched: "new summary",
-            })
-            .unwrap();
+        expected.review.summary = Some("new summary".into());
         assert_eq!(store.read().unwrap().unwrap(), expected);
         let error = store
-            .update(|fields| -> Result<()> {
-                fields.apply(Summary {
-                    batched: "discarded",
-                })?;
+            .update(|fields: &mut DraftFields<Review>| -> Result<()> {
+                fields.review.summary = Some("discarded".into());
                 anyhow::bail!("closure rejected the change")
             })
             .unwrap_err();
@@ -347,7 +388,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = store_in(directory.path());
         fs::write(&store.path, b"{not json").unwrap();
-        let error = store.update(|_| Ok(())).unwrap_err();
+        let error = store
+            .update(|_: &mut DraftFields<Review>| Ok(()))
+            .unwrap_err();
         assert!(error.to_string().contains("malformed and was preserved"));
         assert_eq!(fs::read(&store.path).unwrap(), b"{not json");
     }

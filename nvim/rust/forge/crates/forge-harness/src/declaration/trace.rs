@@ -13,7 +13,7 @@ pub(crate) fn new(
         return None;
     }
     DeclarationTrace::new(
-        crate::plan::diagnostics(store),
+        store,
         session,
         DeclarationInput {
             document: input.document.0.clone(),

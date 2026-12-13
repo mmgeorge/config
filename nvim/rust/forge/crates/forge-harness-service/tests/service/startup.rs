@@ -185,10 +185,9 @@ enum ProviderNotice {
 
 async fn startup_notice(client: &mut Client) -> Result<String> {
     loop {
-        if let Ok(event) =
-            serde_json::from_value::<forge_protocol::message::SessionEvent>(client.frame().await?)
+        if let forge_protocol::message::Message::Event(event) = client.frame().await?
             && event.event == "provider_event"
-            && let ProviderNotice::Error { text } = serde_json::from_value(event.payload)?
+            && let ProviderNotice::Error { text } = event.decode_payload()?
         {
             return Ok(text);
         }

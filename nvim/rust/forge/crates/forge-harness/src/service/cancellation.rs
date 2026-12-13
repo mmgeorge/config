@@ -23,7 +23,7 @@ pub(super) async fn apply(
 ) -> Result<()> {
     #[derive(Deserialize)]
     struct Control {
-        target: Option<Value>,
+        target: Option<crate::protocol::RootTarget>,
         #[serde(default, deserialize_with = "supplied")]
         operation_id: Option<String>,
     }

@@ -130,9 +130,8 @@ impl ReviewService {
                         kind,
                     };
                     let remote = match &record.state {
-                        RecoveryPhase::Confirmed { result }
-                        | RecoveryPhase::UserLinked { result, .. } => {
-                            decode_confirmation(result, &capture)?
+                        RecoveryPhase::Confirmed { .. } | RecoveryPhase::UserLinked { .. } => {
+                            decode_confirmation(&record.state, &capture)?
                         }
                         RecoveryPhase::Rejected { diagnostic }
                         | RecoveryPhase::UserClosedUnknown { diagnostic } => {
@@ -222,8 +221,8 @@ impl ReviewService {
                     .await;
                     let translated = match &outcome {
                         Ok(record) => match &record.state {
-                            RecoveryPhase::Confirmed { result } => {
-                                decode_confirmation(result, &capture)
+                            RecoveryPhase::Confirmed { .. } => {
+                                decode_confirmation(&record.state, &capture)
                             }
                             RecoveryPhase::Rejected { diagnostic } => Ok(CommentResult::Rejected {
                                 message: diagnostic.clone(),
@@ -484,34 +483,20 @@ fn capture_comment(
     }))
 }
 
-fn decode_confirmation(
-    value: &serde_json::Value,
-    capture: &CommentCapture,
-) -> Result<CommentResult> {
+fn decode_confirmation(phase: &RecoveryPhase, capture: &CommentCapture) -> Result<CommentResult> {
     if matches!(
         capture.mutation,
         ReviewMutation::ConversationDelete { .. } | ReviewMutation::InlineDelete { .. }
     ) {
         return Ok(CommentResult::Confirmed { state: None });
     }
-    #[derive(serde::Deserialize)]
-    struct CommentReceipt {
-        node_id: Option<String>,
-        id: Option<u64>,
-        body: Option<String>,
-        html_url: Option<String>,
-    }
-    let receipt = <CommentReceipt as serde::Deserialize>::deserialize(value)?;
+    let receipt = phase.confirmed_comment()?;
     let state = CommentState {
         kind: capture.kind,
-        id: receipt
-            .node_id
-            .context("confirmed comment omitted node identity")?,
-        database_id: receipt
-            .id
-            .context("confirmed comment omitted numeric identity")?,
-        body: receipt.body.context("confirmed comment omitted body")?,
-        url: receipt.html_url.context("confirmed comment omitted URL")?,
+        id: receipt.node_id,
+        database_id: receipt.id,
+        body: receipt.body,
+        url: receipt.html_url,
         viewer_did_author: true,
     };
     Ok(CommentResult::Confirmed { state: Some(state) })

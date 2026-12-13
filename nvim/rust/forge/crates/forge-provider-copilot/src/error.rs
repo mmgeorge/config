@@ -67,7 +67,7 @@ pub(super) fn shutdown_failure(errors: &github_copilot_sdk::StopErrors) -> Provi
 
 #[derive(Default, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct SessionError<'a> {
+pub(super) struct SessionError<'a> {
     #[serde(borrow, deserialize_with = "super::wire::optional")]
     error_type: Option<&'a str>,
     #[serde(deserialize_with = "super::wire::optional")]
@@ -101,9 +101,8 @@ fn session_failure_kind(data: &SessionError) -> ProviderFailureKind {
 /// Preserve native session failures as nonterminal observations of their mapped conversation.
 pub(crate) fn session_error(
     thread_id: forge_provider_api::ThreadId,
-    contents: &serde_json::Value,
+    contents: SessionError<'_>,
 ) -> forge_provider_api::AdapterActivity {
-    let contents: SessionError = super::wire::fields(contents);
     forge_provider_api::AdapterActivity::Thread {
         thread_id,
         event: forge_provider_api::ThreadEvent::Error {

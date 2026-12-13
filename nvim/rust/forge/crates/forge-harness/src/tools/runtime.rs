@@ -292,14 +292,45 @@ pub struct ControlToolRuntime {
     pub(super) context: ControlTurnContext,
     pub(super) plan_document: Option<PlanDocument>,
     pub(super) terminal: bool,
-    pub(super) completion: Option<(String, String)>,
+    pub(super) completion: Option<(ControlToolInvocation, String)>,
 }
 
-/// Returns one accepted invocation or an idempotent provider-visible result.
+/// Only successful tool operations can publish a turn effect. Keep host-captured
+/// authority separate from the model's original invocation.
+#[derive(Debug)]
+pub(super) enum ControlEffect {
+    PlanSubmission(crate::provider::PlanSubmitRequest),
+    Goal(crate::goal::GoalControl),
+    Progress,
+}
+
 #[derive(Debug)]
 pub struct ControlToolResult {
-    pub invocation: Option<ControlToolInvocation>,
+    pub(super) effect: Option<ControlEffect>,
     pub message: String,
+}
+
+impl ControlToolResult {
+    /// Apply the admitted effect without reinterpreting provider arguments.
+    pub(crate) fn apply(&self, output: &mut ProviderCompletion) {
+        match &self.effect {
+            Some(ControlEffect::PlanSubmission(submission)) => {
+                output.plan_submit = Some(submission.clone());
+                output.structured_plan = true;
+            }
+            Some(ControlEffect::Goal(control)) => output.goal_control = Some(control.clone()),
+            Some(ControlEffect::Progress) => output.evidence.tool_called = true,
+            None => {}
+        }
+    }
+
+    /// Encode a structured reply once for the provider's text-only tool output.
+    pub(crate) fn structured(reply: impl serde::Serialize) -> super::ToolResult<Self> {
+        Ok(Self {
+            effect: None,
+            message: crate::codec::to_string(&reply)?,
+        })
+    }
 }
 
 impl ControlToolRuntime {
@@ -319,18 +350,20 @@ impl ControlToolRuntime {
         self.ensure_submission_active()?;
         if self.context.plan_authoring.is_some() {
             crate::tools::error::ensure!(
-                !matches!(invocation.name.as_str(), "plan_read" | "plan_edit"),
+                !matches!(invocation.request.name(), "plan_read" | "plan_edit"),
                 "{}",
-                super::unavailable_tool_reason(&invocation.name)
+                super::unavailable_tool_reason(invocation.request.name())
             );
         }
         self.context.task_permit = self.context.current_task_permit()?;
         if let Some(authority) = super::TaskAuthority::capture(&self.context) {
             authority.validate_scope()?;
         }
-        if invocation.name == "question_ask"
-            && super::question_ask_waits(&invocation.arguments, self.context.mode)
-        {
+        if super::waits_for_answer(
+            invocation.request.name(),
+            invocation.request.deserializer(),
+            self.context.mode,
+        ) {
             crate::tools::error::ensure!(
                 self.context.questions.is_some(),
                 "waiting questions require the session question controller"
@@ -338,7 +371,7 @@ impl ControlToolRuntime {
         }
         if self.context.question_discussion {
             crate::tools::error::ensure!(
-                forge_tools::allows_discussion_tool(&invocation.name),
+                forge_tools::allows_discussion_tool(invocation.request.name()),
                 "question discussion cannot change task state or workspace content"
             );
         }
@@ -348,13 +381,14 @@ impl ControlToolRuntime {
         {
             crate::tools::error::ensure!(
                 matches!(
-                    invocation.name.as_str(),
+                    invocation.request.name(),
                     "question_reply" | "question_revise" | "question_withdraw"
                 ),
                 "required questions must be resolved before continuing task work"
             );
         }
-        if super::questions::is_tool(&invocation.name) && self.context.questions.is_some() {
+        if super::questions::is_tool(invocation.request.name()) && self.context.questions.is_some()
+        {
             if let Some(authority) = super::TaskAuthority::capture(&self.context) {
                 authority.admit_mutation()?;
             }
@@ -375,9 +409,9 @@ impl ControlToolRuntime {
     ) -> Result<ControlToolResult> {
         if self.context.plan_authoring.is_some() {
             crate::tools::error::ensure!(
-                !matches!(invocation.name.as_str(), "plan_read" | "plan_edit"),
+                !matches!(invocation.request.name(), "plan_read" | "plan_edit"),
                 "{}",
-                super::unavailable_tool_reason(&invocation.name)
+                super::unavailable_tool_reason(invocation.request.name())
             );
         }
         self.ensure_submission_active()?;
@@ -402,25 +436,25 @@ impl ControlToolRuntime {
             self.context.task_permit.as_ref(),
             self.context.mode,
         )?;
-        let identity = serde_json::to_string(&invocation)?;
+        // A retry can carry new adapter and task identities for the same callback payload.
         if let Some((completed, message)) = &self.completion
-            && completed == &identity
+            && completed.request == invocation.request
         {
             return Ok(ControlToolResult {
-                invocation: None,
+                effect: None,
                 message: message.clone(),
             });
         }
         crate::tools::error::ensure!(
-            !self.terminal || super::is_read_only(&invocation.name),
+            !self.terminal || super::is_read_only(invocation.request.name()),
             "this provider turn already requested a terminal transition; only inspection remains available"
         );
-        if !super::is_read_only(&invocation.name)
+        if !super::is_read_only(invocation.request.name())
             && let Some(authority) = super::TaskAuthority::capture(&self.context)
         {
             authority.admit_mutation()?;
         }
-        match invocation.name.as_str() {
+        match invocation.request.name() {
             name if super::agents::is_tool(name) => {
                 super::agents::execute(self, invocation, output).await
             }

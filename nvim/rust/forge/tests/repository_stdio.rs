@@ -105,16 +105,16 @@ impl Host {
         host
     }
 
-    async fn request<R: RpcRequest>(
+    async fn request<R: support::HostRequest>(
         &mut self,
         id: u64,
         session: Option<&str>,
         request: R,
     ) -> Response {
-        if R::METHOD == Shutdown::METHOD {
+        if request.method() == Shutdown::METHOD {
             self.terminal_request = Some(id);
         }
-        let encoded = serde_json::to_vec(&routed(id, session, request)).unwrap();
+        let encoded = forge_protocol::codec::to_vec(&routed(id, session, request)).unwrap();
         self.input.write_all(&encoded).await.unwrap();
         self.input.write_all(b"\n").await.unwrap();
         self.response(id).await
@@ -130,11 +130,12 @@ impl Host {
             self.output.read_until(b'\n', &mut bytes).await.unwrap();
             assert!(!bytes.is_empty());
             assert!(bytes.len() <= forge_protocol::MAX_FRAME_BYTES);
-            let response: Message = serde_json::from_slice(&bytes).unwrap();
+            let response: Message = forge_protocol::codec::from_slice(&bytes).unwrap();
             self.consumed_bytes += bytes.len();
             self.consumed_frames += 1;
             let credit =
-                serde_json::to_vec(&credit(self.consumed_bytes, self.consumed_frames)).unwrap();
+                forge_protocol::codec::to_vec(&credit(self.consumed_bytes, self.consumed_frames))
+                    .unwrap();
             let terminal = self.terminal_request == Some(id)
                 && matches!(&response, Message::Response(reply) if reply.id==id && reply.error().is_none());
             if !terminal {
@@ -156,7 +157,7 @@ impl Host {
                     assert_eq!(event.request_id, id);
                     match event.event.as_str() {
                         "result.part" => {
-                            let part: JsonPart = serde_json::from_value(event.payload).unwrap();
+                            let part: JsonPart = event.decode_payload().unwrap();
                             if sequence == 0 {
                                 part_count = part.part_count;
                                 total_bytes = part.total_bytes;
@@ -168,13 +169,13 @@ impl Host {
                             sequence += 1;
                         }
                         "result.complete" => {
-                            let complete: CompletedTransfer =
-                                serde_json::from_value(event.payload).unwrap();
+                            let complete: CompletedTransfer = event.decode_payload().unwrap();
                             assert_eq!(sequence, part_count);
                             assert_eq!(assembled.len(), total_bytes);
                             assert_eq!(complete.part_count, part_count);
                             assert_eq!(complete.total_bytes, total_bytes);
-                            let reply: Response = serde_json::from_str(&assembled).unwrap();
+                            let reply: Response =
+                                forge_protocol::codec::from_str(&assembled).unwrap();
                             assert_eq!(reply.id, id);
                             return reply;
                         }
@@ -252,7 +253,7 @@ impl SavedSession {
         self
     }
 
-    async fn request(&mut self, request: impl RpcRequest) -> Response {
+    async fn request(&mut self, request: impl support::HostRequest) -> Response {
         self.request_id += 1;
         let response = self
             .host
@@ -294,7 +295,7 @@ impl SavedSession {
                 width: WidthProfile::default(),
             })
             .await;
-        let bytes = serde_json::to_vec(&response).unwrap().len();
+        let bytes = forge_protocol::codec::to_vec(&response).unwrap().len();
         let opened: OpenDocument = result(&response);
         (opened.transcript, bytes)
     }
@@ -481,7 +482,10 @@ async fn load_prompt(session: &mut SavedSession, snapshot: &BufferSnapshot) -> S
 
 #[tokio::test]
 async fn reopening_large_harness_history_transfers_document_without_poisoning_host() {
-    let prompt = "Saved history ".repeat(50_000);
+    // Cross the snapshot part boundary while avoiding extra full-document reads on every page.
+    let phrase = "Saved history ";
+    let mut prompt = phrase.repeat(forge_protocol::MAX_SNAPSHOT_PART_BYTES / phrase.len() + 1);
+    prompt.push_str("final word");
     let conversation = [
         (prompt.as_str(), "The fixture turn completed."),
         ("Continue the fixture", "The follow-up turn completed."),
@@ -633,7 +637,7 @@ fn has_commit_progress(event: &Message) -> bool {
     if event.request_id != 3 || event.event != "repository.write.progress" {
         return false;
     }
-    let progress = Progress::deserialize(&event.payload).unwrap();
+    let progress = event.decode_payload::<Progress>().unwrap();
     matches!(progress.stream.as_str(), "stdout" | "stderr")
         && STANDARD
             .decode(progress.bytes)
@@ -740,12 +744,14 @@ fn accepted_second_draft(message: &Message) -> bool {
     if event.event != "provider_event" {
         return false;
     }
-    Submission::deserialize(&event.payload).is_ok_and(|submission| {
-        submission.kind == "prompt_submission"
-            && submission.data.document == "transcript"
-            && submission.data.token == 2
-            && submission.data.state == "accepted"
-    })
+    event
+        .decode_payload::<Submission>()
+        .is_ok_and(|submission| {
+            submission.kind == "prompt_submission"
+                && submission.data.document == "transcript"
+                && submission.data.token == 2
+                && submission.data.state == "accepted"
+        })
 }
 
 #[tokio::test]

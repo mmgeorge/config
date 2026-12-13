@@ -177,7 +177,7 @@ impl CodexResources {
                 roots.push(root);
             }
         }
-        rpc.request(
+        rpc.acknowledge(
             "skills/extraRoots/set",
             SkillRoots { extra_roots: roots },
             ProviderOperation::ThreadConfigure,

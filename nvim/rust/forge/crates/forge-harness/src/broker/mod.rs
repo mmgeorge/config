@@ -86,8 +86,9 @@ pub(crate) use fork::ForkTarget;
 pub use new_session::prepare_new_session;
 pub(crate) use new_session::{NewSessionModel, prepare_new_session_with_model};
 
-use self::agent_catalog::{AdmissionSource, AgentExchangeCatalog, AgentToolReply, agent_summaries};
-pub use self::agent_catalog::{AgentSummary, AgentSummaryState};
+use self::agent_catalog::{AdmissionSource, AgentExchangeCatalog, agent_summaries};
+pub use self::agent_catalog::{AgentReply, AgentSummary, AgentSummaryState};
+pub use self::plan_execution::ExecutionControlReply;
 use crate::agent::{Agent, AgentRegistry, AgentState};
 use crate::buffer::session::SessionPresentation;
 use crate::checkpoint::{GitCheckpoint, checkpoint_diff, checkpoint_diff_for_paths};
@@ -123,7 +124,6 @@ use anyhow::{Context, Result};
 use forge_protocol::message::{Request, Response, SessionEvent};
 use forge_trace::TraceStore;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -363,7 +363,7 @@ pub enum ElicitationOwner {
 }
 
 /// Represents the durable owner and question state presented by the Harness question UI.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ActiveElicitation {
     pub owner: ElicitationOwner,
     pub plan_id: Option<String>,
@@ -690,12 +690,12 @@ pub(crate) enum ForegroundSignal {
     },
     ExecutionControl(crate::plan::execution::ExecutionControl),
     ExecutionControlEvidence {
-        response: tokio::sync::oneshot::Sender<Result<serde_json::Value>>,
+        response: tokio::sync::oneshot::Sender<Result<ExecutionControlReply>>,
         submission: bool,
         result: Box<Result<plan_execution::ExecutionControlEvidence>>,
     },
     ExecutionControlReport {
-        response: tokio::sync::oneshot::Sender<Result<serde_json::Value>>,
+        response: tokio::sync::oneshot::Sender<Result<ExecutionControlReply>>,
         submission: bool,
         result: Box<Result<plan_execution::ExecutionControlReport>>,
     },
@@ -913,7 +913,7 @@ impl OwnedEffectReceipts {
 /// Retain a child launch and the response that becomes valid after it starts.
 pub(crate) struct PendingAgentLaunch {
     work: crate::agent::AgentWork,
-    reply: Option<(tokio::sync::oneshot::Sender<Result<Value>>, Value)>,
+    reply: Option<(tokio::sync::oneshot::Sender<Result<AgentReply>>, AgentReply)>,
 }
 
 /// Child completion retained while its approvals are cancelled unlocked.
@@ -933,7 +933,7 @@ pub(crate) struct AgentInterrupt {
     items: Vec<AgentInterruptItem>,
     failures: Vec<anyhow::Error>,
     request: OwnedAgentRequest,
-    result: Value,
+    result: AgentReply,
 }
 
 /// Keep child request ownership and reply while provider work runs unlocked.
@@ -941,7 +941,7 @@ pub(crate) struct OwnedAgentRequest {
     request: crate::agent::AgentRequest,
     authority: Option<crate::agent::AgentRequestAuthority>,
     target: Option<crate::agent::AgentTarget>,
-    response: tokio::sync::oneshot::Sender<Result<Value>>,
+    response: tokio::sync::oneshot::Sender<Result<AgentReply>>,
     parent_id: String,
     task_admission: Option<tokio::sync::OwnedSemaphorePermit>,
 }
@@ -1029,12 +1029,12 @@ pub(crate) enum ForegroundJob {
     PlanMutation(Box<execution::plan_effect::PlanMutationJob>),
     ExecutionControl {
         job: Box<plan_execution::ExecutionControlJob>,
-        response: tokio::sync::oneshot::Sender<Result<serde_json::Value>>,
+        response: tokio::sync::oneshot::Sender<Result<ExecutionControlReply>>,
         submission: bool,
     },
     ExecutionControlReport {
         job: Box<plan_execution::ExecutionControlReportJob>,
-        response: tokio::sync::oneshot::Sender<Result<serde_json::Value>>,
+        response: tokio::sync::oneshot::Sender<Result<ExecutionControlReply>>,
         submission: bool,
     },
     AgentCancelApprovals {
@@ -1914,6 +1914,38 @@ struct ChildExchangeRuntime {
     pending: Arc<crate::storage::pending_messages::PendingInbox>,
     pending_offer: Option<(crate::provider::InvocationScope, Arc<[String]>)>,
     background_settled: Option<oneshot::Sender<Result<()>>>,
+}
+
+/// Preserve a settled command through internal foreground delivery.
+pub(crate) struct ForegroundResult {
+    pub(crate) response: PreparedResponse,
+    pub(crate) event: Vec<SessionEvent>,
+}
+
+pub(crate) enum PreparedResponse {
+    Success(u64, CommandReply),
+    Failure(Response),
+}
+impl PreparedResponse {
+    pub(crate) fn error(&self) -> Option<&forge_protocol::message::ProtocolError> {
+        match self {
+            Self::Success(..) => None,
+            Self::Failure(response) => response.error(),
+        }
+    }
+}
+
+impl ForegroundResult {
+    fn publish(self) -> Result<DispatchResult> {
+        let response = match self.response {
+            PreparedResponse::Success(id, value) => Response::success(id, value)?,
+            PreparedResponse::Failure(response) => response,
+        };
+        Ok(DispatchResult {
+            response,
+            event: self.event,
+        })
+    }
 }
 
 /// Represents one request result plus asynchronous events emitted before its response.
@@ -3433,7 +3465,7 @@ impl HarnessBroker {
             plan_document: document,
             submission_log: plan.as_ref().map(|plan| {
                 crate::plan::submission_trace::SubmissionLog::new(
-                    crate::plan::diagnostics(self.trace.clone()),
+                    self.trace.clone(),
                     &self.session.id,
                     &plan.id,
                 )
@@ -3640,7 +3672,8 @@ impl HarnessBroker {
             struct CommandIdentity {
                 operation_id: Option<String>,
             }
-            self.active_operation_id = CommandIdentity::deserialize(&request.params)
+            self.active_operation_id = request
+                .decode_params::<CommandIdentity>()
                 .ok()
                 .and_then(|identity| identity.operation_id);
         } else {
@@ -3654,28 +3687,28 @@ impl HarnessBroker {
             crate::task::command::SessionCommand::parse_request(&request)
         };
         let mut outcome = match command {
-            Ok(Some(command)) => self.commit_session_command(command),
+            Ok(Some(command)) => self
+                .commit_session_command(command)
+                .and_then(|reply| encode_reply(id, reply)),
             Err(error) => Err(error),
-            Ok(None) => {
-                match crate::attachment::resolve_input(
-                    std::path::Path::new(self.session.workspace.as_str()),
-                    &request.params,
-                ) {
-                    Ok(attachments) => {
-                        self.submitted_attachments = attachments;
-                        let outcome = self.dispatch_inner(method, request.params).await;
-                        self.submitted_attachments.clear();
-                        outcome
-                    }
-                    Err(error) => Err(error),
+            Ok(None) => match self.request_attachments(&request) {
+                Ok(attachments) => {
+                    self.submitted_attachments = attachments;
+                    let outcome = self.dispatch_inner(method, request).await;
+                    self.submitted_attachments.clear();
+                    outcome
                 }
-            }
+                Err(error) => Err(error),
+            },
         };
         if let Err(error) = self.refresh_input_schedule() {
             outcome = Err(error.context("publish input deadline"));
         }
         match outcome {
-            Ok((value, mut event)) => {
+            Ok(DispatchResult {
+                response,
+                mut event,
+            }) => {
                 if method.settles_task() {
                     self.active_wait_projection = None;
                 }
@@ -3693,7 +3726,10 @@ impl HarnessBroker {
                     }
                 };
                 if !timeline_patch.is_empty() {
-                    match self.event("document_changed", timeline_patch.notification()) {
+                    match self.event(
+                        forge_protocol::contract::SessionEventName::DocumentChanged,
+                        timeline_patch.notification(),
+                    ) {
                         Ok(timeline_event) => event.push(timeline_event),
                         Err(error) => {
                             return DispatchResult {
@@ -3707,29 +3743,21 @@ impl HarnessBroker {
                         }
                     }
                 }
-                match Response::success(id, value) {
-                    Ok(response) => {
-                        self.trace.record(
-                            &self.session.id,
-                            "lua.rpc.completed",
-                            RequestCompleted {
-                                request_id: response.id,
-                            },
-                        );
-                        self.record_plan_trace(
-                            "request_succeeded",
-                            RequestPublication {
-                                request_id: id,
-                                event_count: event.len(),
-                            },
-                        );
-                        DispatchResult { response, event }
-                    }
-                    Err(error) => DispatchResult {
-                        response: Response::failure(id, "encode_response", error.to_string()),
-                        event: Vec::new(),
+                self.trace.record(
+                    &self.session.id,
+                    "lua.rpc.completed",
+                    RequestCompleted {
+                        request_id: response.id,
                     },
-                }
+                );
+                self.record_plan_trace(
+                    "request_succeeded",
+                    RequestPublication {
+                        request_id: id,
+                        event_count: event.len(),
+                    },
+                );
+                DispatchResult { response, event }
             }
             Err(error) => {
                 if method.settles_task() {
@@ -3738,20 +3766,22 @@ impl HarnessBroker {
                 let mut event = Vec::new();
                 if let Ok(timeline_patch) = self.reconcile_after_dispatch()
                     && !timeline_patch.is_empty()
-                    && let Ok(timeline_event) =
-                        self.event("document_changed", timeline_patch.notification())
+                    && let Ok(timeline_event) = self.event(
+                        forge_protocol::contract::SessionEventName::DocumentChanged,
+                        timeline_patch.notification(),
+                    )
                 {
                     event.push(timeline_event);
                 }
                 if let Some(retracted) = error.downcast_ref::<TurnRetracted>() {
                     return DispatchResult {
-                        response: Response::failure_with_data(
+                        response: Response::failure_with_details(
                             id,
                             "turn_retracted",
                             retracted.to_string(),
-                            serde_json::to_value(retracted)
-                                .expect("retracted prompt contains only text"),
-                        ),
+                            retracted,
+                        )
+                        .expect("retracted prompt contains only text"),
                         event,
                     };
                 }
@@ -3791,48 +3821,115 @@ impl HarnessBroker {
         result
     }
 
+    /// Resolve the shared source selection before dispatch consumes method-specific fields.
+    fn request_attachments(
+        &self,
+        request: &Request,
+    ) -> Result<Vec<crate::attachment::InputAttachment>> {
+        #[derive(Deserialize, Default)]
+        struct InputSources {
+            #[serde(default)]
+            attachments: Vec<crate::attachment::AttachmentSelection>,
+        }
+        let sources = request
+            .decode_params::<Option<InputSources>>()?
+            .unwrap_or_default();
+        crate::attachment::resolve_selections(
+            std::path::Path::new(self.session.workspace.as_str()),
+            sources.attachments,
+        )
+    }
+
     // Select the handler before polling so unrelated workflow futures do not share a stack frame.
     fn dispatch_inner(
         &mut self,
         method: RuntimeMethod,
-        params: Value,
-    ) -> futures_util::future::BoxFuture<'_, Result<(Value, Vec<SessionEvent>)>> {
+        request: Request,
+    ) -> futures_util::future::BoxFuture<'_, Result<DispatchResult>> {
+        let id = request.id;
         match method {
             RuntimeMethod::SessionCheckComplete => Box::pin(async move {
-                let result = (serde_json::to_value(self.snapshot()?)?, Vec::new());
-                self.settle_automatic_checks(result, PromptMode::Chat).await
+                let result = (CommandReply::snapshot(self.snapshot()?), Vec::new());
+                self.settle_automatic_checks(result, PromptMode::Chat)
+                    .await
+                    .and_then(|reply| encode_reply(id, reply))
             }),
             RuntimeMethod::SessionCheckOverride => Box::pin(async {
                 anyhow::bail!(
                     "check preferences must be submitted through the session command owner"
                 )
             }),
-            RuntimeMethod::SessionCheckList | RuntimeMethod::SessionCheckStatus => {
-                Box::pin(self.project_checks(method, params))
+            RuntimeMethod::SessionCheckList => {
+                Box::pin(async move { encode_reply(id, (self.check_catalog()?, Vec::new())) })
             }
-            RuntimeMethod::SessionCheckDelete => Box::pin(self.delete_check(params)),
-            RuntimeMethod::SessionCommandApply => self.transition_task(params),
-            RuntimeMethod::SessionProviderModelList => Box::pin(self.list_provider_model()),
-            RuntimeMethod::SessionAgentStart => Box::pin(self.start_agent(params)),
-            RuntimeMethod::SessionPromptSubmit => Box::pin(self.submit_prompt(params)),
-            RuntimeMethod::SessionPlanAccept => Box::pin(std::future::ready(
-                self.dispatch_session_command("session.active.plan.accept", params),
-            )),
+            RuntimeMethod::SessionCheckStatus => Box::pin(async move {
+                encode_reply(
+                    id,
+                    (
+                        self.check_status(request.decode_params()?).await?,
+                        Vec::new(),
+                    ),
+                )
+            }),
+            RuntimeMethod::SessionCheckDelete => Box::pin(async move {
+                encode_reply(
+                    id,
+                    (
+                        self.delete_check(request.decode_params()?).await?,
+                        Vec::new(),
+                    ),
+                )
+            }),
+            RuntimeMethod::SessionCommandApply => Box::pin(async move {
+                #[derive(Deserialize)]
+                struct TaskCommand {
+                    action: String,
+                }
+                let action = request
+                    .decode_params::<TaskCommand>()
+                    .context("action is required")?;
+                match action.action.as_str() {
+                    "undo" => {
+                        #[derive(Deserialize)]
+                        struct Undo {
+                            rollback: RollbackTarget,
+                        }
+                        let Undo { rollback } = request
+                            .decode_params()
+                            .context("undo requires rollback selection")?;
+                        self.transition_undo(rollback)
+                            .await
+                            .and_then(|reply| encode_reply(id, reply))
+                    }
+                    "permission" | "configure" | "compact" => anyhow::bail!(
+                        "configuration changes must be submitted through the session command owner"
+                    ),
+                    _ => anyhow::bail!("unknown task action"),
+                }
+            }),
+            RuntimeMethod::SessionProviderModelList => Box::pin(async move {
+                self.list_provider_model()
+                    .await
+                    .and_then(|reply| encode_reply(id, reply))
+            }),
+            RuntimeMethod::SessionAgentStart => Box::pin(async move {
+                self.start_agent(request.decode_params()?)
+                    .await
+                    .and_then(|reply| encode_reply(id, reply))
+            }),
             RuntimeMethod::SessionPlanEntityRename
             | RuntimeMethod::SessionPlanTestDelete
             | RuntimeMethod::SessionPlanCheckUpdate => Box::pin(async {
                 anyhow::bail!("review edits must be submitted through the task command owner")
             }),
-            RuntimeMethod::SessionPlanChangesRequest => Box::pin(std::future::ready(
-                self.dispatch_session_command("session.active.plan.changes.request", params),
-            )),
             RuntimeMethod::SessionQuestionContinue => Box::pin(async move {
                 #[derive(Deserialize)]
                 struct Continuation {
                     #[serde(default, deserialize_with = "present_parameter")]
                     target: Option<crate::plan::question_answer::PlanQuestionTarget>,
                 }
-                let continuation = Continuation::deserialize(&params)
+                let continuation = request
+                    .decode_params::<Continuation>()
                     .context("question target changed before continuation")?;
                 if let Some(target) = continuation.target {
                     let active = self
@@ -3861,36 +3958,45 @@ impl HarnessBroker {
                         "question answers have not all committed"
                     );
                 }
-                self.continue_question().await
+                self.continue_question()
+                    .await
+                    .and_then(|reply| encode_reply(id, reply))
             }),
-            RuntimeMethod::SessionGoalSet => Box::pin(std::future::ready(
-                self.dispatch_session_command("session.active.goal.set", params),
-            )),
-            RuntimeMethod::SessionGoalPause => Box::pin(std::future::ready(
-                self.commit_session_command(SessionCommand::pause(self.command_operation_id())),
-            )),
-            RuntimeMethod::SessionGoalResume => Box::pin(std::future::ready(
-                self.commit_session_command(SessionCommand::resume(self.command_operation_id())),
-            )),
-            RuntimeMethod::SessionGoalClear => Box::pin(std::future::ready(
-                self.commit_session_command(SessionCommand::clear(self.command_operation_id())),
-            )),
-            RuntimeMethod::SessionExchangeRollbackPrepare => {
-                Box::pin(self.prepare_rollback(params))
-            }
-            RuntimeMethod::SessionExchangeRollbackApply => Box::pin(self.apply_rollback(params)),
-            RuntimeMethod::SessionConfigure => Box::pin(self.configure_session(params)),
-            RuntimeMethod::SessionCompact => Box::pin(self.compact_session(true)),
-            RuntimeMethod::SessionTurnCancel => Box::pin(self.cancel_settled_execution()),
-            _ => Box::pin(self.dispatch_local(method, params)),
+            RuntimeMethod::SessionExchangeRollbackPrepare => Box::pin(async move {
+                self.prepare_rollback(request.decode_params()?)
+                    .await
+                    .and_then(|reply| encode_reply(id, reply))
+            }),
+            RuntimeMethod::SessionExchangeRollbackApply => Box::pin(async move {
+                self.apply_rollback(request.decode_params()?)
+                    .await
+                    .and_then(|reply| encode_reply(id, reply))
+            }),
+            RuntimeMethod::SessionConfigure => Box::pin(async move {
+                self.configure_session(request.decode_params()?)
+                    .await
+                    .and_then(|reply| encode_reply(id, reply))
+            }),
+            RuntimeMethod::SessionCompact => Box::pin(async move {
+                self.compact_session(true)
+                    .await
+                    .and_then(|reply| encode_reply(id, reply))
+            }),
+            RuntimeMethod::SessionTurnCancel => Box::pin(async move {
+                self.cancel_settled_execution()
+                    .await
+                    .and_then(|reply| encode_reply(id, reply))
+            }),
+            _ => Box::pin(self.dispatch_local(method, request)),
         }
     }
 
     async fn dispatch_local(
         &mut self,
         method: RuntimeMethod,
-        params: Value,
-    ) -> Result<(Value, Vec<SessionEvent>)> {
+        request: Request,
+    ) -> Result<DispatchResult> {
+        let id = request.id;
         if !matches!(
             method,
             RuntimeMethod::SessionStateGet
@@ -3906,10 +4012,9 @@ impl HarnessBroker {
             RuntimeMethod::SessionTuiTestToggle => {
                 anyhow::bail!("tui-test policy requires the session exchange owner")
             }
-            RuntimeMethod::SessionTaskGet => Ok((
-                serde_json::to_value(self.task_controller.current()?)?,
-                Vec::new(),
-            )),
+            RuntimeMethod::SessionTaskGet => {
+                encode_reply(id, (self.task_controller.current()?, Vec::new()))
+            }
             RuntimeMethod::SessionLspAuthorize
             | RuntimeMethod::SessionLspRespond
             | RuntimeMethod::SessionLspAnalyze
@@ -3917,17 +4022,22 @@ impl HarnessBroker {
             | RuntimeMethod::SessionHealthGet => {
                 anyhow::bail!("control requires the service coordinator")
             }
-            RuntimeMethod::SessionStateGet => {
-                Ok((serde_json::to_value(self.snapshot()?)?, Vec::new()))
+            RuntimeMethod::SessionStateGet => encode_reply(id, (self.snapshot()?, Vec::new())),
+            RuntimeMethod::HostTraceStatus => encode_reply(id, (self.trace.status(), Vec::new())),
+            RuntimeMethod::HostTraceConfigure => {
+                #[derive(Deserialize)]
+                struct TraceConfiguration {
+                    level: forge_trace::LogLevel,
+                }
+                let TraceConfiguration { level } = request
+                    .decode_params()
+                    .context("logging level is required")?;
+                encode_reply(id, (self.trace.configure(level)?, Vec::new()))
             }
-            RuntimeMethod::HostTraceStatus => {
-                Ok((serde_json::to_value(self.trace.status())?, Vec::new()))
-            }
-            RuntimeMethod::HostTraceConfigure => self.configure_trace(params),
-            RuntimeMethod::SessionTraceClear => Ok((
-                serde_json::to_value(self.trace.clear_session(&self.session.id)?)?,
-                Vec::new(),
-            )),
+            RuntimeMethod::SessionTraceClear => encode_reply(
+                id,
+                (self.trace.clear_session(&self.session.id)?, Vec::new()),
+            ),
             RuntimeMethod::ProviderModelPinList | RuntimeMethod::ProviderModelPinSet => {
                 anyhow::bail!("model pins require the service coordinator")
             }
@@ -3946,7 +4056,7 @@ impl HarnessBroker {
                     message: Option<String>,
                 }
                 let ChildAction { target, message } =
-                    ChildAction::deserialize(&params).unwrap_or_default();
+                    request.decode_params::<ChildAction>().unwrap_or_default();
                 let target = || target.context("target is required");
                 let message = || message.context("message is required");
                 let operation = match method {
@@ -3978,14 +4088,14 @@ impl HarnessBroker {
                         &mut event,
                     )
                     .await?;
-                Ok((result, event))
+                encode_reply(id, (result, event))
             }
             RuntimeMethod::SessionAgentModelList => {
                 #[derive(Deserialize)]
                 struct AgentModels {
                     provider: String,
                 }
-                let AgentModels { provider } = serde_json::from_value(params)?;
+                let AgentModels { provider } = request.decode_params()?;
                 let provider = self.providers.select(&provider)?;
                 let model = self
                     .agent_provider_factory
@@ -3997,20 +4107,21 @@ impl HarnessBroker {
                         )?,
                     )
                     .await?;
-                Ok((serde_json::to_value(model)?, Vec::new()))
+                encode_reply(id, (model, Vec::new()))
             }
-            RuntimeMethod::AgentProfileGet => Ok((
-                serde_json::to_value(self.agent_provider_factory.profiles.snapshot()?)?,
-                Vec::new(),
-            )),
-            RuntimeMethod::AgentProfileSave => Ok((
-                serde_json::to_value(
+            RuntimeMethod::AgentProfileGet => encode_reply(
+                id,
+                (self.agent_provider_factory.profiles.snapshot()?, Vec::new()),
+            ),
+            RuntimeMethod::AgentProfileSave => encode_reply(
+                id,
+                (
                     self.agent_provider_factory
                         .profiles
-                        .save(serde_json::from_value(params)?)?,
-                )?,
-                Vec::new(),
-            )),
+                        .save(request.decode_params()?)?,
+                    Vec::new(),
+                ),
+            ),
             RuntimeMethod::PermissionsDocumentOpen
             | RuntimeMethod::PermissionsDocumentSave
             | RuntimeMethod::SessionDelete
@@ -4018,9 +4129,9 @@ impl HarnessBroker {
             | RuntimeMethod::SessionPromptHistoryRecord => {
                 let value = self
                     .observer
-                    .query(method, params)?
+                    .query(method, &request)?
                     .context("session observation is unavailable")?;
-                Ok((value, Vec::new()))
+                encode_reply(id, (value, Vec::new()))
             }
             RuntimeMethod::SessionPermissionSet => {
                 #[derive(Deserialize)]
@@ -4038,7 +4149,7 @@ impl HarnessBroker {
                 {
                     crate::task::PermissionSelection::deserialize(input).map(Some)
                 }
-                let request: PermissionRequest = serde_json::from_value(params)?;
+                let request: PermissionRequest = request.decode_params()?;
                 let captured = self.prepare_permission_configuration(
                     request.change,
                     request.permission_selection,
@@ -4048,45 +4159,63 @@ impl HarnessBroker {
                 )?;
                 let committed = self.commit_permission_configuration(captured)?;
                 let events = committed.delivery.deliver().await?;
-                Ok((committed.value, events))
+                encode_reply(id, (committed.value, events))
             }
             method if observation::saved::handles(method) => {
                 let value = self
                     .observer
-                    .query(method, params)?
+                    .query(method, &request)?
                     .context("saved read is unavailable")?;
-                Ok((value, Vec::new()))
+                encode_reply(id, (value, Vec::new()))
             }
-            RuntimeMethod::SessionPlanCancel => {
-                self.dispatch_session_command("session.active.plan.cancel", params)
+            RuntimeMethod::SessionQuestionAnswer => self
+                .answer_question(request.decode_params()?)
+                .and_then(|reply| encode_reply(id, reply)),
+            RuntimeMethod::SessionQuestionSkip => {
+                #[derive(Deserialize)]
+                struct SkipQuestion {
+                    question_id: String,
+                }
+                let SkipQuestion { question_id } = request.decode_params()?;
+                self.answer_question(QuestionChoice {
+                    question_id,
+                    response: PlanQuestionResponse::Skipped,
+                })
+                .and_then(|reply| encode_reply(id, reply))
             }
-            RuntimeMethod::SessionQuestionAnswer => {
-                self.answer_question(serde_json::from_value(params)?)
-            }
-            RuntimeMethod::SessionQuestionSkip => self.skip_question(params),
             RuntimeMethod::SessionInputTimeoutConfigure => {
                 anyhow::bail!("input timeout settings require the service coordinator")
             }
-            RuntimeMethod::SessionExchangeRollbackPreview => Ok((
-                self.observer
-                    .query(RuntimeMethod::SessionExchangeRollbackPreview, params)?
-                    .context("rollback preview observation is unavailable")?,
-                Vec::new(),
-            )),
-            RuntimeMethod::SessionNew => self.new_session(params).await,
-            RuntimeMethod::SessionPreview => Ok((
-                serde_json::to_value(
-                    serde_json::from_value::<SessionPreviewRequest>(params)?
+            RuntimeMethod::SessionExchangeRollbackPreview => encode_reply(
+                id,
+                (
+                    self.observer
+                        .query(RuntimeMethod::SessionExchangeRollbackPreview, &request)?
+                        .context("rollback preview observation is unavailable")?,
+                    Vec::new(),
+                ),
+            ),
+            RuntimeMethod::SessionNew => self
+                .new_session(
+                    request
+                        .decode_params::<Option<crate::protocol::session::NewSessionRequest>>()?
+                        .unwrap_or_default(),
+                )
+                .await
+                .and_then(|reply| encode_reply(id, reply)),
+            RuntimeMethod::SessionPreview => encode_reply(
+                id,
+                (
+                    request
+                        .decode_params::<SessionPreviewRequest>()?
                         .read(&self.data_root, None)?,
-                )?,
-                Vec::new(),
-            )),
+                    Vec::new(),
+                ),
+            ),
             RuntimeMethod::SessionRename => {
-                let renamed = self
-                    .observer
-                    .rename_session(serde_json::from_value(params)?)?;
+                let renamed = self.observer.rename_session(request.decode_params()?)?;
                 self.session.name.clone_from(&renamed.name);
-                Ok((serde_json::to_value(renamed)?, Vec::new()))
+                encode_reply(id, (renamed, Vec::new()))
             }
             RuntimeMethod::SessionStop => anyhow::bail!(
                 "session.active.stop must route through the process-wide session coordinator"
@@ -4101,10 +4230,7 @@ impl HarnessBroker {
                     #[serde(rename = "host.shutdown")]
                     shutdown: bool,
                 }
-                Ok((
-                    serde_json::to_value(ShutdownReceipt { shutdown: true })?,
-                    Vec::new(),
-                ))
+                encode_reply(id, (ShutdownReceipt { shutdown: true }, Vec::new()))
             }
             RuntimeMethod::SessionInputApply
             | RuntimeMethod::SessionInputGet
@@ -4214,7 +4340,7 @@ impl HarnessBroker {
         ))
     }
 
-    async fn pause_task(&mut self, clear: bool) -> Result<(Value, Vec<SessionEvent>)> {
+    async fn pause_task(&mut self, clear: bool) -> Result<(BrokerSnapshot, Vec<SessionEvent>)> {
         let (_, events) = self.retry_finalization().await?;
         self.comparison_retry = None;
         let current = self.task_controller.current()?;
@@ -4230,49 +4356,13 @@ impl HarnessBroker {
                 self.clock.now_ms(),
             )?;
         }
-        Ok((serde_json::to_value(self.snapshot()?)?, events))
+        Ok((self.snapshot()?, events))
     }
 
-    /// Applies a transition only after the service has collected the previous owner.
-    /// Apply one task transition without retaining unrelated operation futures while it runs.
-    pub(crate) fn transition_task(
+    async fn transition_undo(
         &mut self,
-        action: Value,
-    ) -> futures_util::future::BoxFuture<'_, Result<(Value, Vec<SessionEvent>)>> {
-        #[derive(Deserialize)]
-        struct TaskCommand {
-            action: String,
-        }
-        let Ok(TaskCommand { action: command }) = TaskCommand::deserialize(&action) else {
-            return Box::pin(std::future::ready(Err(anyhow::anyhow!(
-                "action is required"
-            ))));
-        };
-        match command.as_str() {
-            "undo" => Box::pin(self.transition_undo(action)),
-            "pause" | "clear" => Box::pin(self.transition_pause(command == "clear")),
-            "permission" | "configure" | "compact" => {
-                Box::pin(std::future::ready(Err(anyhow::anyhow!(
-                    "configuration changes must be submitted through the session command owner"
-                ))))
-            }
-            "resume" | "plan" | "goal" | "execute" | "attach_plan" | "fork" | "replan"
-            | "continue" => Box::pin(std::future::ready(
-                self.dispatch_session_command("session.active.command.apply", action),
-            )),
-            _ => Box::pin(std::future::ready(Err(anyhow::anyhow!(
-                "unknown task action"
-            )))),
-        }
-    }
-
-    async fn transition_undo(&mut self, action: Value) -> Result<(Value, Vec<SessionEvent>)> {
-        #[derive(Deserialize)]
-        struct Undo {
-            rollback: RollbackTarget,
-        }
-        let Undo { rollback } =
-            serde_json::from_value(action).context("undo requires rollback selection")?;
+        rollback: RollbackTarget,
+    ) -> Result<(RestoreReceipt, Vec<SessionEvent>)> {
         anyhow::ensure!(
             rollback.scope.as_deref() == Some("conversation"),
             "undo requires conversation rollback scope"
@@ -4289,27 +4379,13 @@ impl HarnessBroker {
             .unwrap_or_else(|| Uuid::new_v4().to_string())
     }
 
-    async fn transition_pause(&mut self, clear: bool) -> Result<(Value, Vec<SessionEvent>)> {
-        let id = self.command_operation_id();
-        self.commit_session_command(if clear {
-            SessionCommand::clear(id)
-        } else {
-            SessionCommand::pause(id)
-        })
-    }
-
-    async fn start_agent(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
-        #[derive(Deserialize)]
-        struct StartAgent {
-            #[serde(default, deserialize_with = "parameter_hint")]
-            operation_id: Option<String>,
-            #[serde(flatten)]
-            spawn: crate::agent::SpawnAgentRequest,
-        }
-        let StartAgent {
+    async fn start_agent(
+        &mut self,
+        StartAgent {
             operation_id,
             spawn,
-        } = serde_json::from_value(params)?;
+        }: StartAgent,
+    ) -> Result<(AgentReply, Vec<SessionEvent>)> {
         let operation_id = operation_id
             .or_else(|| self.active_operation_id.clone())
             .unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -4349,7 +4425,7 @@ impl HarnessBroker {
         agent_id: &str,
         mut receipt: crate::agent::AgentMessage,
         attempt: Option<Result<()>>,
-    ) -> Result<Value> {
+    ) -> Result<AgentReply> {
         use crate::agent::MessageOutcome;
         use crate::provider::ProviderError;
 
@@ -4380,11 +4456,11 @@ impl HarnessBroker {
                 self.trace.record(
                     &self.session.id,
                     "agent.message_queued",
-                    serde_json::to_value(QueuedMessage {
+                    QueuedMessage {
                         agent_id,
                         outcome,
                         error: error.to_string(),
-                    })?,
+                    },
                 );
                 outcome
             }
@@ -4398,7 +4474,7 @@ impl HarnessBroker {
             return Err(error.context(format!("could not save child message outcome {outcome:?}")));
         }
         receipt.outcome = outcome;
-        let reply = serde_json::to_value(&receipt)?;
+        let reply = AgentReply::Message(receipt.clone());
         if outcome == MessageOutcome::Steered {
             receipt.delivery = crate::agent::MessageDelivery::Steered;
         }
@@ -4419,7 +4495,7 @@ impl HarnessBroker {
         request: crate::agent::AgentRequest,
         parent: Option<&mut Exchange>,
         event: &mut Vec<SessionEvent>,
-    ) -> Result<Value> {
+    ) -> Result<AgentReply> {
         use crate::agent::{AgentOperation, AgentSource};
         anyhow::ensure!(
             request.source != AgentSource::Model || self.agent_coordinator.enabled(),
@@ -4462,11 +4538,11 @@ impl HarnessBroker {
                         .is_none_or(|parent| task.parent_exchange_id == parent.id),
                 "operation identity was reused for different child work"
             );
-            return Ok(serde_json::to_value(AgentToolReply::Admitted {
-                agent: &agent,
-                task: &task,
+            return Ok(AgentReply::Admitted {
+                agent: Box::new(agent.clone()),
+                task: Box::new(task.clone()),
                 admission: AdmissionSource::Replay { replayed: true },
-            })?);
+            });
         }
         enum ChildWork<'request> {
             Spawn(&'request crate::agent::SpawnAgentRequest),
@@ -4502,14 +4578,14 @@ impl HarnessBroker {
                                 self.matches_managed_execution(&agent.id, owner)
                             })
                         });
-                let result = serde_json::to_value(crate::agent::AgentActivity::capture(
+                let result = AgentReply::Activity(Box::new(crate::agent::AgentActivity::capture(
                     &agent,
                     &task,
                     exchange,
                     limit,
                     self.clock.now_ms(),
                     awaiting_approval,
-                )?)?;
+                )?));
                 return Ok(result);
             }
             AgentOperation::ToolOutput {
@@ -4535,7 +4611,7 @@ impl HarnessBroker {
                     self.clock.now_ms(),
                 )?;
                 if !inserted {
-                    return Ok(serde_json::to_value(receipt)?);
+                    return Ok(AgentReply::Message(receipt));
                 }
                 if let Some(registry) = self.managed_message_target(&agent_id, &receipt) {
                     let owner = crate::provider::ThreadOwner::root(&agent_id);
@@ -4555,9 +4631,9 @@ impl HarnessBroker {
             AgentOperation::Interrupt { target } => {
                 self.interrupt_managed_agent(target, request.source, event)
                     .await?;
-                return Ok(serde_json::to_value(AgentToolReply::Interrupting {
-                    target: Some(target),
-                })?);
+                return Ok(AgentReply::Interrupting {
+                    target: Some(target.clone()),
+                });
             }
             AgentOperation::InterruptAll => {
                 let targets = self
@@ -4568,9 +4644,7 @@ impl HarnessBroker {
                     .collect::<Vec<_>>();
                 self.interrupt_managed_agents(&targets, request.source, event)
                     .await?;
-                return Ok(serde_json::to_value(AgentToolReply::Interrupting {
-                    target: None,
-                })?);
+                return Ok(AgentReply::Interrupting { target: None });
             }
             AgentOperation::Spawn(spawn) => ChildWork::Spawn(spawn),
             AgentOperation::Followup { target, message } => ChildWork::Followup { target, message },
@@ -4692,23 +4766,23 @@ impl HarnessBroker {
         self.trace.record(
             &self.session.id,
             "agent.admitted",
-            serde_json::to_value(AdmittedTask {
+            AdmittedTask {
                 agent_id: &admission.agent.id,
                 exchange_id: &admission.task.id,
                 parent_exchange_id: &admission.task.parent_exchange_id,
                 source: admission.task.source,
-            })?,
+            },
         );
         let warning = if matches!(request.operation, AgentOperation::Spawn(_)) {
             self.agent_provider_factory.profiles.snapshot()?.error
         } else {
             None
         };
-        let result = serde_json::to_value(AgentToolReply::Admitted {
-            agent: &admission.agent,
-            task: &admission.task,
+        let result = AgentReply::Admitted {
+            agent: Box::new(admission.agent.clone()),
+            task: Box::new(admission.task.clone()),
             admission: AdmissionSource::New { warning },
-        })?;
+        };
         if owns_admission {
             let patch = self.refresh_indexed_exchange(&admission.task.parent_exchange_id)?;
             let delivery = self.prepare_provider_delivery(AppliedProviderEvent::Timeline(patch))?;
@@ -5458,15 +5532,17 @@ impl HarnessBroker {
                 error: format!("{error:#}"),
             },
         );
-        event.push(SessionEvent {
-            session_id: self.session.id.clone(),
-            event: "provider_event".into(),
-            payload: serde_json::to_value(ProviderErrorEvent {
-                kind: "error",
-                text: format!("Agent coordinator failed: {error:#}"),
-            })
+        event.push(
+            SessionEvent::new(
+                self.session.id.clone(),
+                forge_protocol::contract::SessionEventName::ProviderEvent,
+                ProviderErrorEvent {
+                    kind: "error",
+                    text: format!("Agent coordinator failed: {error:#}"),
+                },
+            )
             .expect("provider error contains only text"),
-        });
+        );
     }
 
     /// Apply one dequeued child command; its failure never discards an earlier command's events.
@@ -6048,7 +6124,9 @@ impl HarnessBroker {
         Ok((AppliedProviderEvent::Effects(effects), next))
     }
 
-    async fn list_provider_model(&mut self) -> Result<(Value, Vec<SessionEvent>)> {
+    async fn list_provider_model(
+        &mut self,
+    ) -> Result<(Vec<crate::provider::ProviderModel>, Vec<SessionEvent>)> {
         let context = self
             .provider
             .query_context(&self.provider_catalog_request()?)
@@ -6059,21 +6137,7 @@ impl HarnessBroker {
             .load_preference(&self.session.workspace, &self.session.provider)?;
         crate::provider::select_model_settings(&mut model_list, preference.as_ref());
         let event = Vec::new();
-        Ok((serde_json::to_value(model_list)?, event))
-    }
-
-    async fn submit_prompt(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
-        let result = self
-            .dispatch_local_prompt(Request {
-                id: 0,
-                method: "session.active.prompt.submit".into(),
-                params,
-            })
-            .await;
-        let value = result.response.result().cloned().ok_or_else(|| {
-            anyhow::anyhow!("prompt dispatch failed: {:?}", result.response.error())
-        })?;
-        Ok((value, result.event))
+        Ok((model_list, event))
     }
 
     /// Capture prompt admission and rollback ownership before executing its workflow.
@@ -6163,7 +6227,7 @@ impl HarnessBroker {
     fn answer_plan_question_choice(
         &mut self,
         choice: QuestionChoice,
-    ) -> Result<(Value, Vec<SessionEvent>)> {
+    ) -> Result<(PlanRecord, Vec<SessionEvent>)> {
         let mut plan = self.active_elicitation_plan()?;
         let QuestionChoice {
             question_id,
@@ -6175,16 +6239,17 @@ impl HarnessBroker {
             .answer(&question_id, response)?;
         plan.updated_at_ms = self.clock.now_ms();
         self.publish_plan(&plan)?;
-        Ok((
-            serde_json::to_value(&plan)?,
-            vec![self.event("plan_question_updated", PlanQuestionUpdated { plan: &plan })?],
-        ))
+        let event = self.event(
+            forge_protocol::contract::SessionEventName::PlanQuestionUpdated,
+            PlanQuestionUpdated { plan: &plan },
+        )?;
+        Ok((plan, vec![event]))
     }
 
     fn answer_plan_review_choice(
         &mut self,
         choice: QuestionChoice,
-    ) -> Result<(Value, Vec<SessionEvent>)> {
+    ) -> Result<(BrokerSnapshot, Vec<SessionEvent>)> {
         let mut plan = self.active_plan_review()?;
         let QuestionChoice {
             question_id,
@@ -6198,22 +6263,23 @@ impl HarnessBroker {
         plan.updated_at_ms = self.clock.now_ms();
         self.publish_plan(&plan)?;
         let snapshot = self.snapshot()?;
-        Ok((
-            serde_json::to_value(&snapshot)?,
-            vec![self.event(
-                "plan_acceptance_updated",
-                serde_json::to_value(&snapshot.active_elicitation)?,
-            )?],
-        ))
+        let event = self.event(
+            forge_protocol::contract::SessionEventName::PlanAcceptanceUpdated,
+            &snapshot.active_elicitation,
+        )?;
+        Ok((snapshot, vec![event]))
     }
 
-    fn answer_question(&mut self, choice: QuestionChoice) -> Result<(Value, Vec<SessionEvent>)> {
+    fn answer_question(
+        &mut self,
+        choice: QuestionChoice,
+    ) -> Result<(BrokerSnapshot, Vec<SessionEvent>)> {
         if self.active_plan_has_review_questions()? {
             return self.answer_plan_review_choice(choice);
         }
         if self.active_plan_awaits_input()? {
             let (_, event) = self.answer_plan_question_choice(choice)?;
-            return Ok((serde_json::to_value(self.snapshot()?)?, event));
+            return Ok((self.snapshot()?, event));
         }
         let QuestionChoice {
             question_id,
@@ -6227,13 +6293,11 @@ impl HarnessBroker {
         self.store
             .save_interaction_question(&interaction, self.clock.now_ms())?;
         let snapshot = self.snapshot()?;
-        Ok((
-            serde_json::to_value(&snapshot)?,
-            vec![self.event(
-                "question_updated",
-                serde_json::to_value(&snapshot.active_elicitation)?,
-            )?],
-        ))
+        let event = self.event(
+            forge_protocol::contract::SessionEventName::QuestionUpdated,
+            &snapshot.active_elicitation,
+        )?;
+        Ok((snapshot, vec![event]))
     }
 
     /// Record one explicit conversational answer against the durable elicitation owner.
@@ -6265,8 +6329,8 @@ impl HarnessBroker {
         }
         if has_pending_question {
             event.push(self.event(
-                "question_updated",
-                serde_json::to_value(self.snapshot()?.active_elicitation)?,
+                forge_protocol::contract::SessionEventName::QuestionUpdated,
+                self.snapshot()?.active_elicitation,
             )?);
         }
         Ok(())
@@ -6310,7 +6374,7 @@ impl HarnessBroker {
             };
             self.store.save_plan_lifecycle(&lifecycle)?;
             event.push(self.event(
-                "plan_question_withdrawn",
+                forge_protocol::contract::SessionEventName::PlanQuestionWithdrawn,
                 PlanLifecycle {
                     plan: Some(&plan),
                     lifecycle: Some(&lifecycle),
@@ -6324,7 +6388,7 @@ impl HarnessBroker {
         self.store
             .settle_interaction_question(&interaction, Some(reason), self.clock.now_ms())?;
         event.push(self.event(
-            "question_withdrawn",
+            forge_protocol::contract::SessionEventName::QuestionWithdrawn,
             ExchangeReason {
                 exchange_id: &interaction.id,
                 reason,
@@ -6371,7 +6435,7 @@ impl HarnessBroker {
             };
             self.store.save_plan_lifecycle(&lifecycle)?;
             event.push(self.event(
-                "plan_question",
+                forge_protocol::contract::SessionEventName::PlanQuestion,
                 PlanQuestionEvent {
                     plan: &plan,
                     lifecycle: &lifecycle,
@@ -6390,7 +6454,7 @@ impl HarnessBroker {
         self.store
             .save_interaction_question(&owner, self.clock.now_ms())?;
         event.push(self.event(
-            "question",
+            forge_protocol::contract::SessionEventName::Question,
             QuestionEvent {
                 owner: "interaction",
                 plan_id: None,
@@ -6399,18 +6463,6 @@ impl HarnessBroker {
             },
         )?);
         Ok(true)
-    }
-
-    fn skip_question(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
-        #[derive(Deserialize)]
-        struct SkipQuestion {
-            question_id: String,
-        }
-        let SkipQuestion { question_id } = serde_json::from_value(params)?;
-        self.answer_question(QuestionChoice {
-            question_id,
-            response: PlanQuestionResponse::Skipped,
-        })
     }
 
     fn active_plan_awaits_input(&self) -> Result<bool> {
@@ -6473,7 +6525,7 @@ impl HarnessBroker {
         Ok(crate::plan::ExchangeAnchor::capture(&exchange))
     }
 
-    async fn continue_question(&mut self) -> Result<(Value, Vec<SessionEvent>)> {
+    async fn continue_question(&mut self) -> Result<(CommandReply, Vec<SessionEvent>)> {
         if self.active_plan_has_review_questions()? {
             return self.continue_plan_review().await;
         }
@@ -6532,7 +6584,7 @@ impl HarnessBroker {
         event.insert(
             0,
             self.event(
-                "question_answered",
+                forge_protocol::contract::SessionEventName::QuestionAnswered,
                 QuestionAnswered {
                     exchange_id: &interaction.id,
                     question: &elicitation.question_set,
@@ -6609,7 +6661,7 @@ impl HarnessBroker {
         input: ProviderInput,
         mode: PromptMode,
         admission: Option<ExchangeAdmission>,
-    ) -> Result<(Value, Vec<SessionEvent>)> {
+    ) -> Result<(CommandReply, Vec<SessionEvent>)> {
         let text = input.text();
         let result = self
             .run_interaction_input(text, mode, admission, input)
@@ -6624,7 +6676,7 @@ impl HarnessBroker {
         &mut self,
         prompt: ProviderInput,
         admission: Option<ExchangeAdmission>,
-    ) -> Result<(Value, Vec<SessionEvent>)> {
+    ) -> Result<(CommandReply, Vec<SessionEvent>)> {
         let task = self
             .task_controller
             .current()?
@@ -6661,16 +6713,16 @@ impl HarnessBroker {
         mode: PromptMode,
         admission: Option<ExchangeAdmission>,
         input: ProviderInput,
-    ) -> Result<(Value, Vec<SessionEvent>)> {
+    ) -> Result<(CommandReply, Vec<SessionEvent>)> {
         self.context_usage_fresh = false;
         Box::pin(self.run_interaction_input_inner(text, mode, admission, input)).await
     }
 
     async fn settle_automatic_checks(
         &mut self,
-        mut result: (Value, Vec<SessionEvent>),
+        mut result: (CommandReply, Vec<SessionEvent>),
         mode: PromptMode,
-    ) -> Result<(Value, Vec<SessionEvent>)> {
+    ) -> Result<(CommandReply, Vec<SessionEvent>)> {
         use crate::checks::{AutomaticChecks, CheckState, RunRequest};
         if !matches!(
             mode,
@@ -6721,7 +6773,10 @@ impl HarnessBroker {
         {
             automatic.pending = true;
             automatic.save()?;
-            result.0 = CheckSettlement::Deferred.attach(&result.0)?;
+            CheckSettlement::Deferred {
+                checks_deferred: true,
+            }
+            .attach(&mut result.0)?;
             return Ok(result);
         }
         loop {
@@ -6810,11 +6865,13 @@ impl HarnessBroker {
             }
             let repair = automatic.observe(&run)?;
             if matches!(run.state, CheckState::Stopped | CheckState::ExecutionError) {
-                result.0 = CheckSettlement::Finished(AutomaticCheckStatus::Running {
-                    run_id: &run.id,
-                    state: run.state,
-                })
-                .attach(&result.0)?;
+                CheckSettlement::Finished {
+                    automatic_checks: AutomaticCheckStatus::Running {
+                        run_id: run.id.to_string(),
+                        state: run.state,
+                    },
+                }
+                .attach(&mut result.0)?;
                 return Ok(result);
             }
             if let Some(reason) = &automatic.blocked {
@@ -6836,20 +6893,24 @@ impl HarnessBroker {
                     &mut result.1,
                 )
                 .await?;
-                result.0 = CheckSettlement::Finished(AutomaticCheckStatus::Blocked {
-                    run_id: &run.id,
-                    blocked: reason,
-                })
-                .attach(&result.0)?;
+                CheckSettlement::Finished {
+                    automatic_checks: AutomaticCheckStatus::Blocked {
+                        run_id: run.id.to_string(),
+                        blocked: reason.to_owned(),
+                    },
+                }
+                .attach(&mut result.0)?;
                 return Ok(result);
             }
             let Some(prompt) = repair else {
                 self.observer.completion_queue.finish()?;
-                result.0 = CheckSettlement::Finished(AutomaticCheckStatus::Running {
-                    run_id: &run.id,
-                    state: run.state,
-                })
-                .attach(&result.0)?;
+                CheckSettlement::Finished {
+                    automatic_checks: AutomaticCheckStatus::Running {
+                        run_id: run.id.to_string(),
+                        state: run.state,
+                    },
+                }
+                .attach(&mut result.0)?;
                 return Ok(result);
             };
             let mut admission = ExchangeAdmission::chat(String::new());
@@ -7080,7 +7141,9 @@ impl HarnessBroker {
     }
 
     /// Retry finalization without submitting provider input or replaying tool execution.
-    async fn cancel_settled_execution(&mut self) -> Result<(Value, Vec<SessionEvent>)> {
+    async fn cancel_settled_execution(
+        &mut self,
+    ) -> Result<(CancellationReceipt, Vec<SessionEvent>)> {
         let mut event = Vec::new();
         let notice_owners = self.cancel_question_delivery()?;
         if !notice_owners.is_empty() {
@@ -7090,7 +7153,10 @@ impl HarnessBroker {
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                 .refresh_settled_task_notice_exchanges(&self.store, &notice_owners)?;
             if !patch.is_empty() {
-                event.push(self.event("document_changed", patch.notification())?);
+                event.push(self.event(
+                    forge_protocol::contract::SessionEventName::DocumentChanged,
+                    patch.notification(),
+                )?);
             }
         }
         if self
@@ -7125,22 +7191,22 @@ impl HarnessBroker {
         Ok((result, event))
     }
 
-    async fn retry_finalization(&mut self) -> Result<(Value, Vec<SessionEvent>)> {
+    async fn retry_finalization(&mut self) -> Result<(CancellationReceipt, Vec<SessionEvent>)> {
         let Some(exchange) = self.settle_finalizing_exchange().await? else {
             return Ok((
-                serde_json::to_value(CancellationReceipt {
+                CancellationReceipt {
                     cancel_requested: true,
                     finalized_exchange_id: None,
-                })?,
+                },
                 Vec::new(),
             ));
         };
-        let result = serde_json::to_value(CancellationReceipt {
+        let result = CancellationReceipt {
             cancel_requested: true,
-            finalized_exchange_id: Some(&exchange.id),
-        })?;
+            finalized_exchange_id: Some(exchange.id.clone()),
+        };
         let mut events = vec![self.event(
-            "exchange_complete",
+            forge_protocol::contract::SessionEventName::ExchangeComplete,
             ExchangeStatus {
                 id: &exchange.id,
                 state: exchange.state(),
@@ -7822,7 +7888,7 @@ impl HarnessBroker {
         &mut self,
         targets: Vec<String>,
         request: OwnedAgentRequest,
-        result: Value,
+        result: AgentReply,
     ) -> Result<ForegroundAction> {
         if targets.is_empty() {
             let _ = request.response.send(Ok(result));
@@ -8076,20 +8142,20 @@ impl HarnessBroker {
                         && task.parent_exchange_id == owned.parent_id,
                     "operation identity was reused for different child work"
                 );
-                Ok(serde_json::to_value(AgentToolReply::Admitted {
-                    agent: &agent,
-                    task: &task,
+                Ok(AgentReply::Admitted {
+                    agent: Box::new(agent.clone()),
+                    task: Box::new(task.clone()),
                     admission: AdmissionSource::Replay { replayed: true },
-                })?)
+                })
             })();
             let _ = owned.response.send(replay);
             return Ok(ForegroundAction::Wait);
         }
         match &owned.request.operation {
             AgentOperation::Interrupt { target } => {
-                let result = serde_json::to_value(AgentToolReply::Interrupting {
-                    target: Some(target),
-                })?;
+                let result = AgentReply::Interrupting {
+                    target: Some(target.clone()),
+                };
                 self.prepare_foreground_agent_interrupt(vec![target.clone()], owned, result)
             }
             AgentOperation::InterruptAll => {
@@ -8102,7 +8168,7 @@ impl HarnessBroker {
                 self.prepare_foreground_agent_interrupt(
                     targets,
                     owned,
-                    serde_json::to_value(AgentToolReply::Interrupting { target: None })?,
+                    AgentReply::Interrupting { target: None },
                 )
             }
             AgentOperation::Spawn(spawn) => {
@@ -8218,9 +8284,7 @@ impl HarnessBroker {
                     }
                 };
                 if !inserted {
-                    let _ = owned
-                        .response
-                        .send(serde_json::to_value(&receipt).map_err(Into::into));
+                    let _ = owned.response.send(Ok(AgentReply::Message(receipt)));
                     return Ok(ForegroundAction::Wait);
                 }
                 if let Some(registry) = self.managed_message_target(&agent_id, &receipt) {
@@ -8251,7 +8315,10 @@ impl HarnessBroker {
         }
     }
 
-    fn inspect_foreground_agent(&self, operation: crate::agent::AgentOperation) -> Result<Value> {
+    fn inspect_foreground_agent(
+        &self,
+        operation: crate::agent::AgentOperation,
+    ) -> Result<AgentReply> {
         use crate::agent::AgentOperation;
         match operation {
             AgentOperation::List { prefix } => self.list_managed_agents(prefix.as_deref()),
@@ -8280,14 +8347,16 @@ impl HarnessBroker {
                                 self.matches_managed_execution(&agent.id, owner)
                             })
                         });
-                Ok(serde_json::to_value(crate::agent::AgentActivity::capture(
-                    &agent,
-                    &task,
-                    exchange,
-                    limit.unwrap_or(5),
-                    self.clock.now_ms(),
-                    awaiting,
-                )?)?)
+                Ok(AgentReply::Activity(Box::new(
+                    crate::agent::AgentActivity::capture(
+                        &agent,
+                        &task,
+                        exchange,
+                        limit.unwrap_or(5),
+                        self.clock.now_ms(),
+                        awaiting,
+                    )?,
+                )))
             }
             AgentOperation::ToolOutput {
                 call_ref,
@@ -8304,7 +8373,7 @@ impl HarnessBroker {
         call_ref: &str,
         offset: usize,
         limit: usize,
-    ) -> Result<Value> {
+    ) -> Result<AgentReply> {
         let reference = crate::agent::AgentToolReference::decode(call_ref)?;
         anyhow::ensure!(
             reference.session_id == self.session.id,
@@ -8348,25 +8417,15 @@ impl HarnessBroker {
             .collect();
         let end = offset.saturating_add(limit);
         let next_offset = (end < total_chars).then_some(end);
-        #[derive(Serialize)]
-        struct ToolOutput<'a> {
-            call_ref: &'a str,
-            status: &'static str,
-            failed: bool,
-            output: String,
-            offset: usize,
-            next_offset: Option<usize>,
-            total_chars: usize,
-        }
-        Ok(serde_json::to_value(ToolOutput {
-            call_ref,
+        Ok(AgentReply::ToolOutput {
+            call_ref: call_ref.to_owned(),
             status: crate::agent::tool_activity_status(tool),
             failed: tool.failed,
             output,
             offset,
             next_offset,
             total_chars,
-        })?)
+        })
     }
 
     /// Settle only the original queued message when its native steering succeeds.
@@ -8467,11 +8526,11 @@ impl HarnessBroker {
             } else {
                 None
             };
-            let value = serde_json::to_value(AgentToolReply::Admitted {
-                agent: &work.agent,
-                task: &work.task,
+            let value = AgentReply::Admitted {
+                agent: Box::new(work.agent.clone()),
+                task: Box::new(work.task.clone()),
                 admission: AdmissionSource::New { warning },
-            })?;
+            };
             let admitted_child =
                 (newly_admitted && spawn).then(|| (work.agent.clone(), work.task.clone()));
             Ok((
@@ -8765,7 +8824,7 @@ impl HarnessBroker {
     pub(crate) fn apply_foreground_control_evidence(
         &mut self,
         transaction: &mut ForegroundTransaction,
-        response: tokio::sync::oneshot::Sender<Result<Value>>,
+        response: tokio::sync::oneshot::Sender<Result<ExecutionControlReply>>,
         submission: bool,
         result: Result<plan_execution::ExecutionControlEvidence>,
     ) -> Result<ForegroundAction> {
@@ -8784,7 +8843,7 @@ impl HarnessBroker {
                 },
             )),
             Ok(plan_execution::ExecutionControlStage::Pending(pending)) => {
-                let result = (|| -> Result<Value> {
+                let result = (|| -> Result<ExecutionControlReply> {
                     anyhow::ensure!(
                         transaction.pending_execution_phase.is_none(),
                         "a phase request is already pending"
@@ -8836,13 +8895,13 @@ impl HarnessBroker {
     pub(crate) fn apply_foreground_control_report(
         &mut self,
         transaction: &mut ForegroundTransaction,
-        response: tokio::sync::oneshot::Sender<Result<Value>>,
+        response: tokio::sync::oneshot::Sender<Result<ExecutionControlReply>>,
         submission: bool,
         result: Result<plan_execution::ExecutionControlReport>,
     ) -> Result<ForegroundAction> {
         match result {
             Ok(report) if !submission => {
-                let result = (|| -> Result<Value> {
+                let result = (|| -> Result<ExecutionControlReply> {
                     anyhow::ensure!(
                         transaction.pending_execution_phase.is_none(),
                         "a phase request is already pending"
@@ -8890,7 +8949,7 @@ impl HarnessBroker {
 
     fn finish_foreground_control(
         &mut self,
-        response: tokio::sync::oneshot::Sender<Result<Value>>,
+        response: tokio::sync::oneshot::Sender<Result<ExecutionControlReply>>,
         interaction: &Exchange,
         result: Result<plan_execution::CommittedExecutionControl>,
     ) -> Result<ForegroundAction> {
@@ -8982,11 +9041,8 @@ impl HarnessBroker {
                     wakeup.notify_one();
                 }
                 if self.trace.is_enabled() {
-                    self.trace.record(
-                        &self.session.id,
-                        "lua.event.emitted",
-                        publication::encode_session_update(&update)?,
-                    );
+                    self.trace
+                        .record(&self.session.id, "lua.event.emitted", &update);
                 }
                 if self.event_sink.is_none() {
                     events.push(publication::encode_session_event(
@@ -9000,7 +9056,10 @@ impl HarnessBroker {
                 && !patch.is_empty()
             {
                 if self.event_sink.is_none() {
-                    events.push(self.event("document_changed", patch.notification())?);
+                    events.push(self.event(
+                        forge_protocol::contract::SessionEventName::DocumentChanged,
+                        patch.notification(),
+                    )?);
                 }
                 updates.push(SessionUpdate::DocumentChanged { patch });
             }
@@ -10308,7 +10367,10 @@ impl HarnessBroker {
     ) -> Result<()> {
         let patch = self.present_admitted_interaction(exchange)?;
         if !patch.is_empty() {
-            events.push(self.event("document_changed", patch.notification())?);
+            events.push(self.event(
+                forge_protocol::contract::SessionEventName::DocumentChanged,
+                patch.notification(),
+            )?);
         }
         Ok(())
     }
@@ -10521,9 +10583,8 @@ impl HarnessBroker {
         {
             wakeup.notify_one();
         }
-        let payload = publication::encode_session_update(&update)?;
         self.trace
-            .record(&self.session.id, "lua.event.emitted", payload.clone());
+            .record(&self.session.id, "lua.event.emitted", &update);
         if let Some(event_sink) = self.event_sink.as_ref() {
             if let Err(error) = event_sink.send_wait(update).await {
                 self.trace.record(
@@ -10537,7 +10598,10 @@ impl HarnessBroker {
                 return Err(error.into());
             }
         } else {
-            event.push(self.event("provider_event", payload)?);
+            event.push(self.event(
+                forge_protocol::contract::SessionEventName::ProviderEvent,
+                update,
+            )?);
         }
         Ok(())
     }
@@ -10952,13 +11016,16 @@ impl HarnessBroker {
         ))
     }
 
-    fn accept_review(&mut self, selection: ExecuteSelection) -> Result<(Value, Vec<SessionEvent>)> {
+    fn accept_review(
+        &mut self,
+        selection: ExecuteSelection,
+    ) -> Result<(CommandReply, Vec<SessionEvent>)> {
         let mut command = SessionCommand::execute(self.command_operation_id(), selection);
         command.response = crate::task::command::CommandResponse::Snapshot;
         self.commit_session_command(command)
     }
 
-    async fn continue_plan_review(&mut self) -> Result<(Value, Vec<SessionEvent>)> {
+    async fn continue_plan_review(&mut self) -> Result<(CommandReply, Vec<SessionEvent>)> {
         let plan = self.active_plan_review()?;
         let acceptance = plan
             .review
@@ -11098,18 +11165,21 @@ impl HarnessBroker {
             ContinuationDecision::Continue | ContinuationDecision::RetryNoProgress => {
                 event.push(self.event(
                     if task.kind() == crate::task::TaskKind::Goal {
-                        "goal_changed"
+                        forge_protocol::contract::SessionEventName::GoalChanged
                     } else {
-                        "goal_continue_requested"
+                        forge_protocol::contract::SessionEventName::GoalContinueRequested
                     },
-                    serde_json::to_value(&goal)?,
+                    &goal,
                 )?);
                 true
             }
             ContinuationDecision::Complete
             | ContinuationDecision::Blocked
             | ContinuationDecision::Stalled => {
-                event.push(self.event("goal_changed", &goal)?);
+                event.push(self.event(
+                    forge_protocol::contract::SessionEventName::GoalChanged,
+                    &goal,
+                )?);
                 false
             }
             ContinuationDecision::Stop => return Ok(false),
@@ -11290,13 +11360,15 @@ impl HarnessBroker {
         Ok(captured)
     }
 
-    async fn prepare_rollback(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
+    async fn prepare_rollback(
+        &mut self,
+        params: crate::protocol::rollback::PrepareRollback,
+    ) -> Result<(crate::protocol::rollback::RestorePreview, Vec<SessionEvent>)> {
         anyhow::ensure!(
             self.agent_coordinator.active_count() == 0,
             "child execution must settle before workspace rollback"
         );
-        let crate::protocol::rollback::PrepareRollback { exchange_id, .. } =
-            serde_json::from_value(params)?;
+        let crate::protocol::rollback::PrepareRollback { exchange_id, .. } = params;
         let exchange_id = self
             .store
             .checkpoint_owner(&self.session.id, &exchange_id)?;
@@ -11383,7 +11455,7 @@ impl HarnessBroker {
             &preview.warning,
             0,
         );
-        Ok((serde_json::to_value(summary)?, Vec::new()))
+        Ok((summary, Vec::new()))
     }
 
     fn require_restore_recovered(&self) -> Result<()> {
@@ -11398,8 +11470,10 @@ impl HarnessBroker {
         Ok(())
     }
 
-    async fn apply_rollback(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
-        let params: RollbackTarget = serde_json::from_value(params)?;
+    async fn apply_rollback(
+        &mut self,
+        params: RollbackTarget,
+    ) -> Result<(RestoreReceipt, Vec<SessionEvent>)> {
         match params.scope.as_deref().unwrap_or("workspace") {
             "conversation" => return self.rollback_conversation(params).await,
             "workspace" => {}
@@ -11459,7 +11533,7 @@ impl HarnessBroker {
     async fn finish_restore(
         &mut self,
         mut journal: crate::checkpoint::RestoreJournal,
-    ) -> Result<(Value, Vec<SessionEvent>)> {
+    ) -> Result<(RestoreReceipt, Vec<SessionEvent>)> {
         // A host exit after the database commit leaves FilesComplete evidence.
         // Reconcile that commit rather than mutating the task or provider twice.
         let history = self.store.list_exchange(&self.session.id)?;
@@ -11488,10 +11562,10 @@ impl HarnessBroker {
         journal.state = crate::checkpoint::RestoreState::Complete;
         journal.save(&self.store.objects)?;
         Ok((
-            serde_json::to_value(RestoreReceipt {
+            RestoreReceipt {
                 restored: true,
                 scope: None,
-            })?,
+            },
             events,
         ))
     }
@@ -11499,7 +11573,7 @@ impl HarnessBroker {
     async fn rollback_conversation(
         &mut self,
         params: RollbackTarget,
-    ) -> Result<(Value, Vec<SessionEvent>)> {
+    ) -> Result<(RestoreReceipt, Vec<SessionEvent>)> {
         anyhow::ensure!(
             self.agent_coordinator.active_count() == 0,
             "child execution must settle before conversation rollback"
@@ -11538,10 +11612,10 @@ impl HarnessBroker {
             .context("rollback requires settled child work")?;
         let events = self.finish_conversation_rollback(&ids).await?;
         Ok((
-            serde_json::to_value(RestoreReceipt {
+            RestoreReceipt {
                 restored: true,
                 scope: Some("conversation"),
-            })?,
+            },
             events,
         ))
     }
@@ -11609,7 +11683,10 @@ impl HarnessBroker {
             .load_exchange(first)?
             .filter(|exchange| exchange.session_id == self.session.id)
             .context("rolled-back interaction disappeared")?;
-        let mut events = vec![self.event("interaction_rolled_back", exchange)?];
+        let mut events = vec![self.event(
+            forge_protocol::contract::SessionEventName::InteractionRolledBack,
+            exchange,
+        )?];
         {
             let patch = self
                 .presentation
@@ -11617,20 +11694,26 @@ impl HarnessBroker {
                 .map_err(|_| anyhow::anyhow!("session presentation lock poisoned"))?
                 .refresh_rolled_back_exchanges(&self.store, exchange_ids)?;
             if !patch.is_empty() {
-                events.push(self.event("document_changed", patch.notification())?);
+                events.push(self.event(
+                    forge_protocol::contract::SessionEventName::DocumentChanged,
+                    patch.notification(),
+                )?);
             }
         }
         let patch = self.reconcile_timeline()?;
         if !patch.is_empty() {
-            events.push(self.event("document_changed", patch.notification())?);
+            events.push(self.event(
+                forge_protocol::contract::SessionEventName::DocumentChanged,
+                patch.notification(),
+            )?);
         }
         Ok(events)
     }
 
-    async fn new_session(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
-        let params =
-            serde_json::from_value::<Option<crate::protocol::session::NewSessionRequest>>(params)?
-                .unwrap_or_default();
+    async fn new_session(
+        &mut self,
+        params: crate::protocol::session::NewSessionRequest,
+    ) -> Result<(BrokerSnapshot, Vec<SessionEvent>)> {
         let model =
             NewSessionModel::resolve(&self.provider, &self.session.workspace, &params).await?;
         let now_ms = self.clock.now_ms();
@@ -11647,12 +11730,12 @@ impl HarnessBroker {
         )?;
         let snapshot = self.snapshot_for_session(child.clone())?;
         Ok((
-            serde_json::to_value(snapshot)?,
-            vec![SessionEvent {
-                session_id: child.id.clone(),
-                event: "session_created".into(),
-                payload: serde_json::to_value(child)?,
-            }],
+            snapshot,
+            vec![SessionEvent::new(
+                child.id.clone(),
+                forge_protocol::contract::SessionEventName::SessionCreated,
+                child,
+            )?],
         ))
     }
 
@@ -11661,9 +11744,10 @@ impl HarnessBroker {
         self.new_session_model_verified = true;
     }
 
-    async fn configure_session(&mut self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
-        let request: crate::protocol::configuration::ConfigureSession =
-            serde_json::from_value(params)?;
+    async fn configure_session(
+        &mut self,
+        request: crate::protocol::configuration::ConfigureSession,
+    ) -> Result<(HarnessSession, Vec<SessionEvent>)> {
         let (_, patch) = request.into_patch()?;
         let preparation = self.prepare_configuration(patch.fields())?;
         let models = if preparation.needs_catalog() {
@@ -11957,7 +12041,10 @@ impl HarnessBroker {
                     return Ok(if patch.is_empty() {
                         Vec::new()
                     } else {
-                        vec![self.event("document_changed", patch.notification())?]
+                        vec![self.event(
+                            forge_protocol::contract::SessionEventName::DocumentChanged,
+                            patch.notification(),
+                        )?]
                     });
                 }
                 let current = self.retained_settlement_exchange(exchange_id)?;
@@ -11986,7 +12073,10 @@ impl HarnessBroker {
                 return Ok(if patch.is_empty() {
                     Vec::new()
                 } else {
-                    vec![self.event("document_changed", patch.notification())?]
+                    vec![self.event(
+                        forge_protocol::contract::SessionEventName::DocumentChanged,
+                        patch.notification(),
+                    )?]
                 });
             }
         };
@@ -12098,8 +12188,8 @@ impl HarnessBroker {
                     return notification
                         .map(|update| {
                             self.event(
-                                "provider_event",
-                                publication::encode_session_update(&update)?,
+                                forge_protocol::contract::SessionEventName::ProviderEvent,
+                                &update,
                             )
                         })
                         .transpose()
@@ -12148,7 +12238,10 @@ impl HarnessBroker {
                         return if patch.is_empty() {
                             Ok(Vec::new())
                         } else {
-                            Ok(vec![self.event("document_changed", patch.notification())?])
+                            Ok(vec![self.event(
+                                forge_protocol::contract::SessionEventName::DocumentChanged,
+                                patch.notification(),
+                            )?])
                         };
                     }
                     let patch = match &committed {
@@ -12173,14 +12266,20 @@ impl HarnessBroker {
                     };
                     let mut events = Vec::new();
                     if !patch.is_empty() {
-                        events.push(self.event("document_changed", patch.notification())?);
+                        events.push(self.event(
+                            forge_protocol::contract::SessionEventName::DocumentChanged,
+                            patch.notification(),
+                        )?);
                     }
                     if let Some(id) = committed.exchange_id()
                         && self.store.has_exchange_summary(&self.session.id, id)?
                     {
                         let patch = self.refresh_indexed_exchange(id)?;
                         if !patch.is_empty() {
-                            events.push(self.event("document_changed", patch.notification())?);
+                            events.push(self.event(
+                                forge_protocol::contract::SessionEventName::DocumentChanged,
+                                patch.notification(),
+                            )?);
                         }
                     }
                     return Ok(events);
@@ -12197,7 +12296,10 @@ impl HarnessBroker {
         {
             return Ok(match patch {
                 Some(patch) if !patch.is_empty() => {
-                    vec![self.event("document_changed", patch.notification())?]
+                    vec![self.event(
+                        forge_protocol::contract::SessionEventName::DocumentChanged,
+                        patch.notification(),
+                    )?]
                 }
                 _ => Vec::new(),
             });
@@ -12234,19 +12336,22 @@ impl HarnessBroker {
                     {
                         self.retain_resolved_model(Some(model.model_id.as_str().to_owned()))?;
                         updates.push(self.event(
-                            "provider_event",
-                            publication::encode_session_update(&SessionUpdate::Runtime {
+                            forge_protocol::contract::SessionEventName::ProviderEvent,
+                            SessionUpdate::Runtime {
                                 session_id: self.session.id.clone(),
                                 runtime: crate::provider::ProviderRuntime {
                                     provider: self.session.provider.clone(),
                                     model: self.session.resolved_model.clone(),
                                 },
-                            })?,
+                            },
                         )?);
                     }
                     let patch = self.publish_committed_turn_metadata(&exchange_id, &edit, None)?;
                     if !patch.is_empty() {
-                        updates.push(self.event("document_changed", patch.notification())?);
+                        updates.push(self.event(
+                            forge_protocol::contract::SessionEventName::DocumentChanged,
+                            patch.notification(),
+                        )?);
                     }
                     return if updates.is_empty() {
                         self.idle_observation_events(&observation)
@@ -12258,7 +12363,10 @@ impl HarnessBroker {
             if let Some(patch) = self.publish_late_turn_update(&observation, &address, None)? {
                 return Ok(match patch {
                     Some(patch) if !patch.is_empty() => {
-                        vec![self.event("document_changed", patch.notification())?]
+                        vec![self.event(
+                            forge_protocol::contract::SessionEventName::DocumentChanged,
+                            patch.notification(),
+                        )?]
                     }
                     _ => Vec::new(),
                 });
@@ -12270,15 +12378,18 @@ impl HarnessBroker {
     fn idle_observation_events(&self, observation: &HarnessEvent) -> Result<Vec<SessionEvent>> {
         Ok(match SessionUpdate::from_observation(observation) {
             Some(update) => vec![self.event(
-                "provider_event",
-                publication::encode_session_update(&update)?,
+                forge_protocol::contract::SessionEventName::ProviderEvent,
+                &update,
             )?],
             None => Vec::new(),
         })
     }
 
     /// Preserve the local driver's compatibility entry while sharing owned compaction settlement.
-    async fn compact_session(&mut self, manual: bool) -> Result<(Value, Vec<SessionEvent>)> {
+    async fn compact_session(
+        &mut self,
+        manual: bool,
+    ) -> Result<(BrokerSnapshot, Vec<SessionEvent>)> {
         // The first input opens the native conversation, so compacting an unused chat would
         // open an empty provider conversation solely to compact it.
         anyhow::ensure!(
@@ -12319,7 +12430,7 @@ impl HarnessBroker {
         if let Some(error) = failure {
             return Err(error);
         }
-        Ok((serde_json::to_value(self.snapshot()?)?, events))
+        Ok((self.snapshot()?, events))
     }
 
     fn snapshot_for_session(&mut self, session: HarnessSession) -> Result<BrokerSnapshot> {
@@ -12397,12 +12508,12 @@ impl HarnessBroker {
         access
     }
 
-    fn event(&self, name: &str, payload: impl Serialize) -> Result<SessionEvent> {
-        Ok(SessionEvent {
-            session_id: self.session.id.clone(),
-            event: name.into(),
-            payload: serde_json::to_value(payload)?,
-        })
+    fn event(
+        &self,
+        name: forge_protocol::contract::SessionEventName,
+        payload: impl Serialize,
+    ) -> Result<SessionEvent> {
+        Ok(SessionEvent::new(self.session.id.clone(), name, payload)?)
     }
 
     /// Clear the retracted prompt's derived name when no other exchange belongs to the session.
@@ -12537,19 +12648,6 @@ impl HarnessBroker {
                 fields,
             },
         );
-    }
-
-    fn configure_trace(&self, params: Value) -> Result<(Value, Vec<SessionEvent>)> {
-        #[derive(Deserialize)]
-        struct TraceConfiguration {
-            level: forge_trace::LogLevel,
-        }
-        let TraceConfiguration { level } =
-            serde_json::from_value(params).context("logging level is required")?;
-        Ok((
-            serde_json::to_value(self.trace.configure(level)?)?,
-            Vec::new(),
-        ))
     }
 }
 
@@ -12744,6 +12842,14 @@ pub struct InterruptedRestore {
     pub files: usize,
 }
 
+#[derive(Deserialize)]
+struct StartAgent {
+    #[serde(default, deserialize_with = "parameter_hint")]
+    operation_id: Option<String>,
+    #[serde(flatten)]
+    spawn: crate::agent::SpawnAgentRequest,
+}
+
 #[derive(Serialize)]
 struct SessionChanged<'a> {
     snapshot: &'a BrokerSnapshot,
@@ -12848,45 +12954,99 @@ struct PromptParameters<'a> {
 struct PlanQuestionUpdated<'a> {
     plan: &'a PlanRecord,
 }
-/// A check completion augments either a broker snapshot or the last repair exchange.
-enum CheckSettlement<'a> {
-    Deferred,
-    Finished(AutomaticCheckStatus<'a>),
+/// Carry a session command result until the selected caller publishes it.
+#[derive(Debug, Default, Serialize)]
+#[serde(untagged)]
+pub(crate) enum CommandReply {
+    #[default]
+    Empty,
+    Snapshot {
+        #[serde(flatten)]
+        snapshot: Box<BrokerSnapshot>,
+        #[serde(flatten)]
+        checks: Option<CheckSettlement>,
+    },
+    Prompt(Box<PromptReceipt>),
+    Receipt {
+        id: String,
+        #[serde(flatten)]
+        state: crate::protocol::CommandCompletionState,
+        action: &'static str,
+    },
 }
 
-impl CheckSettlement<'_> {
-    fn attach(self, response: &Value) -> Result<Value> {
-        #[derive(Serialize)]
-        struct SettlementResponse<'a> {
-            #[serde(flatten)]
-            response: &'a Value,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            checks_deferred: Option<bool>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            automatic_checks: Option<AutomaticCheckStatus<'a>>,
+impl CommandReply {
+    fn snapshot(snapshot: BrokerSnapshot) -> Self {
+        Self::Snapshot {
+            snapshot: Box::new(snapshot),
+            checks: None,
         }
-        let (checks_deferred, automatic_checks) = match self {
-            Self::Deferred => (Some(true), None),
-            Self::Finished(status) => (None, Some(status)),
-        };
-        Ok(serde_json::to_value(SettlementResponse {
-            response,
-            checks_deferred,
-            automatic_checks,
-        })?)
+    }
+    fn exchange_id(&self) -> Option<&str> {
+        match self {
+            Self::Prompt(receipt) => Some(&receipt.exchange.id),
+            _ => None,
+        }
     }
 }
 
-#[derive(Serialize)]
+fn encode_reply<T: Serialize>(
+    id: u64,
+    (reply, event): (T, Vec<SessionEvent>),
+) -> Result<DispatchResult> {
+    Ok(DispatchResult {
+        response: Response::success(id, reply)?,
+        event,
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct PromptReceipt {
+    exchange: SettledExchange,
+    session: HarnessSession,
+    capability: ProviderCapability,
+    #[serde(flatten)]
+    checks: Option<CheckSettlement>,
+}
+#[derive(Debug, Serialize)]
+struct SettledExchange {
+    id: String,
+    state: ExchangeState,
+}
+
+/// Check completion augments either a broker snapshot or the last repair exchange.
+#[derive(Debug, Serialize)]
 #[serde(untagged)]
-enum AutomaticCheckStatus<'a> {
+pub(crate) enum CheckSettlement {
+    Deferred {
+        checks_deferred: bool,
+    },
+    Finished {
+        automatic_checks: AutomaticCheckStatus,
+    },
+}
+impl CheckSettlement {
+    fn attach(self, response: &mut CommandReply) -> Result<()> {
+        let checks = match response {
+            CommandReply::Snapshot { checks, .. } => checks,
+            CommandReply::Prompt(receipt) => &mut receipt.checks,
+            _ => anyhow::bail!("automatic checks require a session snapshot or a prompt receipt"),
+        };
+        *checks = Some(self);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum AutomaticCheckStatus {
     Running {
-        run_id: &'a str,
+        run_id: String,
         state: crate::checks::CheckState,
     },
     Blocked {
-        run_id: &'a str,
-        blocked: &'a str,
+        run_id: String,
+        blocked: String,
     },
 }
 #[derive(Serialize)]
@@ -12910,10 +13070,10 @@ struct QuestionEvent<'a> {
 }
 
 #[derive(Serialize)]
-struct CancellationReceipt<'a> {
+struct CancellationReceipt {
     cancel_requested: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    finalized_exchange_id: Option<&'a str>,
+    finalized_exchange_id: Option<String>,
 }
 #[derive(Serialize)]
 struct RestoreReceipt {

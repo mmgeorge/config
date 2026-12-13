@@ -150,18 +150,18 @@ pub(crate) async fn render(
             source: &'render [MarkdownSourceRange],
             code: &'render [MarkdownCode],
         }
-        let payload = serde_json::to_value(PendingPreview {
+        let payload = PendingPreview {
             generation,
             block: &rendered.block,
             link: &rendered.link,
             source: &rendered.source,
             code: &rendered.code,
-        })?;
-        let event = Message::RequestEvent(RequestEvent {
+        };
+        let event = Message::RequestEvent(RequestEvent::new(
             request_id,
-            event: RequestEventName::MarkdownPreviewProgress.as_str().into(),
+            RequestEventName::MarkdownPreviewProgress,
             payload,
-        });
+        )?);
         // The final response also supports multipart delivery when the interim frame cannot fit.
         sink.send_inline(&event, None).await?;
     }

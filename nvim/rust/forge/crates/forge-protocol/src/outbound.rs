@@ -59,6 +59,13 @@ pub struct SendTiming {
     capacity_wait_us: u128,
 }
 
+impl SendTiming {
+    /// Whether any frame was published, independent of time spent probing the size limit.
+    pub fn has_traffic(&self) -> bool {
+        self.frames != 0 || self.wire_bytes != 0
+    }
+}
+
 /// Outcome of attempting to send a message as one bounded frame.
 pub enum InlineDelivery {
     /// Bytes published on the ordinary lane, including the terminating newline.
@@ -142,8 +149,7 @@ impl MessageSender {
     /// Attempt one session-event frame without poisoning the connection when output capacity is unavailable.
     /// A caller retaining the event may retry; this method never waits or begins a multipart transfer.
     pub fn try_send_event(&self, event: &SessionEvent) -> io::Result<()> {
-        crate::contract::validate("session", &event.event, &event.payload)
-            .map_err(io::Error::other)?;
+        event.validate().map_err(io::Error::other)?;
         self.try_admit(event, false, false)
     }
 
@@ -154,8 +160,7 @@ impl MessageSender {
         event: &SessionEvent,
         sequence: NonZeroU64,
     ) -> io::Result<()> {
-        crate::contract::validate("session", &event.event, &event.payload)
-            .map_err(io::Error::other)?;
+        event.validate().map_err(io::Error::other)?;
         self.try_admit(event.publication(sequence), false, false)
     }
 
@@ -182,8 +187,7 @@ impl MessageSender {
     }
     /// Deliver a session receipt on reserved output capacity while preserving large event support.
     pub async fn send_control_event(&self, event: SessionEvent) -> io::Result<()> {
-        crate::contract::validate("session", &event.event, &event.payload)
-            .map_err(io::Error::other)?;
+        event.validate().map_err(io::Error::other)?;
         if let Ok(encoded) = encode(&event, MAX_FRAME_BYTES) {
             return self.send_encoded_wait(encoded, true).await;
         }
@@ -192,8 +196,7 @@ impl MessageSender {
 
     /// Transfers a session event atomically through bounded frames without discarding its payload.
     pub async fn send_event(&self, event: SessionEvent) -> io::Result<()> {
-        crate::contract::validate("session", &event.event, &event.payload)
-            .map_err(io::Error::other)?;
+        event.validate().map_err(io::Error::other)?;
         let session_id = event.session_id.clone();
         let message = Message::Event(event);
         if let Ok(encoded) = encode(&message, MAX_FRAME_BYTES) {
@@ -255,17 +258,14 @@ impl MessageSender {
         let (_permit, transfer) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                self.send_wait(Message::Response(Response::failure_with_data(
+                self.send_wait(Message::Response(Response::failure_with_details(
                     request_id,
                     "result_encoding_failed",
                     format!(
                         "Forge operation completed, but its result cannot be transferred: {error}"
                     ),
-                    serde_json::to_value(TransferFailure {
-                        operation_completed: true,
-                    })
-                    .map_err(io::Error::other)?,
-                )))
+                    TransferFailure { operation_completed:true },
+                ).map_err(io::Error::other)?))
                 .await?;
                 return Ok(());
             }
@@ -598,6 +598,10 @@ impl MessageReceiver {
 }
 
 impl EncodedFrame {
+    pub fn decode<T: serde::de::DeserializeOwned>(&self) -> serde_json::Result<T> {
+        crate::codec::from_slice(self.bytes())
+    }
+
     pub fn is_terminal(&self) -> bool {
         self.terminal
     }

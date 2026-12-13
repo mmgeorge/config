@@ -64,9 +64,7 @@ fn refused_before_execution(name: &str, error: anyhow::Error) -> Result<ToolRepl
 
 struct HostCall {
     transport: HostCallTransport,
-    item_id: Option<forge_provider_api::ItemId>,
-    name: String,
-    arguments: Arc<serde_json::Value>,
+    call: ToolCall,
     state: Mutex<HostCallState>,
     changed: Notify,
 }
@@ -74,7 +72,7 @@ struct HostCall {
 impl HostCall {
     /// Bind a replay to the same transport, tool name, and arguments.
     fn matches(&self, call: &ToolCall, transport: HostCallTransport) -> bool {
-        self.transport == transport && self.name == call.name && self.arguments == call.arguments
+        self.transport == transport && self.call.same_input(call)
     }
 }
 
@@ -575,13 +573,7 @@ impl HostInvocation {
         record: &HostCall,
         admitted: &mut AdmittedEffect<'_>,
     ) -> Result<ToolReply, ProviderError> {
-        let invocation = ControlToolInvocation {
-            call_id: Some(call_id.clone()),
-            item_id: record.item_id.clone(),
-            task_permit: None,
-            name: record.name.clone(),
-            arguments: Arc::clone(&record.arguments),
-        };
+        let invocation = ControlToolInvocation::from(record.call.clone());
         let outcome = self.executor.execute(invocation).await;
         // A call that fails before producing its batch, such as a question wait retired by
         // cancellation, publishes no host effect. Its absence is certain, so it must not leave
@@ -591,23 +583,16 @@ impl HostInvocation {
         }
         let outcome = match outcome {
             Ok(outcome) => outcome,
-            Err(error) => return refused_before_execution(&record.name, error),
+            Err(error) => return refused_before_execution(&record.call.name, error),
         };
         let mut completion = ProviderCompletion::default();
         let message = match &outcome.result {
             Ok(result) => {
-                if let Some(effect) = &result.invocation {
-                    crate::tools::apply_invocation(effect, &mut completion).map_err(|_| {
-                        ProviderError::from(ProviderFailure::new(
-                            ProviderOperation::TurnStart,
-                            ProviderFailureKind::Rejected,
-                        ))
-                    })?;
-                }
+                result.apply(&mut completion);
                 ToolReply::succeeded(result.message.clone())
             }
             Err(error) => ToolReply::failed(crate::tools::control_tool_failure_text(
-                &record.name,
+                &record.call.name,
                 error,
                 outcome.plan_document.as_ref(),
                 self.template
@@ -701,13 +686,11 @@ impl HostInvocation {
             } else {
                 let record = Arc::new(HostCall {
                     transport,
-                    item_id: call.item_id,
-                    name: call.name,
-                    arguments: call.arguments,
+                    call,
                     state: Mutex::new(HostCallState::Running),
                     changed: Notify::new(),
                 });
-                calls.insert(call.id.clone(), record.clone());
+                calls.insert(record.call.id.clone(), record.clone());
                 (record, true)
             }
         };
@@ -715,13 +698,14 @@ impl HostInvocation {
             let _running = RunningHostCall(record.clone());
             let result = async {
                 if transport == HostCallTransport::Http
-                    && let Some(denial) = self.authorize_http_tool(scope, &record.name).await?
+                    && let Some(denial) = self.authorize_http_tool(scope, &record.call.name).await?
                 {
                     return Ok(denial);
                 }
                 // The exchange owner records and retires questions independently of their native reply.
-                admitted.published = record.name == "question_ask";
-                self.execute_call(call.id, &record, &mut admitted).await
+                admitted.published = record.call.name == "question_ask";
+                self.execute_call(record.call.id.clone(), &record, &mut admitted)
+                    .await
             }
             .await;
             *record.state.lock().map_err(|_| rejected())? = HostCallState::Complete(result.clone());

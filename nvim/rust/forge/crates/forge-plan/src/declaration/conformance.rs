@@ -9,10 +9,8 @@ pub fn compare(path: &str, expected: &str, source: &str) -> Result<Vec<String>> 
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
         let equal = match format {
             ConfigurationFormat::Json | ConfigurationFormat::Jsonc => {
-                ConfigurationFormat::json_value(expected)
+                ConfigurationFormat::json_equivalent(expected, source)
                     .map_err(|error| anyhow::anyhow!("{error:?}"))?
-                    == ConfigurationFormat::json_value(source)
-                        .map_err(|error| anyhow::anyhow!("{error:?}"))?
             }
             ConfigurationFormat::Toml => {
                 toml::from_str::<toml::Value>(expected)? == toml::from_str::<toml::Value>(source)?

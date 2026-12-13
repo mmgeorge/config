@@ -15,39 +15,133 @@ use forge_diff_view::view::{DiffCapabilities, DiffPresentation, DiffViewOptions}
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+/// An owned editor response that can leave the review lock before encoding.
 #[derive(serde::Serialize)]
-struct ReviewState<'a> {
-    saved_source_digest: &'a str,
+#[serde(transparent)]
+pub struct ReviewDelivery(Delivery);
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Delivery {
+    OpenedReview(Box<OpenedReview>),
+    ReviewUpdate(Box<ReviewUpdate>),
+    ReviewPatch(Box<ReviewPatch>),
+    File(Box<FileDelivery>),
+    FilterUpdate(Box<FilterUpdate>),
+    ReferenceJump(Box<ReferenceJump>),
+    ReviewAction(Box<ReviewAction>),
+    DefinitionResult(Box<DefinitionResult>),
+    ReferenceList(Box<ReferenceList>),
+    EntityDescription(Box<EntityDescription>),
+}
+
+impl WalkthroughDelivery {
+    pub fn jump(&self) -> Option<&BlockAnchor> {
+        self.navigation.as_ref().map(|nav| &nav.jump)
+    }
+}
+
+impl OpenedReview {
+    pub fn saved_source_digest(&self) -> &str {
+        &self.state.saved_source_digest
+    }
+}
+
+impl ReviewDelivery {
+    pub fn opened(&self) -> Option<&OpenedReview> {
+        if let Delivery::OpenedReview(open) = &self.0 {
+            Some(open)
+        } else {
+            None
+        }
+    }
+    pub fn into_opened(self) -> Option<OpenedReview> {
+        if let Delivery::OpenedReview(open) = self.0 {
+            Some(*open)
+        } else {
+            None
+        }
+    }
+    fn change(&self) -> Option<&ReviewPatch> {
+        match &self.0 {
+            Delivery::ReviewUpdate(update) => Some(&update.change),
+            Delivery::ReviewPatch(change) => Some(change),
+            Delivery::File(file) => file.change.as_ref(),
+            Delivery::FilterUpdate(update) => Some(&update.change),
+            Delivery::ReferenceJump(reference) => Some(&reference.change),
+            _ => None,
+        }
+    }
+    pub fn patch(&self) -> Option<&forge_buffer::patch::BufferPatch> {
+        self.change()?.patch.as_ref()
+    }
+    pub fn jump(&self) -> Option<&BlockAnchor> {
+        match &self.0 {
+            Delivery::ReviewAction(action) => match action.as_ref() {
+                ReviewAction::Jump(anchor) => Some(anchor),
+                _ => None,
+            },
+            Delivery::EntityDescription(entity) => entity.jump.as_ref(),
+            _ => self.change()?.jump.as_ref(),
+        }
+    }
+    pub fn annotation(&self) -> Option<&[ReviewAnnotation]> {
+        if let Some(open) = self.opened() {
+            return Some(&open.annotation);
+        }
+        Some(&self.change()?.annotation)
+    }
+    pub fn saved_source_digest(&self) -> Option<&str> {
+        match &self.0 {
+            Delivery::OpenedReview(open) => Some(open.saved_source_digest()),
+            Delivery::ReviewUpdate(update) => Some(&update.state.saved_source_digest),
+            _ => None,
+        }
+    }
+
+    pub fn preview_count(&self) -> usize {
+        if let Delivery::ReviewAction(action) = &self.0
+            && let ReviewAction::Rename { preview, .. } = action.as_ref()
+        {
+            return preview.len();
+        }
+        0
+    }
+}
+
+#[derive(serde::Serialize)]
+struct ReviewState {
+    saved_source_digest: String,
     version: u64,
     public_only: bool,
     show_tests: bool,
     show_imports: bool,
     walkthrough: WalkthroughProgress,
-    checks: Vec<forge_plan::design::CheckOption<'a>>,
-    submission_warnings: Option<&'a forge_plan::SubmissionWarnings>,
+    checks: Vec<forge_plan::design::CheckOption>,
+    submission_warnings: Option<forge_plan::SubmissionWarnings>,
     submission_warning_status: (),
 }
 
 #[derive(serde::Serialize)]
-struct OpenedReview<'a> {
-    snapshot: BufferSnapshot,
-    plan_id: &'a str,
-    path: &'a std::path::Path,
+pub struct OpenedReview {
+    pub snapshot: BufferSnapshot,
+    plan_id: String,
+    path: std::path::PathBuf,
     diff_view: DiffViewOptions,
     diff_capabilities: DiffCapabilities,
-    annotation: &'a [ReviewAnnotation],
-    source_edit: SourceChanges,
+    pub annotation: Vec<ReviewAnnotation>,
+    pub source_edit: SourceChanges,
     #[serde(flatten)]
-    state: ReviewState<'a>,
+    state: ReviewState,
 }
 
 #[derive(serde::Serialize)]
-struct ReviewPatch<'a, Annotations = &'a [ReviewAnnotation]> {
+struct ReviewPatch {
     patch: Option<forge_buffer::patch::BufferPatch>,
     source_edit: SourceChanges,
-    annotation: Annotations,
+    annotation: Vec<ReviewAnnotation>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    jump: Option<&'a BlockAnchor>,
+    jump: Option<BlockAnchor>,
 }
 
 /// A deferred file load may finish after the active cursor has moved. Keep the committed
@@ -55,21 +149,21 @@ struct ReviewPatch<'a, Annotations = &'a [ReviewAnnotation]> {
 #[derive(Default, serde::Serialize)]
 struct FileDelivery {
     #[serde(flatten)]
-    change: Option<ReviewPatch<'static, Vec<ReviewAnnotation>>>,
+    change: Option<ReviewPatch>,
 }
 
 #[derive(serde::Serialize)]
-struct ReviewUpdate<'a> {
+struct ReviewUpdate {
     #[serde(flatten)]
-    change: ReviewPatch<'a>,
+    change: ReviewPatch,
     #[serde(flatten)]
-    state: ReviewState<'a>,
+    state: ReviewState,
 }
 
 #[derive(serde::Serialize)]
-struct FilterUpdate<'a> {
+struct FilterUpdate {
     #[serde(flatten)]
-    change: ReviewPatch<'a>,
+    change: ReviewPatch,
     public_only: bool,
     show_tests: bool,
     show_imports: bool,
@@ -78,10 +172,10 @@ struct FilterUpdate<'a> {
 }
 
 #[derive(serde::Serialize)]
-struct ReferenceJump<'a> {
+struct ReferenceJump {
     #[serde(flatten)]
-    change: ReviewPatch<'a>,
-    demand_file: Option<&'a str>,
+    change: ReviewPatch,
+    demand_file: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -142,26 +236,26 @@ struct SymbolChoice {
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-enum ReviewAction<'a> {
+enum ReviewAction {
     Message(String),
     Jump(BlockAnchor),
     Schema(BufferSnapshot),
     Source {
-        path: &'a std::path::Path,
+        path: std::path::PathBuf,
         line: u32,
         column: u32,
     },
     WorkspaceDefinition(super::WorkspaceDefinition),
-    MarkdownLink(&'a str),
+    MarkdownLink(String),
     SymbolChoices(Vec<SymbolChoice>),
     WorkspaceSymbol {
-        name: &'a str,
-        workspace: &'a std::path::Path,
+        name: String,
+        workspace: std::path::PathBuf,
         excluded: Vec<std::path::PathBuf>,
     },
     Rename {
-        symbol: &'a str,
-        name: &'a str,
+        symbol: String,
+        name: String,
         existing_names: std::collections::BTreeSet<String>,
         expected_version: u64,
         preview: Vec<RenameOccurrence>,
@@ -169,13 +263,13 @@ enum ReviewAction<'a> {
 }
 
 #[derive(serde::Serialize)]
-struct DefinitionResult<'a> {
-    source: &'a super::DefinitionLocation,
+struct DefinitionResult {
+    source: super::DefinitionLocation,
 }
 
 #[derive(serde::Serialize)]
-struct ReferenceList<'a> {
-    references: Vec<super::reference_context::ReferenceEntry<'a>>,
+struct ReferenceList {
+    references: Vec<super::reference_context::ReferenceEntry>,
     revision: forge_buffer::identity::DocumentRevision,
 }
 
@@ -187,25 +281,25 @@ struct EntitySource {
 }
 
 #[derive(serde::Serialize)]
-struct EntityDescription<'a> {
-    anchor: &'a PlanNavigationAnchor,
+struct EntityDescription {
+    anchor: PlanNavigationAnchor,
     source: Option<EntitySource>,
     jump: Option<BlockAnchor>,
     info: Option<BufferSnapshot>,
-    entity_name: Option<&'a str>,
+    entity_name: Option<String>,
     rename_allowed: bool,
     version: u64,
     rustdoc_selection: &'static str,
 }
 
 #[derive(Clone, Eq, PartialEq, serde::Serialize)]
-struct WalkthroughNote {
+pub struct WalkthroughNote {
     heading: String,
-    body: String,
+    pub body: String,
 }
 
 #[derive(Clone, Eq, PartialEq, serde::Serialize)]
-struct SourceRow {
+pub struct SourceRow {
     id: String,
     source_line: u32,
     test: Option<super::PlanTestSelection>,
@@ -218,20 +312,20 @@ struct SourceRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     file_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    walkthrough_note: Option<WalkthroughNote>,
+    pub walkthrough_note: Option<WalkthroughNote>,
 }
 
 #[derive(serde::Serialize)]
-struct SourceChanges {
-    upsert: Vec<SourceRow>,
+pub struct SourceChanges {
+    pub upsert: Vec<SourceRow>,
     remove: Vec<String>,
 }
 
 impl ReadOnlyPlanReview {
-    fn review_state(&self) -> Result<ReviewState<'_>> {
+    fn review_state(&self) -> Result<ReviewState> {
         let design = self.source.document.design.as_ref();
         Ok(ReviewState {
-            saved_source_digest: self.saved_digest(),
+            saved_source_digest: self.saved_digest().to_owned(),
             version: self.source.document.version,
             public_only: self.source.filter.public_only,
             show_tests: self.source.filter.show_tests,
@@ -241,7 +335,7 @@ impl ReadOnlyPlanReview {
                 .map(|design| design.check_options())
                 .transpose()?
                 .unwrap_or_default(),
-            submission_warnings: design.and_then(|design| design.submission_warnings.as_ref()),
+            submission_warnings: design.and_then(|design| design.submission_warnings.clone()),
             submission_warning_status: (),
         })
     }
@@ -354,10 +448,10 @@ impl PlanReviewStore {
         digest: &str,
         file: &str,
         syntax: &Arc<forge_syntax::syntax::SourceAnalysis>,
-    ) -> Result<serde_json::Value> {
-        Ok(serde_json::to_value(
+    ) -> Result<ReviewDelivery> {
+        Ok(ReviewDelivery(Delivery::File(Box::new(
             self.load_file(id, digest, file, syntax).await?,
-        )?)
+        ))))
     }
 
     async fn load_file(
@@ -529,23 +623,23 @@ impl PlanReviewStore {
         &self,
         mut document: ReadOnlyPlanReview,
         admission: DocumentAdmission,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<ReviewDelivery> {
         let mut store = self
             .document
             .lock()
             .map_err(|_| anyhow::anyhow!("plan review store lock poisoned"))?;
         admission.check()?;
         let source_edit = document.source_edit();
-        let opened = serde_json::to_value(OpenedReview {
+        let opened = ReviewDelivery(Delivery::OpenedReview(Box::new(OpenedReview {
             snapshot: document.snapshot(),
-            plan_id: &document.source.document.plan_id,
-            path: &document.source.path,
+            plan_id: document.source.document.plan_id.clone(),
+            path: document.source.path.clone(),
             diff_view: document.diff_view(),
             diff_capabilities: DiffCapabilities::SemanticOnly,
-            annotation: document.annotation.annotation(),
+            annotation: document.annotation.annotation().to_vec(),
             source_edit,
             state: document.review_state()?,
-        })?;
+        })));
 
         store.insert(document.id.clone(), (document, admission));
         Ok(opened)
@@ -575,7 +669,7 @@ impl PlanReviewStore {
         source: super::review_source::EditableReviewSource,
         expected_version: u64,
         trace: Option<&super::edit_trace::PlanEditTrace>,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<ReviewDelivery> {
         let wait = trace.map(|trace| trace.stage("review.lock_wait"));
         let mut store = self
             .document
@@ -658,7 +752,7 @@ impl PlanReviewStore {
         input: &DocumentInput,
         source: &super::WorkspaceDefinition,
         target: &super::DefinitionLocation,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<ReviewDelivery> {
         let mut store = self
             .document
             .lock()
@@ -772,14 +866,18 @@ impl PlanReviewStore {
                 }
             }
         }
-        Ok(serde_json::to_value(DefinitionResult { source: target })?)
+        Ok(ReviewDelivery(Delivery::DefinitionResult(Box::new(
+            DefinitionResult {
+                source: target.clone(),
+            },
+        ))))
     }
 
     pub fn action(
         &self,
         input: DocumentInput,
         selected_blocks: Option<&[BlockId]>,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<ReviewDelivery> {
         let mut store = self
             .document
             .lock()
@@ -810,7 +908,7 @@ impl PlanReviewStore {
                     .save_progress(&document.source.viewed_path()?, &files)?;
             }
             let result = if files == document.source.viewed_files {
-                serde_json::to_value(FileDelivery::default())?
+                ReviewDelivery(Delivery::File(Box::default()))
             } else {
                 document.group_review_files(&files)?
             };
@@ -851,7 +949,9 @@ impl PlanReviewStore {
                 }],
             )?
             .snapshot();
-            return Ok(serde_json::to_value(ReviewAction::Schema(snapshot))?);
+            return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                ReviewAction::Schema(snapshot),
+            ))));
         }
         let filter_toggle = match action {
             "toggle_visibility" => Some(FilterToggle::Public),
@@ -883,7 +983,7 @@ impl PlanReviewStore {
         id: &DocumentId,
         view: ViewId,
         width: Option<WidthProfile>,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<ReviewDelivery> {
         let mut store = self
             .document
             .lock()
@@ -1040,7 +1140,7 @@ impl EditablePlanReview<'_> {
         document.validate_input(&input)?;
         Ok(ReviewSubmission {
             plan_id: document.source.document.plan_id.to_string(),
-            digest: super::digest(&forge_protocol::codec::to_vec(&document.source.document)?),
+            digest: forge_plan::digest_serialized(&document.source.document)?,
             saved_source_digest: document.source.saved_digest.to_string(),
             annotations: document
                 .annotation
@@ -1121,7 +1221,7 @@ impl EditablePlanReview<'_> {
         self,
         source: super::review_source::EditableReviewSource,
         trace: Option<&super::edit_trace::PlanEditTrace>,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<ReviewDelivery> {
         let document = self.0;
         let mut source = source.into_source();
         source.viewed_files = source.read_viewed_files()?;
@@ -1303,15 +1403,15 @@ impl EditablePlanReview<'_> {
         document.annotation = annotation;
         let response = trace.map(|trace| trace.stage("review.build_delivery"));
         let source_edit = document.source_edit();
-        let result = serde_json::to_value(ReviewUpdate {
+        let result = ReviewDelivery(Delivery::ReviewUpdate(Box::new(ReviewUpdate {
             change: ReviewPatch {
                 patch,
                 source_edit,
-                annotation: document.annotation.annotation(),
+                annotation: document.annotation.annotation().to_vec(),
                 jump: None,
             },
             state: document.review_state()?,
-        })?;
+        })));
 
         if let Some(stage) = response {
             stage.complete(());
@@ -1329,7 +1429,7 @@ impl EditablePlanReview<'_> {
         anchor: ProposedReviewTarget<'_>,
         row: &str,
         column: usize,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<ReviewDelivery> {
         let document = self.0;
         let anchor = anchor.0;
         let design = document
@@ -1574,13 +1674,15 @@ impl EditablePlanReview<'_> {
             &design.parsed()?.proposed[&definition_path],
             &symbol,
         )?;
-        Ok(serde_json::to_value(ReviewAction::Rename {
-            symbol: identity,
-            name: &symbol.name,
-            existing_names,
-            expected_version: document.source.document.version,
-            preview,
-        })?)
+        Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+            ReviewAction::Rename {
+                symbol: identity.to_owned(),
+                name: symbol.name.clone(),
+                existing_names,
+                expected_version: document.source.document.version,
+                preview,
+            },
+        ))))
     }
 }
 
@@ -1598,7 +1700,7 @@ impl ReadOnlyPlanReview {
         anchor: &PlanNavigationAnchor,
         row: &str,
         column: usize,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<ReviewDelivery> {
         let baseline = matches!(&anchor.target, super::PlanReviewTarget::Declaration { side, .. } | super::PlanReviewTarget::Call { side, .. } if side == "baseline");
         let mut reference = self
             .reference
@@ -1653,9 +1755,9 @@ impl ReadOnlyPlanReview {
             column as u32
         };
         let Some(symbol) = index.selected(&selected_anchor, saved_column) else {
-            return Ok(serde_json::to_value(ReviewAction::Message(
-                "The selected symbol has no resolved plan identity.".into(),
-            ))?);
+            return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                ReviewAction::Message("The selected symbol has no resolved plan identity.".into()),
+            ))));
         };
         let occurrences = index
             .occurrence
@@ -1666,9 +1768,9 @@ impl ReadOnlyPlanReview {
             })
             .collect::<Vec<_>>();
         if occurrences.is_empty() {
-            return Ok(serde_json::to_value(ReviewAction::Message(
-                "No references in this plan snapshot.".into(),
-            ))?);
+            return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                ReviewAction::Message("No references in this plan snapshot.".into()),
+            ))));
         }
         let mut context = self
             .reference_context
@@ -1684,13 +1786,15 @@ impl ReadOnlyPlanReview {
             .into_iter()
             .map(|reference| context.entry(reference))
             .collect::<Result<Vec<_>>>()?;
-        Ok(serde_json::to_value(ReferenceList {
-            references: entries,
-            revision: self.document.revision(),
-        })?)
+        Ok(ReviewDelivery(Delivery::ReferenceList(Box::new(
+            ReferenceList {
+                references: entries,
+                revision: self.document.revision(),
+            },
+        ))))
     }
 
-    fn reveal_reference(&mut self, id: &str) -> Result<serde_json::Value> {
+    fn reveal_reference(&mut self, id: &str) -> Result<ReviewDelivery> {
         let reference = self
             .reference
             .lock()
@@ -1762,7 +1866,9 @@ impl ReadOnlyPlanReview {
             })
         };
         if let Some((_, jump)) = locate(&self.document.snapshot().block, &self.target) {
-            return Ok(serde_json::to_value(ReviewAction::Jump(jump))?);
+            return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                ReviewAction::Jump(jump),
+            ))));
         }
         let design = self
             .source
@@ -1813,7 +1919,7 @@ impl ReadOnlyPlanReview {
             &[forge_buffer::block::BufferBlock],
             &HashMap<TargetId, PlanNavigationAnchor>,
         ) -> Option<(usize, forge_buffer::block::BlockAnchor)>,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<ReviewDelivery> {
         self.retain_annotation_revision();
         let previous_revealed = self.source.revealed.clone();
         let previous_collapse = self.source.collapse.clone();
@@ -1888,21 +1994,25 @@ impl ReadOnlyPlanReview {
         self.target = targets;
         self.focused_annotation = None;
         let source_edit = self.source_edit();
-        let demand_file = super::review_projection::change_file(&jump.block).filter(|file| {
-            self.source
-                .files
-                .as_ref()
-                .is_some_and(|inventory| !inventory.loaded.contains(*file))
-        });
-        Ok(serde_json::to_value(ReferenceJump {
-            change: ReviewPatch {
-                patch,
-                source_edit,
-                annotation: self.annotation.annotation(),
-                jump: Some(&jump),
+        let demand_file = super::review_projection::change_file(&jump.block)
+            .filter(|file| {
+                self.source
+                    .files
+                    .as_ref()
+                    .is_some_and(|inventory| !inventory.loaded.contains(*file))
+            })
+            .map(str::to_owned);
+        Ok(ReviewDelivery(Delivery::ReferenceJump(Box::new(
+            ReferenceJump {
+                change: ReviewPatch {
+                    patch,
+                    source_edit,
+                    annotation: self.annotation.annotation().to_vec(),
+                    jump: Some(jump),
+                },
+                demand_file,
             },
-            demand_file,
-        })?)
+        ))))
     }
 
     fn describe(
@@ -1911,12 +2021,12 @@ impl ReadOnlyPlanReview {
         action: &str,
         row: &str,
         column: usize,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<ReviewDelivery> {
         use super::PlanReviewTarget;
         if let PlanReviewTarget::MarkdownLink { destination } = &anchor.target {
-            return Ok(serde_json::to_value(ReviewAction::MarkdownLink(
-                destination,
-            ))?);
+            return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                ReviewAction::MarkdownLink(destination.to_owned()),
+            ))));
         }
         if let PlanReviewTarget::InlineSymbol { name } = &anchor.target {
             let design = self
@@ -1955,12 +2065,14 @@ impl ReadOnlyPlanReview {
                         })
                         .collect();
 
-                    return Ok(serde_json::to_value(ReviewAction::SymbolChoices(choices))?);
+                    return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                        ReviewAction::SymbolChoices(choices),
+                    ))));
                 }
                 if symbols.removed(name) {
-                    return Ok(serde_json::to_value(ReviewAction::Message(format!(
-                        "{name} is removed by this plan"
-                    )))?);
+                    return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                        ReviewAction::Message(format!("{name} is removed by this plan")),
+                    ))));
                 }
                 let excluded = design
                     .baseline
@@ -1968,15 +2080,17 @@ impl ReadOnlyPlanReview {
                     .chain(design.parsed()?.proposed.keys())
                     .map(|path| self.source.workspace.join(path))
                     .collect::<Vec<_>>();
-                return Ok(serde_json::to_value(ReviewAction::WorkspaceSymbol {
-                    name,
-                    workspace: &self.source.workspace,
-                    excluded,
-                })?);
+                return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                    ReviewAction::WorkspaceSymbol {
+                        name: name.to_owned(),
+                        workspace: self.source.workspace.clone(),
+                        excluded,
+                    },
+                ))));
             }
-            return Ok(serde_json::to_value(ReviewAction::Message(
-                "Use go to definition on this inline reference".into(),
-            ))?);
+            return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                ReviewAction::Message("Use go to definition on this inline reference".into()),
+            ))));
         }
         if let Some(design) = &self.source.document.design {
             ensure!(
@@ -1986,15 +2100,19 @@ impl ReadOnlyPlanReview {
             if let PlanReviewTarget::File { path } = &anchor.target {
                 let source = self.source.workspace.join(path);
                 if design.baseline.contains_key(path) && !source.is_file() {
-                    return Ok(serde_json::to_value(ReviewAction::Message(format!(
-                        "Workspace file is no longer available: {path}"
-                    )))?);
+                    return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                        ReviewAction::Message(format!(
+                            "Workspace file is no longer available: {path}"
+                        )),
+                    ))));
                 }
-                return Ok(serde_json::to_value(ReviewAction::Source {
-                    path: &source,
-                    line: 1,
-                    column: 0,
-                })?);
+                return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                    ReviewAction::Source {
+                        path: source.to_path_buf(),
+                        line: 1,
+                        column: 0,
+                    },
+                ))));
             }
             return self.jump_declaration(&anchor, row, column);
         }
@@ -2120,21 +2238,23 @@ impl ReadOnlyPlanReview {
         } else {
             None
         };
-        Ok(serde_json::to_value(EntityDescription {
-            anchor: &anchor,
-            source: source_path,
-            jump,
-            info,
-            entity_name: entity.map(|entity| entity.name.as_str()),
-            rename_allowed: entity
-                .is_some_and(|entity| entity.action == super::EntityChangeAction::Add),
-            version: self.source.document.version,
-            rustdoc_selection: if callable.is_some() {
-                "callable"
-            } else {
-                "receiver"
+        Ok(ReviewDelivery(Delivery::EntityDescription(Box::new(
+            EntityDescription {
+                anchor: anchor.clone(),
+                source: source_path,
+                jump,
+                info,
+                entity_name: entity.map(|entity| entity.name.clone()),
+                rename_allowed: entity
+                    .is_some_and(|entity| entity.action == super::EntityChangeAction::Add),
+                version: self.source.document.version,
+                rustdoc_selection: if callable.is_some() {
+                    "callable"
+                } else {
+                    "receiver"
+                },
             },
-        })?)
+        ))))
     }
 
     fn resolve_declaration(
@@ -2336,7 +2456,7 @@ impl ReadOnlyPlanReview {
         anchor: &PlanNavigationAnchor,
         row: &str,
         column: usize,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<ReviewDelivery> {
         let mut selected = anchor.clone();
         let algorithm = matches!(anchor.target, super::PlanReviewTarget::Behavior { .. });
         if let super::PlanReviewTarget::Behavior {
@@ -2379,14 +2499,16 @@ impl ReadOnlyPlanReview {
             ) {
                 Ok(Some(reference)) => reference,
                 Ok(None) => {
-                    return Ok(serde_json::to_value(ReviewAction::Message(
-                        "Select a parsed identifier in the behavior block.".into(),
-                    ))?);
+                    return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                        ReviewAction::Message(
+                            "Select a parsed identifier in the behavior block.".into(),
+                        ),
+                    ))));
                 }
                 Err(error) => {
-                    return Ok(serde_json::to_value(ReviewAction::Message(
-                        error.to_string(),
-                    ))?);
+                    return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                        ReviewAction::Message(error.to_string()),
+                    ))));
                 }
             };
             match reference {
@@ -2421,9 +2543,9 @@ impl ReadOnlyPlanReview {
         }
         let anchor = &selected;
         if !algorithm && let Some(source) = self.workspace_definition(anchor, row, column)? {
-            return Ok(serde_json::to_value(ReviewAction::WorkspaceDefinition(
-                source,
-            ))?);
+            return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                ReviewAction::WorkspaceDefinition(source),
+            ))));
         }
         use crate::declaration::DeclarationResolution;
         let result = self.resolve_declaration(anchor, row, column)?;
@@ -2435,14 +2557,18 @@ impl ReadOnlyPlanReview {
         let destination = match result {
             DeclarationResolution::Resolved { destination } => destination,
             DeclarationResolution::Intrinsic => {
-                return Ok(serde_json::to_value(ReviewAction::Message(
-                    "This is a language intrinsic with no source declaration.".into(),
-                ))?);
+                return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                    ReviewAction::Message(
+                        "This is a language intrinsic with no source declaration.".into(),
+                    ),
+                ))));
             }
             DeclarationResolution::Invalid { reason }
             | DeclarationResolution::Ambiguous { reason }
             | DeclarationResolution::Unverified { reason } => {
-                return Ok(serde_json::to_value(ReviewAction::Message(reason))?);
+                return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                    ReviewAction::Message(reason),
+                ))));
             }
         };
         self.declaration_destination(side, destination)
@@ -2452,7 +2578,7 @@ impl ReadOnlyPlanReview {
         &mut self,
         side: &str,
         destination: crate::declaration::DeclarationDestination,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<ReviewDelivery> {
         let design = self
             .source
             .document
@@ -2470,7 +2596,7 @@ impl ReadOnlyPlanReview {
                     .blocks(self.document.revision(), 0..self.document.block_count())?
                 {
                     if block.metadata.target.iter().any(|target| self.target.get(&target.id).is_some_and(|anchor| matches!(&anchor.target, super::PlanReviewTarget::File { path } if path == relative))) {
-                        return Ok(serde_json::to_value(ReviewAction::Jump(BlockAnchor{block:block.id.clone(),position:TextPosition{row:0,column:0}}))?);
+                        return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(ReviewAction::Jump(BlockAnchor{block:block.id.clone(),position:TextPosition{row:0,column:0}})))));
                     }
                 }
                 let captured = if side == "baseline" {
@@ -2490,18 +2616,22 @@ impl ReadOnlyPlanReview {
                     });
                 }
             }
-            return Ok(serde_json::to_value(ReviewAction::Source {
-                path: std::path::Path::new(&destination.path),
-                line: 1,
-                column: 0,
-            })?);
+            return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                ReviewAction::Source {
+                    path: std::path::PathBuf::from(&destination.path),
+                    line: 1,
+                    column: 0,
+                },
+            ))));
         }
         if !destination.proposed && side != "baseline" {
-            return Ok(serde_json::to_value(ReviewAction::Source {
-                path: std::path::Path::new(&destination.path),
-                line: destination.line,
-                column: destination.column,
-            })?);
+            return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                ReviewAction::Source {
+                    path: std::path::PathBuf::from(&destination.path),
+                    line: destination.line,
+                    column: destination.column,
+                },
+            ))));
         }
         let relative = std::path::Path::new(&destination.path)
             .strip_prefix(&self.source.workspace)
@@ -2518,11 +2648,13 @@ impl ReadOnlyPlanReview {
                     !destination.proposed,
                     "resolved declaration snapshot is unavailable"
                 );
-                return Ok(serde_json::to_value(ReviewAction::Source {
-                    path: std::path::Path::new(&destination.path),
-                    line: destination.line,
-                    column: destination.column,
-                })?);
+                return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                    ReviewAction::Source {
+                        path: std::path::PathBuf::from(&destination.path),
+                        line: destination.line,
+                        column: destination.column,
+                    },
+                ))));
             };
             let presentation = forge_syntax::syntax::DeclarationOverview::present(&relative, text)
                 .map_err(|error| anyhow::anyhow!("{error:?}"))?;
@@ -2554,13 +2686,15 @@ impl ReadOnlyPlanReview {
                             })
                             .map(|_| display_position.column)
                     {
-                        return Ok(serde_json::to_value(ReviewAction::Jump(BlockAnchor {
-                            block: block.id.clone(),
-                            position: TextPosition {
-                                row: 0,
-                                column: column as usize,
-                            },
-                        }))?);
+                        return Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+                            ReviewAction::Jump(BlockAnchor {
+                                block: block.id.clone(),
+                                position: TextPosition {
+                                    row: 0,
+                                    column: column as usize,
+                                },
+                            }),
+                        ))));
                     }
                 }
             }
@@ -2597,11 +2731,13 @@ impl ReadOnlyPlanReview {
                 })
             });
         }
-        Ok(serde_json::to_value(ReviewAction::Source {
-            path: std::path::Path::new(&destination.path),
-            line: destination.line,
-            column: destination.column,
-        })?)
+        Ok(ReviewDelivery(Delivery::ReviewAction(Box::new(
+            ReviewAction::Source {
+                path: std::path::PathBuf::from(&destination.path),
+                line: destination.line,
+                column: destination.column,
+            },
+        ))))
     }
 
     /// Retain edit counters while compact comments have no editable regions.
@@ -2992,7 +3128,7 @@ impl ReadOnlyPlanReview {
         }
     }
 
-    fn toggle_visibility(&mut self, toggle: FilterToggle) -> Result<serde_json::Value> {
+    fn toggle_visibility(&mut self, toggle: FilterToggle) -> Result<ReviewDelivery> {
         ensure!(
             self.source.document.design.is_some(),
             "visibility filters require a declaration design"
@@ -3028,19 +3164,21 @@ impl ReadOnlyPlanReview {
         self.focused_annotation = None;
         self.target = target;
         let source_edit = self.source_edit();
-        Ok(serde_json::to_value(FilterUpdate {
-            change: ReviewPatch {
-                patch,
-                source_edit,
-                annotation: self.annotation.annotation(),
-                jump: None,
+        Ok(ReviewDelivery(Delivery::FilterUpdate(Box::new(
+            FilterUpdate {
+                change: ReviewPatch {
+                    patch,
+                    source_edit,
+                    annotation: self.annotation.annotation().to_vec(),
+                    jump: None,
+                },
+                public_only: self.source.filter.public_only,
+                show_tests: self.source.filter.show_tests,
+                show_imports: self.source.filter.show_imports,
+                diff_view: self.diff_view(),
+                diff_capabilities: DiffCapabilities::SemanticOnly,
             },
-            public_only: self.source.filter.public_only,
-            show_tests: self.source.filter.show_tests,
-            show_imports: self.source.filter.show_imports,
-            diff_view: self.diff_view(),
-            diff_capabilities: DiffCapabilities::SemanticOnly,
-        })?)
+        ))))
     }
 
     /// Splice the requested body while preserving every other cached subtree.
@@ -3156,7 +3294,7 @@ impl ReadOnlyPlanReview {
     fn group_review_files(
         &mut self,
         viewed: &forge_diff_view::presentation::file_review::ReviewProgress,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<ReviewDelivery> {
         let (blocks, targets) = if viewed.partial_files().next().is_some()
             || self.source.viewed_files.partial_files().next().is_some()
         {
@@ -3185,18 +3323,20 @@ impl ReadOnlyPlanReview {
         if let Some(targets) = targets {
             self.target = targets;
         }
-        Ok(serde_json::to_value(ReviewPatch {
-            patch,
-            source_edit: self.source_edit(),
-            annotation: self.annotation.annotation(),
-            jump: None,
-        })?)
+        Ok(ReviewDelivery(Delivery::ReviewPatch(Box::new(
+            ReviewPatch {
+                patch,
+                source_edit: self.source_edit(),
+                annotation: self.annotation.annotation().to_vec(),
+                jump: None,
+            },
+        ))))
     }
 
     fn toggle_declaration(
         &mut self,
         owner: &forge_buffer::identity::BlockId,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<ReviewDelivery> {
         let collapse = self
             .document
             .block(owner)
@@ -3237,19 +3377,17 @@ impl ReadOnlyPlanReview {
         self.target = target;
         self.focused_annotation = None;
         let source_edit = self.source_edit();
-        Ok(serde_json::to_value(ReviewPatch {
-            patch,
-            source_edit,
-            annotation: self.annotation.annotation(),
-            jump: Some(&jump),
-        })?)
+        Ok(ReviewDelivery(Delivery::ReviewPatch(Box::new(
+            ReviewPatch {
+                patch,
+                source_edit,
+                annotation: self.annotation.annotation().to_vec(),
+                jump: Some(jump),
+            },
+        ))))
     }
 
-    fn update_view(
-        &mut self,
-        view: ViewId,
-        width: Option<WidthProfile>,
-    ) -> Result<serde_json::Value> {
+    fn update_view(&mut self, view: ViewId, width: Option<WidthProfile>) -> Result<ReviewDelivery> {
         let opening = width.is_some();
         let change = match width {
             Some(width) => self.view_width.prepare_open(view.clone(), width)?,
@@ -3292,12 +3430,14 @@ impl ReadOnlyPlanReview {
             self.view.remove(&view);
         }
         let source_edit = self.source_edit();
-        Ok(serde_json::to_value(ReviewPatch {
-            patch: patch.flatten(),
-            source_edit,
-            annotation: self.annotation.annotation(),
-            jump: None,
-        })?)
+        Ok(ReviewDelivery(Delivery::ReviewPatch(Box::new(
+            ReviewPatch {
+                patch: patch.flatten(),
+                source_edit,
+                annotation: self.annotation.annotation().to_vec(),
+                jump: None,
+            },
+        ))))
     }
 }
 
@@ -3398,11 +3538,10 @@ mod tests {
         assert!(review.document.block(&BlockId(worker_id.clone())).is_some());
         let review_store = PlanReviewStore::default();
         let opened = review_store.insert(review, review_store.admit(id.clone())?)?;
-        #[derive(serde::Deserialize)]
-        struct Opened {
-            walkthrough: WalkthroughProgress,
-        }
-        let progress = serde_json::from_value::<Opened>(opened)?.walkthrough;
+        let Delivery::OpenedReview(opened) = opened.0 else {
+            anyhow::bail!("expected opened review")
+        };
+        let progress = opened.state.walkthrough;
         assert_eq!((progress.step, progress.total), (0, 6));
 
         let syntax = forge_syntax::syntax::SourceAnalysis::new(
@@ -3482,12 +3621,11 @@ mod tests {
             .block;
         let collapsed =
             review_store.action(action(8, "toggle_declaration", &signature, 0)?, None)?;
-        #[derive(serde::Deserialize)]
-        struct Collapse {
-            jump: BlockAnchor,
-        }
+        let Delivery::ReviewPatch(collapsed) = collapsed.0 else {
+            anyhow::bail!("expected collapse patch")
+        };
         assert_eq!(
-            serde_json::from_value::<Collapse>(collapsed)?.jump.block,
+            collapsed.jump.context("missing collapse jump")?.block,
             signature
         );
         {
@@ -3502,9 +3640,9 @@ mod tests {
         }
         review_store.action(action(9, "toggle_declaration", &signature, 0)?, None)?;
         let viewed = review_store.action(action(10, "viewed", &steps[2], 0)?, None)?;
-        assert!(viewed.get("patch").is_some());
+        assert!(matches!(viewed.0, Delivery::ReviewPatch(change) if change.patch.is_some()));
         let unviewed = review_store.action(action(11, "unviewed", &steps[2], 0)?, None)?;
-        assert!(unviewed.get("patch").is_some());
+        assert!(matches!(unviewed.0, Delivery::ReviewPatch(change) if change.patch.is_some()));
         // Reflow keeps each step inside the same file subtree and leaves source anchors intact.
         let width = WidthProfile {
             columns: 30,
@@ -3593,7 +3731,7 @@ mod tests {
             [files[0].clone()].into(),
         );
         let result = review.group_review_files(&viewed)?;
-        assert!(result.get("jump").is_none());
+        assert!(matches!(result.0, Delivery::ReviewPatch(change) if change.jump.is_none()));
         let moved = review.snapshot().block;
         let position = |id: &str| moved.iter().position(|block| block.id.0 == id).unwrap();
         let separator = &moved[position("plan:section:changes:viewed") - 1];
@@ -3684,15 +3822,12 @@ mod tests {
             module_file: false,
         };
         let result = jumped.declaration_destination("proposed", destination)?;
-        #[derive(serde::Deserialize)]
-        struct Destination {
-            demand_file: String,
-            jump: BlockAnchor,
-        }
-        let result = serde_json::from_value::<Destination>(result)?;
-        assert_eq!(result.demand_file, public);
+        let Delivery::ReferenceJump(result) = result.0 else {
+            anyhow::bail!("expected reference jump")
+        };
+        assert_eq!(result.demand_file.as_deref(), Some(public.as_str()));
         jumped.materialize_file(&public)?;
-        let destination = result.jump.block;
+        let destination = result.change.jump.context("missing jump")?.block;
         assert!(jumped.document.block(&destination).is_some());
         assert!(jumped.document.block(&BlockId(private.clone())).is_none());
         assert!(deferred(&jumped, &tests));

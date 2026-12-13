@@ -7,7 +7,6 @@ pub(super) async fn execute(
     invocation: crate::tools::ControlToolInvocation,
     _output: crate::provider::ProviderCompletion,
 ) -> crate::tools::ToolResult<crate::tools::ControlToolResult> {
-    let identity = serde_json::to_string(&invocation)?;
     runtime.require_running_execution()?;
     let execution = runtime
         .context
@@ -62,20 +61,19 @@ pub(super) async fn execute(
             },
         )
         .await?;
-    if response["status"] == "explanations_required" {
-        return Ok(crate::tools::ControlToolResult {
-            invocation: None,
-            message: response.to_string(),
-        });
+    if response.explanations_required() {
+        return crate::tools::ControlToolResult::structured(response);
     }
     runtime.terminal = true;
     let message = format!(
         "Execution report received for revision {}. End this turn so Harness can finalize.",
-        response["revision"]
+        response
+            .revision()
+            .context("missing plan execution revision")?
     );
-    runtime.completion = Some((identity, message.clone()));
+    runtime.completion = Some((invocation, message.clone()));
     Ok(crate::tools::ControlToolResult {
-        invocation: None,
+        effect: None,
         message,
     })
 }

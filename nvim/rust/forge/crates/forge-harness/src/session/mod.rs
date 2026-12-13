@@ -193,7 +193,7 @@ pub struct HarnessSession {
 }
 
 /// Stores the last model controls selected for one provider and workspace.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct HarnessPreference {
     #[serde(default)]
     pub access: crate::session::AccessPolicy,
@@ -231,7 +231,7 @@ pub struct PlanExecutor {
 }
 
 /// Stores durable controls selected for one provider model.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct ModelSetting {
     pub reasoning: Option<String>,
     pub context_window: Option<String>,

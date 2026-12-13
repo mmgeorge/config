@@ -122,8 +122,8 @@ impl TraceStore {
         Ok(self.session_status(session_id))
     }
 
-    /// Enqueue bounded owned diagnostics without waiting for filesystem operations.
-    pub fn record(&self, session_id: &str, event: &str, payload: impl serde::Serialize) {
+    /// Convert typed diagnostic fields once, and only when this session records traces.
+    pub fn record(&self, session_id: &str, event: &str, payload: impl Serialize) {
         if self.is_enabled()
             && let Ok(value) = serde_json::to_value(payload)
         {
@@ -131,8 +131,7 @@ impl TraceStore {
         }
     }
 
-    /// Capture bounded borrowed input and receipt time without filesystem operations.
-    pub fn record_ref(&self, session_id: &str, event: &str, payload: &Value) {
+    fn record_ref(&self, session_id: &str, event: &str, payload: &Value) {
         if !self.is_enabled() {
             return;
         }
@@ -143,7 +142,10 @@ impl TraceStore {
     }
 
     /// Enqueue an operational event with the same metadata-only policy as Trace events.
-    pub fn record_info(&self, session_id: &str, event: &str, payload: &impl serde::Serialize) {
+    pub fn record_info(&self, session_id: &str, event: &str, payload: &impl Serialize) {
+        if !self.allows(tracing::Level::INFO) {
+            return;
+        }
         let Ok(payload) = serde_json::to_value(payload) else {
             return;
         };

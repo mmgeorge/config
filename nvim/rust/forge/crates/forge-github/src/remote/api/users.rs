@@ -1,17 +1,9 @@
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
-
-use super::{ApiRequest, ApiResponse, GithubClient, append_diagnostic, diagnostic, remote_result};
+use super::{ApiRequest, GithubClient, append_diagnostic, diagnostic, remote_result};
 use crate::metadata::{RepositoryUser, RepositoryUsers, validate_user};
 use crate::model::GithubRepositoryId;
 use crate::remote::{RemoteFailure, RemoteFailureKind};
-
-#[derive(Deserialize)]
-struct UserResponse {
-    login: String,
-    name: Option<String>,
-}
 
 impl GithubClient {
     pub(super) async fn read_users(
@@ -28,9 +20,8 @@ impl GithubClient {
                     "repos/{}/{source}?per_page=100",
                     repository.repository_name()
                 ),
-            )
-            .all_pages();
-            match remote_result(self.send(request, decode_users).await) {
+            );
+            match remote_result(self.pages(request).await).and_then(validate_pages) {
                 Ok(users) => {
                     successful += 1;
                     for user in users {
@@ -64,20 +55,10 @@ impl GithubClient {
     }
 }
 
-fn decode_users(response: ApiResponse) -> Result<Vec<RepositoryUser>, RemoteFailure> {
-    let pages: Vec<Vec<UserResponse>> =
-        serde_json::from_slice(&response.into_success()?).map_err(|failure| {
-            invalid(&format!(
-                "GitHub returned invalid repository user JSON: {failure}"
-            ))
-        })?;
+fn validate_pages(pages: Vec<Vec<RepositoryUser>>) -> Result<Vec<RepositoryUser>, RemoteFailure> {
     let mut users = Vec::new();
     for page in pages {
         for user in page {
-            let user = RepositoryUser {
-                login: user.login,
-                name: user.name,
-            };
             validate_user(&user).map_err(|failure| invalid(&failure.to_string()))?;
             users.push(user);
         }

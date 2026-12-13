@@ -13,6 +13,7 @@ mod runtime;
 mod selection;
 mod tool_scope;
 
+pub use crate::broker::AgentReply;
 pub(crate) use activity::AgentToolReference;
 pub(crate) use activity::status as tool_activity_status;
 pub use activity::{ActivityRequest, AgentActivity};

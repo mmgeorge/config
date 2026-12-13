@@ -72,43 +72,15 @@ struct RequestedAction<'a> {
 }
 
 fn requested_action(request: &Request) -> Option<&str> {
-    RequestedAction::deserialize(&request.params)
+    request
+        .decode_params::<RequestedAction>()
         .ok()
         .map(|request| request.action)
 }
 
-/// Extract transport identity while preserving the selected method's parameter object.
-#[derive(Deserialize)]
-struct CommandEnvelope<T> {
-    #[serde(rename = "_command")]
-    identity: T,
-    #[serde(flatten)]
-    parameters: Value,
-}
-
-#[derive(Deserialize)]
-struct CommandHeader {
-    #[serde(rename = "_command")]
-    _identity: serde::de::IgnoredAny,
-}
-
-/// Supply the owner identity only when a caller did not already provide one.
-fn identify_operation(request: &mut Request, id: &str) -> Result<()> {
-    #[derive(serde::Serialize)]
-    struct IdentifiedOperation<'a> {
-        operation_id: &'a str,
-        #[serde(flatten)]
-        parameters: Value,
-    }
-    ensure!(
-        request.params.is_object(),
-        "command parameters must be an object"
-    );
-    request.params = serde_json::to_value(IdentifiedOperation {
-        operation_id: id,
-        parameters: std::mem::take(&mut request.params),
-    })?;
-    Ok(())
+/// Supply the owner's default only when the caller omitted its identity.
+pub fn identify_operation(request: &mut Request, id: &str) -> Result<()> {
+    Ok(request.supply_operation_id(id)?)
 }
 
 /// A draft belongs to the open review document, never to the retained command intent.
@@ -116,16 +88,10 @@ fn identify_operation(request: &mut Request, id: &str) -> Result<()> {
 struct ReviewRequest {
     #[serde(default, deserialize_with = "supplied")]
     review: Option<forge_buffer::input::DocumentInput>,
-    #[serde(rename = "review_document")]
-    _previous_document: Option<serde::de::IgnoredAny>,
-    #[serde(flatten)]
-    parameters: Value,
 }
 
 #[derive(serde::Serialize)]
 struct ReviewedCommand<Review> {
-    #[serde(flatten)]
-    parameters: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     review_document: Option<forge_buffer::identity::DocumentId>,
     #[serde(flatten)]
@@ -167,8 +133,17 @@ enum ProviderNotice {
 
 impl ProviderNotice {
     /// Encode a local service failure for the provider event stream.
-    fn error(text: String, code: Option<&'static str>) -> Value {
-        serde_json::to_value(Self::Error { text, code }).expect("service error fields are strings")
+    fn error(text: String, code: Option<&'static str>) -> Self {
+        Self::Error { text, code }
+    }
+
+    fn event(self, session_id: String) -> SessionEvent {
+        SessionEvent::new(
+            session_id,
+            forge_protocol::contract::SessionEventName::ProviderEvent,
+            self,
+        )
+        .expect("service error fields are strings")
     }
 }
 
@@ -246,7 +221,24 @@ struct StartupTiming {
 }
 
 #[derive(serde::Serialize)]
-struct Initialization {
+pub struct StartedSession {
+    #[serde(flatten)]
+    snapshot: Value,
+    startup_timing: StartupTiming,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    storage_notice: Option<String>,
+}
+
+/// Initialization may only start shared services or also select an active session.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub enum InitializationReply {
+    Services(Initialization),
+    Session(StartedSession),
+}
+
+#[derive(serde::Serialize)]
+pub struct Initialization {
     initialized: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     startup_timing: Option<StartupTiming>,
@@ -290,7 +282,8 @@ mod compaction;
 /// Own the read-only context inspection for an open Harness session.
 mod context;
 mod document;
-pub use document::SessionDocument;
+pub use document::{DocumentReply, SessionDocument};
+pub use forge_plan_review::review_document::{OpenedReview, ReviewDelivery};
 mod fork_boundary;
 mod generation;
 mod inherited_model_settings;
@@ -370,29 +363,36 @@ pub struct PendingCommandReply<'runtime> {
 }
 
 /// Committed facts available for constructing a host response.
+#[derive(serde::Serialize)]
 pub struct CommandCompletion {
-    /// Durable command identity, independent of the request ID.
-    pub id: String,
-    /// Command-specific response fields.
-    pub body: Value,
-    /// Complete immutable execution receipt.
-    pub receipt: Value,
+    #[serde(flatten)]
+    body: owner_commands::OwnerReply,
+    command_result: crate::exchange::command::CommandResult,
+}
+
+impl CommandCompletion {
+    /// Return the durable command identity, independent of the request ID.
+    pub fn id(&self) -> &str {
+        self.command_result.id.as_str()
+    }
 }
 
 enum CommandReply {
-    Completed(CommandCompletion),
+    Completed(Box<CommandCompletion>),
     Rejected { code: &'static str, message: String },
 }
 
 impl PendingCommandReply<'_> {
     /// Publish an owner result on the control lane before allowing shutdown to proceed.
-    pub async fn publish(
+    pub async fn publish<Reply: serde::Serialize>(
         self,
         sink: &MessageSender,
-        project: impl FnOnce(CommandCompletion) -> Value,
+        project: impl FnOnce(CommandCompletion) -> Reply,
     ) -> Result<()> {
         let response = match self.reply {
-            CommandReply::Completed(result) => Response::success(self.request_id, project(result))?,
+            CommandReply::Completed(result) => {
+                Response::success(self.request_id, project(*result))?
+            }
             CommandReply::Rejected { code, message } => {
                 Response::failure(self.request_id, code, message)
             }
@@ -416,11 +416,12 @@ impl SessionQuestion {
     /// Validate the complete batch and reframe it for the single owner operation.
     pub fn prepare_batch(request: &mut Request) -> Result<Self> {
         use forge_protocol::RpcRequest;
-        let batch = Self(QuestionPayload::Batch(serde_json::from_value(
-            std::mem::take(&mut request.params),
-        )?));
-        request.method = crate::protocol::question::Answer::METHOD.into();
-        request.params = serde_json::to_value(&batch)?;
+        let batch = Self(QuestionPayload::Batch(request.take_params()?));
+        *request = Request::new(
+            request.id,
+            crate::protocol::question::Answer::METHOD,
+            &batch,
+        )?;
         Ok(batch)
     }
 
@@ -428,14 +429,15 @@ impl SessionQuestion {
     pub fn prepare_command(request: &mut Request) -> Result<Option<Self>> {
         use crate::protocol::question::Answer;
         use forge_protocol::RpcRequest;
-        if QuestionFields::deserialize(&request.params)
+        if request
+            .decode_params::<QuestionFields>()
             .unwrap_or_default()
             .command
             .is_none()
         {
             return Ok(None);
         }
-        let answer = Answer::deserialize(&request.params)?;
+        let answer = request.decode_params::<Answer>()?;
         request.method = Answer::METHOD.into();
         Ok(Some(Self(QuestionPayload::Command(answer.command))))
     }
@@ -474,13 +476,9 @@ impl SessionRuntime {
     pub fn provider_preference(
         &self,
         root: &Path,
-        method: RuntimeMethod,
-        params: &Value,
+        selection: Option<crate::protocol::settings::SetProvider>,
     ) -> Result<Option<String>> {
-        if method == RuntimeMethod::SettingsProviderSet {
-            let selected =
-                <crate::protocol::settings::SetProvider as serde::Deserialize>::deserialize(params)
-                    .context("provider is required")?;
+        if let Some(selected) = selection {
             let provider = selected.provider.as_str();
             self.providers.select(provider)?;
             crate::storage::preferences::host_set(root, "provider", &provider)?;
@@ -589,14 +587,14 @@ impl SessionRuntime {
                         }
                         state.apply_syntax(&document, &job, analysis)?;
                         publications.publish(
-                            SessionEvent {
-                                session_id: session.clone(),
-                                event: "document_changed".into(),
-                                payload: serde_json::to_value(DocumentChange {
+                            SessionEvent::new(
+                                session.clone(),
+                                forge_protocol::contract::SessionEventName::DocumentChanged,
+                                DocumentChange {
                                     session_id: &session,
                                     revision: state.revision(),
-                                })?,
-                            },
+                                },
+                            )?,
                             None,
                         )?;
                     }
@@ -606,14 +604,11 @@ impl SessionRuntime {
             .await;
             if let Err(error) = result {
                 let _ = publications.publish(
-                    SessionEvent {
-                        session_id: session,
-                        event: "provider_event".into(),
-                        payload: ProviderNotice::error(
-                            format!("Transcript highlighting failed: {error:#}"),
-                            None,
-                        ),
-                    },
+                    ProviderNotice::error(
+                        format!("Transcript highlighting failed: {error:#}"),
+                        None,
+                    )
+                    .event(session),
                     None,
                 );
             }
@@ -670,7 +665,7 @@ impl SessionRuntime {
         &self,
         initialize: InitializeRequest,
         mode: InitializationMode,
-        respond: impl FnOnce(Result<Value>) -> Result<Response>,
+        respond: impl FnOnce(Result<InitializationReply>) -> Result<Response>,
     ) -> Result<Response> {
         let _activity = self.admit().await?;
         respond(self.initialize(initialize, mode).await)
@@ -712,11 +707,7 @@ impl SessionRuntime {
         let controller = self.registry().await?.owner(session_id).await?;
         if request.method == "session.active.command.apply" {
             let mut command = request.clone();
-            if let Ok(envelope) =
-                CommandEnvelope::<serde::de::IgnoredAny>::deserialize(&command.params)
-            {
-                command.params = envelope.parameters;
-            }
+            command.take_command::<serde::de::IgnoredAny>()?;
             ensure!(
                 command::handles_owner_command(&controller, &command)?,
                 "unsupported owner task action"
@@ -747,19 +738,12 @@ impl SessionRuntime {
             command::respond_status(&controller, &request, sink).await?;
             return Ok(None);
         }
-        if CommandHeader::deserialize(&request.params).is_err() {
+        let Some(identity) = request.take_command::<CommandIdentity>()? else {
             return Box::pin(
                 self.dispatch_request(session_id, request, sink, owner, question, report),
             )
             .await;
-        }
-        let CommandEnvelope {
-            identity,
-            parameters,
-        } = serde_json::from_value::<CommandEnvelope<CommandIdentity>>(std::mem::take(
-            &mut request.params,
-        ))?;
-        request.params = parameters;
+        };
         if cancellation::handles(&request)
             || native_permission::handles(&request)
             || native_settings::handles(&request)
@@ -814,14 +798,14 @@ impl SessionRuntime {
                     .map_err(std::io::Error::other)?;
                 publications
                     .publish(
-                        SessionEvent {
-                            session_id: publication_session.clone(),
-                            event: "command_completed".into(),
-                            payload: serde_json::to_value(CommandCompletionNotice {
+                        SessionEvent::new(
+                            publication_session.clone(),
+                            forge_protocol::contract::SessionEventName::CommandCompleted,
+                            CommandCompletionNotice {
                                 id: &command_id,
                                 revision: 0,
-                            })?,
-                        },
+                            },
+                        )?,
                         None,
                     )
                     .map_err(std::io::Error::other)?;
@@ -844,14 +828,14 @@ impl SessionRuntime {
                 &Response::failure(request_id, code, crate::storage::error_message(error)),
             )?;
             controller.publications.publish(
-                SessionEvent {
-                    session_id: controller.observer.session_id().into(),
-                    event: "command_completed".into(),
-                    payload: serde_json::to_value(CommandCompletionNotice {
+                SessionEvent::new(
+                    controller.observer.session_id().into(),
+                    forge_protocol::contract::SessionEventName::CommandCompleted,
+                    CommandCompletionNotice {
                         id: &identity.id,
                         revision: 0,
-                    })?,
-                },
+                    },
+                )?,
                 None,
             )?;
         }
@@ -894,14 +878,13 @@ impl SessionRuntime {
             let fallback_id = format!("request:{}", request.id);
             identify_operation(&mut request, &fallback_id)?;
             Some(crate::plan::edit_trace::PlanEditTrace::new(
-                crate::plan::diagnostics(registry.runtime.trace()),
+                registry.runtime.trace(),
                 &session_id,
                 &request.method,
                 // Leave request validation to the command owner even when trace fields are malformed.
-                <crate::plan::edit_trace::EditSelection as serde::Deserialize>::deserialize(
-                    &request.params,
-                )
-                .unwrap_or_default(),
+                request
+                    .decode_params::<crate::plan::edit_trace::EditSelection>()
+                    .unwrap_or_default(),
             ))
         } else {
             None
@@ -923,7 +906,7 @@ impl SessionRuntime {
         }
         let reviewed_execute = method == RuntimeMethod::SessionCommandApply
             && requested_action(&request) == Some("execute")
-            && ReviewSelection::deserialize(&request.params).is_ok();
+            && request.decode_params::<ReviewSelection>().is_ok();
         if reviewed_execute
             || matches!(
                 method,
@@ -940,12 +923,10 @@ impl SessionRuntime {
                 .context("plan review requires a local owner")?
                 .0;
             if !task_state::normalize_review_retry(controller, &mut request).await? {
-                let ReviewRequest {
-                    review,
-                    mut parameters,
-                    ..
-                } = serde_json::from_value(std::mem::take(&mut request.params))
+                let ReviewRequest { review } = request
+                    .decode_params()
                     .context("plan review submission requires an object")?;
+                request.detach_review();
                 if let Some(input) = review {
                     #[derive(Deserialize)]
                     struct Draft {
@@ -953,10 +934,8 @@ impl SessionRuntime {
                         draft_annotation: Option<Vec<crate::plan::ReviewAnnotation>>,
                         #[serde(default, deserialize_with = "advisory")]
                         draft_source_digest: Option<String>,
-                        #[serde(flatten)]
-                        parameters: Value,
                     }
-                    let draft = Draft::deserialize(&parameters)?;
+                    let draft: Draft = request.decode_params()?;
                     if let Some(annotation) = draft.draft_annotation {
                         let digest = draft
                             .draft_source_digest
@@ -969,42 +948,45 @@ impl SessionRuntime {
                             &digest,
                             annotation,
                         )?;
-                        parameters = draft.parameters;
+                        request.discard_review_draft();
                         if let Some(stage) = annotation_stage {
-                            stage.complete(serde_json::to_value(Empty {})?);
+                            stage.complete(Empty {});
                         }
                     }
                     let review_document = edit_trace.as_ref().map(|_| input.document.clone());
                     let captured = controller.plan_review.submission(input)?;
                     // Acceptance carries only the identity. Comments remain draft annotations.
-                    request.params = if reviewed_execute {
+                    let source = forge_protocol::message::ReviewSource::Editor;
+                    if reviewed_execute {
                         #[derive(serde::Serialize)]
                         struct ReviewedPlan {
                             plan_id: String,
                             digest: String,
                         }
-                        serde_json::to_value(ReviewedCommand {
-                            parameters,
-                            review_document,
-                            selection: ReviewedPlan {
-                                plan_id: captured.plan_id,
-                                digest: captured.digest,
+                        request.bind_review(
+                            ReviewedCommand {
+                                review_document,
+                                selection: ReviewedPlan {
+                                    plan_id: captured.plan_id,
+                                    digest: captured.digest,
+                                },
                             },
-                        })?
+                            source,
+                        )?
                     } else {
-                        serde_json::to_value(ReviewedCommand {
-                            parameters,
-                            review_document,
-                            selection: captured,
-                        })?
+                        request.bind_review(
+                            ReviewedCommand {
+                                review_document,
+                                selection: captured,
+                            },
+                            source,
+                        )?
                     };
-                } else {
-                    request.params = parameters;
                 }
             }
         }
         if let Some(stage) = capture_stage {
-            stage.complete(serde_json::to_value(Empty {})?);
+            stage.complete(Empty {});
         }
         let request_id = request.id;
         let mut admission = None;
@@ -1023,11 +1005,11 @@ impl SessionRuntime {
         ))
         .await;
         if let Some(stage) = edit_total {
-            stage.complete(serde_json::to_value(if result.is_ok() {
+            stage.complete(if result.is_ok() {
                 ReviewStage::Completed
             } else {
                 ReviewStage::Failed
-            })?);
+            });
         }
         Ok(result?.map(|reply| PendingCommandReply {
             _activity,
@@ -1268,7 +1250,7 @@ impl SessionRuntime {
         &self,
         initialize: InitializeRequest,
         mode: InitializationMode,
-    ) -> Result<Value> {
+    ) -> Result<InitializationReply> {
         crate::storage::layout::prepare(PathBuf::from(&initialize.data_root).as_path())?;
         let startup_started = std::time::Instant::now();
         let mut startup_timing = StartupPhases::default();
@@ -1281,10 +1263,10 @@ impl SessionRuntime {
                 "runtime is already initialized for a different workspace or data root"
             );
             if mode == InitializationMode::Services {
-                return Ok(serde_json::to_value(Initialization {
+                return Ok(InitializationReply::Services(Initialization {
                     initialized: true,
                     startup_timing: None,
-                })?);
+                }));
             }
             ensure!(
                 registry.initial_session_id.get().is_none(),
@@ -1332,13 +1314,13 @@ impl SessionRuntime {
         startup_timing.settings_catalog_ms = startup_started.elapsed().as_secs_f64() * 1000.0;
         if mode == InitializationMode::Services {
             *harness = Some(SessionControllerRegistry::new(None, runtime, initialize));
-            return Ok(serde_json::to_value(Initialization {
+            return Ok(InitializationReply::Services(Initialization {
                 initialized: true,
                 startup_timing: Some(StartupTiming {
                     phases: startup_timing,
                     broker: None,
                 }),
-            })?);
+            }));
         }
         // Services-only initialization may already have resolved sessions in this registry, each
         // holding its session lock. Selecting one of them adopts its live controller, because a
@@ -1386,6 +1368,8 @@ impl SessionRuntime {
         let controller = adopted.expect("session selection produced a controller");
         startup_timing.broker_ready_ms = Some(startup_started.elapsed().as_secs_f64() * 1000.0);
         let snapshot = controller.observer.client_snapshot()?;
+        // Detect serialization failures before registering the owner or consuming the reset
+        // notice. Reuse these fields so snapshot_serialized_ms measures the actual response.
         let serialized_snapshot = serde_json::to_value(&snapshot)?;
         let data_root = PathBuf::from(&initialize.data_root);
         startup_timing.snapshot_serialized_ms =
@@ -1413,14 +1397,6 @@ impl SessionRuntime {
             }
         }
         startup_timing.controller_ready_ms = Some(startup_started.elapsed().as_secs_f64() * 1000.0);
-        #[derive(serde::Serialize)]
-        struct StartedSession {
-            #[serde(flatten)]
-            snapshot: Value,
-            startup_timing: StartupTiming,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            storage_notice: Option<String>,
-        }
         // The session is registered, so no later failure can discard a notice this start took.
         // A failed take leaves the session usable and the notice pending for the next start.
         let storage_notice = match crate::storage::layout::take_reset_notice(&data_root) {
@@ -1431,14 +1407,14 @@ impl SessionRuntime {
                 None
             }
         };
-        Ok(serde_json::to_value(StartedSession {
+        Ok(InitializationReply::Session(StartedSession {
             snapshot: serialized_snapshot,
             startup_timing: StartupTiming {
                 phases: startup_timing,
                 broker: Some(broker_timing),
             },
             storage_notice,
-        })?)
+        }))
     }
 }
 
@@ -2786,10 +2762,10 @@ async fn analyze_plan_source(
                     .contains_key(&(path.clone(), side.into()))
                 {
                     if let Some(stage) = stage {
-                        stage.complete(serde_json::to_value(SyntaxAnalysis {
+                        stage.complete(SyntaxAnalysis {
                             cached: true,
                             source_bytes: text.len(),
-                        })?);
+                        });
                     }
                     continue;
                 }
@@ -2820,15 +2796,15 @@ async fn analyze_plan_source(
                         .insert((path.clone(), side.into()), handle);
                 } else {
                     if let Some(stage) = stage {
-                        stage.complete(serde_json::to_value(ReviewStage::Unsupported)?);
+                        stage.complete(ReviewStage::Unsupported);
                     }
                     continue;
                 }
                 if let Some(stage) = stage {
-                    stage.complete(serde_json::to_value(SyntaxAnalysis {
+                    stage.complete(SyntaxAnalysis {
                         cached: false,
                         source_bytes: text.len(),
-                    })?);
+                    });
                 }
             }
         }
@@ -2878,14 +2854,14 @@ async fn dispatch_session(
             | RuntimeMethod::SessionLspRespond
             | RuntimeMethod::SessionLspAnalyze
     ) {
-        use crate::protocol::lsp::{Accepted, Analyze, Authorize, Respond};
+        use crate::protocol::lsp::{Accepted, Analyze, Authorize};
         let lsp = &registry.runtime.lsp;
         let response = if method == RuntimeMethod::SessionLspAuthorize {
-            let params: Authorize = serde_json::from_value(request.params)?;
+            let params: Authorize = request.decode_params()?;
             let result = lsp.authorize(&session_id, &params.id, params.paths).await?;
             Response::success(request.id, result)?
         } else if method == RuntimeMethod::SessionLspAnalyze {
-            let params: Analyze = serde_json::from_value(request.params)?;
+            let params: Analyze = request.decode_params()?;
             let position = match (params.source_offset, params.source_total) {
                 (None, None) => None,
                 (Some(offset), Some(total)) => Some((offset, total)),
@@ -2903,8 +2879,7 @@ async fn dispatch_session(
                 .await?;
             Response::success(request.id, result)?
         } else {
-            let params: Respond = serde_json::from_value(request.params)?;
-            lsp.respond(&session_id, &params.id, params.result, params.failure)?;
+            lsp.respond(&session_id, &request)?;
             Response::success(request.id, Accepted { accepted: true })?
         };
         message_sink.send_response(response).await?;
@@ -2934,10 +2909,9 @@ async fn dispatch_session(
         start_session_fork(
             registry,
             session_id,
-            serde_json::from_value::<Option<crate::protocol::session::ForkSession>>(
-                request.params,
-            )?
-            .unwrap_or_default(),
+            request
+                .decode_params::<Option<crate::protocol::session::ForkSession>>()?
+                .unwrap_or_default(),
             Some(request.id),
             crate::broker::ForkTarget::Conversation,
             message_sink,
@@ -3003,8 +2977,7 @@ async fn dispatch_session(
             || controller.observer.session_events().is_closed()
             || controller.task_controller.configuration_is_uncertain())
     {
-        let operation: crate::input::InputOperation =
-            crate::codec::from_value(request.params.clone())?;
+        let operation: crate::input::InputOperation = request.decode_params()?;
         matches!(
             &operation.action,
             crate::input::InputAction::Submit { .. }
@@ -3106,8 +3079,8 @@ async fn dispatch_attached(
         let control = mock_provider
             .mock_response_control()
             .context("provider.mock_response requires the mock provider")?;
-        let command = serde_json::from_value(request.params)?;
-        let result = match command {
+        let command = request.decode_params()?;
+        let response = match command {
             crate::provider::mock_response::MockResponseCommand::ExpireApproval => {
                 let owner = crate::provider::ThreadOwner::root(&session_id);
                 let expired_count = controller.permission.expire_pending_for_owner(&owner)?;
@@ -3119,15 +3092,18 @@ async fn dispatch_attached(
                 struct ExpiredApprovals {
                     expired: usize,
                 }
-                serde_json::to_value(ExpiredApprovals {
-                    expired: expired_count,
-                })?
+                Response::success(
+                    request.id,
+                    ExpiredApprovals {
+                        expired: expired_count,
+                    },
+                )?
             }
-            command => control.dispatch(&session_id, command).await?,
+            command => {
+                Response::success(request.id, control.dispatch(&session_id, command).await?)?
+            }
         };
-        message_sink
-            .send_response(Response::success(request.id, result)?)
-            .await?;
+        message_sink.send_response(response).await?;
         return Ok(());
     }
     if native_permission::handles(&request) {
@@ -3144,7 +3120,7 @@ async fn dispatch_attached(
         drop(admission.take());
         return compaction::apply(&controller, &request, message_sink).await;
     }
-    if let Some(value) = controller.observer.query(method, request.params.clone())? {
+    if let Some(value) = controller.observer.query(method, &request)? {
         message_sink
             .send_response(Response::success(request.id, value)?)
             .await?;
@@ -3193,8 +3169,10 @@ async fn dispatch_attached(
     if let Some(operation) = CheckOperation::from_method(method) {
         let task = controller.task_controller.current()?;
         let task_id = task.as_ref().map(|task| task.id.as_str());
-        let result = match operation {
-            CheckOperation::List => controller.checks.catalog(task_id)?,
+        let response = match operation {
+            CheckOperation::List => {
+                Response::success(request.id, controller.checks.catalog(task_id)?)?
+            }
             CheckOperation::Status => {
                 #[derive(Deserialize)]
                 struct CheckStatus<'a> {
@@ -3208,9 +3186,12 @@ async fn dispatch_attached(
                     run_id,
                     wait_for_completion,
                     wait_ms,
-                } = CheckStatus::deserialize(&request.params).context("run_id required")?;
+                } = request
+                    .decode_params::<CheckStatus>()
+                    .context("run_id required")?;
                 let wait_ms = wait_ms.unwrap_or(if wait_for_completion { 60000 } else { 0 });
-                serde_json::to_value(
+                Response::success(
+                    request.id,
                     controller
                         .checks
                         .status(run_id, wait_ms, wait_for_completion)
@@ -3218,13 +3199,12 @@ async fn dispatch_attached(
                 )?
             }
         };
-        message_sink
-            .send_response(Response::success(request.id, result)?)
-            .await?;
+        message_sink.send_response(response).await?;
         return Ok(());
     }
     if method == RuntimeMethod::SessionAgentModelList {
-        let ProviderSelection { provider } = ProviderSelection::deserialize(&request.params)
+        let ProviderSelection { provider } = request
+            .decode_params::<ProviderSelection>()
             .context("child model catalog requires provider")?;
         let provider = controller.observer.providers.select(provider)?;
         let catalog = controller.catalog_request.read().await.clone();
@@ -3284,21 +3264,22 @@ async fn dispatch_attached(
         struct OperationQuery<'a> {
             operation_id: &'a str,
         }
-        let OperationQuery { operation_id: id } =
-            OperationQuery::deserialize(&request.params).context("operation_id is required")?;
+        let OperationQuery { operation_id: id } = request
+            .decode_params::<OperationQuery>()
+            .context("operation_id is required")?;
         let command_id = crate::exchange::command::CommandId::new(id)?;
+        #[derive(serde::Serialize)]
+        struct Operation<'a> {
+            id: &'a str,
+            state: &'static str,
+            sequence: u64,
+            revision: u64,
+            outcome: Option<&'a crate::exchange::command::CommandOutcome>,
+            error: Option<String>,
+            error_code: Option<&'static str>,
+            progress: &'a crate::exchange::journal::CommandState,
+        }
         if let Some(record) = controller.exchange_owner.command_status(command_id).await? {
-            #[derive(serde::Serialize)]
-            struct Operation<'a> {
-                id: &'a str,
-                state: &'static str,
-                sequence: u64,
-                revision: u64,
-                outcome: Option<&'a crate::exchange::command::CommandOutcome>,
-                error: Option<String>,
-                error_code: Option<&'static str>,
-                progress: &'a crate::exchange::journal::CommandState,
-            }
             let (state, outcome, error, error_code) = match &record.state {
                 crate::exchange::journal::CommandState::Queued { .. } => {
                     ("queued", None, None, None)
@@ -3333,7 +3314,7 @@ async fn dispatch_attached(
             return Ok(());
         }
         message_sink
-            .send_control_response(Response::success(request.id, Value::Null)?)
+            .send_control_response(Response::success(request.id, Option::<Operation>::None)?)
             .await?;
         return Ok(());
     }
@@ -3403,7 +3384,8 @@ async fn dispatch_attached(
     });
     let shutdown = method == RuntimeMethod::HostShutdown;
     let Some((mut broker, _admission)) = broker else {
-        let result = serde_json::from_value(request.params)
+        let result = request
+            .decode_params()
             .map_err(anyhow::Error::from)
             .and_then(|params| controller.checks.set_definition_ignore(params));
         drop(event_sink);
@@ -3448,8 +3430,9 @@ async fn dispatch_attached(
     }
     if let Some(child_session_id) = result
         .response
-        .result()
-        .and_then(|value| SessionResult::deserialize(value).ok())
+        .decode_result::<SessionResult>()
+        .ok()
+        .flatten()
         .map(|result| result.session.id)
         .filter(|child_session_id| *child_session_id != session_id)
     {
@@ -3528,11 +3511,11 @@ async fn route_new_session(
         .send_response(Response::success(request_id, snapshot)?)
         .await?;
     message_sink
-        .send_event(SessionEvent {
-            session_id: child.id.clone(),
-            event: "session_created".into(),
-            payload: serde_json::to_value(child)?,
-        })
+        .send_event(SessionEvent::new(
+            child.id.clone(),
+            forge_protocol::contract::SessionEventName::SessionCreated,
+            child,
+        )?)
         .await?;
     child_controller.start_provider(message_sink).await;
     Ok(())
@@ -3721,11 +3704,11 @@ async fn start_session_fork(
             .await?;
     }
     message_sink
-        .send_event(SessionEvent {
-            session_id: child_result.observer.session_id().to_owned(),
-            event: "session_created".into(),
-            payload: serde_json::to_value(&preparation.child)?,
-        })
+        .send_event(SessionEvent::new(
+            child_result.observer.session_id().to_owned(),
+            forge_protocol::contract::SessionEventName::SessionCreated,
+            &preparation.child,
+        )?)
         .await?;
     let _ = announced.send(());
     if !provider_pending {
@@ -3741,7 +3724,8 @@ async fn delete_session(
     request: Request,
     message_sink: &MessageSender,
 ) -> Result<()> {
-    let target = serde_json::from_value::<crate::protocol::session::DeleteSession>(request.params)
+    let target = request
+        .decode_params::<crate::protocol::session::DeleteSession>()
         .context("session.delete requires session_id")?
         .session_id;
     ensure!(
@@ -3900,8 +3884,9 @@ async fn resume_session(
     request: Request,
     message_sink: &MessageSender,
 ) -> Result<()> {
-    let params: crate::protocol::session::ResumeSession =
-        serde_json::from_value(request.params).context("session.resume requires session_id")?;
+    let params: crate::protocol::session::ResumeSession = request
+        .decode_params()
+        .context("session.resume requires session_id")?;
     let controller = registry.resolve_reopening(&params.session_id).await?;
     let snapshot = controller.observer.client_snapshot()?;
     message_sink
@@ -3942,7 +3927,9 @@ async fn route_control_request(
         method,
         RuntimeMethod::SessionQuestionAnswer | RuntimeMethod::SessionQuestionSkip
     ) {
-        QuestionFields::deserialize(&request.params).unwrap_or_default()
+        request
+            .decode_params::<QuestionFields>()
+            .unwrap_or_default()
     } else {
         QuestionFields::default()
     };
@@ -3953,7 +3940,7 @@ async fn route_control_request(
         }
         let batch = match question {
             Some(SessionQuestion(QuestionPayload::Batch(batch))) => batch,
-            _ => BatchRequest::deserialize(&request.params)?.batch,
+            _ => request.decode_params::<BatchRequest>()?.batch,
         };
         let result = controller
             .exchange_owner
@@ -3978,7 +3965,11 @@ async fn route_control_request(
     {
         let command = match question {
             Some(SessionQuestion(QuestionPayload::Command(command))) => command,
-            _ => crate::protocol::question::Answer::deserialize(&request.params)?.command,
+            _ => {
+                request
+                    .decode_params::<crate::protocol::question::Answer>()?
+                    .command
+            }
         };
         let result = match crate::exchange::QuestionChange::user(command) {
             Ok(change) => {
@@ -4002,20 +3993,12 @@ async fn route_control_request(
         RuntimeMethod::SessionQuestionAnswer | RuntimeMethod::SessionQuestionSkip
     ) && question_fields.target.is_some()
     {
-        let mut params = std::mem::take(&mut request.params);
-        if method == RuntimeMethod::SessionQuestionSkip {
-            #[derive(serde::Serialize)]
-            struct SkippedAnswer {
-                #[serde(flatten)]
-                receipt: Value,
-                response: crate::plan::PlanQuestionResponse,
-            }
-            params = serde_json::to_value(SkippedAnswer {
-                receipt: params,
-                response: crate::plan::PlanQuestionResponse::Skipped,
-            })?;
-        }
-        let result = match crate::plan::PlanQuestionAnswerRequest::parse(params) {
+        let answer = if method == RuntimeMethod::SessionQuestionSkip {
+            crate::plan::PlanQuestionAnswerRequest::skip(request)
+        } else {
+            crate::plan::PlanQuestionAnswerRequest::parse(request)
+        };
+        let result = match answer {
             Ok(answer) => {
                 controller
                     .exchange_owner
@@ -4036,7 +4019,7 @@ async fn route_control_request(
     let response = match method {
         RuntimeMethod::SessionApprovalResolve => {
             use crate::protocol::approval::{Resolution, Resolve};
-            let params: Resolve = serde_json::from_value(std::mem::take(&mut request.params))?;
+            let params: Resolve = request.take_params()?;
             let approval = controller
                 .permission
                 .resolve(&params.approval_id, &params.answer_list, None)
@@ -4063,7 +4046,7 @@ async fn route_control_request(
         RuntimeMethod::SessionProviderInstructionsList
         | RuntimeMethod::SessionProviderInstructionsSet => {
             let selection = if method == RuntimeMethod::SessionProviderInstructionsSet {
-                Some(serde_json::from_value(std::mem::take(&mut request.params))?)
+                Some(request.take_params()?)
             } else {
                 None
             };
@@ -4082,8 +4065,7 @@ async fn route_control_request(
             {
                 anyhow::bail!(error);
             }
-            let params: crate::protocol::settings::ListMcp =
-                serde_json::from_value(std::mem::take(&mut request.params))?;
+            let params: crate::protocol::settings::ListMcp = request.take_params()?;
             let provider = controller.provider_handle();
             let (context, configured) = provider.configured_resources(&catalog_request).await?;
             let server_list = crate::provider::mcp::snapshot(

@@ -5,19 +5,19 @@ use serde::{Deserialize, Serialize};
 /// Persist whether recorded terminal intent still waits or reached a definite disposition.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub enum TerminalDisposition {
+pub enum TerminalDisposition<T> {
     /// The owning invocation has not committed or rejected this request.
     Pending,
     /// The task transition committed atomically with its replay result.
-    Committed { result: serde_json::Value },
+    Committed { result: T },
     /// A definite failure or superseding control prevents later advancement.
     Rejected { reason: String },
 }
 
 /// Commit this receipt in the same SQL transaction as its task transition.
-pub struct TerminalCommit {
+pub struct TerminalCommit<T> {
     pub id: String,
-    pub result: serde_json::Value,
+    pub result: T,
 }
 
 pub fn committed_plan_acceptance(
@@ -97,11 +97,11 @@ pub fn record(
 }
 
 /// Return a changed disposition only when this transaction committed the first result.
-pub fn commit(
+pub fn commit<T: Serialize + serde::de::DeserializeOwned + PartialEq>(
     transaction: &rusqlite::Transaction<'_>,
     session: &str,
-    receipt: TerminalCommit,
-) -> Result<Option<(String, TerminalDisposition)>> {
+    receipt: TerminalCommit<T>,
+) -> Result<Option<(String, TerminalDisposition<T>)>> {
     let result = serde_json::to_string(&receipt.result)?;
     let changed = transaction.execute(
         "UPDATE command_receipt SET state = 'committed', result_json = ?3
@@ -115,17 +115,17 @@ pub fn commit(
         return Ok(Some((receipt.id, next)));
     }
     ensure!(
-        disposition(transaction, session, &receipt.id)? == Some(next),
+        disposition::<T>(transaction, session, &receipt.id)?.as_ref() == Some(&next),
         "terminal request is no longer pending"
     );
     Ok(None)
 }
 
-pub fn disposition(
+pub fn disposition<T: serde::de::DeserializeOwned>(
     connection: &rusqlite::Connection,
     session: &str,
     id: &str,
-) -> Result<Option<TerminalDisposition>> {
+) -> Result<Option<TerminalDisposition<T>>> {
     let row = connection
         .query_row(
             "SELECT state, result_json, error FROM command_receipt

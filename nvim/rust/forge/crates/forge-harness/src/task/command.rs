@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
+use crate::protocol::RuntimeMethod;
 use forge_protocol::message::Request;
 
 #[derive(Clone, Debug, Serialize)]
@@ -99,18 +99,6 @@ pub struct ReviewMetadata {
     draft_annotation: Option<Vec<crate::plan::ReviewAnnotation>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     draft_source_digest: Option<String>,
-    // Execution retries compare caller extensions exactly. Review admission rejects them.
-    #[serde(flatten)]
-    extensions: BTreeMap<String, Value>,
-}
-
-impl ReviewMetadata {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.review.is_none()
-            && self.draft_annotation.is_none()
-            && self.draft_source_digest.is_none()
-            && self.extensions.is_empty()
-    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -135,7 +123,7 @@ pub struct ExecuteSelection {
     /// Retain inline review feedback for revision before execution admission.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<crate::plan::PlanAnnotationInput>,
-    /// Keep caller extensions in the execution intent for exact comparison on retry.
+    /// Capture the editor selection before the command owner validates execution.
     #[serde(flatten)]
     pub metadata: ReviewMetadata,
 }
@@ -157,9 +145,23 @@ pub struct PlanReviewRequest {
     pub attachments: Vec<crate::attachment::AttachmentSelection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<crate::plan::PlanAnnotationInput>,
-    /// Unknown fields invalidate the selection during admission.
     #[serde(flatten)]
-    pub metadata: ReviewMetadata,
+    pub metadata: ReviewSubmission,
+}
+
+/// Keep editor input through command normalization until the service captures it.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ReviewSubmission {
+    #[serde(flatten)]
+    editor: ReviewMetadata,
+    #[serde(flatten, skip_serializing)]
+    unsupported: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+impl ReviewSubmission {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.editor == ReviewMetadata::default() && self.unsupported.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -170,9 +172,9 @@ pub(crate) struct ResumeRequest {
     pub lifecycle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<String>,
-    /// Unsupported resume fields must survive ingress for admission to reject them.
-    #[serde(flatten)]
-    pub metadata: BTreeMap<String, Value>,
+    /// Only unsupported field names matter for admission.
+    #[serde(flatten, skip_serializing)]
+    pub metadata: BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 /// A committed command can still report that its interrupted invocation failed to resume.
@@ -210,8 +212,8 @@ struct CommandParameters<T> {
 }
 
 impl<T: serde::de::DeserializeOwned + Default> CommandParameters<T> {
-    fn parse(params: &Value) -> Result<Self> {
-        Ok(Option::<Self>::deserialize(params)?.unwrap_or_default())
+    fn parse(request: &Request) -> Result<Self> {
+        Ok(request.decode_params::<Option<Self>>()?.unwrap_or_default())
     }
 }
 
@@ -332,36 +334,64 @@ impl SessionCommand {
 
     /// Decode a task operation from its structured RPC parameters.
     pub(crate) fn parse_request(request: &Request) -> Result<Option<Self>> {
+        #[derive(Clone, Copy, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Route {
+            Goal,
+            Plan,
+            Pause,
+            Resume,
+            Clear,
+            Execute,
+            RequestChanges,
+            CancelPlan,
+            #[serde(
+                rename = "plan_accept",
+                alias = "attach_plan",
+                alias = "fork",
+                alias = "replan",
+                alias = "continue"
+            )]
+            Task,
+            #[serde(other)]
+            Other,
+        }
         #[derive(Deserialize)]
         struct ActionName<'a> {
             action: &'a str,
         }
-        let action = match request.method.as_str() {
-            "session.active.command.apply" => {
-                ActionName::deserialize(&request.params)
+        let Ok(method) = RuntimeMethod::decode(&request.method) else {
+            return Ok(None);
+        };
+        let action = match method {
+            RuntimeMethod::SessionCommandApply => {
+                let action = request
+                    .decode_params::<ActionName>()
                     .context("task action is required")?
-                    .action
+                    .action;
+                Route::deserialize(
+                    serde::de::value::StrDeserializer::<serde::de::value::Error>::new(action),
+                )?
             }
-            "session.active.goal.set" => "goal",
-            "session.active.goal.pause" => "pause",
-            "session.active.goal.resume" => "resume",
-            "session.active.goal.clear" => "clear",
-            "session.active.plan.accept" => "execute",
-            "session.active.plan.changes.request" => "request_changes",
-            "session.active.plan.cancel" => "cancel_plan",
+            RuntimeMethod::SessionGoalSet => Route::Goal,
+            RuntimeMethod::SessionGoalPause => Route::Pause,
+            RuntimeMethod::SessionGoalResume => Route::Resume,
+            RuntimeMethod::SessionGoalClear => Route::Clear,
+            RuntimeMethod::SessionPlanAccept => Route::Execute,
+            RuntimeMethod::SessionPlanChangesRequest => Route::RequestChanges,
+            RuntimeMethod::SessionPlanCancel => Route::CancelPlan,
             _ => return Ok(None),
         };
-        let default_response = if request.method == "session.active.plan.accept"
-            || matches!(action, "request_changes" | "cancel_plan")
+        let default_response = if method == RuntimeMethod::SessionPlanAccept
+            || matches!(action, Route::RequestChanges | Route::CancelPlan)
         {
             CommandResponse::Snapshot
         } else {
             CommandResponse::Receipt
         };
-        let params = &request.params;
         let command = match action {
-            "execute" => {
-                let fields = CommandParameters::<ExecuteSelection>::parse(params)?;
+            Route::Execute => {
+                let fields = CommandParameters::<ExecuteSelection>::parse(request)?;
                 fields.into_command(default_response, |mut selection| {
                     if selection.plan_id.as_deref() == Some("last") {
                         selection.plan_id = None;
@@ -369,25 +399,25 @@ impl SessionCommand {
                     SessionAction::Execute { selection }
                 })
             }
-            "request_changes" | "cancel_plan" => {
-                let fields = CommandParameters::<PlanReviewRequest>::parse(params)?;
+            Route::RequestChanges | Route::CancelPlan => {
+                let fields = CommandParameters::<PlanReviewRequest>::parse(request)?;
                 fields.into_command(default_response, |review| {
-                    if action == "request_changes" {
+                    if matches!(action, Route::RequestChanges) {
                         SessionAction::RequestChanges { review }
                     } else {
                         SessionAction::CancelPlan { review }
                     }
                 })
             }
-            "resume" => CommandParameters::<ResumeRequest>::parse(params)?
+            Route::Resume => CommandParameters::<ResumeRequest>::parse(request)?
                 .into_command(default_response, |request| SessionAction::Resume {
                     request,
                 }),
-            "goal" | "plan" => {
-                let mut fields = CommandParameters::<TaskObjective>::parse(params)?;
+            Route::Goal | Route::Plan => {
+                let mut fields = CommandParameters::<TaskObjective>::parse(request)?;
                 let attachments = fields.payload.attachments.take();
                 let mut command = fields.into_command(default_response, |payload| {
-                    if action == "goal" {
+                    if matches!(action, Route::Goal) {
                         SessionAction::NewGoal {
                             text: payload.text.or(payload.objective).unwrap_or_default(),
                         }
@@ -400,29 +430,25 @@ impl SessionCommand {
                 command.attachments = attachments;
                 command
             }
-            "pause" | "clear" | "plan_accept" | "attach_plan" | "fork" | "replan" | "continue" => {
+            Route::Pause | Route::Clear | Route::Task => {
                 #[derive(Deserialize, Default)]
                 struct Empty {}
-                let fields = CommandParameters::<Empty>::parse(params)?;
+                let fields = CommandParameters::<Empty>::parse(request)?;
                 let action = match action {
-                    "pause" => SessionAction::Pause,
-                    "clear" => SessionAction::Clear,
-                    _ => SessionAction::deserialize(params)?,
+                    Route::Pause => SessionAction::Pause,
+                    Route::Clear => SessionAction::Clear,
+                    _ => request.decode_params()?,
                 };
                 fields.into_command(default_response, |_| action)
             }
-            _ => return Ok(None),
+            Route::Other => return Ok(None),
         };
         command.action.validate()?;
         Ok(Some(command))
     }
 
     pub(crate) fn to_request(&self, request_id: u64) -> Result<Request> {
-        Ok(Request {
-            id: request_id,
-            method: self.action.method().into(),
-            params: serde_json::to_value(self)?,
-        })
+        Ok(Request::new(request_id, self.action.method(), self)?)
     }
 }
 
@@ -449,14 +475,15 @@ impl SessionAction {
     pub(crate) fn event_name(
         &self,
         lifecycle: Option<crate::plan::PlanLifecycleKind>,
-    ) -> Option<&'static str> {
+    ) -> Option<forge_protocol::contract::SessionEventName> {
+        use forge_protocol::contract::SessionEventName;
         if lifecycle == Some(crate::plan::PlanLifecycleKind::ChangesRequested) {
-            return Some("plan_changes_requested");
+            return Some(SessionEventName::PlanChangesRequested);
         }
         match self {
-            Self::RequestChanges { .. } => Some("plan_changes_requested"),
-            Self::CancelPlan { .. } => Some("plan_cancelled"),
-            Self::Execute { .. } => Some("plan_accepted"),
+            Self::RequestChanges { .. } => Some(SessionEventName::PlanChangesRequested),
+            Self::CancelPlan { .. } => Some(SessionEventName::PlanCancelled),
+            Self::Execute { .. } => Some(SessionEventName::PlanAccepted),
             _ => None,
         }
     }

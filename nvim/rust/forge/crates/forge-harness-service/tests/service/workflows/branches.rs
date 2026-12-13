@@ -206,10 +206,7 @@ async fn standalone_discussion_reuses_the_read_only_reservation() -> Result<()> 
         .rpc(None, ListThreads(opening.reservation.scope))
         .await?;
     assert_eq!(listed[0].fork_session_id, id);
-    forge_test_support::protocol::assert_matches_recording(
-        "standalone-thread-link.json",
-        &serde_json::to_value(&listed)?,
-    );
+    forge_test_support::protocol::assert_matches_recording("standalone-thread-link.json", &listed);
     client
         .rpc(
             Some(id),

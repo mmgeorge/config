@@ -1,4 +1,4 @@
-use super::{PlanDocument, RenderedPlan, digest};
+use super::{PlanDocument, RenderedPlan};
 use anyhow::Result;
 use std::sync::Mutex;
 
@@ -17,7 +17,7 @@ impl PlanReviewRevision {
             document.plan_id == plan_id,
             "rendered plan identity changed"
         );
-        let checksum = digest(&forge_protocol::codec::to_vec(&document)?);
+        let checksum = forge_plan::digest_serialized(&document)?;
         Self::from_saved(document, rendered, checksum)
     }
 
@@ -71,7 +71,7 @@ impl ReviewCache {
 
     /// Reuses validation only for identical canonical bytes at the requested strength.
     pub fn validate(&self, document: &PlanDocument, submitted: bool) -> Result<()> {
-        let checksum = digest(&forge_protocol::codec::to_vec(document)?);
+        let checksum = forge_plan::digest_serialized(document)?;
         {
             let current = self
                 .current
@@ -107,7 +107,7 @@ impl ReviewCache {
 
     /// Returns a rendering only when its complete canonical input is unchanged.
     pub fn rendered(&self, document: &PlanDocument) -> Result<Option<RenderedPlan>> {
-        let checksum = digest(&forge_protocol::codec::to_vec(document)?);
+        let checksum = forge_plan::digest_serialized(document)?;
         let current = self
             .current
             .lock()
@@ -120,7 +120,7 @@ impl ReviewCache {
 
     /// Publishes a fully validated revision or a checked edit derived from one.
     pub fn remember(&self, revision: &PlanReviewRevision) -> Result<()> {
-        let checksum = digest(&forge_protocol::codec::to_vec(&revision.document)?);
+        let checksum = forge_plan::digest_serialized(&revision.document)?;
         let mut current = self
             .current
             .lock()

@@ -3378,8 +3378,14 @@ async fn run_prompt_inner(
                 .await?;
             }
             TestPromptStep::ToolCall { name, arguments } => {
+                let call = control::ToolCall {
+                    id: mock_call_id(),
+                    item_id: None,
+                    name,
+                    arguments: arguments.into(),
+                };
                 let called = tokio::select! {
-                    result = run_tool_call(&session, request, &sink, &turn, &name, arguments) => result.map(drop),
+                    result = run_tool_call(&session, request, &sink, &turn, call) => result.map(drop),
                     _ = cancelled.wait_for(|value| *value) => Err(ProviderError::Cancelled),
                 };
                 if let Err(error) = called {
@@ -3434,10 +3440,8 @@ async fn run_prompt_inner(
                     },
                     name: "read_file".into(),
                     title: format!("Read {path}"),
-                    arguments: InspectableArguments::new(
-                        serde_json::to_value(FileArguments { path: &path })
-                            .expect("file arguments serialize"),
-                    ),
+                    arguments: InspectableArguments::capture(FileArguments { path: &path })
+                        .expect("file arguments serialize"),
                 };
                 sink.send_wait(AdapterActivity::Item {
                     thread_id: turn.thread_id.clone(),
@@ -3641,37 +3645,43 @@ fn planning_steps(request: &PromptRequest, prompt: &str) -> Vec<TestPromptStep> 
             .collect::<Vec<_>>()
             .join("\n")
     );
-    let mut steps = vec![TestPromptStep::ToolCall {
-        name: "plan_edit".into(),
-        arguments: serde_json::to_value(PlanEdit {
-            plan_id: &declaration.plan_id,
-            expected_version: declaration.version,
-            patch: &overview_patch,
-        })
+    let mut steps = vec![
+        TestPromptStep::tool(
+            "plan_edit",
+            PlanEdit {
+                plan_id: &declaration.plan_id,
+                expected_version: declaration.version,
+                patch: &overview_patch,
+            },
+        )
         .expect("plan edit serializes"),
-    }];
+    ];
     let mut submitted_version = declaration.version + 1;
     // A revision already declares the mock file, and adding it again would reject the edit.
     if !declaration.declares_mock_file {
-        steps.push(TestPromptStep::ToolCall {
-            name: "plan_edit".into(),
-            arguments: serde_json::to_value(PlanEdit {
-                plan_id: &declaration.plan_id,
-                expected_version: submitted_version,
-                patch: MOCK_DECLARATION_PATCH,
-            })
+        steps.push(
+            TestPromptStep::tool(
+                "plan_edit",
+                PlanEdit {
+                    plan_id: &declaration.plan_id,
+                    expected_version: submitted_version,
+                    patch: MOCK_DECLARATION_PATCH,
+                },
+            )
             .expect("plan edit serializes"),
-        });
+        );
         submitted_version += 1;
     }
-    steps.push(TestPromptStep::ToolCall {
-        name: "plan_submit".into(),
-        arguments: serde_json::to_value(PlanSubmission {
-            plan_id: &declaration.plan_id,
-            expected_version: Some(submitted_version),
-        })
+    steps.push(
+        TestPromptStep::tool(
+            "plan_submit",
+            PlanSubmission {
+                plan_id: &declaration.plan_id,
+                expected_version: Some(submitted_version),
+            },
+        )
         .expect("plan submission serializes"),
-    });
+    );
     steps
 }
 
@@ -3717,10 +3727,7 @@ fn directory_planning_steps(request: &PromptRequest, prompt: &str) -> Vec<TestPr
             path: std::path::Path::new(directory).join(format!("files/{MOCK_DECLARATION_PATH}")).to_string_lossy().into_owned(),
             text: "/// Apply the requested behavior.\npub fn requested_change();\nAlgorithm\n  return none\n".into(),
         },
-        TestPromptStep::ToolCall {
-            name: "plan_submit".into(),
-            arguments: serde_json::to_value(PlanSubmission {plan_id,expected_version:None}).expect("plan submission serializes"),
-        },
+        TestPromptStep::tool("plan_submit", PlanSubmission {plan_id,expected_version:None}).expect("plan submission serializes"),
     ]
 }
 
@@ -3749,10 +3756,8 @@ async fn run_native_subagent(
         semantics: Default::default(),
         name: "search_code_subagent".into(),
         title: format!("Delegate to {name}"),
-        arguments: InspectableArguments::new(
-            serde_json::to_value(SearchArguments { query: &text })
-                .expect("search arguments serialize"),
-        ),
+        arguments: InspectableArguments::capture(SearchArguments { query: &text })
+            .expect("search arguments serialize"),
     };
     sink.send_wait(AdapterActivity::Item {
         thread_id: turn.thread_id.clone(),
@@ -3818,9 +3823,8 @@ async fn run_native_subagent(
         semantics: Default::default(),
         name: "view".into(),
         title: format!("Read {path}"),
-        arguments: InspectableArguments::new(
-            serde_json::to_value(FileArguments { path: &path }).expect("file arguments serialize"),
-        ),
+        arguments: InspectableArguments::capture(FileArguments { path: &path })
+            .expect("file arguments serialize"),
     };
     writer
         .send_wait(AdapterActivity::Item {
@@ -3952,9 +3956,8 @@ async fn run_file_write(
         semantics: Default::default(),
         name: "write_file".into(),
         title: format!("Write {path}"),
-        arguments: InspectableArguments::new(
-            serde_json::to_value(FileArguments { path: &path }).expect("file arguments serialize"),
-        ),
+        arguments: InspectableArguments::capture(FileArguments { path: &path })
+            .expect("file arguments serialize"),
     };
     sink.send_wait(AdapterActivity::Item {
         thread_id: turn.thread_id.clone(),
@@ -4073,23 +4076,28 @@ fn declaration_identity(text: &str) -> Option<DeclarationIdentity> {
     None
 }
 
+fn mock_call_id() -> control::ToolCallId {
+    control::ToolCallId::new(uuid::Uuid::new_v4().to_string())
+        .expect("allocated tool identity is nonempty")
+}
+
 /// Execute a scripted host tool while retaining its original item ownership.
 async fn run_tool_call(
     session: &MockSession,
     request: &PromptRequest,
     sink: &AdapterActivityWriter,
     turn: &TurnAddress,
-    name: &str,
-    arguments: serde_json::Value,
+    mut call: control::ToolCall,
 ) -> Result<Option<String>, ProviderError> {
+    let name = call.name.as_str();
     if !request.tools.iter().any(|tool| tool.name == name) {
         return Err(failure(
             ProviderOperation::TurnStart,
             ProviderFailureKind::Rejected,
         ));
     }
-    let item_id =
-        ItemId::new(uuid::Uuid::new_v4().to_string()).expect("allocated tool identity is nonempty");
+    let item_id = ItemId::new(call.id.as_str()).expect("allocated tool identity is nonempty");
+    call.item_id = Some(item_id.clone());
     let item = |event| AdapterActivity::Item {
         thread_id: turn.thread_id.clone(),
         turn_id: turn.turn_id.clone(),
@@ -4100,7 +4108,7 @@ async fn run_tool_call(
         semantics: Default::default(),
         name: name.into(),
         title: name.into(),
-        arguments: InspectableArguments::new(arguments.clone()),
+        arguments: InspectableArguments::from_call(&call),
     };
     sink.send_wait(item(ItemEvent::Started(ItemStart::ToolCall(descriptor))))
         .await?;
@@ -4124,20 +4132,7 @@ async fn run_tool_call(
                 event: ToolItemEvent::ExecutionStarted,
             }))
             .await?;
-            match request
-                .provider_tools
-                .call(
-                    &request.scope,
-                    control::ToolCall {
-                        id: control::ToolCallId::new(item_id.as_str())
-                            .expect("allocated tool identity is nonempty"),
-                        item_id: Some(item_id.clone()),
-                        name: name.into(),
-                        arguments: arguments.into(),
-                    },
-                )
-                .await
-            {
+            match request.provider_tools.call(&request.scope, call).await {
                 Ok(output) => (ToolOutcome::Succeeded, Some(output), false),
                 Err(_) => (
                     ToolOutcome::Failed {
@@ -4235,14 +4230,17 @@ async fn configure_unset_checks(
         config: Vec<forge_checks::explicit::Definition>,
     }
 
+    #[derive(serde::Serialize)]
+    struct Empty {}
+
     let protocol = || failure(ProviderOperation::TurnStart, ProviderFailureKind::Protocol);
     let output = run_tool_call(
         session,
         request,
         sink,
         turn,
-        "check_definition_list",
-        InspectableArguments::empty().into_value(),
+        control::ToolCall::new(mock_call_id(), "check_definition_list", Empty {})
+            .map_err(|_| protocol())?,
     )
     .await?
     .ok_or_else(protocol)?;
@@ -4257,10 +4255,13 @@ async fn configure_unset_checks(
             request,
             sink,
             turn,
-            "check_definition_details",
-            serde_json::to_value(DefinitionRequest {
-                check: &definition.name,
-            })
+            control::ToolCall::new(
+                mock_call_id(),
+                "check_definition_details",
+                DefinitionRequest {
+                    check: &definition.name,
+                },
+            )
             .map_err(|_| protocol())?,
         )
         .await?
@@ -4273,11 +4274,14 @@ async fn configure_unset_checks(
         request,
         sink,
         turn,
-        "check_definition_edit",
-        serde_json::to_value(Edit {
-            expected_revision: catalog.revision,
-            config,
-        })
+        control::ToolCall::new(
+            mock_call_id(),
+            "check_definition_edit",
+            Edit {
+                expected_revision: catalog.revision,
+                config,
+            },
+        )
         .map_err(|_| protocol())?,
     )
     .await?;

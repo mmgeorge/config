@@ -1,8 +1,7 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
-use forge_harness::{provider::ServiceTier, session::AutoCompaction, settings::SettingsStore};
+use forge_harness::settings::{BackgroundPreferences as Preferences, SettingsStore};
 use serde::{Deserialize, Serialize};
 
 /// Select independently saved model settings for persistent or isolated generation.
@@ -21,28 +20,6 @@ impl Purpose {
             Self::Commit => "commit",
         }
     }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct ModelChoice {
-    model: String,
-    thinking: Option<String>,
-    #[serde(default)]
-    service_tier: ServiceTier,
-}
-
-/// Background preferences shared by every workspace.
-///
-/// `provider` selects the Background provider independently of any interactive chat. Saved
-/// settings written before it existed decode without it and fall back to the defaults.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Preferences {
-    auto_compaction: AutoCompaction,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    provider: Option<String>,
-    models: BTreeMap<String, ModelChoice>,
 }
 
 /// Keep Commit preferences editable for every registered provider; Background needs a durable runner.
@@ -66,27 +43,25 @@ fn validate_provider(provider: &str, purpose: Purpose) -> Result<()> {
     Ok(())
 }
 
-impl Preferences {
-    fn validate(&self, purpose: Purpose) -> Result<()> {
-        self.auto_compaction.validate(None)?;
-        if let Some(provider) = &self.provider {
-            validate_provider(provider, purpose)?;
-        }
-        for (provider, choice) in &self.models {
-            ensure!(
-                !provider.trim().is_empty() && !choice.model.trim().is_empty(),
-                "Background model cannot be empty"
-            );
-            validate_provider(provider, purpose)?;
-            if let Some(thinking) = &choice.thinking {
-                ensure!(
-                    !thinking.trim().is_empty(),
-                    "Background thinking setting cannot be empty"
-                );
-            }
-        }
-        Ok(())
+fn validate(settings: &Preferences, purpose: Purpose) -> Result<()> {
+    settings.auto_compaction.validate(None)?;
+    if let Some(provider) = &settings.provider {
+        validate_provider(provider, purpose)?;
     }
+    for (provider, choice) in &settings.models {
+        ensure!(
+            !provider.trim().is_empty() && !choice.model.trim().is_empty(),
+            "Background model cannot be empty"
+        );
+        validate_provider(provider, purpose)?;
+        if let Some(thinking) = &choice.thinking {
+            ensure!(
+                !thinking.trim().is_empty(),
+                "Background thinking setting cannot be empty"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -107,27 +82,27 @@ pub(crate) struct SettingsSnapshot {
 }
 
 fn apply(request: SettingsRequest) -> Result<SettingsSnapshot> {
-    request.defaults.validate(request.purpose)?;
+    validate(&request.defaults, request.purpose)?;
     let mut store = SettingsStore::open(&request.data_root)?;
     let mut snapshot = store.get("", "", request.purpose.key())?;
     if let Some(settings) = request.settings {
-        settings.validate(request.purpose)?;
+        validate(&settings, request.purpose)?;
         store.save_provider(
             request
                 .expected_revision
                 .context("Background settings require an expected revision")?,
             request.purpose.key(),
-            &serde_json::to_value(settings)?,
+            &forge_harness::settings::ProviderPreferences::background(settings),
         )?;
         snapshot = store.get("", "", request.purpose.key())?;
     }
-    if snapshot.provider.is_null() && matches!(request.purpose, Purpose::Commit) {
+    if snapshot.provider.is_none() && matches!(request.purpose, Purpose::Commit) {
         snapshot.provider = store.get("", "", "background")?.provider;
     }
     let mut settings = request.defaults;
-    if !snapshot.provider.is_null() {
-        let saved: Preferences = serde_json::from_value(snapshot.provider)?;
-        saved.validate(request.purpose)?;
+    if let Some(provider) = snapshot.provider {
+        let saved: Preferences = provider.background_settings()?;
+        validate(&saved, request.purpose)?;
         settings.auto_compaction = saved.auto_compaction;
         settings.provider = saved.provider.or(settings.provider);
         settings.models.extend(saved.models);
@@ -151,6 +126,8 @@ pub(crate) async fn dispatch(request: SettingsRequest) -> Result<SettingsSnapsho
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forge_harness::{session::AutoCompaction, settings::BackgroundModel as ModelChoice};
+    use std::collections::BTreeMap;
 
     fn request(
         data_root: &std::path::Path,

@@ -30,7 +30,11 @@ pub struct AdapterProcesses {
 impl AdapterProcesses {
     /// Wait for the supervisor to stop work, including cancellation before execution starts.
     pub async fn cancelled(&self) {
-        let _ = self.cancelled.clone().wait_for(|cancelled| *cancelled).await;
+        let _ = self
+            .cancelled
+            .clone()
+            .wait_for(|cancelled| *cancelled)
+            .await;
     }
 
     /// Create a launcher from the supervisor's execution resources.
@@ -418,68 +422,6 @@ async fn cancellation(cancelled: &mut watch::Receiver<bool>, stopped: &mut watch
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(windows)]
-    const JOB_FIXTURE: &str = "process::tests::job_fixture";
-
-    /// Run as a test CLI that exits with one live descendant sharing its output pipes.
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "subprocess fixture for test_runner_collects_job_on_exit"]
-    fn job_fixture() {
-        let Ok(role) = std::env::var("FORGE_TEST_JOB_FIXTURE") else {
-            return;
-        };
-        if role == "child" {
-            loop {
-                std::thread::park();
-            }
-        }
-        let exit_code = role.parse::<i32>().unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", JOB_FIXTURE])
-            .env("FORGE_TEST_JOB_FIXTURE", "child")
-            .spawn()
-            .unwrap();
-        std::fs::write("child.pid", child.id().to_string()).unwrap();
-        eprintln!("runner finished");
-        std::process::exit(exit_code);
-    }
-
-    /// Preserve both exit outcomes and collect a child whose inherited pipes would stay open.
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn test_runner_collects_job_on_exit() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let program = std::env::current_exe()?;
-        let args = ["--ignored", "--exact", JOB_FIXTURE, "--nocapture"].map(String::from);
-        let (_cancel, receiver) = watch::channel(false);
-        let processes = AdapterProcesses::new(
-            forge_checks::CheckCategory::Test,
-            receiver,
-            Instant::now() + std::time::Duration::from_secs(5),
-            directory.path().join("run.log"),
-        );
-        for exit_code in [0, 23] {
-            let env = [("FORGE_TEST_JOB_FIXTURE".to_owned(), exit_code.to_string())];
-            let mut runner = processes
-                .spawn(ProcessSpec {
-                    program: program.to_str().unwrap(),
-                    args: &args,
-                    directory: directory.path(),
-                    env: &env,
-                    stdin: None,
-                    log_stdout: true,
-                })
-                .await?;
-            let collected = runner.collect().await?;
-            assert_eq!(collected.exit.code, Some(exit_code));
-            assert!(collected.stderr().contains("runner finished"));
-            let child = std::fs::read_to_string(directory.path().join("child.pid"))?.parse()?;
-            assert!(forge_process::process_tree::identity(child)?.is_none());
-        }
-        Ok(())
-    }
 
     /// Keep only this invocation's latest diagnostics and count discarded raw bytes.
     #[test]

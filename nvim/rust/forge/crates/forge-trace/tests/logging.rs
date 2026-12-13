@@ -2,7 +2,25 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use forge_trace::{LogLevel, TraceResult, TraceStorage, TraceStore};
+use serde::Deserialize;
 use tempfile::tempdir;
+
+#[derive(Deserialize)]
+struct Record<T> {
+    event: String,
+    payload: T,
+}
+
+#[derive(Deserialize)]
+struct Delivery {
+    run_id: String,
+    exchange_id: String,
+    input_id: String,
+    submission_id: String,
+    deferral: String,
+    route: String,
+    complete: bool,
+}
 
 struct Storage(Arc<PathBuf>);
 
@@ -49,7 +67,9 @@ fn shared_writer_initializes_once_and_drains_after_the_final_lease() {
     assert_eq!(second.status().level, LogLevel::Trace);
     first.close().unwrap();
     assert!(lease.upgrade().is_some());
-    second.record("session", "after.close", serde_json::Map::new());
+    #[derive(serde::Serialize)]
+    struct Closed {}
+    second.record("session", "after.close", Closed {});
     let path = second.session_status("session").path;
     second.close().unwrap();
     assert!(lease.upgrade().is_none());
@@ -74,18 +94,16 @@ fn check_delivery_info_events_preserve_correlation_without_contents() {
             prompt = "private prompt", diagnostic = "private diagnostic");
     });
     let contents = session_log(&trace);
-    let record: serde_json::Value = serde_json::from_str(contents.trim()).unwrap();
-    for (key, expected) in [
-        ("run_id", "run"),
-        ("exchange_id", "exchange"),
-        ("input_id", "input"),
-        ("submission_id", "submission"),
-        ("deferral", "ProviderBusy"),
-        ("route", "Steering"),
-    ] {
-        assert_eq!(record["payload"][key], expected);
-    }
-    assert_eq!(record["payload"]["complete"], true);
+    let Record { event, payload }: Record<Delivery> =
+        serde_json::from_str(contents.trim()).unwrap();
+    assert_eq!(event, "check_result.deferred");
+    assert_eq!(payload.run_id, "run");
+    assert_eq!(payload.exchange_id, "exchange");
+    assert_eq!(payload.input_id, "input");
+    assert_eq!(payload.submission_id, "submission");
+    assert_eq!(payload.deferral, "ProviderBusy");
+    assert_eq!(payload.route, "Steering");
+    assert!(payload.complete);
     assert!(!contents.contains("private"));
 }
 
@@ -131,21 +149,35 @@ fn emit_request_events() {
         error = "connection failed: Authorization=Bearer private-credential; github_pat_privatevalue");
 }
 
-fn assert_redacted_failure(record: &serde_json::Value) {
-    assert_eq!(record["payload"]["request_id"], 17);
-    assert_eq!(record["payload"]["method"], "session.active.prompt.submit");
-    assert!(
-        record["payload"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("connection failed")
-    );
-    assert_eq!(record["payload"]["span_path"][0]["name"], "ipc");
-    assert!(
-        forge_trace::inspection_record(record)["payload"]
-            .get("error")
-            .is_none()
-    );
+#[derive(Deserialize)]
+struct EventMetadata {
+    level: String,
+}
+
+#[derive(Deserialize)]
+struct RequestFailure {
+    request_id: u64,
+    method: String,
+    error: String,
+    span_path: Vec<Span>,
+}
+
+#[derive(Deserialize)]
+struct Span {
+    name: String,
+}
+
+fn assert_redacted_failure(record: &str) {
+    let Record { payload, .. } = serde_json::from_str::<Record<RequestFailure>>(record).unwrap();
+    assert_eq!(payload.request_id, 17);
+    assert_eq!(payload.method, "session.active.prompt.submit");
+    assert!(payload.error.contains("connection failed"));
+    assert_eq!(payload.span_path[0].name, "ipc");
+
+    let inspected: forge_trace::InspectionRecord = serde_json::from_str(record).unwrap();
+    let public = serde_json::to_string(&inspected).unwrap();
+    assert!(!public.contains("connection failed"));
+    assert!(!public.contains("span_path"));
 }
 
 /// Filter the same callsites dynamically while retaining error correlation below Info.
@@ -166,14 +198,15 @@ fn logging_levels_filter_events_and_preserve_redacted_span_context() {
         trace.clear_session("session").unwrap();
         tracing::dispatcher::with_default(&dispatch, emit_request_events);
         let contents = session_log(&trace);
-        let records = contents
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .collect::<Vec<_>>();
+        let records = contents.lines().collect::<Vec<_>>();
         assert_eq!(
             records
                 .iter()
-                .map(|record| record["event"].as_str().unwrap())
+                .map(|record| {
+                    let event: Record<EventMetadata> = serde_json::from_str(record).unwrap();
+                    assert_eq!(event.payload.level, event.event);
+                    event.event
+                })
                 .collect::<Vec<_>>(),
             expected
         );
@@ -228,7 +261,13 @@ async fn logging_preserves_async_span_context() {
         tracing::error!(target: "forge::test", event_name = "provider.failure", error = "socket closed");
     }.instrument(span).with_subscriber(trace.dispatch()).await;
     let contents = session_log(&trace);
-    let record: serde_json::Value = serde_json::from_str(contents.trim()).unwrap();
-    assert_eq!(record["payload"]["operation_id"], "operation");
-    assert_eq!(record["payload"]["error"], "socket closed");
+    #[derive(Deserialize)]
+    struct OperationFailure {
+        operation_id: String,
+        error: String,
+    }
+    let Record { payload, .. }: Record<OperationFailure> =
+        serde_json::from_str(contents.trim()).unwrap();
+    assert_eq!(payload.operation_id, "operation");
+    assert_eq!(payload.error, "socket closed");
 }

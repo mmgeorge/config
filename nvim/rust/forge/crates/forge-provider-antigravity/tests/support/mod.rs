@@ -7,9 +7,9 @@ use async_trait::async_trait;
 use forge_provider_api::submission::InputReceipt;
 use forge_provider_api::{ProviderError, RecoveryToken, SubmissionId};
 pub(crate) use peer::InMemoryPeer;
+use peer::RequestId;
 use peer::{Empty, Message, failure, reply};
 use serde::Serialize;
-use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
 /// Track which delivery transitions reached the host journal.
@@ -85,7 +85,7 @@ struct Terminal<'a> {
 }
 
 /// Send the native completion of a prompt.
-fn terminal(id: &Value, stop_reason: &str) -> Message {
+fn terminal(id: &RequestId, stop_reason: &str) -> Message {
     reply(
         id,
         Terminal {
@@ -254,14 +254,14 @@ struct Usage {
 
 /// Create the scripted agent for a single connection.
 pub(crate) fn wire_peer_handler(mode: String) -> peer::PeerHandler {
-    let mut held_prompt: Option<Value> = None;
+    let mut held_prompt: Option<RequestId> = None;
     let mut pending_cancellation = Vec::new();
     let mut cancelled = false;
     let mut prompt_count = 0;
     Box::new(move |request| {
         let method = request.method.as_str();
         let mut outgoing = Vec::new();
-        if request.id.is_null() {
+        if request.id == RequestId::Notification {
             if method == "session/cancel" && mode == "cancel_multiple" {
                 cancelled = true;
                 outgoing.extend(

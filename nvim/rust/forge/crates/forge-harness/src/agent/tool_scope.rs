@@ -5,7 +5,6 @@ use std::sync::{
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::sync::watch;
 
 use super::{AgentCoordinator, AgentOperation, AgentRequest, AgentSource};
@@ -113,16 +112,15 @@ impl AgentToolScope {
         Ok(())
     }
 
-    pub fn profile_schema(&self) -> Option<Value> {
+    pub fn profile_schema(&self) -> Option<forge_tools::agents::ProfileSchema> {
         self.coordinator.profile_schema()
     }
 
-    pub async fn invoke(
-        &self,
-        name: &str,
-        arguments: impl std::borrow::Borrow<Value>,
-    ) -> Result<String> {
-        let arguments = arguments.borrow();
+    pub async fn invoke<'de, D>(&self, name: &str, arguments: D) -> Result<String>
+    where
+        D: serde::Deserializer<'de> + Send,
+        D::Error: Send + Sync + 'static,
+    {
         if let Some(authority) = self
             .task
             .read()
@@ -195,10 +193,10 @@ impl AgentToolScope {
             _ => anyhow::bail!("unknown agent tool: {name}"),
         };
         let response = self.request(operation).await?;
-        Ok(serde_json::to_string(&response)?)
+        Ok(crate::codec::to_string(&response)?)
     }
 
-    async fn request(&self, operation: AgentOperation) -> Result<Value> {
+    async fn request(&self, operation: AgentOperation) -> Result<crate::agent::AgentReply> {
         let task = self
             .task
             .read()

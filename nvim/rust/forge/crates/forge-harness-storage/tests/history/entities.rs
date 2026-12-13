@@ -82,11 +82,13 @@ fn terminal_receipts_survive_reopen_and_reject_conflicting_intent() -> Result<()
         &tx, "session", "rejected", None, intent, None
     )?);
     terminal::reject(&tx, "session", "rejected", "cancelled")?;
-    #[derive(serde::Serialize)]
+    #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
     struct NextPhase {
-        next: &'static str,
+        next: String,
     }
-    let result = serde_json::to_value(NextPhase { next: "checking" })?;
+    let result = NextPhase {
+        next: "checking".into(),
+    };
     let receipt = |id: &str| TerminalCommit {
         id: id.into(),
         result: result.clone(),
@@ -97,7 +99,7 @@ fn terminal_receipts_survive_reopen_and_reject_conflicting_intent() -> Result<()
     terminal::commit(&tx, "session", receipt("request"))?;
     tx.rollback()?;
     assert_eq!(
-        terminal::disposition(&db, "session", "request")?,
+        terminal::disposition::<NextPhase>(&db, "session", "request")?,
         Some(TerminalDisposition::Pending)
     );
     assert_eq!(
@@ -118,7 +120,7 @@ fn terminal_receipts_survive_reopen_and_reject_conflicting_intent() -> Result<()
         Some("request")
     );
     assert_eq!(
-        terminal::disposition(&db, "session", "request")?,
+        terminal::disposition::<NextPhase>(&db, "session", "request")?,
         Some(TerminalDisposition::Committed {
             result: receipt("request").result
         })
@@ -728,10 +730,7 @@ fn reported_changes_keep_the_final_patch_and_opening_visibility() -> Result<()> 
     transaction.commit()?;
 
     let retained = saved_patch(&connection, "source", saved.id)?;
-    assert_eq!(
-        serde_json::to_value(retained)?,
-        serde_json::to_value(changes("@@ -1 +1 @@\n-before\n+first patch"))?
-    );
+    assert_eq!(retained, changes("@@ -1 +1 @@\n-before\n+first patch"));
     Ok(())
 }
 

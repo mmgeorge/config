@@ -1,5 +1,4 @@
 //! Exercise saved plan projection through editor document requests.
-use super::super::plan_review::OpenReview;
 use super::*;
 use forge_buffer::{
     block::{BufferBlock, TextPosition},
@@ -11,7 +10,7 @@ use forge_harness::{
     buffer::session::PresentationRequest,
     plan::{PlanFileStore, PlanRecord, PlanState},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use forge_plan::{DeclarationDesign, DeclarationFile, FunctionBehavior, FunctionBody};
 
@@ -82,17 +81,6 @@ fn open(
     }
 }
 
-#[derive(Deserialize)]
-struct ReviewUpdate {
-    jump: Option<Jump>,
-    patch: Option<BufferPatch>,
-}
-
-#[derive(Deserialize)]
-struct Jump {
-    block: BlockId,
-}
-
 struct Review {
     test: Test,
     digest: String,
@@ -107,10 +95,10 @@ impl Review {
         Ok(Self { test, digest, plan })
     }
 
-    async fn request<T: serde::de::DeserializeOwned>(
+    async fn request(
         &self,
         request: PresentationRequest,
-    ) -> Result<T> {
+    ) -> Result<forge_harness::service::ReviewDelivery> {
         let response = self
             .test
             .client
@@ -121,11 +109,15 @@ impl Review {
                 &self.test.client.sink,
             )
             .await?;
-        Ok(serde_json::from_value(response)?)
+        response.into_review()
     }
 
     async fn snapshot(&self, name: &str) -> Result<BufferSnapshot> {
-        let result: OpenReview = self.request(open(name, &self.digest, &self.plan)).await?;
+        let result = self
+            .request(open(name, &self.digest, &self.plan))
+            .await?
+            .into_opened()
+            .context("missing open review")?;
         Ok(result.snapshot)
     }
 
@@ -142,7 +134,7 @@ impl Review {
         {
             input.position = target.range.start;
         }
-        self.request::<serde::de::IgnoredAny>(PresentationRequest::PlanAction {
+        self.request(PresentationRequest::PlanAction {
             input,
             selected_blocks: Some(blocks.iter().map(|block| block.id.clone()).collect()),
         })
@@ -304,7 +296,7 @@ async fn saved_narrative_fence_highlights_survive_reflow() -> Result<()> {
     let review = Review::save(Test::new().await?, narrative_example()?)?;
     let snapshot = review.snapshot("fence-review").await?;
     let before = highlighted_fence(&snapshot)?;
-    let response: ReviewUpdate = review
+    let response = review
         .request(PresentationRequest::PlanView {
             document: snapshot.document.clone(),
             view: ViewId("plan".into()),
@@ -314,9 +306,9 @@ async fn saved_narrative_fence_highlights_survive_reflow() -> Result<()> {
             }),
         })
         .await?;
-    let patch = response.patch.context("missing reflow patch")?;
+    let patch = response.patch().context("missing reflow patch")?;
     assert_ne!(patch.next_rows, patch.base_rows);
-    let reflowed = apply_snapshot_reference(&snapshot, &patch)?;
+    let reflowed = apply_snapshot_reference(&snapshot, patch)?;
     let after = highlighted_fence(&reflowed)?;
     assert_eq!(after.id, before.id);
     assert_eq!(after.metadata.target, before.metadata.target);
@@ -457,7 +449,7 @@ async fn saved_signature_retains_the_baseline_comment_anchor() -> Result<()> {
     };
     forge_test_support::protocol::assert_matches_recording(
         "plan-review-behavior-signature.json",
-        &serde_json::to_value(signature)?,
+        &signature,
     );
     review.test.shutdown().await
 }
@@ -502,14 +494,14 @@ async fn change_navigation_jumps_to_the_revised_parameter() -> Result<()> {
         .find(|target| target.range.start <= input.position && input.position < target.range.end)
         .context("missing Change navigation target")?;
     input.target = Some(target.id.clone());
-    let destination: ReviewUpdate = review
+    let destination = review
         .request(PresentationRequest::PlanAction {
             input,
             selected_blocks: None,
         })
         .await?;
     assert_eq!(
-        destination.jump.context("missing navigation")?.block,
+        destination.jump().context("missing navigation")?.block,
         parameter.id
     );
     review.test.shutdown().await
@@ -611,17 +603,17 @@ fn expanded_bodies() -> &'static [(&'static str, &'static [&'static str])] {
 }
 
 async fn toggle(review: &Review, input: &mut DocumentInput) -> Result<BufferPatch> {
-    let result: ReviewUpdate = review
+    let result = review
         .request(PresentationRequest::PlanAction {
             input: input.clone(),
             selected_blocks: None,
         })
         .await?;
     assert_eq!(
-        result.jump.context("missing fold destination")?.block,
+        result.jump().context("missing fold destination")?.block,
         input.block
     );
-    let patch = result.patch.context("missing fold update")?;
+    let patch = result.patch().cloned().context("missing fold update")?;
     input.revision = patch.next;
     input.sequence = input.sequence.next()?;
     Ok(patch)

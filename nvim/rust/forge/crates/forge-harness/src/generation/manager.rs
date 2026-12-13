@@ -6,7 +6,6 @@ use forge_protocol::{
     outbound::MessageSender,
 };
 use serde::Deserialize;
-use serde_json::Value;
 
 #[derive(serde::Serialize)]
 struct ObservationEnd {
@@ -51,19 +50,20 @@ pub enum BackgroundPresentation {
     Open(Box<crate::buffer::session::PresentationOpen>),
     Sync(Box<crate::buffer::session::PresentationSync<forge_buffer::patch::BufferPatch>>),
     Highlighted {},
-    Dispatched(Value),
+    Diff(crate::buffer::session::diff_view::DiffUpdate),
+    Dispatched(crate::buffer::session::PresentationReply),
 }
 
 #[derive(serde::Serialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 enum DocumentProgress<'a> {
-    Status(&'a Value),
+    Status(&'a crate::session::state_machine::SessionPhase),
 }
 
 #[derive(serde::Serialize)]
-struct GenerationProgress<'a> {
+struct GenerationProgress<'a, Event> {
     session_id: &'a str,
-    event: Value,
+    event: Event,
 }
 
 #[derive(serde::Serialize)]
@@ -1033,7 +1033,7 @@ impl BackgroundManager {
             )
             .await?
             {
-                Some(BackgroundPresentation::Dispatched(result))
+                Some(BackgroundPresentation::Diff(result))
             } else if let PresentationRequest::Highlight { document } = request {
                 let job = presentation
                     .lock()
@@ -1126,30 +1126,35 @@ async fn forward_progress(
     progress_session: String,
 ) -> Result<()> {
     while let Some(event) = events.recv().await? {
-        let progress = match &event {
-            crate::broker::publication::SessionUpdate::Runtime { .. } => {
-                Some(crate::broker::publication::encode_session_update(&event)?)
-            }
-            crate::broker::publication::SessionUpdate::DocumentChanged { patch } => patch
-                .notification()
-                .get("status")
-                .map(|status| serde_json::to_value(DocumentProgress::Status(status)))
-                .transpose()?,
-            _ => None,
-        };
-        if let (Some((delivery, request_id)), Some(progress)) = (&delivery, progress) {
+        if let Some((delivery, request_id)) = &delivery {
+            let session_id = &progress_session;
+            let progress = match &event {
+                crate::broker::publication::SessionUpdate::Runtime { .. } => RequestEvent::new(
+                    *request_id,
+                    forge_protocol::contract::RequestEventName::RepositoryGenerationProgress,
+                    GenerationProgress {
+                        session_id,
+                        event: &event,
+                    },
+                )?,
+                crate::broker::publication::SessionUpdate::DocumentChanged { patch } => {
+                    let Some(status) = patch.notification().status() else {
+                        continue;
+                    };
+                    RequestEvent::new(
+                        *request_id,
+                        forge_protocol::contract::RequestEventName::RepositoryGenerationProgress,
+                        GenerationProgress {
+                            session_id,
+                            event: DocumentProgress::Status(status),
+                        },
+                    )?
+                }
+                _ => continue,
+            };
             // Progress is advisory and the generated text arrives in the response, so a stalled
             // editor drops progress rather than closing its connection.
-            delivery.send_progress(Message::RequestEvent(RequestEvent {
-                request_id: *request_id,
-                event: forge_protocol::contract::RequestEventName::RepositoryGenerationProgress
-                    .as_str()
-                    .into(),
-                payload: serde_json::to_value(GenerationProgress {
-                    session_id: &progress_session,
-                    event: progress,
-                })?,
-            }))?;
+            delivery.send_progress(Message::RequestEvent(progress))?;
         }
     }
     Ok::<_, anyhow::Error>(())
@@ -1160,12 +1165,14 @@ async fn report(delivery: &Option<(MessageSender, u64)>, session: &str, error: S
         session_id = session, error = %error);
     if let Some((delivery, _)) = delivery {
         let _ = delivery
-            .send_event(SessionEvent {
-                session_id: session.into(),
-                event: "background_error".into(),
-                payload: serde_json::to_value(CleanupFailure { error })
-                    .expect("failure message is text"),
-            })
+            .send_event(
+                SessionEvent::new(
+                    session.into(),
+                    forge_protocol::contract::SessionEventName::BackgroundError,
+                    CleanupFailure { error },
+                )
+                .expect("failure message is text"),
+            )
             .await;
     }
 }
